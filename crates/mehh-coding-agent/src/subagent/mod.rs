@@ -123,6 +123,8 @@ pub struct SubagentTool {
     pub auto_verify: Option<crate::post_edit_check::AutoVerifyRuntime>,
     /// Shared sandbox proxy pool inherited from parent session for post-edit checks.
     pub proxy_pool: Option<Arc<mehh_sandbox::ProxyPool>>,
+    /// Optional shared provider-boundary usage ledger inherited from parent session.
+    pub usage_ledger: Option<Arc<crate::usage_ledger::SessionUsageLedger>>,
 }
 
 impl SubagentTool {
@@ -159,6 +161,7 @@ impl SubagentTool {
             audit_log: None,
             auto_verify: None,
             proxy_pool: None,
+            usage_ledger: None,
         }
     }
 
@@ -249,6 +252,15 @@ impl SubagentTool {
         self
     }
 
+    /// Attaches the parent session's shared provider-boundary usage ledger.
+    pub fn with_usage_ledger(
+        mut self,
+        ledger: Arc<crate::usage_ledger::SessionUsageLedger>,
+    ) -> Self {
+        self.usage_ledger = Some(ledger);
+        self
+    }
+
     fn initial_model_id(&self, mode: &str, model_tier: Option<&str>) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
@@ -291,6 +303,7 @@ impl SubagentTool {
             audit_log: self.audit_log.clone(),
             auto_verify: self.auto_verify,
             proxy_pool: self.proxy_pool.clone(),
+            usage_ledger: self.usage_ledger.clone(),
         }
     }
 

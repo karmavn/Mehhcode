@@ -676,6 +676,8 @@ pub struct OpenAiResponsesStreamState {
     pub received_terminal: bool,
     slots: HashMap<usize, OutputSlot>,
     secrets: Vec<String>,
+    saw_input_usage: bool,
+    saw_output_usage: bool,
 }
 
 impl OpenAiResponsesStreamState {
@@ -689,6 +691,8 @@ impl OpenAiResponsesStreamState {
             received_terminal: false,
             slots: HashMap::new(),
             secrets: Vec::new(),
+            saw_input_usage: false,
+            saw_output_usage: false,
         }
     }
 
@@ -719,14 +723,16 @@ impl OpenAiResponsesStreamState {
     }
 
     fn update_usage(&mut self, usage: &serde_json::Value) {
-        let input = usage
-            .get("input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let output = usage
-            .get("output_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let raw_input = usage.get("input_tokens").and_then(|v| v.as_u64());
+        if raw_input.is_some() {
+            self.saw_input_usage = true;
+        }
+        let input = raw_input.unwrap_or(0);
+        let raw_output = usage.get("output_tokens").and_then(|v| v.as_u64());
+        if raw_output.is_some() {
+            self.saw_output_usage = true;
+        }
+        let output = raw_output.unwrap_or(0);
         let total = usage
             .get("total_tokens")
             .and_then(|v| v.as_u64())
@@ -754,6 +760,7 @@ impl OpenAiResponsesStreamState {
     pub fn process_chunk(&mut self, data: &str, sender: &AssistantEventSender) {
         let mut batch = Vec::new();
         self.process_chunk_into(data, &mut batch);
+        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
         for ev in batch {
             sender.push(ev);
         }
@@ -1156,6 +1163,7 @@ impl OpenAiResponsesStreamState {
     pub fn finish(&mut self, sender: &AssistantEventSender) -> AssistantMessage {
         let mut batch = Vec::new();
         let out = self.finish_into(&mut batch);
+        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
         for ev in batch {
             sender.push(ev);
         }
@@ -1399,6 +1407,10 @@ impl SseStreamStateDriver for OpenAiResponsesStreamState {
 
     fn finish_into(&mut self, out: &mut Vec<AssistantMessageEvent>) {
         let _ = OpenAiResponsesStreamState::finish_into(self, out);
+    }
+
+    fn usage_presence(&self) -> (bool, bool) {
+        (self.saw_input_usage, self.saw_output_usage)
     }
 
     fn is_done(&self) -> bool {

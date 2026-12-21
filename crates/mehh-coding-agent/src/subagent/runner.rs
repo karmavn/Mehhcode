@@ -654,7 +654,14 @@ impl SubagentTool {
             sys.push_str(handoff);
         }
 
-        let mut base_config = AgentLoopConfig::new(self.model.clone(), Arc::clone(&self.provider));
+        let mut base_config = AgentLoopConfig::new(
+            self.model.clone(),
+            crate::usage_ledger::maybe_meter_provider(
+                Arc::clone(&self.provider),
+                self.usage_ledger.as_ref(),
+                crate::usage_ledger::CallKind::Subagent,
+            ),
+        );
         base_config.tools = child_tools;
         base_config.system_prompt = Some(sys);
         base_config.stream_options.session_id = Some(
@@ -708,7 +715,11 @@ impl SubagentTool {
         if let Some(ref lw) = lead_worker {
             let m = lw.lock().unwrap_or_else(PoisonError::into_inner);
             base_config.model = m.active_model();
-            base_config.provider = m.active_provider();
+            base_config.provider = crate::usage_ledger::maybe_meter_provider(
+                m.active_provider(),
+                self.usage_ledger.as_ref(),
+                crate::usage_ledger::CallKind::Subagent,
+            );
             let active_key = m.active_api_key();
             base_config.stream_options.api_key = active_key;
             manifest.model_id = base_config.model.id.clone();
@@ -1000,7 +1011,11 @@ impl SubagentTool {
                 .map_err(ChildRunError::ModelError)?,
         };
         base_config.model = next_model;
-        base_config.provider = next_provider;
+        base_config.provider = crate::usage_ledger::maybe_meter_provider(
+            next_provider,
+            self.usage_ledger.as_ref(),
+            crate::usage_ledger::CallKind::Subagent,
+        );
         base_config.stream_options.api_key = resolved_key;
         base_config.stream_options.reasoning =
             default_subagent_reasoning(&base_config.model, mode);
@@ -1024,6 +1039,7 @@ impl SubagentTool {
         let switch_auth_err_hook = switch_auth_err.clone();
         let hook_cancel = child_cancel.clone();
         let mode_for_hook = mode.to_string();
+        let usage_ledger_hook = self.usage_ledger.clone();
         Arc::new(move |turn_ctx, _cancel| {
             let lw_hook = lw_hook.clone();
             let api_key_cache_hook = api_key_cache_hook.clone();
@@ -1033,6 +1049,7 @@ impl SubagentTool {
             let switch_auth_err_hook = switch_auth_err_hook.clone();
             let hook_cancel = hook_cancel.clone();
             let mode_for_hook = mode_for_hook.clone();
+            let usage_ledger_hook = usage_ledger_hook.clone();
             Box::pin(async move {
                 if turn_ctx.assistant_message.stop_reason == StopReason::PauseTurn {
                     return None;
@@ -1097,7 +1114,11 @@ impl SubagentTool {
                         let next_thinking =
                             default_subagent_reasoning(&next_model, &mode_for_hook);
                         update.model = Some(next_model);
-                        update.provider = Some(next_provider);
+                        update.provider = Some(crate::usage_ledger::maybe_meter_provider(
+                            next_provider,
+                            usage_ledger_hook.as_ref(),
+                            crate::usage_ledger::CallKind::Subagent,
+                        ));
                         update.api_key = Some(next_key);
                         update.thinking_level = Some(next_thinking);
                     }

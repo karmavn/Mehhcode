@@ -1069,6 +1069,8 @@ pub struct OpenAiStreamState {
     tool_calls_by_index: HashMap<usize, ActiveToolCall>,
     raw_prompt_tokens: Option<u64>,
     secrets: Vec<String>,
+    saw_input_usage: bool,
+    saw_output_usage: bool,
 }
 
 impl OpenAiStreamState {
@@ -1086,6 +1088,8 @@ impl OpenAiStreamState {
             tool_calls_by_index: HashMap::new(),
             raw_prompt_tokens: None,
             secrets: Vec::new(),
+            saw_input_usage: false,
+            saw_output_usage: false,
         }
     }
 
@@ -1190,6 +1194,7 @@ impl OpenAiStreamState {
     pub fn process_chunk(&mut self, data: &str, sender: &AssistantEventSender) {
         let mut out = Vec::new();
         self.process_chunk_into(data, &mut out);
+        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
         for ev in out {
             sender.push(ev);
         }
@@ -1264,6 +1269,7 @@ impl OpenAiStreamState {
             // OpenAI's prompt_tokens already includes cached_tokens (and cache_write_tokens on
             // OpenRouter). Bill the non-cached portion at the input rate to avoid double counting.
             if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                self.saw_input_usage = true;
                 self.raw_prompt_tokens = Some(prompt);
             }
             if let Some(raw_prompt) = self.raw_prompt_tokens {
@@ -1275,6 +1281,7 @@ impl OpenAiStreamState {
                 self.output.usage.input = raw_prompt.saturating_sub(deducted);
             }
             if let Some(comp) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
+                self.saw_output_usage = true;
                 self.output.usage.output = comp;
             }
             if let Some(total) = usage.get("total_tokens").and_then(|v| v.as_u64()) {
@@ -1768,6 +1775,7 @@ impl OpenAiStreamState {
     pub fn finish(&mut self, sender: &AssistantEventSender) -> AssistantMessage {
         let mut out = Vec::new();
         let res = self.finish_into(&mut out);
+        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
         for ev in out {
             sender.push(ev);
         }
@@ -1790,6 +1798,10 @@ impl SseStreamStateDriver for OpenAiStreamState {
 
     fn finish_into(&mut self, out: &mut Vec<AssistantMessageEvent>) {
         let _ = OpenAiStreamState::finish_into(self, out);
+    }
+
+    fn usage_presence(&self) -> (bool, bool) {
+        (self.saw_input_usage, self.saw_output_usage)
     }
 
     fn is_done(&self) -> bool {

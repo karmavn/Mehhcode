@@ -251,8 +251,7 @@ impl AgentSession {
             );
             (wm, wp, ak)
         };
-        Arc::new(
-            SubagentTool::new(
+        let mut sub = SubagentTool::new(
                 self.cwd.clone(),
                 subagent_model,
                 subagent_provider,
@@ -272,8 +271,11 @@ impl AgentSession {
             .with_sandbox_config(self.sandbox_config.clone())
             .with_audit_log(self.audit_log.clone())
             .with_auto_verify(self.auto_verify_runtime())
-            .with_proxy_pool(self.proxy_pool.clone()),
-        )
+            .with_proxy_pool(self.proxy_pool.clone());
+        if let Some(ledger) = self.usage_ledger_snapshot() {
+            sub = sub.with_usage_ledger(ledger);
+        }
+        Arc::new(sub)
     }
 
     /// Attaches or replaces the `subagent` tool on the parent session using an

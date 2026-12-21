@@ -19,6 +19,9 @@ pub(crate) trait SseStreamStateDriver: Send {
     fn mark_error(&mut self, msg: String);
     fn mark_aborted(&mut self, msg: &str);
     fn finish_into(&mut self, out: &mut Vec<AssistantMessageEvent>);
+    fn usage_presence(&self) -> (bool, bool) {
+        (false, false)
+    }
     fn is_done(&self) -> bool;
     fn received_terminal(&self) -> bool;
     fn premature_eof_message(&self) -> &'static str;
@@ -114,6 +117,8 @@ async fn finish_cleared_and_send<D: SseStreamStateDriver>(
 ) {
     batch.clear();
     state.finish_into(batch);
+    let (has_in, has_out) = state.usage_presence();
+    sender.record_usage_presence(has_in, has_out);
     sender.send_drain(batch).await;
 }
 
@@ -159,6 +164,8 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
                             state.process_sse_event(ev, &mut batch);
                         }
                         let done = state.is_done();
+                        let (has_in, has_out) = state.usage_presence();
+                        sender.record_usage_presence(has_in, has_out);
                         if !sender.send_drain(&mut batch).await {
                             return;
                         }
@@ -216,6 +223,8 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
         }
     }
     state.finish_into(&mut batch);
+    let (has_in, has_out) = state.usage_presence();
+    sender.record_usage_presence(has_in, has_out);
     sender.send_drain(&mut batch).await;
 }
 

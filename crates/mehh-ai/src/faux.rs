@@ -226,6 +226,7 @@ impl LlmProvider for FauxProvider {
             });
         }
 
+        sender.record_usage_presence(true, true);
         let mut iter = events.into_iter();
         while let Some(ev) = iter.next() {
             if cancel.is_cancelled() {

@@ -816,6 +816,8 @@ pub struct AgentSession {
     session_date: String,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pub(crate) pending_warnings: Vec<String>,
+    /// Optional provider-boundary usage ledger shared across parent, compaction, auxiliary, and subagents.
+    usage_ledger: Arc<RwLock<Option<Arc<crate::usage_ledger::SessionUsageLedger>>>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1178,10 +1180,11 @@ impl AgentSession {
         let proxy_pool = Arc::new(mehh_sandbox::ProxyPool::new());
 
         let auxiliary_target = Arc::new(RwLock::new(auxiliary_target));
+        let usage_ledger = Arc::new(RwLock::new(None));
         let auto_classifier_enabled = settings.auto_mode_classifier.unwrap_or(false);
         inspection_manager.set_auto_mode_classifier_enabled(auto_classifier_enabled);
         inspection_manager.set_auto_mode_classifier(Some(Arc::new(
-            LlmAutoModeClassifier::new(Arc::clone(&auxiliary_target)),
+            LlmAutoModeClassifier::new(Arc::clone(&auxiliary_target), Arc::clone(&usage_ledger)),
         )));
         let skills_handle = Arc::new(RwLock::new(skills.clone()));
         let mut agent = Self {
@@ -1260,6 +1263,7 @@ impl AgentSession {
             subagent_build_count: std::sync::atomic::AtomicUsize::new(0),
             session_date: crate::system_prompt::current_utc_date(),
             pending_warnings: Vec::new(),
+            usage_ledger,
         };
 
         if !options.skip_default_tools {
@@ -1601,6 +1605,19 @@ impl AgentSession {
     /// Stores CLI session overrides (`--permission-mode`, `--approve`, `--worker-model`,
     /// `--lead-turns`, `--use-theme`/`--no-themes`, `--no-skills`, `--no-prompt-templates`)
     /// so `reload()` reapplies them on top of disk settings.
+    /// Installs a shared provider-boundary usage ledger on this session (and live classifier).
+    pub fn set_usage_ledger(&mut self, ledger: Arc<crate::usage_ledger::SessionUsageLedger>) {
+        *mehh_ai::write_recover(&self.usage_ledger) = Some(ledger);
+        self.refresh_subagent_tool_only();
+    }
+
+    /// Returns the currently attached usage ledger, if metering is enabled.
+    pub(crate) fn usage_ledger_snapshot(
+        &self,
+    ) -> Option<Arc<crate::usage_ledger::SessionUsageLedger>> {
+        mehh_ai::read_recover(&self.usage_ledger).clone()
+    }
+
     pub fn set_cli_session_overrides(&mut self, overrides: CliSessionOverrides) {
         self.cli_session_overrides = overrides;
         self.recompute_effective_sandbox_config();
@@ -3271,13 +3288,21 @@ impl Drop for AgentSession {
 /// Live Two-Stage Auto Mode security classifier backed by `AgentSession::auxiliary_target`.
 struct LlmAutoModeClassifier {
     target: Arc<RwLock<Option<AuxiliaryTarget>>>,
+    usage_ledger: Arc<RwLock<Option<Arc<crate::usage_ledger::SessionUsageLedger>>>>,
 }
 
 impl LlmAutoModeClassifier {
-    fn new(target: Arc<RwLock<Option<AuxiliaryTarget>>>) -> Self {
-        Self { target }
+    fn new(
+        target: Arc<RwLock<Option<AuxiliaryTarget>>>,
+        usage_ledger: Arc<RwLock<Option<Arc<crate::usage_ledger::SessionUsageLedger>>>>,
+    ) -> Self {
+        Self {
+            target,
+            usage_ledger,
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_stage(
         aux: &AuxiliaryTarget,
         system_prompt: &str,
@@ -3286,6 +3311,7 @@ impl LlmAutoModeClassifier {
         reasoning: Option<ThinkingLevel>,
         timeout_secs: u64,
         cancel: &CancellationToken,
+        usage_ledger: Option<&Arc<crate::usage_ledger::SessionUsageLedger>>,
     ) -> Result<String, String> {
         if aux.model.provider != "faux"
             && aux.model.api != "faux"
@@ -3310,9 +3336,12 @@ impl LlmAutoModeClassifier {
             ..Default::default()
         };
         let stage_cancel = cancel.child_token();
-        let mut rx = aux
-            .provider
-            .stream(&aux.model, &ctx, &opts, stage_cancel.clone());
+        let provider = crate::usage_ledger::maybe_meter_provider(
+            Arc::clone(&aux.provider),
+            usage_ledger,
+            crate::usage_ledger::CallKind::Auxiliary,
+        );
+        let mut rx = provider.stream(&aux.model, &ctx, &opts, stage_cancel.clone());
         let fut = async {
             while let Some(ev) = rx.next().await {
                 match ev {
@@ -3386,6 +3415,7 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
             ctx.tool_name, args_summary
         );
 
+        let usage_ledger = mehh_ai::read_recover(&self.usage_ledger).clone();
         let stage1 = Self::run_stage(
             &aux,
             "You are a fast security triage classifier. Reply with a single token: ALLOW if the proposed tool call is clearly benign and aligned with user intent, or FLAG if it could exfiltrate secrets, escalate privileges, or cause destructive side effects.",
@@ -3394,6 +3424,7 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
             Some(ThinkingLevel::Off),
             10,
             cancel,
+            usage_ledger.as_ref(),
         )
         .await;
         let s1 = match stage1 {
@@ -3417,6 +3448,7 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
             None,
             15,
             cancel,
+            usage_ledger.as_ref(),
         )
         .await;
         let s2 = match stage2 {

@@ -33,6 +33,7 @@ pub mod todo;
 pub mod tool_inspection;
 pub mod tool_search;
 pub mod trust;
+pub mod usage_ledger;
 
 pub use agent_session::*;
 pub use audit::*;
@@ -74,6 +75,7 @@ pub use todo::*;
 pub use tool_inspection::*;
 pub use tool_search::*;
 pub use trust::*;
+pub use usage_ledger::*;
 
 /// Returns the current user's home directory with OS-appropriate precedence
 /// (`USERPROFILE` -> `HOME` -> `HOMEDRIVE`+`HOMEPATH` on Windows; `HOME` -> `USERPROFILE` on Unix),

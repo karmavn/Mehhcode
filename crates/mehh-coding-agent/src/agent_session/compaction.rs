@@ -854,7 +854,7 @@ impl AgentSession {
         Ok(Some(summary))
     }
 
-    async fn run_prepared_compaction(
+    pub(super) async fn run_prepared_compaction(
         &mut self,
         prep: crate::compaction::CompactionPreparation,
         custom_instructions: Option<&str>,
@@ -862,6 +862,12 @@ impl AgentSession {
         let estimated_input_tokens = crate::compaction::estimated_compaction_input_tokens(&prep);
         let (sum_model, sum_provider, sum_api_key) =
             self.summarization_target(estimated_input_tokens);
+        let usage_ledger = self.usage_ledger_snapshot();
+        let sum_provider = crate::usage_ledger::maybe_meter_provider(
+            sum_provider,
+            usage_ledger.as_ref(),
+            crate::usage_ledger::CallKind::Compaction,
+        );
         let (cancel, mut guard) = ActiveCancelGuard::acquire(
             self.active_cancel.clone(),
             self.active_cancel_gen.clone(),
@@ -999,6 +1005,12 @@ impl AgentSession {
 
                 let (sum_model, sum_provider, sum_api_key) =
                     self.summarization_target(branch_prep.total_tokens);
+                let usage_ledger = self.usage_ledger_snapshot();
+                let sum_provider = crate::usage_ledger::maybe_meter_provider(
+                    sum_provider,
+                    usage_ledger.as_ref(),
+                    crate::usage_ledger::CallKind::Compaction,
+                );
                 let sum = crate::branch_summarization::generate_branch_summary(
                     &collected.entries,
                     &sum_model,

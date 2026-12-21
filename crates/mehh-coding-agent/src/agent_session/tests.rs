@@ -1383,11 +1383,14 @@ async fn b2_classifier_json_budget() {
         let provider = Arc::new(FauxProvider::with_responses(vec![
             mehh_ai::faux_assistant_message("ALLOW"),
         ]));
-        let classifier = LlmAutoModeClassifier::new(Arc::new(RwLock::new(Some(AuxiliaryTarget {
-            model: faux_model(),
-            provider: provider.clone(),
-            api_key: None,
-        }))));
+        let classifier = LlmAutoModeClassifier::new(
+            Arc::new(RwLock::new(Some(AuxiliaryTarget {
+                model: faux_model(),
+                provider: provider.clone(),
+                api_key: None,
+            }))),
+            Arc::new(RwLock::new(None)),
+        );
         let mut args = serde_json::Map::new();
         let base = "tiếng Việt \"quoted\"";
         args.insert("command".into(), serde_json::json!(base));
@@ -8485,4 +8488,213 @@ async fn recent_files_preserves_literal_tags_and_does_not_hydrate_on_error_assis
             .is_some(),
         "Error assistant message must not consume pending <recent_files> hydration"
     );
+}
+
+#[tokio::test]
+async fn dc_usage_terminal_once() {
+    use crate::usage_ledger::{CallKind, SessionUsageLedger, UsageMeterProvider};
+    use mehh_ai::{
+        create_event_stream, AssistantMessage, AssistantMessageEvent, Context, LlmProvider, Model,
+        StopReason, StreamOptions, Usage,
+    };
+
+    struct ScriptedStreamProvider {
+        step: std::sync::atomic::AtomicUsize,
+    }
+    impl LlmProvider for ScriptedStreamProvider {
+        fn stream(
+            &self,
+            model: &Model,
+            _ctx: &Context,
+            _opts: &StreamOptions,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> mehh_ai::AssistantEventStream {
+            let i = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = create_event_stream();
+            match i {
+                0 => {
+                    // Error with usage (complete)
+                    let mut m = AssistantMessage::empty_for_model(model);
+                    m.stop_reason = StopReason::Error;
+                    m.usage = Usage { input: 7, cache_read: 5, cache_write: 3, output: 0, total_tokens: 15, cost: mehh_ai::UsageCost { total: 0.25, ..Default::default() } };
+                    let _ = tx.push(AssistantMessageEvent::Start { partial: m.clone() });
+                    let _ = tx.push(AssistantMessageEvent::Error { reason: StopReason::Error, error: m });
+                    let _ = tx.push(AssistantMessageEvent::Done { reason: StopReason::Stop, message: AssistantMessage::empty_for_model(model) });
+                    rx
+                }
+                1 => {
+                    // Retry Done with usage (complete)
+                    let mut m = AssistantMessage::empty_for_model(model);
+                    m.stop_reason = StopReason::Stop;
+                    m.usage = Usage { input: 11, cache_read: 0, cache_write: 0, output: 9, total_tokens: 20, cost: mehh_ai::UsageCost { total: 0.50, ..Default::default() } };
+                    let _ = tx.push(AssistantMessageEvent::Done { reason: StopReason::Stop, message: m });
+                    rx
+                }
+                2 => {
+                    // EOF without terminal
+                    drop(tx);
+                    rx
+                }
+                _ => {
+                    // Dropped before terminal
+                    drop(tx);
+                    rx
+                }
+            }
+        }
+    }
+
+    let ledger = Arc::new(SessionUsageLedger::new());
+    let prov: Arc<dyn LlmProvider> = Arc::new(UsageMeterProvider::new(
+        Arc::new(ScriptedStreamProvider { step: std::sync::atomic::AtomicUsize::new(0) }),
+        Arc::clone(&ledger),
+        CallKind::Main,
+    ));
+    let model = mehh_ai::faux_model();
+    let ctx = Context { system_prompt: None, messages: Vec::new(), tools: None };
+    let opts = StreamOptions::default();
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // Wait: ScriptedStreamProvider uses create_event_stream() without marking usage complete;
+    // UsageMeterProvider tests missing/incomplete separately in dc_usage_missing_payload.
+    let mut s0 = prov.stream(&model, &ctx, &opts, cancel.clone());
+    let _ = s0.collect_final_message().await.unwrap();
+    let mut s1 = prov.stream(&model, &ctx, &opts, cancel.clone());
+    let _ = s1.collect_final_message().await.unwrap();
+    let mut s2 = prov.stream(&model, &ctx, &opts, cancel.clone());
+    let _ = s2.collect_final_message().await;
+    let s3 = prov.stream(&model, &ctx, &opts, cancel);
+    drop(s3);
+
+    let snap = ledger.snapshot();
+    let main = &snap[&CallKind::Main];
+    assert_eq!(main.input, 7 + 11);
+    assert_eq!(main.cache_read, 5);
+    assert_eq!(main.cache_write, 3);
+    assert_eq!(main.output, 9);
+    assert!((main.cost.total - 0.75).abs() < 1e-9);
+    assert!(ledger.incomplete_calls() >= 2);
+}
+
+#[tokio::test]
+async fn dc_usage_routes() {
+    use crate::usage_ledger::{CallKind, SessionUsageLedger};
+    let dir = crate::TempTestDir::new("dc_usage_routes");
+    let make_cost_msg = |model: &mehh_ai::Model, text: &str| {
+        let mut msg = mehh_ai::faux_assistant_message(text);
+        msg.api = model.api.clone();
+        msg.provider = model.provider.clone();
+        msg.model = model.id.clone();
+        msg.usage.input = 10;
+        msg.usage.output = 5;
+        msg.usage.total_tokens = 15;
+        msg.usage.cost.total = 1.0;
+        msg
+    };
+
+    let main_faux = Arc::new(mehh_ai::FauxProvider::new());
+    let worker_faux = Arc::new(mehh_ai::FauxProvider::new());
+    let aux_faux = Arc::new(mehh_ai::FauxProvider::new());
+    let mut model = mehh_ai::faux_model();
+    model.context_window = 128_000;
+    let mut worker_model = model.clone();
+    worker_model.id = "worker-model".to_string();
+    let mut aux_model = model.clone();
+    aux_model.id = "aux-model".to_string();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        main_faux.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let ledger = Arc::new(SessionUsageLedger::new());
+    session.set_usage_ledger(Arc::clone(&ledger));
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker_model.clone());
+        lw.worker_provider = Some(worker_faux.clone());
+        lw.lead_turns = 1;
+    }
+    *mehh_ai::write_recover(&session.auxiliary_target) = Some(AuxiliaryTarget {
+        model: aux_model.clone(),
+        provider: aux_faux.clone(),
+        api_key: None,
+    });
+    session.set_subagent_with_child_tools(Vec::new());
+
+    // Main + Worker calls (1 USD each)
+    main_faux.add_response(make_cost_msg(&model, "lead ok"));
+    session.prompt("hello", None).await.unwrap();
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.lead_turns = 0;
+    }
+    worker_faux.add_response(make_cost_msg(&worker_model, "worker ok"));
+    session.prompt("follow up", None).await.unwrap();
+
+    // Compaction via auxiliary (1 USD)
+    aux_faux.add_response(make_cost_msg(&aux_model, "summary"));
+    let prep = crate::compaction::CompactionPreparation {
+        first_kept_entry_id: "e0".to_string(),
+        messages_to_summarize: vec![Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("x".repeat(200)),
+            timestamp: 1,
+        })],
+        tokens_before: 1000,
+        previous_summary: None,
+        read_files: Vec::new(),
+        modified_files: Vec::new(),
+    };
+    let _ = session.run_prepared_compaction(prep, None).await.unwrap();
+
+    // Auto-mode classifier via auxiliary (1 USD)
+    aux_faux.add_response(make_cost_msg(&aux_model, "ALLOW"));
+    let _ = LlmAutoModeClassifier::run_stage(
+        &AuxiliaryTarget {
+            model: aux_model.clone(),
+            provider: aux_faux.clone(),
+            api_key: None,
+        },
+        "sys",
+        "usr",
+        8,
+        Some(ThinkingLevel::Off),
+        5,
+        &tokio_util::sync::CancellationToken::new(),
+        Some(&ledger),
+    )
+    .await
+    .unwrap();
+
+    // Subagent + force-finalize (2 USD total)
+    let mut tool_msg = make_cost_msg(&worker_model, "");
+    tool_msg.stop_reason = mehh_ai::StopReason::ToolUse;
+    tool_msg.content = vec![mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+        id: "tc1".to_string(),
+        name: "missing_tool".to_string(),
+        arguments: serde_json::Map::new(),
+        arguments_error: None,
+        thought_signature: None,
+    })];
+    worker_faux.add_response(tool_msg);
+    worker_faux.add_response(make_cost_msg(&worker_model, "finalized"));
+    let sub = session.build_subagent_tool(Vec::new());
+    let params = serde_json::json!({ "prompt": "check", "mode": "coding", "max_turns": 1 })
+        .as_object()
+        .unwrap()
+        .clone();
+    let _ = sub
+        .execute("s1", params, tokio_util::sync::CancellationToken::new(), None)
+        .await
+        .unwrap();
+
+    let by_kind = ledger.snapshot();
+    assert!((by_kind[&CallKind::Main].cost.total - 1.0).abs() < 1e-9);
+    assert!((by_kind[&CallKind::Worker].cost.total - 1.0).abs() < 1e-9);
+    assert!((by_kind[&CallKind::Compaction].cost.total - 1.0).abs() < 1e-9);
+    assert!((by_kind[&CallKind::Auxiliary].cost.total - 1.0).abs() < 1e-9);
+    assert!((by_kind[&CallKind::Subagent].cost.total - 2.0).abs() < 1e-9);
 }

@@ -444,12 +444,23 @@ impl AgentSession {
         config.dynamic_tools = Some(Arc::clone(&self.dynamic_tools));
         config.max_turns = Some(DEFAULT_MAX_AGENT_TURNS);
         config.stream_options.api_key = self.api_key.clone();
+        let usage_ledger = self.usage_ledger_snapshot();
         {
             let mgr = mehh_ai::lock_recover(&self.lead_worker);
             if mgr.should_use_worker() {
                 config.model = mgr.active_model();
-                config.provider = mgr.active_provider();
+                config.provider = crate::usage_ledger::maybe_meter_provider(
+                    mgr.active_provider(),
+                    usage_ledger.as_ref(),
+                    crate::usage_ledger::CallKind::Worker,
+                );
                 config.stream_options.api_key = mgr.active_api_key();
+            } else {
+                config.provider = crate::usage_ledger::maybe_meter_provider(
+                    config.provider,
+                    usage_ledger.as_ref(),
+                    crate::usage_ledger::CallKind::Main,
+                );
             }
         }
         let (effective_reasoning, send_explicit_off) = normalize_thinking_for_model(
@@ -1096,6 +1107,7 @@ impl AgentSession {
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let turn_key_inflight: crate::subagent::ApiKeyInflightLocks =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let turn_usage_ledger = usage_ledger;
         config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
             let lead_worker = lead_worker_turn.clone();
             let lead_provider = lead_provider.clone();
@@ -1103,6 +1115,7 @@ impl AgentSession {
             let turn_models_file = turn_models_file.clone();
             let turn_key_cache = turn_key_cache.clone();
             let turn_key_inflight = turn_key_inflight.clone();
+            let turn_usage_ledger = turn_usage_ledger.clone();
             Box::pin(async move {
                 let stop_reason = turn_ctx.assistant_message.stop_reason;
                 if stop_reason == mehh_ai::StopReason::PauseTurn {
@@ -1191,9 +1204,18 @@ impl AgentSession {
                         None if send_off => Some(ThinkingLevel::Off),
                         None => None,
                     };
+                    let metered_next = crate::usage_ledger::maybe_meter_provider(
+                        next_provider,
+                        turn_usage_ledger.as_ref(),
+                        if using_worker {
+                            crate::usage_ledger::CallKind::Worker
+                        } else {
+                            crate::usage_ledger::CallKind::Main
+                        },
+                    );
                     Some(mehh_agent::AgentLoopTurnUpdate {
                         model: Some(next_model),
-                        provider: Some(next_provider),
+                        provider: Some(metered_next),
                         api_key: Some(next_api_key),
                         thinking_level: Some(next_thinking),
                         ..Default::default()

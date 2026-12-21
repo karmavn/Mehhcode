@@ -1375,6 +1375,8 @@ pub struct AnthropicStreamState {
     oauth_reverse_tool_map: HashMap<String, String>,
     secrets: Vec<String>,
     cache_write_1h: u64,
+    saw_input_usage: bool,
+    saw_output_usage: bool,
 }
 
 impl AnthropicStreamState {
@@ -1392,6 +1394,8 @@ impl AnthropicStreamState {
             oauth_reverse_tool_map: HashMap::new(),
             secrets: Vec::new(),
             cache_write_1h: 0,
+            saw_input_usage: false,
+            saw_output_usage: false,
         }
     }
 
@@ -1456,6 +1460,7 @@ impl AnthropicStreamState {
         for event in events {
             self.process_event_into(event, &mut out);
         }
+        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
         for ev in out {
             sender.push(ev);
         }
@@ -1939,6 +1944,7 @@ impl AnthropicStreamState {
     pub fn finish(&mut self, sender: &AssistantEventSender) -> AssistantMessage {
         let mut out = Vec::new();
         let res = self.finish_into(&mut out);
+        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
         for ev in out {
             sender.push(ev);
         }
@@ -1947,11 +1953,13 @@ impl AnthropicStreamState {
 
     fn update_usage(&mut self, usage: &serde_json::Value) {
         if let Some(input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
+            self.saw_input_usage = true;
             if input > 0 || self.output.usage.input == 0 {
                 self.output.usage.input = input;
             }
         }
         if let Some(output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
+            self.saw_output_usage = true;
             if output > 0 || self.output.usage.output == 0 {
                 self.output.usage.output = output;
             }
@@ -2019,6 +2027,10 @@ impl SseStreamStateDriver for AnthropicStreamState {
 
     fn finish_into(&mut self, out: &mut Vec<AssistantMessageEvent>) {
         let _ = AnthropicStreamState::finish_into(self, out);
+    }
+
+    fn usage_presence(&self) -> (bool, bool) {
+        (self.saw_input_usage, self.saw_output_usage)
     }
 
     fn is_done(&self) -> bool {
