@@ -5,3 +5,5 @@ pub mod types;
 pub use agent::*;
 pub use agent_loop::*;
 pub use types::*;
+#[cfg(any(test, feature = "bench-history"))]
+pub use agent_loop::history_counters;

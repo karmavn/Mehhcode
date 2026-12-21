@@ -4,6 +4,8 @@ mod compaction;
 mod prompt;
 mod tools;
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

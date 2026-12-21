@@ -15,5 +15,8 @@ serde_json = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 
+[features]
+bench-history = []
+
 [lints]
 workspace = true

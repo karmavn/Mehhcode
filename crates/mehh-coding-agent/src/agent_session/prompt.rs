@@ -814,6 +814,8 @@ impl AgentSession {
                 {
                     let mut prune_guard = mehh_ai::lock_recover(&prepare_prune_state);
                     let pending_applied = {
+                        #[cfg(test)]
+                        super::bench::record_session_make_mut(&ctx.messages);
                         let msgs_mut = Arc::make_mut(&mut ctx.messages);
                         prune_guard.apply_pending_in_memory(msgs_mut).0
                     };
@@ -1006,6 +1008,8 @@ impl AgentSession {
                             if !ctx.messages.iter().any(|m| matches!(m, Message::User(_))) {
                                 *mehh_ai::lock_recover(&last_moim_file_hash) =
                                     moim_file_opt.as_ref().map(|(_, h)| *h);
+                                #[cfg(test)]
+                                super::bench::record_session_make_mut(&ctx.messages);
                                 let messages = Arc::make_mut(&mut ctx.messages);
                                 messages.push(Message::User(UserMessage {
                                     content: UserContent::Text(block.clone()),
@@ -1076,6 +1080,8 @@ impl AgentSession {
 
                 if changed {
                     if let Some(tail) = tail_replacement {
+                        #[cfg(test)]
+                        super::bench::record_session_make_mut(&ctx.messages);
                         let msgs_mut = Arc::make_mut(&mut ctx.messages);
                         if let Some(last) = msgs_mut.last_mut() {
                             *last = tail;

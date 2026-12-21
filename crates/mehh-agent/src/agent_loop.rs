@@ -15,6 +15,110 @@ use crate::types::{
 /// Default upper bound on assistant turns per `run_agent_loop` invocation.
 pub const DEFAULT_MAX_AGENT_TURNS: usize = 200;
 
+/// Opt-in (`bench-history` feature or tests) harness history copy/allocation counters.
+#[cfg(any(test, feature = "bench-history"))]
+pub mod history_counters {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use mehh_ai::Message;
+
+    static COW_CLONES: AtomicU64 = AtomicU64::new(0);
+    static EXPLICIT_CLONES: AtomicU64 = AtomicU64::new(0);
+    static GROWTHS: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct HistoryCounterSnapshot {
+        pub cow_clones: u64,
+        pub explicit_clones: u64,
+        pub growths: u64,
+    }
+
+    impl HistoryCounterSnapshot {
+        pub const fn allocations(self) -> u64 {
+            self.cow_clones + self.explicit_clones + self.growths
+        }
+    }
+
+    pub const RECORD_POINTS: &[&str] = &[
+        "loop.current_messages.make_mut",
+        "loop.current_messages.push",
+        "loop.new_messages.push",
+        "loop.agent_end.clone",
+    ];
+
+    pub fn reset() {
+        COW_CLONES.store(0, Ordering::Relaxed);
+        EXPLICIT_CLONES.store(0, Ordering::Relaxed);
+        GROWTHS.store(0, Ordering::Relaxed);
+    }
+
+    pub fn snapshot() -> HistoryCounterSnapshot {
+        HistoryCounterSnapshot {
+            cow_clones: COW_CLONES.load(Ordering::Relaxed),
+            explicit_clones: EXPLICIT_CLONES.load(Ordering::Relaxed),
+            growths: GROWTHS.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn make_mut_counted(arc: &mut Arc<Vec<Message>>) -> &mut Vec<Message> {
+        if Arc::strong_count(arc) > 1 && !arc.is_empty() {
+            COW_CLONES.fetch_add(1, Ordering::Relaxed);
+        }
+        Arc::make_mut(arc)
+    }
+
+    pub fn push_counted(vec: &mut Vec<Message>, item: Message) {
+        let cap_before = vec.capacity();
+        vec.push(item);
+        if vec.capacity() > cap_before {
+            GROWTHS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn clone_vec_counted(vec: &Vec<Message>) -> Vec<Message> {
+        if !vec.is_empty() {
+            EXPLICIT_CLONES.fetch_add(1, Ordering::Relaxed);
+        }
+        vec.clone()
+    }
+}
+
+#[inline]
+fn make_mut_current(arc: &mut Arc<Vec<Message>>) -> &mut Vec<Message> {
+    #[cfg(any(test, feature = "bench-history"))]
+    {
+        history_counters::make_mut_counted(arc)
+    }
+    #[cfg(not(any(test, feature = "bench-history")))]
+    {
+        Arc::make_mut(arc)
+    }
+}
+
+#[inline]
+fn push_msg(vec: &mut Vec<Message>, msg: Message) {
+    #[cfg(any(test, feature = "bench-history"))]
+    {
+        history_counters::push_counted(vec, msg);
+    }
+    #[cfg(not(any(test, feature = "bench-history")))]
+    {
+        vec.push(msg);
+    }
+}
+
+#[inline]
+fn clone_new_for_agent_end(vec: &Vec<Message>) -> Vec<Message> {
+    #[cfg(any(test, feature = "bench-history"))]
+    {
+        history_counters::clone_vec_counted(vec)
+    }
+    #[cfg(not(any(test, feature = "bench-history")))]
+    {
+        vec.clone()
+    }
+}
+
 /// Maximum number of consecutive turns whose tool-call response was truncated
 /// at the output token limit. Retrying such a turn re-sends a strictly larger
 /// context, so without a bound the loop can spin up to `max_turns` times.
@@ -160,11 +264,11 @@ pub async fn run_agent_loop(
             emit(AgentEvent::MessageEnd {
                 message: prompt.clone(),
             });
-            Arc::make_mut(&mut current_messages).push(prompt.clone());
-            new_messages.push(prompt);
+            push_msg(make_mut_current(&mut current_messages), prompt.clone());
+            push_msg(&mut new_messages, prompt);
         }
         emit(AgentEvent::AgentEnd {
-            messages: new_messages.clone(),
+            messages: clone_new_for_agent_end(&new_messages),
         });
         return new_messages;
     }
@@ -179,8 +283,8 @@ pub async fn run_agent_loop(
         emit(AgentEvent::MessageEnd {
             message: prompt.clone(),
         });
-        Arc::make_mut(&mut current_messages).push(prompt.clone());
-        new_messages.push(prompt);
+        push_msg(make_mut_current(&mut current_messages), prompt.clone());
+        push_msg(&mut new_messages, prompt);
     }
 
     let mut pending_messages: Vec<(PendingSource, Message)> =
@@ -217,7 +321,7 @@ pub async fn run_agent_loop(
                             }
                         }
                         if let Some(msgs) = update.messages {
-                            let msgs_mut = Arc::make_mut(&mut current_messages);
+                            let msgs_mut = make_mut_current(&mut current_messages);
                             for msg in msgs {
                                 emit(AgentEvent::MessageStart {
                                     message: msg.clone(),
@@ -225,8 +329,8 @@ pub async fn run_agent_loop(
                                 emit(AgentEvent::MessageEnd {
                                     message: msg.clone(),
                                 });
-                                msgs_mut.push(msg.clone());
-                                new_messages.push(msg);
+                                push_msg(msgs_mut, msg.clone());
+                                push_msg(&mut new_messages, msg);
                             }
                         }
                         if let Some(m) = update.model {
@@ -257,7 +361,7 @@ pub async fn run_agent_loop(
             }
 
             if !pending_messages.is_empty() {
-                let msgs_mut = Arc::make_mut(&mut current_messages);
+                let msgs_mut = make_mut_current(&mut current_messages);
                 for (_, msg) in pending_messages.drain(..) {
                     emit(AgentEvent::MessageStart {
                         message: msg.clone(),
@@ -265,13 +369,13 @@ pub async fn run_agent_loop(
                     emit(AgentEvent::MessageEnd {
                         message: msg.clone(),
                     });
-                    msgs_mut.push(msg.clone());
-                    new_messages.push(msg);
+                    push_msg(msgs_mut, msg.clone());
+                    push_msg(&mut new_messages, msg);
                 }
             }
 
             if let Some(ref hook) = config.transform_context {
-                let owned = std::mem::take(Arc::make_mut(&mut current_messages));
+                let owned = std::mem::take(make_mut_current(&mut current_messages));
                 current_messages = Arc::new(hook(owned, config.cancel.clone()).await);
                 if config.cancel.is_cancelled() {
                     break 'outer;
@@ -312,7 +416,7 @@ pub async fn run_agent_loop(
                             tools_overridden = true;
                         }
                     } else if let Some(tail_msg) = update.tail_replacement {
-                        let messages = Arc::make_mut(&mut current_messages);
+                        let messages = make_mut_current(&mut current_messages);
                         if let Some(last_cur) = messages.last_mut() {
                             let sync_new = new_messages.last().is_some_and(|n| n == last_cur);
                             *last_cur = tail_msg.clone();
@@ -357,8 +461,11 @@ pub async fn run_agent_loop(
             .await;
             turns_completed += 1;
 
-            Arc::make_mut(&mut current_messages).push(Message::Assistant(assistant_message.clone()));
-            new_messages.push(Message::Assistant(assistant_message.clone()));
+            push_msg(
+                make_mut_current(&mut current_messages),
+                Message::Assistant(assistant_message.clone()),
+            );
+            push_msg(&mut new_messages, Message::Assistant(assistant_message.clone()));
 
             if assistant_message.stop_reason.is_terminal_failure() {
                 drop(spec_pool);
@@ -376,7 +483,7 @@ pub async fn run_agent_loop(
                     tool_results: Vec::new(),
                 });
                 emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
+                    messages: clone_new_for_agent_end(&new_messages),
                 });
                 return new_messages;
             }
@@ -398,10 +505,10 @@ pub async fn run_agent_loop(
                 if is_truncated_tool_turn {
                     drop(spec_pool);
                     let batch = fail_truncated_tool_calls(&tool_calls, &on_event);
-                    let msgs_mut = Arc::make_mut(&mut current_messages);
+                    let msgs_mut = make_mut_current(&mut current_messages);
                     for tr in &batch {
-                        msgs_mut.push(Message::ToolResult(tr.clone()));
-                        new_messages.push(Message::ToolResult(tr.clone()));
+                        push_msg(msgs_mut, Message::ToolResult(tr.clone()));
+                        push_msg(&mut new_messages, Message::ToolResult(tr.clone()));
                     }
                     tool_results.extend(batch);
 
@@ -411,9 +518,11 @@ pub async fn run_agent_loop(
                         error_msg.error_message = Some(format!(
                             "Tool call arguments were truncated {consecutive_truncated_turns} consecutive times at the output token limit; stopping to avoid an unbounded retry loop."
                         ));
-                        Arc::make_mut(&mut current_messages)
-                            .push(Message::Assistant(error_msg.clone()));
-                        new_messages.push(Message::Assistant(error_msg.clone()));
+                        push_msg(
+                            make_mut_current(&mut current_messages),
+                            Message::Assistant(error_msg.clone()),
+                        );
+                        push_msg(&mut new_messages, Message::Assistant(error_msg.clone()));
                         emit(AgentEvent::MessageStart {
                             message: Message::Assistant(error_msg.clone()),
                         });
@@ -434,7 +543,7 @@ pub async fn run_agent_loop(
                             tool_results,
                         });
                         emit(AgentEvent::AgentEnd {
-                            messages: new_messages.clone(),
+                            messages: clone_new_for_agent_end(&new_messages),
                         });
                         return new_messages;
                     }
@@ -455,10 +564,10 @@ pub async fn run_agent_loop(
                     )
                     .await;
                     drop(spec_pool);
-                    let msgs_mut = Arc::make_mut(&mut current_messages);
+                    let msgs_mut = make_mut_current(&mut current_messages);
                     for tr in &batch {
-                        msgs_mut.push(Message::ToolResult(tr.clone()));
-                        new_messages.push(Message::ToolResult(tr.clone()));
+                        push_msg(msgs_mut, Message::ToolResult(tr.clone()));
+                        push_msg(&mut new_messages, Message::ToolResult(tr.clone()));
                     }
                     tool_results.extend(batch);
                     has_more_tool_calls = !terminate;
@@ -471,9 +580,11 @@ pub async fn run_agent_loop(
                     error_msg.error_message = Some(format!(
                         "Provider returned pause_turn {consecutive_pause_turns} consecutive times without tool execution; stopping to avoid an unbounded loop."
                     ));
-                    Arc::make_mut(&mut current_messages)
-                        .push(Message::Assistant(error_msg.clone()));
-                    new_messages.push(Message::Assistant(error_msg.clone()));
+                    push_msg(
+                        make_mut_current(&mut current_messages),
+                        Message::Assistant(error_msg.clone()),
+                    );
+                    push_msg(&mut new_messages, Message::Assistant(error_msg.clone()));
                     emit(AgentEvent::MessageStart {
                         message: Message::Assistant(error_msg.clone()),
                     });
@@ -494,7 +605,7 @@ pub async fn run_agent_loop(
                         tool_results,
                     });
                     emit(AgentEvent::AgentEnd {
-                        messages: new_messages.clone(),
+                        messages: clone_new_for_agent_end(&new_messages),
                     });
                     return new_messages;
                 }
@@ -598,7 +709,7 @@ pub async fn run_agent_loop(
     }
 
     emit(AgentEvent::AgentEnd {
-        messages: new_messages.clone(),
+        messages: clone_new_for_agent_end(&new_messages),
     });
 
     new_messages
@@ -4329,5 +4440,30 @@ mod tests {
             !cancel_ok.is_cancelled(),
             "consumed SpeculativeEntry must not spurious-cancel on drop"
         );
+    }
+
+    #[test]
+    fn dc_micro_loop_counters() {
+        history_counters::reset();
+        let mut msg = Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("hello".to_string()),
+            timestamp: 1,
+        });
+        let mut shared = Arc::new(vec![msg.clone()]);
+        let _other = Arc::clone(&shared);
+        // 1. COW clone on non-empty Vec with strong_count > 1
+        let vec_mut = history_counters::make_mut_counted(&mut shared);
+        // 2. Explicit clone on non-empty Vec
+        let _cloned = history_counters::clone_vec_counted(vec_mut);
+        // 3. Push that grows capacity (0 extra -> cap grows), then push with spare capacity
+        let mut grown = Vec::new();
+        history_counters::push_counted(&mut grown, msg.clone());
+        history_counters::push_counted(&mut grown, std::mem::replace(&mut msg, Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("world".to_string()),
+            timestamp: 2,
+        })));
+        let snap = history_counters::snapshot();
+        assert_eq!((snap.cow_clones, snap.explicit_clones, snap.growths), (1, 1, 1));
+        assert_eq!(snap.allocations(), 3);
     }
 }
