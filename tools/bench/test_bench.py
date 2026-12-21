@@ -75,5 +75,165 @@ class MicroBenchTests(unittest.TestCase):
         self.assertRaises(ValueError, validate_micro_scope_match, ref_rows, cand_rows)
 
 
+class RunnerTests(unittest.TestCase):
+    def _trial(
+        self,
+        *,
+        task_id="t1",
+        trial=1,
+        suite="harbor",
+        agent="mehh",
+        variant="mehh",
+        model="claude-sonnet-5-5",
+        provider="anthropic",
+        tier="standard",
+        reasoning="medium",
+        sandbox_digest="sha256:sb",
+        revision="rev1",
+        pricing_digest="sha256:price",
+        rounds=3,
+        timeout_s=300,
+        solved=True,
+        exit_status=0,
+        cost_usd=1.0,
+        incomplete_calls=0,
+        binary_digest="sha256:binA",
+        behavior_argv=None,
+        build_variant=None,
+        missing_data=False,
+    ):
+        return {
+            "suite": suite,
+            "task_id": task_id,
+            "trial": trial,
+            "agent": agent,
+            "variant": variant,
+            "provider": provider,
+            "model": model,
+            "tier": tier,
+            "reasoning": reasoning,
+            "sandbox_digest": sandbox_digest,
+            "revision": revision,
+            "pricing_digest": pricing_digest,
+            "rounds": rounds,
+            "timeout_s": timeout_s,
+            "solved": solved,
+            "exit_status": exit_status,
+            "usage": {"main": {"input": 100, "cached": 0, "cache_write": 0, "output": 50, "cost_usd": cost_usd}},
+            "incomplete_calls": incomplete_calls,
+            "binary_digest": binary_digest,
+            "behavior_argv": list(behavior_argv if behavior_argv is not None else ["--harness-profile", "auto"]),
+            "build_variant": build_variant,
+            "missing_data": missing_data,
+        }
+
+    def test_pairing_rejects_drift(self):
+        from run import gate, pair_trials
+
+        ref = [self._trial(task_id="t1", trial=1)]
+        duplicate = [self._trial(task_id="t1", trial=1), self._trial(task_id="t1", trial=1)]
+        cheaper_model = [self._trial(task_id="t1", trial=1, model="cheaper")]
+        self.assertRaises(ValueError, pair_trials, ref, duplicate)
+        self.assertRaises(ValueError, pair_trials, ref, cheaper_model)
+
+        zero_solved = [
+            (
+                self._trial(solved=False, binary_digest="sha256:ref"),
+                self._trial(solved=False, binary_digest="sha256:cand", build_variant="verify"),
+            )
+        ]
+        self.assertFalse(gate("3", zero_solved)["pass"])
+
+    def test_pairing_uncertainty(self):
+        from run import bootstrap_paired
+
+        pairs = [
+            (
+                self._trial(task_id=f"t{i}", trial=r, solved=(i % 2 == 0), cost_usd=1.0, binary_digest="sha256:ref"),
+                self._trial(task_id=f"t{i}", trial=r, solved=(i % 2 == 0), cost_usd=0.8, binary_digest="sha256:cand", build_variant="verify"),
+            )
+            for i in range(50)
+            for r in (1, 2, 3)
+        ]
+        res1 = bootstrap_paired(pairs, seed=42, resamples=200)
+        res2 = bootstrap_paired(pairs, seed=42, resamples=200)
+        self.assertEqual(res1["task_units"], 50)
+        self.assertEqual(res1["score_ci_95"], res2["score_ci_95"])
+        self.assertEqual(res1["cost_ci_95"], res2["cost_ci_95"])
+        # Missing one round must fail
+        self.assertRaises(ValueError, bootstrap_paired, pairs[:-1], seed=42, resamples=200)
+
+    def test_seal(self):
+        from unittest.mock import MagicMock
+        from run import check_holdout_access, load_manifest
+
+        manifest = load_manifest(BENCH_DIR / "manifest.json")
+        self.assertEqual(manifest["holdout"]["count"], 10)
+        sealed_reader = MagicMock()
+        for stage in ("A", "1A", "B", "C", "3-verify", "3-loop", "3-map", "3-handoff", "3-bundle"):
+            self.assertRaises(PermissionError, check_holdout_access, stage, sealed_reader)
+        sealed_reader.assert_not_called()
+
+    def test_harbor_contract(self):
+        from harbor_agent import score_harbor_trial
+
+        scored = score_harbor_trial(
+            sidecar=self._trial(exit_status=0, solved=None),
+            reward=0.0,
+            verifier_ok=True,
+        )
+        self.assertFalse(scored["solved"])
+
+        # Missing usage or missing verifier blocks freeze
+        no_verifier = score_harbor_trial(sidecar=self._trial(exit_status=0), reward=None, verifier_ok=False)
+        self.assertTrue(no_verifier["missing_data"])
+
+    def test_harbor_incomplete(self):
+        from harbor_agent import score_harbor_trial, validate_sidecar
+
+        missing_incomplete = self._trial(cost_usd=1.0)
+        del missing_incomplete["incomplete_calls"]
+        self.assertRaises(ValueError, validate_sidecar, missing_incomplete)
+
+        nonzero_incomplete = self._trial(cost_usd=1.0, incomplete_calls=1)
+        self.assertRaises(ValueError, validate_sidecar, nonzero_incomplete)
+
+        timed_out = score_harbor_trial(sidecar=None, reward=0.0, verifier_ok=True, timed_out=True)
+        self.assertFalse(timed_out["solved"])
+        self.assertTrue(timed_out["missing_data"])
+        self.assertIsNone(timed_out["cost_usd"])
+
+    def test_variant_matrix(self):
+        from run import check_distinct_artifacts, resolve_variant
+
+        self.assertEqual(
+            resolve_variant("C", "minimal-bash", "frontier")["extra_argv"],
+            ["--tools", "bash"],
+        )
+        self.assertEqual(
+            resolve_variant("C", "minimal-core4", "frontier")["extra_argv"],
+            [],
+        )
+        self.assertEqual(
+            resolve_variant("3-loop", "loop", "standard")["build_variant"],
+            "loop",
+        )
+        self.assertRaises(ValueError, resolve_variant, "C", "minimal-bash", "standard")
+        self.assertRaises(ValueError, resolve_variant, "3-loop", "verify", "standard")
+
+        # Same binary + same behavioral argv must be rejected; same binary + different --tools allowed
+        a = self._trial(binary_digest="sha256:same", behavior_argv=["--harness-profile", "minimal"])
+        b = self._trial(binary_digest="sha256:same", behavior_argv=["--harness-profile", "minimal"])
+        c = self._trial(binary_digest="sha256:same", behavior_argv=["--harness-profile", "minimal", "--tools", "bash"])
+        self.assertRaises(ValueError, check_distinct_artifacts, [(a, b)])
+        check_distinct_artifacts([(a, c)])
+
+        # Mismatched selector label vs compiled build_variant rejected
+        from run import verify_build_selector
+
+        self.assertRaises(ValueError, verify_build_selector, "loop", "verify")
+        verify_build_selector("loop", "loop")
+
+
 if __name__ == "__main__":
     unittest.main()

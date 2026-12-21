@@ -182,8 +182,10 @@ impl LlmProvider for BenchProvider {
     }
 }
 
+#[cfg(test)]
 struct FakeReadTool;
 
+#[cfg(test)]
 #[async_trait]
 impl AgentTool for FakeReadTool {
     fn name(&self) -> &str {
@@ -262,24 +264,29 @@ pub async fn run_sample(turns: usize) -> Sample {
     }
 }
 
-#[tokio::test]
-async fn dc_micro_borrowed_only() {
-    let sample = run_sample(10).await;
-    assert_eq!(sample.provider_calls, 10);
-    assert_eq!(sample.owned_calls, 0);
-    assert_eq!(sample.retained_requests, 0);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[tokio::test]
-#[ignore]
-async fn dc_micro_measure() {
-    println!();
-    for turns in [10usize, 50, 100, 200] {
-        // 1 warm-up (not recorded)
-        let _ = run_sample(turns).await;
-        for _ in 0..7 {
-            let sample = run_sample(turns).await;
-            println!("MICRO_JSON:{}", serde_json::to_string(&sample).unwrap());
+    #[tokio::test]
+    async fn dc_micro_borrowed_only() {
+        let sample = run_sample(10).await;
+        assert_eq!(sample.provider_calls, 10);
+        assert_eq!(sample.owned_calls, 0);
+        assert_eq!(sample.retained_requests, 0);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn dc_micro_measure() {
+        println!();
+        for turns in [10usize, 50, 100, 200] {
+            // 1 warm-up (not recorded)
+            let _ = run_sample(turns).await;
+            for _ in 0..7 {
+                let sample = run_sample(turns).await;
+                println!("MICRO_JSON:{}", serde_json::to_string(&sample).unwrap());
+            }
         }
     }
 }

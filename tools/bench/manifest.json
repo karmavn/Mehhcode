@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "status": "BLOCKED",
+  "blocked_reasons": [
+    "harbor CLI not installed on this machine",
+    "freehand baseline CLI not installed on this machine",
+    "official Terminal-Bench and SWE-bench Verified 50-task pinned IDs not yet provided",
+    "sealed 10-task holdout package and digest not yet provided",
+    "20-task dev.jsonl with independent verifier fixtures not yet curated",
+    "benchmark API budget and meaningful regression thresholds not yet approved by owner"
+  ],
+  "base_commit": "989672338257ed7400da00e8eeda003ec3705c86",
+  "harbor_revision": null,
+  "seed": 20261221,
+  "models": {
+    "frontier": null,
+    "standard": null,
+    "compact": null
+  },
+  "pricing_digest": null,
+  "regression_thresholds": {
+    "score_pp": null,
+    "cost_per_solved_pct": null
+  },
+  "official_suites": {
+    "terminal_bench": {
+      "dataset_revision": null,
+      "count": 50,
+      "rounds": 3,
+      "task_ids": []
+    },
+    "swe_bench_verified": {
+      "dataset_revision": null,
+      "count": 50,
+      "rounds": 3,
+      "task_ids": []
+    }
+  },
+  "dev": {
+    "count": 20,
+    "rounds": 3,
+    "path": "tools/bench/dev.jsonl",
+    "groups": ["bugfix", "retrieval", "shell", "multifile"]
+  },
+  "holdout": {
+    "count": 10,
+    "rounds": 3,
+    "digest": null,
+    "status": "sealed_pending"
+  }
+}
