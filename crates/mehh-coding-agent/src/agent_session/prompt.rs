@@ -14,6 +14,14 @@ use crate::todo::{
     trailing_closed_moim_span, trailing_generated_moim_spans, CLEARED_CHECKLIST_BLOCK,
 };
 
+pub(super) fn extend_prompt_history(history: &mut Vec<Message>, slice: &[Message]) {
+    #[cfg(test)]
+    let before = history.capacity();
+    history.extend_from_slice(slice);
+    #[cfg(test)]
+    super::bench::record_history_extend(before, history.capacity(), !slice.is_empty());
+}
+
 struct TrackedUserTail {
     timestamp: i64,
     base_content: UserContent,
@@ -488,6 +496,7 @@ impl AgentSession {
         let before_audit = self.audit_log.clone();
         let before_sb = self.sandbox_config.clone();
         let before_deferred_catalog = self.deferred_catalog.clone();
+        let before_prune_state = self.context_prune_state.clone();
 
         config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
             let inspection_mgr = inspection_mgr.clone();
@@ -495,6 +504,7 @@ impl AgentSession {
             let session_cwd = session_cwd.clone();
             let before_audit = before_audit.clone();
             let before_sb = before_sb.clone();
+            let before_prune_state = before_prune_state.clone();
             let before_deferred_catalog = before_deferred_catalog.clone();
 
             Box::pin(async move {
@@ -577,6 +587,9 @@ impl AgentSession {
                         &inspect_args,
                         "",
                     );
+                } else if tool_name == "context_prune" {
+                    mehh_ai::lock_recover(&before_prune_state)
+                        .refresh_live_from_messages(&before_ctx.context.messages);
                 }
                 res
             })
@@ -730,6 +743,9 @@ impl AgentSession {
         let last_metered_tool_call_id: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
         let prepare_prune_state = self.context_prune_state.clone();
+        let prepare_accountant = Arc::new(std::sync::Mutex::new(
+            super::accountant::ContextAccountant::default(),
+        ));
         let prepare_recent_files = Arc::clone(&self.recent_files);
         let prepare_path_policy = self.path_policy();
         let prepare_sandbox_cfg = Arc::clone(&self.sandbox_config);
@@ -743,6 +759,7 @@ impl AgentSession {
             let tracked_user_tail = tracked_user_tail.clone();
             let last_metered_tool_call_id = last_metered_tool_call_id.clone();
             let prepare_prune_state = prepare_prune_state.clone();
+            let prepare_accountant = prepare_accountant.clone();
             let prepare_recent_files = prepare_recent_files.clone();
             let prepare_path_policy = prepare_path_policy.clone();
             let prepare_sandbox_cfg = prepare_sandbox_cfg.clone();
@@ -811,18 +828,18 @@ impl AgentSession {
                     None
                 };
                 let mut changed = false;
+                let mut prune_applied = false;
                 {
-                    let mut prune_guard = mehh_ai::lock_recover(&prepare_prune_state);
-                    let pending_applied = {
+                    let prune_guard = mehh_ai::lock_recover(&prepare_prune_state);
+                    if prune_guard.has_pending_in_memory() {
                         #[cfg(test)]
                         super::bench::record_session_make_mut(&ctx.messages);
                         let msgs_mut = Arc::make_mut(&mut ctx.messages);
-                        prune_guard.apply_pending_in_memory(msgs_mut).0
-                    };
-                    if pending_applied {
-                        changed = true;
+                        if prune_guard.apply_pending_in_memory(msgs_mut).0 {
+                            changed = true;
+                            prune_applied = true;
+                        }
                     }
-                    prune_guard.refresh_live_from_messages(&ctx.messages);
                 }
                 let mut tail_replacement: Option<Message> = None;
 
@@ -1011,10 +1028,14 @@ impl AgentSession {
                                 #[cfg(test)]
                                 super::bench::record_session_make_mut(&ctx.messages);
                                 let messages = Arc::make_mut(&mut ctx.messages);
+                                #[cfg(test)]
+                                let before = messages.capacity();
                                 messages.push(Message::User(UserMessage {
                                     content: UserContent::Text(block.clone()),
                                     timestamp: now_ms(),
                                 }));
+                                #[cfg(test)]
+                                super::bench::record_history_extend(before, messages.capacity(), false);
                                 changed = true;
                             }
                         }
@@ -1036,30 +1057,25 @@ impl AgentSession {
                         }
                     };
                     if should_meter {
-                        let turn_num = ctx
-                            .messages
-                            .iter()
-                            .filter(|m| matches!(m, Message::Assistant(_)))
-                            .count()
-                            .saturating_sub(initial_assistant_count)
-                            .saturating_add(1);
-                        let ctx_tokens = crate::compaction::estimate_context_tokens(&ctx.messages)
-                            .saturating_add(meter_overhead_tokens);
+                        let (turn_num, ctx_tokens, cached, cost) = {
+                            let mut acct = mehh_ai::lock_recover(&prepare_accountant);
+                            if prune_applied {
+                                acct.invalidate();
+                            }
+                            acct.sync(&ctx.messages, meter_overhead_tokens);
+                            let turn_num = acct
+                                .assistant_turns
+                                .saturating_sub(initial_assistant_count)
+                                .saturating_add(1);
+                            (turn_num, acct.context_tokens, acct.total_cached, acct.total_cost)
+                        };
                         let ctx_window = req_ctx.model.context_window.max(1) as usize;
                         let pct = ((ctx_tokens as u128 * 100) / ctx_window as u128).min(999);
                         let used_k = ctx_tokens / 1000;
                         let win_k = ctx_window / 1000;
                         let elapsed_s = prompt_started.elapsed().as_secs();
-                        let cost: f64 = ctx
-                            .messages
-                            .iter()
-                            .filter_map(|m| match m {
-                                Message::Assistant(a) => Some(a.usage.cost.total),
-                                _ => None,
-                            })
-                            .sum();
                         let meter_line = format!(
-                            "[meter: turn {turn_num}/{meter_max_turns} | ctx {pct}% ({used_k}k/{win_k}k) | elapsed {elapsed_s}s | ${cost:.2}]"
+                            "[meter: turn {turn_num}/{meter_max_turns} | ctx {pct}% ({used_k}k/{win_k}k) | cached {cached} | elapsed {elapsed_s}s | ${cost:.2}]"
                         );
                         let tail_tr = match tail_replacement.take() {
                             Some(Message::ToolResult(tr)) => Some(tr),
@@ -1086,7 +1102,11 @@ impl AgentSession {
                         if let Some(last) = msgs_mut.last_mut() {
                             *last = tail;
                         } else {
+                            #[cfg(test)]
+                            let before = msgs_mut.capacity();
                             msgs_mut.push(tail);
+                            #[cfg(test)]
+                            super::bench::record_history_extend(before, msgs_mut.capacity(), false);
                         }
                     }
                     Some(mehh_agent::AgentRequestUpdate {
@@ -1694,7 +1714,7 @@ impl AgentSession {
                 let prefix = &new_messages[..new_messages.len() - 1];
                 if !prefix.is_empty() {
                     self.persist_prompt_messages(prefix).await?;
-                    combined_prefix.extend_from_slice(prefix);
+                    extend_prompt_history(&mut combined_prefix, prefix);
                 }
                 if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
                     self.clear_pending_context_prunes();
@@ -1720,7 +1740,7 @@ impl AgentSession {
                         cancel_guard.disarm_and_clear();
                         let trailing = &new_messages[new_messages.len() - 1..];
                         self.finish_prompt_async(trailing).await?;
-                        combined_prefix.extend_from_slice(trailing);
+                        extend_prompt_history(&mut combined_prefix, trailing);
                         return Ok(combined_prefix);
                     }
                     Err(e) => {
@@ -1737,7 +1757,11 @@ impl AgentSession {
 
         cancel_guard.disarm_and_clear();
         self.finish_prompt_async(&new_messages).await?;
+        #[cfg(test)]
+        let before = combined_prefix.capacity();
         combined_prefix.extend(new_messages);
+        #[cfg(test)]
+        super::bench::record_history_extend(before, combined_prefix.capacity(), false);
         Ok(combined_prefix)
     }
 

@@ -1,6 +1,7 @@
 //! Offline zero-recording multi-turn harness microbenchmark (`BenchProvider`).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,14 +18,21 @@ use super::AgentSession;
 use crate::session::SessionManager;
 use crate::settings::Settings;
 
-static SESSION_COW_CLONES: AtomicU64 = AtomicU64::new(0);
-static SESSION_EXPLICIT_CLONES: AtomicU64 = AtomicU64::new(0);
-static SESSION_GROWTHS: AtomicU64 = AtomicU64::new(0);
+// Each microbench runs on its own current-thread Tokio runtime.
+thread_local! {
+    static SESSION_COW_CLONES: Cell<u64> = const { Cell::new(0) };
+    static SESSION_EXPLICIT_CLONES: Cell<u64> = const { Cell::new(0) };
+    static SESSION_GROWTHS: Cell<u64> = const { Cell::new(0) };
+}
 
 pub(super) const MEASUREMENT_POINTS: &[&str] = &[
     "session.prepare_request.prune_make_mut",
     "session.prepare_request.user_fallback_make_mut",
     "session.prepare_request.meter_make_mut",
+    "session.prepare_request.user_fallback_push",
+    "session.prepare_request.meter_push",
+    "session.combined_prefix.extend_from_slice",
+    "session.combined_prefix.extend",
     "loop.current_messages.make_mut",
     "loop.current_messages.push",
     "loop.new_messages.push",
@@ -32,26 +40,36 @@ pub(super) const MEASUREMENT_POINTS: &[&str] = &[
 ];
 
 pub(super) fn reset_session_counters() {
-    SESSION_COW_CLONES.store(0, Ordering::Relaxed);
-    SESSION_EXPLICIT_CLONES.store(0, Ordering::Relaxed);
-    SESSION_GROWTHS.store(0, Ordering::Relaxed);
+    SESSION_COW_CLONES.set(0);
+    SESSION_EXPLICIT_CLONES.set(0);
+    SESSION_GROWTHS.set(0);
+}
+
+pub(super) fn record_history_extend(before: usize, after: usize, copied_slice: bool) {
+    if copied_slice {
+        SESSION_EXPLICIT_CLONES.set(SESSION_EXPLICIT_CLONES.get() + 1);
+    }
+    if after > before {
+        SESSION_GROWTHS.set(SESSION_GROWTHS.get() + 1);
+    }
 }
 
 pub(super) fn record_session_make_mut(arc: &Arc<Vec<mehh_ai::Message>>) {
     if Arc::strong_count(arc) > 1 && !arc.is_empty() {
-        SESSION_COW_CLONES.fetch_add(1, Ordering::Relaxed);
+        SESSION_COW_CLONES.set(SESSION_COW_CLONES.get() + 1);
     }
 }
 
 fn snapshot_session_counters() -> HistoryCopyStats {
-    let cow_clones = SESSION_COW_CLONES.load(Ordering::Relaxed);
-    let explicit_clones = SESSION_EXPLICIT_CLONES.load(Ordering::Relaxed);
-    let growths = SESSION_GROWTHS.load(Ordering::Relaxed);
+    let cow_clones = SESSION_COW_CLONES.get();
+    let explicit_clones = SESSION_EXPLICIT_CLONES.get();
+    let growths = SESSION_GROWTHS.get();
     HistoryCopyStats {
         cow_clones,
         explicit_clones,
         growths,
-        allocations: cow_clones + explicit_clones + growths,
+        // extend_from_slice can reuse capacity; count only actual growth.
+        allocations: cow_clones + growths,
     }
 }
 
@@ -267,6 +285,22 @@ pub async fn run_sample(turns: usize) -> Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dc_micro_session_history_copy_and_growth() {
+        let message = mehh_ai::Message::Assistant(AssistantMessage::empty_for_model(
+            &mehh_ai::faux_model(),
+        ));
+        let mut history = Vec::new();
+        reset_session_counters();
+        super::super::prompt::extend_prompt_history(&mut history, std::slice::from_ref(&message));
+        let stats = snapshot_session_counters();
+        assert_eq!((stats.explicit_clones, stats.growths, stats.allocations), (1, 1, 1));
+        history.reserve(1);
+        super::super::prompt::extend_prompt_history(&mut history, std::slice::from_ref(&message));
+        let stats = snapshot_session_counters();
+        assert_eq!((stats.explicit_clones, stats.growths, stats.allocations), (2, 1, 1));
+    }
 
     #[tokio::test]
     async fn dc_micro_borrowed_only() {

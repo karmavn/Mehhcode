@@ -6721,6 +6721,7 @@ async fn w2_2b_context_prune_applies_in_memory_with_moim_and_meter_and_persists_
 
     let (user, _h, cfg) = session.prepare_prompt("run");
     let hook = cfg.prepare_request.expect("prepare_request hook");
+    let before_hook = cfg.before_tool_call.expect("before_tool_call hook");
 
     let ast = Message::Assistant(mehh_ai::faux_assistant_message("step 1"));
     let big_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
@@ -6770,16 +6771,37 @@ async fn w2_2b_context_prune_applies_in_memory_with_moim_and_meter_and_persists_
     // Model calls context_prune(action="prune", targets=[tc_big]), and MOIM.md updates on disk
     // so Request 2 exercises BOTH update.context AND MOIM+meter tail composition together.
     std::fs::write(&moim_path, "Goal W2").unwrap();
+    let cp_args = serde_json::json!({
+        "action": "prune",
+        "targets": [{ "tool_call_id": "tc_big", "summary": "40 lines passed" }]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let allow = before_hook(
+        mehh_agent::BeforeToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::ToolCall {
+                id: "tc_cp".to_string(),
+                name: "context_prune".to_string(),
+                arguments: cp_args.clone(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args: cp_args.clone(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(vec![user.clone(), ast.clone(), big_tr_after_req1.clone()]),
+                tools: None,
+            },
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(!allow.block);
     cp_tool
         .execute(
             "tc_cp",
-            serde_json::json!({
-                "action": "prune",
-                "targets": [{ "tool_call_id": "tc_big", "summary": "40 lines passed" }]
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
+            cp_args,
             tokio_util::sync::CancellationToken::new(),
             None,
         )
@@ -8657,6 +8679,179 @@ async fn dc_summary_repetition_terminal_turn() {
     });
     assert_eq!(ledger.turns(), 1);
     assert_eq!(ledger.repetition_loop_events(), 1);
+}
+
+#[tokio::test]
+async fn dc_context_steady_meter() {
+    let dir = crate::TempTestDir::new("dc_ctx_steady");
+    let mut model = mehh_ai::faux_model();
+    model.context_window = 100_000;
+    let faux = Arc::new(mehh_ai::FauxProvider::new());
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        faux,
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let (_user_msg, mut history, config) = session.prepare_prompt("hello");
+    let mut ast = mehh_ai::faux_assistant_message("working");
+    ast.usage.input = 100;
+    ast.usage.cache_read = 37;
+    ast.usage.output = 10;
+    ast.usage.cost.total = 0.25;
+    history.push(Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("hello".into()),
+        timestamp: 1,
+    }));
+    history.push(Message::Assistant(ast));
+    history.push(Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc1".into(),
+        tool_name: "read".into(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "ok".into(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: 2,
+        duration_ms: Some(1),
+        usage: None,
+    }));
+
+    let hook = config.prepare_request.expect("prepare_request hook");
+    let shared = Arc::new(history);
+    let mut last_line = String::new();
+    for _ in 0..3 {
+        let req_ctx = mehh_agent::PrepareRequestContext {
+            context: mehh_agent::AgentContext {
+                messages: Arc::clone(&shared),
+                tools: None,
+            },
+            model: model.clone(),
+            thinking_level: None,
+        };
+        let before = Arc::clone(&req_ctx.context.messages);
+        let upd = hook(req_ctx, tokio_util::sync::CancellationToken::new()).await;
+        if let Some(u) = upd {
+            if let Some(ctx) = u.context {
+                assert!(Arc::ptr_eq(&before, &ctx.messages), "steady prepare_request must not COW-clone messages");
+            }
+            if let Some(Message::ToolResult(tr)) = u.tail_replacement {
+                last_line = tr
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        }
+    }
+    assert!(last_line.contains("cached 37"), "meter line missing cached 37: {last_line}");
+    let live_builds = mehh_ai::lock_recover(&session.context_prune_state).live_builds;
+    assert_eq!(live_builds, 0);
+}
+
+#[tokio::test]
+async fn dc_context_edit_and_prune() {
+    use super::accountant::ContextAccountant;
+    let overhead = 500;
+    let mut msgs = vec![Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("hello world".into()),
+        timestamp: 1,
+    })];
+    let mut ast = mehh_ai::faux_assistant_message("step 1");
+    ast.usage.input = 200;
+    ast.usage.cache_read = 50;
+    ast.usage.output = 20;
+    msgs.push(Message::Assistant(ast));
+    msgs.push(Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc1".into(),
+        tool_name: "read".into(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "a".repeat(400),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: 2,
+        duration_ms: Some(1),
+        usage: None,
+    }));
+
+    let mut accountant = ContextAccountant::default();
+    accountant.sync(&msgs, overhead);
+    assert_eq!(
+        accountant.context_tokens,
+        crate::compaction::effective_context_tokens(&msgs, overhead)
+    );
+    assert_eq!(accountant.total_cached, 50);
+
+    // Same-length replacement invalidates anchor/estimate cleanly.
+    let mut fresh = msgs.clone();
+    if let Message::ToolResult(ref mut tr) = fresh[2] {
+        tr.content = vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "b".repeat(400),
+            text_signature: None,
+        })];
+    }
+    accountant.invalidate();
+    accountant.sync(&fresh, overhead);
+    assert_eq!(
+        accountant.context_tokens,
+        crate::compaction::effective_context_tokens(&fresh, overhead)
+    );
+
+    // Terminal failure assistant reply must not become the usage anchor.
+    let mut err_ast = mehh_ai::faux_assistant_message("failed");
+    err_ast.stop_reason = mehh_ai::StopReason::Error;
+    err_ast.usage.input = 9999;
+    fresh.push(Message::Assistant(err_ast));
+    accountant.sync(&fresh, overhead);
+    assert_eq!(
+        accountant.context_tokens,
+        crate::compaction::effective_context_tokens(&fresh, overhead)
+    );
+
+    // before_tool_call for context_prune builds live_tool_results exactly once.
+    let dir = crate::TempTestDir::new("dc_ctx_prune");
+    let model = mehh_ai::faux_model();
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let (_u, _h, config) = session.prepare_prompt("prune");
+    let before = config.before_tool_call.expect("before_tool_call hook");
+    let res = before(
+        mehh_agent::BeforeToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::ToolCall {
+                id: "p1".into(),
+                name: "context_prune".into(),
+                arguments: serde_json::Map::new(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args: serde_json::Map::new(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(fresh),
+                tools: None,
+            },
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(!res.block);
+    let live_builds = mehh_ai::lock_recover(&session.context_prune_state).live_builds;
+    assert_eq!(live_builds, 1);
 }
 
 #[tokio::test]

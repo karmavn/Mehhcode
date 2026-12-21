@@ -37,6 +37,8 @@ pub struct ContextPruneState {
     pub live_tool_results: Vec<PrunableToolResultSummary>,
     pub pending_in_memory: Vec<PendingContextPrune>,
     pub pending_to_persist: Vec<PendingContextPrune>,
+    #[cfg(test)]
+    pub live_builds: usize,
 }
 
 fn clip_chars(s: &str, max_chars: usize) -> String {
@@ -149,6 +151,10 @@ impl ContextPruneState {
         self.pending_to_persist.clear();
     }
 
+    pub fn has_pending_in_memory(&self) -> bool {
+        !self.pending_in_memory.is_empty()
+    }
+
     pub fn clear_pending_queues(&mut self) {
         self.pending_in_memory.clear();
         self.pending_to_persist.clear();
@@ -164,6 +170,10 @@ impl ContextPruneState {
 
     /// Rebuilds `live_tool_results` from the current `AgentContext::messages`.
     pub fn refresh_live_from_messages(&mut self, messages: &[Message]) {
+        #[cfg(test)]
+        {
+            self.live_builds = self.live_builds.saturating_add(1);
+        }
         self.live_tool_results.clear();
         for msg in messages {
             let Message::ToolResult(tr) = msg else {

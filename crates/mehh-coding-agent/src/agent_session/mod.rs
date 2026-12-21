@@ -1,5 +1,6 @@
 //! Orchestrates an agent session with tool executions, model streaming, and history tracking.
 
+mod accountant;
 mod compaction;
 mod prompt;
 mod tools;
