@@ -70,6 +70,10 @@ pub(crate) fn resolve_trust_and_settings(
             session_overrides.default_permission_mode = Some(PermissionMode::Chat);
         }
     }
+    if let Some(hp) = args.harness_profile {
+        settings.harness_profile = Some(hp);
+        session_overrides.harness_profile = Some(hp);
+    }
     if let Some(ref wm) = args.worker_model {
         settings.worker_model = Some(wm.clone());
         session_overrides.worker_model = Some(wm.clone());
@@ -1443,6 +1447,75 @@ pub(crate) mod tests {
         assert_eq!(
             session_overrides.default_permission_mode,
             Some(PermissionMode::Chat)
+        );
+    }
+
+    #[tokio::test]
+    async fn dc_cli_profile_reload() {
+        use mehh_coding_agent::HarnessProfile;
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("dc_cli_profile_reload", None);
+        let global_dir = env.root.join("home").join(".mehh").join("agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"harnessProfile":"minimal"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(env.cwd.join(".mehh")).unwrap();
+        std::fs::write(
+            env.cwd.join(".mehh").join("settings.json"),
+            r#"{"harnessProfile":"auto"}"#,
+        )
+        .unwrap();
+
+        let registry = ModelRegistry::builtin_only();
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--trust",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+            "--harness-profile",
+            "guided",
+        ])
+        .unwrap();
+        let mut boot = bootstrap_session(&args, CliMode::Text, None, env.cwd.clone(), &registry, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            boot.session.settings.harness_profile,
+            Some(HarnessProfile::Guided)
+        );
+        boot.session.reload().unwrap();
+        assert_eq!(
+            boot.session.settings.harness_profile,
+            Some(HarnessProfile::Guided)
+        );
+        boot.session.reload_async().await.unwrap();
+        assert_eq!(
+            boot.session.settings.harness_profile,
+            Some(HarnessProfile::Guided)
+        );
+
+        let no_flag = CliArgs::try_parse_from([
+            "mehh",
+            "--trust",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let boot_default =
+            bootstrap_session(&no_flag, CliMode::Text, None, env.cwd.clone(), &registry, false)
+                .await
+                .unwrap();
+        // Existing non-escalation guard in settings.rs clamps project Auto back to global Minimal.
+        assert_eq!(
+            boot_default.session.settings.harness_profile,
+            Some(HarnessProfile::Minimal)
         );
     }
 }

@@ -2007,6 +2007,79 @@ fn test_env_mutations_use_guarded_helpers() {
 }
 
 #[test]
+fn dc_env_home_guard_required() {
+    let locked_direct_home_write = r#"
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[test]
+fn writes_home() {
+    let _g = ENV_LOCK.lock().unwrap();
+    unsafe { std::env::set_var("HOME", "/tmp/fake"); }
+}
+"#;
+    assert_eq!(
+        find_test_env_mutation_violations(
+            "crates/mehh-coding-agent/src/settings.rs",
+            locked_direct_home_write,
+        )
+        .len(),
+        1
+    );
+
+    let with_home_guard = r#"
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[test]
+fn uses_home_guard() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let _h = crate::HomeGuard::enter(std::path::Path::new("/tmp/fake"));
+}
+"#;
+    assert!(find_test_env_mutation_violations(
+        "crates/mehh-coding-agent/src/settings.rs",
+        with_home_guard,
+    )
+    .is_empty());
+}
+
+#[test]
+fn dc_env_provider_helper_requires_lock() {
+    let unlocked_provider_helper_call = r#"
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn set_provider_env() {
+    unsafe { std::env::set_var("OPENAI_API_KEY", "test"); }
+}
+#[test]
+fn calls_helper_unlocked() {
+    set_provider_env();
+}
+"#;
+    assert_eq!(
+        find_test_env_mutation_violations(
+            "crates/mehh-cli/src/bootstrap.rs",
+            unlocked_provider_helper_call,
+        )
+        .len(),
+        1
+    );
+
+    let locked_provider_helper_call = r#"
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn set_provider_env() {
+    unsafe { std::env::set_var("OPENAI_API_KEY", "test"); }
+}
+#[test]
+fn calls_helper_locked() {
+    let _g = ENV_LOCK.lock().unwrap();
+    set_provider_env();
+}
+"#;
+    assert!(find_test_env_mutation_violations(
+        "crates/mehh-cli/src/bootstrap.rs",
+        locked_provider_helper_call,
+    )
+    .is_empty());
+}
+
+#[test]
 fn production_bom_stripping_uses_shared_helper() {
     let root = workspace_root();
     for allowed in ALLOWED_MANUAL_BOM_STRIP_FILES {

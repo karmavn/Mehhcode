@@ -2130,5 +2130,30 @@ mod tests {
             .contains("<file name=\"sample.txt\">\nlet s = \"hello world\";\n\n</file>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn dc_cli_profile_parse() {
+        use mehh_coding_agent::HarnessProfile;
+        assert!(CliArgs::try_parse_from(["mehh", "--harness-profile", "bad"]).is_err());
+        assert_eq!(
+            CliArgs::try_parse_from(["mehh", "--harness-profile", "auto"])
+                .unwrap()
+                .harness_profile,
+            Some(HarnessProfile::Auto)
+        );
+        assert_eq!(
+            CliArgs::try_parse_from(["mehh", "--harness-profile", "minimal"])
+                .unwrap()
+                .harness_profile,
+            Some(HarnessProfile::Minimal)
+        );
+        assert_eq!(
+            CliArgs::try_parse_from(["mehh", "--harness-profile", "guided"])
+                .unwrap()
+                .harness_profile,
+            Some(HarnessProfile::Guided)
+        );
+        assert_eq!(CliArgs::try_parse_from(["mehh"]).unwrap().harness_profile, None);
+    }
 }
 

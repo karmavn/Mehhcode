@@ -863,6 +863,7 @@ pub struct CliSandboxOverrides {
 pub struct CliSessionOverrides {
     pub permission_mode: Option<crate::tool_inspection::PermissionMode>,
     pub default_permission_mode: Option<crate::tool_inspection::PermissionMode>,
+    pub harness_profile: Option<crate::settings::HarnessProfile>,
     pub worker_model: Option<String>,
     pub lead_turns: Option<usize>,
     pub theme: Option<String>,
@@ -2507,6 +2508,9 @@ impl AgentSession {
         let was_disk_off = self.settings.sandbox.as_ref().and_then(|s| s.network)
             == Some(mehh_sandbox::NetworkMode::Off);
         self.settings = prepared.settings;
+        if let Some(hp) = self.cli_session_overrides.harness_profile {
+            self.settings.harness_profile = Some(hp);
+        }
         if self.settings.sandbox.as_ref().and_then(|s| s.network)
             == Some(mehh_sandbox::NetworkMode::Off)
         {

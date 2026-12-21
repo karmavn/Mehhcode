@@ -93,6 +93,14 @@ pub struct CliArgs {
     pub worker_model: Option<String>,
 
     #[arg(
+        long = "harness-profile",
+        value_name = "PROFILE",
+        help = "Harness profile: auto, minimal, or guided",
+        help_heading = "Model & Provider"
+    )]
+    pub harness_profile: Option<mehh_coding_agent::HarnessProfile>,
+
+    #[arg(
         long = "lead-turns",
         value_name = "TURNS",
         help = "Maximum reasoning turns for lead orchestration",
