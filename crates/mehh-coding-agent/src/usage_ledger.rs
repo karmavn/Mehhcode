@@ -4,6 +4,7 @@
 //! keeping raw providers untouched inside registries and `LeadWorkerManager`.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mehh_ai::{
@@ -43,6 +44,9 @@ struct LedgerState {
 #[derive(Debug, Default)]
 pub struct SessionUsageLedger {
     state: Mutex<LedgerState>,
+    turns: AtomicU64,
+    compactions: AtomicU64,
+    repetition_loop_events: AtomicU64,
 }
 
 impl SessionUsageLedger {
@@ -75,6 +79,33 @@ impl SessionUsageLedger {
 
     pub fn incomplete_calls(&self) -> u64 {
         mehh_ai::lock_recover(&self.state).incomplete_calls
+    }
+
+    pub fn record_turn(&self) {
+        self.turns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn turns(&self) -> u64 {
+        self.turns.load(Ordering::Relaxed)
+    }
+
+    pub fn record_compaction(&self) {
+        self.compactions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn compactions(&self) -> u64 {
+        self.compactions.load(Ordering::Relaxed)
+    }
+
+    pub fn record_repetition_loop_events(&self, count: u64) {
+        if count > 0 {
+            self.repetition_loop_events
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn repetition_loop_events(&self) -> u64 {
+        self.repetition_loop_events.load(Ordering::Relaxed)
     }
 }
 

@@ -1611,6 +1611,13 @@ impl AgentSession {
         self.refresh_subagent_tool_only();
     }
 
+    /// Creates, installs, and returns a fresh per-trial benchmark meter ledger.
+    pub fn enable_bench_meter(&mut self) -> Arc<crate::usage_ledger::SessionUsageLedger> {
+        let ledger = Arc::new(crate::usage_ledger::SessionUsageLedger::new());
+        self.set_usage_ledger(Arc::clone(&ledger));
+        ledger
+    }
+
     /// Returns the currently attached usage ledger, if metering is enabled.
     pub(crate) fn usage_ledger_snapshot(
         &self,

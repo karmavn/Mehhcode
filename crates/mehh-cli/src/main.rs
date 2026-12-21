@@ -17,6 +17,7 @@ use mehh_coding_agent::{
 use mehh_coding_agent::process_file_arguments;
 pub use mehh_cli::{parse_cli_mode, should_run_interactive, suggest_closest, CliArgs, CliMode};
 
+mod bench_summary;
 mod bootstrap;
 
 /// `todo`, `context_prune`, `session_search`, `memory_skill`, and `subagent`
@@ -802,8 +803,40 @@ async fn run_async_cli(
     };
 
     bootstrap::close_mcp(boot.mcp_manager.as_ref()).await;
+    let mut summary_write_err: Option<std::io::Error> = None;
+    if let (Some(ref path), Some(ref ledger), Some(started_at)) = (
+        &args.bench_summary,
+        &boot.bench_ledger,
+        boot.bench_started_at,
+    ) {
+        let exit_status = if interrupted {
+            130
+        } else if run_res.is_ok() {
+            0
+        } else {
+            1
+        };
+        let value = bench_summary::build_summary(
+            &args,
+            &boot.session.model,
+            &boot.session.settings,
+            ledger,
+            exit_status,
+            started_at,
+        );
+        if let Err(err) = bench_summary::write_summary(path, &value) {
+            eprintln!(
+                "Warning: failed to write benchmark summary to {}: {err}",
+                path.display()
+            );
+            summary_write_err = Some(err);
+        }
+    }
     drop(boot);
     run_res?;
+    if let Some(err) = summary_write_err {
+        anyhow::bail!("Failed to write benchmark summary: {err}");
+    }
     Ok(interrupted.then_some(130))
 }
 
@@ -2154,6 +2187,162 @@ mod tests {
             Some(HarnessProfile::Guided)
         );
         assert_eq!(CliArgs::try_parse_from(["mehh"]).unwrap().harness_profile, None);
+    }
+
+    #[tokio::test]
+    async fn dc_summary_json_is_separate() {
+        let dir = make_temp_dir("dc_summary_sep");
+        let summary_path = dir.join("summary.json");
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "-p",
+            "--mode",
+            "json",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+            "--bench-summary",
+            summary_path.to_str().unwrap(),
+            "hi",
+        ])
+        .unwrap();
+        args.validate().unwrap();
+        assert_eq!(args.bench_summary.as_deref(), Some(summary_path.as_path()));
+
+        let mut model = mehh_ai::faux_model();
+        model.context_window = 128_000;
+        let faux = Arc::new(mehh_ai::FauxProvider::new());
+        let mut msg1 = mehh_ai::faux_assistant_message("");
+        msg1.api = model.api.clone();
+        msg1.provider = model.provider.clone();
+        msg1.model = model.id.clone();
+        msg1.stop_reason = mehh_ai::StopReason::ToolUse;
+        msg1.usage.cache_read = 5;
+        msg1.usage.input = 10;
+        msg1.usage.output = 3;
+        msg1.usage.cost.total = 0.25;
+        msg1.content = vec![mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: "tc1".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({ "path": "missing.txt" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            arguments_error: None,
+            thought_signature: None,
+        })];
+        let mut msg2 = mehh_ai::faux_assistant_message("done");
+        msg2.api = model.api.clone();
+        msg2.provider = model.provider.clone();
+        msg2.model = model.id.clone();
+        msg2.usage.input = 8;
+        msg2.usage.output = 4;
+        msg2.usage.cost.total = 0.17;
+        faux.add_response(msg1);
+        faux.add_response(msg2);
+
+        let mut session = AgentSession::new_with_trust(
+            dir.clone(),
+            model.clone(),
+            faux,
+            SessionManager::in_memory(&dir),
+            Settings::default(),
+            true,
+        );
+        let ledger = session.enable_bench_meter();
+        let json_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let lines_cb = Arc::clone(&json_lines);
+        let on_ev: Arc<dyn Fn(mehh_agent::AgentEvent) + Send + Sync> =
+            Arc::new(move |ev: mehh_agent::AgentEvent| {
+                let line = serde_json::to_string(&ev).unwrap();
+                mehh_ai::lock_recover(&lines_cb).push(line);
+            });
+        let _ = session
+            .prompt_content_with_expand(mehh_ai::UserContent::Text("hi".into()), Some(on_ev), true)
+            .await
+            .unwrap();
+        for line in mehh_ai::lock_recover(&json_lines).iter() {
+            let _: mehh_agent::AgentEvent = serde_json::from_str(line).unwrap();
+        }
+
+        let row = bench_summary::build_summary(
+            &args,
+            &session.model,
+            &session.settings,
+            &ledger,
+            0,
+            std::time::Instant::now(),
+        );
+        bench_summary::write_summary(&summary_path, &row).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["turns"], 2);
+        assert_eq!(parsed["usage"]["main"]["cached"], 5);
+        assert!(parsed["effective_harness_profile"].is_null());
+        assert!(parsed["semantic_loop_events"].is_null());
+        assert!(parsed["solved"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dc_summary_failure_paths() {
+        let dir = make_temp_dir("dc_summary_fail");
+        let existing = dir.join("existing.json");
+        std::fs::write(&existing, b"keep").unwrap();
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--provider",
+            "faux",
+            "--bench-summary",
+            existing.to_str().unwrap(),
+        ])
+        .unwrap();
+        let ledger = Arc::new(mehh_coding_agent::usage_ledger::SessionUsageLedger::new());
+        let model = mehh_ai::faux_model();
+        let settings = Settings::default();
+        let cancelled = bench_summary::build_summary(
+            &args,
+            &model,
+            &settings,
+            &ledger,
+            130,
+            std::time::Instant::now(),
+        );
+        assert_eq!(cancelled["exit_status"], 130);
+        assert!(bench_summary::write_summary(&existing, &cancelled).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+
+        let missing_dir_path = dir.join("no_such_dir").join("summary.json");
+        assert!(bench_summary::write_summary(&missing_dir_path, &cancelled).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dc_summary_incomplete_retry() {
+        let args = CliArgs::try_parse_from(["mehh", "--provider", "faux"]).unwrap();
+        let ledger = Arc::new(mehh_coding_agent::usage_ledger::SessionUsageLedger::new());
+        let mut usage = mehh_ai::Usage::default();
+        usage.cost.total = 0.25;
+        // First Done missing usage, then retry Done complete.
+        ledger.begin_call();
+        ledger.record_terminal(mehh_coding_agent::usage_ledger::CallKind::Main, &mehh_ai::Usage::default(), false);
+        ledger.begin_call();
+        ledger.record_terminal(mehh_coding_agent::usage_ledger::CallKind::Main, &usage, true);
+
+        let model = mehh_ai::faux_model();
+        let settings = Settings::default();
+        let row = bench_summary::build_summary(
+            &args,
+            &model,
+            &settings,
+            &ledger,
+            0,
+            std::time::Instant::now(),
+        );
+        assert_eq!(row["incomplete_calls"], 1);
+        assert!(row["usage"]["main"]["cost_usd"].as_f64().unwrap() > 0.0);
     }
 }
 

@@ -101,6 +101,14 @@ pub struct CliArgs {
     pub harness_profile: Option<mehh_coding_agent::HarnessProfile>,
 
     #[arg(
+        long = "bench-summary",
+        value_name = "PATH",
+        help = "Write a per-trial JSON benchmark summary sidecar (headless only)",
+        help_heading = "Output & Automation"
+    )]
+    pub bench_summary: Option<PathBuf>,
+
+    #[arg(
         long = "lead-turns",
         value_name = "TURNS",
         help = "Maximum reasoning turns for lead orchestration",
@@ -488,6 +496,9 @@ impl CliArgs {
                 "Cannot pass prompt arguments with --mode {}",
                 self.mode.trim()
             );
+        }
+        if self.bench_summary.is_some() && cli_mode == CliMode::Interactive {
+            anyhow::bail!("--bench-summary is only supported in headless text/json modes");
         }
         if self.no_session
             && (self.continue_session || self.resume.is_some() || self.session.is_some())

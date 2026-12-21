@@ -1131,10 +1131,17 @@ impl AgentSession {
                 ) = {
                     let mut mgr = mehh_ai::lock_recover(&lead_worker);
                     let is_empty_assistant = turn_ctx.assistant_message.content.is_empty();
-                    let repetition_detected = turn_ctx
+                    let rep_count = turn_ctx
                         .tool_results
                         .iter()
-                        .any(crate::tool_inspection::is_repetition_block_result);
+                        .filter(|r| crate::tool_inspection::is_repetition_block_result(r))
+                        .count() as u64;
+                    if rep_count > 0 {
+                        if let Some(ref ledger) = turn_usage_ledger {
+                            ledger.record_repetition_loop_events(rep_count);
+                        }
+                    }
+                    let repetition_detected = rep_count > 0;
                     let is_repetition_break = is_empty_assistant || repetition_detected;
                     mgr.record_turn_outcome(stop_reason, is_repetition_break);
 
@@ -1585,6 +1592,21 @@ impl AgentSession {
         const MAX_OVERFLOW_RETRIES: u8 = 3;
         let mut overflow_streak: u8 = 0;
         let mut combined_prefix: Vec<Message> = Vec::new();
+        let on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>> =
+            match (self.usage_ledger_snapshot(), on_event) {
+                (Some(ledger), Some(inner)) => Some(Arc::new(move |event: AgentEvent| {
+                    if matches!(event, AgentEvent::TurnEnd { .. }) {
+                        ledger.record_turn();
+                    }
+                    inner(event);
+                })),
+                (Some(ledger), None) => Some(Arc::new(move |event: AgentEvent| {
+                    if matches!(event, AgentEvent::TurnEnd { .. }) {
+                        ledger.record_turn();
+                    }
+                })),
+                (None, other) => other,
+            };
         let (user_msg, history, config) =
             self.prepare_prompt_content_with_expand(content.clone(), expand_input);
         let mut turn_cancel = config.cancel.clone();

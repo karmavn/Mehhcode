@@ -382,6 +382,9 @@ impl AgentSession {
             },
         ))?;
         let appended_ids = self.session.execute_prepared_append_async(prepared).await?;
+        if let Some(ledger) = self.usage_ledger_snapshot() {
+            ledger.record_compaction();
+        }
         if let Some(compaction_id) = appended_ids.into_iter().last() {
             mehh_ai::lock_recover(&self.recent_files).mark_compaction_pending(compaction_id);
         }

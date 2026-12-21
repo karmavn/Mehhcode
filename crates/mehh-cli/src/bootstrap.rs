@@ -19,6 +19,8 @@ pub(crate) struct BootstrappedSession {
     pub(crate) connect_mcp_in_background: bool,
     pub(crate) is_interactive: bool,
     pub(crate) cli_mode: CliMode,
+    pub(crate) bench_ledger: Option<Arc<mehh_coding_agent::usage_ledger::SessionUsageLedger>>,
+    pub(crate) bench_started_at: Option<std::time::Instant>,
 }
 
 pub(crate) fn resolve_trust_and_settings(
@@ -446,6 +448,11 @@ pub(crate) async fn bootstrap_session(
     );
     agent_session.set_cli_sandbox_overrides(cli_sandbox_overrides);
     agent_session.set_cli_session_overrides(cli_session_overrides);
+    let (bench_ledger, bench_started_at) = if !is_interactive && args.bench_summary.is_some() {
+        (Some(agent_session.enable_bench_meter()), Some(std::time::Instant::now()))
+    } else {
+        (None, None)
+    };
 
     let include_subagent =
         configure_cli_tools_and_flags(args, &cwd, &mut agent_session, &model, model_registry)?;
@@ -538,6 +545,8 @@ pub(crate) async fn bootstrap_session(
         connect_mcp_in_background: is_interactive && !args.no_tools && !args.no_mcp,
         is_interactive,
         cli_mode,
+        bench_ledger,
+        bench_started_at,
     })
 }
 
