@@ -75,11 +75,11 @@ pub mod history_counters {
         }
     }
 
-    pub fn clone_vec_counted(vec: &Vec<Message>) -> Vec<Message> {
+    pub fn clone_vec_counted(vec: &[Message]) -> Vec<Message> {
         if !vec.is_empty() {
             EXPLICIT_CLONES.fetch_add(1, Ordering::Relaxed);
         }
-        vec.clone()
+        vec.to_vec()
     }
 }
 
@@ -108,14 +108,14 @@ fn push_msg(vec: &mut Vec<Message>, msg: Message) {
 }
 
 #[inline]
-fn clone_new_for_agent_end(vec: &Vec<Message>) -> Vec<Message> {
+fn clone_new_for_agent_end(vec: &[Message]) -> Vec<Message> {
     #[cfg(any(test, feature = "bench-history"))]
     {
         history_counters::clone_vec_counted(vec)
     }
     #[cfg(not(any(test, feature = "bench-history")))]
     {
-        vec.clone()
+        vec.to_vec()
     }
 }
 
