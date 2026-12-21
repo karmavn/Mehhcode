@@ -678,6 +678,11 @@ pub struct OpenAiResponsesStreamState {
     secrets: Vec<String>,
     saw_input_usage: bool,
     saw_output_usage: bool,
+    raw_input_tokens: Option<u64>,
+    raw_output_tokens: Option<u64>,
+    raw_total_tokens: Option<u64>,
+    raw_cached_tokens: Option<u64>,
+    raw_cache_write_tokens: Option<u64>,
 }
 
 impl OpenAiResponsesStreamState {
@@ -693,6 +698,11 @@ impl OpenAiResponsesStreamState {
             secrets: Vec::new(),
             saw_input_usage: false,
             saw_output_usage: false,
+            raw_input_tokens: None,
+            raw_output_tokens: None,
+            raw_total_tokens: None,
+            raw_cached_tokens: None,
+            raw_cache_write_tokens: None,
         }
     }
 
@@ -723,30 +733,39 @@ impl OpenAiResponsesStreamState {
     }
 
     fn update_usage(&mut self, usage: &serde_json::Value) {
-        let raw_input = usage.get("input_tokens").and_then(|v| v.as_u64());
-        if raw_input.is_some() {
+        if let Some(raw_input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
             self.saw_input_usage = true;
+            self.raw_input_tokens = Some(raw_input);
         }
-        let input = raw_input.unwrap_or(0);
-        let raw_output = usage.get("output_tokens").and_then(|v| v.as_u64());
-        if raw_output.is_some() {
+        if let Some(raw_output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
             self.saw_output_usage = true;
+            self.raw_output_tokens = Some(raw_output);
         }
-        let output = raw_output.unwrap_or(0);
-        let total = usage
-            .get("total_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| input.saturating_add(output));
-        let cached = usage
+        if let Some(raw_total) = usage.get("total_tokens").and_then(|v| v.as_u64()) {
+            self.raw_total_tokens = Some(raw_total);
+        }
+        if let Some(raw_cached) = usage
             .get("input_tokens_details")
             .and_then(|d| d.get("cached_tokens"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_write = usage
+        {
+            self.raw_cached_tokens = Some(raw_cached);
+        }
+        if let Some(raw_cw) = usage
             .get("input_tokens_details")
             .and_then(|d| d.get("cache_write_tokens"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        {
+            self.raw_cache_write_tokens = Some(raw_cw);
+        }
+
+        let input = self.raw_input_tokens.unwrap_or(0);
+        let output = self.raw_output_tokens.unwrap_or(0);
+        let cached = self.raw_cached_tokens.unwrap_or(0);
+        let cache_write = self.raw_cache_write_tokens.unwrap_or(0);
+        let total = self
+            .raw_total_tokens
+            .unwrap_or_else(|| input.saturating_add(output));
 
         self.output.usage.input = input.saturating_sub(cached.saturating_add(cache_write));
         self.output.usage.output = output;
@@ -816,12 +835,13 @@ impl OpenAiResponsesStreamState {
 
         match ev_type {
             "response.created" => {
-                if let Some(id) = json
-                    .get("response")
-                    .and_then(|r| r.get("id"))
-                    .and_then(|v| v.as_str())
-                {
-                    self.output.response_id = Some(id.to_string());
+                if let Some(resp) = json.get("response") {
+                    if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
+                        self.output.response_id = Some(id.to_string());
+                    }
+                    if let Some(usage) = resp.get("usage").filter(|u| u.is_object()) {
+                        self.update_usage(usage);
+                    }
                 }
             }
             "response.output_item.added" => {
@@ -1071,6 +1091,16 @@ impl OpenAiResponsesStreamState {
                 let item = json.get("item");
                 if let Some(slot) = self.slots.remove(&output_index) {
                     self.close_slot(slot, item, events);
+                }
+            }
+            "response.in_progress" => {
+                if let Some(resp) = json.get("response") {
+                    if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
+                        self.output.response_id = Some(id.to_string());
+                    }
+                    if let Some(usage) = resp.get("usage").filter(|u| u.is_object()) {
+                        self.update_usage(usage);
+                    }
                 }
             }
             "response.completed" => {

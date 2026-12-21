@@ -75,8 +75,17 @@ def validate_micro(rows: list[dict[str, Any]]) -> None:
                 if not _is_nonneg_int(val):
                     raise ValueError(f"Invalid {src}.{key}: {val!r}")
         points = row.get("measurement_points")
-        if not isinstance(points, list) or not points:
-            raise ValueError("Row missing non-empty measurement_points")
+        if (
+            not isinstance(points, list)
+            or not points
+            or not all(isinstance(p, str) and p.strip() for p in points)
+            or len(set(points)) != len(points)
+        ):
+            raise ValueError("Row missing unique non-empty string measurement_points")
+        if not any(p.startswith("session.") for p in points) or not any(
+            p.startswith("loop.") for p in points
+        ):
+            raise ValueError("measurement_points must include both 'session.' and 'loop.' scopes")
         if ref_points is None:
             ref_points = list(points)
         elif list(points) != ref_points:

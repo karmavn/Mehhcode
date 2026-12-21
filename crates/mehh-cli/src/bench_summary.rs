@@ -47,6 +47,7 @@ pub(crate) fn build_summary(
     let trial = std::env::var("MEHH_BENCH_TRIAL")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
         .unwrap_or(1);
 
     let mut usage_map = Map::new();
@@ -92,9 +93,39 @@ pub(crate) fn build_summary(
     })
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Writes `value` as JSON to a newly created file at `path`.
-/// Refuses to overwrite existing files or follow symlinks.
+/// Refuses to overwrite existing files or follow symlinks/reparse points.
 pub(crate) fn write_summary(path: &Path, value: &Value) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        for ancestor in parent.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to write benchmark summary through symlink/reparse parent",
+                    ));
+                }
+            }
+        }
+    }
     if std::fs::symlink_metadata(path).is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -109,6 +140,14 @@ pub(crate) fn write_summary(path: &Path, value: &Value) -> std::io::Result<()> {
         opts.mode(0o600);
         #[cfg(target_os = "linux")]
         opts.custom_flags(0o200000); // O_NOFOLLOW on Linux
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS/BSD
     }
     let mut file = opts.open(path)?;
     let mut bytes = serde_json::to_vec(value)

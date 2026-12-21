@@ -533,5 +533,26 @@ mod tests {
         resp2.finish(&s5);
         let _ = r5.collect_final_message().await.unwrap();
         assert!(!flag5.load(std::sync::atomic::Ordering::SeqCst));
+
+        // OpenAI Responses: split input_tokens and output_tokens across two chunks must retain both.
+        let (s6, mut r6) = create_event_stream();
+        let mut resp3 = crate::openai_responses::OpenAiResponsesStreamState::new(&model);
+        let flag6 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f6 = std::sync::Arc::clone(&flag6);
+        r6 = r6.on_terminal(move |_, ok| f6.store(ok, std::sync::atomic::Ordering::SeqCst));
+        resp3.process_chunk(
+            r#"{"type":"response.in_progress","response":{"usage":{"input_tokens":14,"input_tokens_details":{"cached_tokens":4}}}}"#,
+            &s6,
+        );
+        resp3.process_chunk(
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":6}}}"#,
+            &s6,
+        );
+        resp3.finish(&s6);
+        let msg6 = r6.collect_final_message().await.unwrap();
+        assert!(flag6.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(msg6.usage.input, 10);
+        assert_eq!(msg6.usage.cache_read, 4);
+        assert_eq!(msg6.usage.output, 6);
     }
 }

@@ -1604,9 +1604,6 @@ impl AgentSession {
         self.recompute_effective_sandbox_config();
     }
 
-    /// Stores CLI session overrides (`--permission-mode`, `--approve`, `--worker-model`,
-    /// `--lead-turns`, `--use-theme`/`--no-themes`, `--no-skills`, `--no-prompt-templates`)
-    /// so `reload()` reapplies them on top of disk settings.
     /// Installs a shared provider-boundary usage ledger on this session (and live classifier).
     pub fn set_usage_ledger(&mut self, ledger: Arc<crate::usage_ledger::SessionUsageLedger>) {
         *mehh_ai::write_recover(&self.usage_ledger) = Some(ledger);
@@ -1627,6 +1624,9 @@ impl AgentSession {
         mehh_ai::read_recover(&self.usage_ledger).clone()
     }
 
+    /// Stores CLI session overrides (`--permission-mode`, `--approve`, `--worker-model`,
+    /// `--lead-turns`, `--use-theme`/`--no-themes`, `--no-skills`, `--no-prompt-templates`)
+    /// so `reload()` reapplies them on top of disk settings.
     pub fn set_cli_session_overrides(&mut self, overrides: CliSessionOverrides) {
         self.cli_session_overrides = overrides;
         self.recompute_effective_sandbox_config();
