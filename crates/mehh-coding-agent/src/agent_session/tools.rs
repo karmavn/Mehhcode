@@ -220,7 +220,7 @@ impl AgentSession {
         #[cfg(test)]
         self.subagent_build_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let filtered: Vec<Arc<dyn AgentTool>> = child_tools
+        let mut filtered: Vec<Arc<dyn AgentTool>> = child_tools
             .into_iter()
             .filter(|t| {
                 !matches!(
@@ -235,6 +235,28 @@ impl AgentSession {
                 )
             })
             .collect();
+        let shell_names: Vec<String> = filtered
+            .iter()
+            .filter(|t| mehh_execpolicy::is_shell_tool(t.name()))
+            .map(|t| t.name().to_string())
+            .collect();
+        if !shell_names.is_empty() {
+            let mut child_opts = self.tool_runtime_options();
+            child_opts.spill_registry = None;
+            child_opts.spill_hint = mehh_tools::SpillAccessHint::Disabled;
+            if let Ok(fresh) = mehh_tools::select_coding_tools_with_options(
+                self.cwd.clone(),
+                Some(&shell_names),
+                &[],
+                child_opts,
+            ) {
+                for tool in &mut filtered {
+                    if let Some(replacement) = fresh.iter().find(|f| f.name() == tool.name()) {
+                        *tool = Arc::clone(replacement);
+                    }
+                }
+            }
+        }
         let (subagent_model, subagent_provider, subagent_api_key) = {
             let lw = mehh_ai::lock_recover(&self.lead_worker);
             let wm = lw

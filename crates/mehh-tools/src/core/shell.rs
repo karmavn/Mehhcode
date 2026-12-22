@@ -1713,7 +1713,12 @@ pub(crate) fn finalize_shell_tool_result(
             if sandbox_details.is_some() {
                 let mut res =
                     mehh_agent::AgentToolResult::text("Command finished without exit status");
-                res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
+                res.details = attach_shell_details(
+                    sandbox_details,
+                    raw_bytes,
+                    sent_bytes,
+                    outcome.spilled_path.as_deref(),
+                );
                 res.is_error = Some(true);
                 Ok(res)
             } else {

@@ -125,11 +125,14 @@ pub fn configure_cli_subagent(
         && args.tools.is_some()
         && child_include.is_none()
     {
+        let mut child_opts = agent_session.tool_runtime_options();
+        child_opts.spill_registry = None;
+        child_opts.spill_hint = mehh_tools::SpillAccessHint::Disabled;
         for tool in mehh_tools::select_coding_tools_with_options(
             cwd.to_path_buf(),
             None,
             &exclude,
-            agent_session.tool_runtime_options(),
+            child_opts,
         )? {
             if seen.insert(tool.name().to_string()) {
                 child_tools.push(tool);

@@ -68,8 +68,8 @@ fn snapshot_session_counters() -> HistoryCopyStats {
         cow_clones,
         explicit_clones,
         growths,
-        // extend_from_slice can reuse capacity; count only actual growth.
-        allocations: cow_clones + growths,
+        // Match `mehh_agent::history_counters::snapshot().allocations()`.
+        allocations: cow_clones + explicit_clones + growths,
     }
 }
 

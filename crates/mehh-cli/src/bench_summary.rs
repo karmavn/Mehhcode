@@ -138,16 +138,7 @@ pub(crate) fn write_summary(path: &Path, value: &Value) -> std::io::Result<()> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        #[cfg(target_os = "linux")]
-        opts.custom_flags(0o200000); // O_NOFOLLOW on Linux
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly",
-        ))]
-        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS/BSD
+        opts.custom_flags(mehh_tools::o_nofollow_flag());
     }
     let mut file = opts.open(path)?;
     let mut bytes = serde_json::to_vec(value)

@@ -1042,6 +1042,9 @@ impl AgentSession {
                     }
                 }
 
+                if prune_applied {
+                    mehh_ai::lock_recover(&prepare_accountant).invalidate();
+                }
                 let tail_tool_call_id = match tail_replacement.as_ref().or_else(|| ctx.messages.last()) {
                     Some(Message::ToolResult(tr)) => Some(tr.tool_call_id.clone()),
                     _ => None,
@@ -1059,9 +1062,6 @@ impl AgentSession {
                     if should_meter {
                         let (turn_num, ctx_tokens, cached, cost) = {
                             let mut acct = mehh_ai::lock_recover(&prepare_accountant);
-                            if prune_applied {
-                                acct.invalidate();
-                            }
                             acct.sync(&ctx.messages, meter_overhead_tokens);
                             let turn_num = acct
                                 .assistant_turns

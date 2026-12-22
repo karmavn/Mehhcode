@@ -179,7 +179,7 @@ pub fn normalize_web_host(url_str: Option<&str>) -> Option<String> {
         None => raw,
     };
     let authority_end = after_scheme
-        .find(['/', '?', '#'])
+        .find(['/', '?', '#', '\\'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     let host_port = match authority.rsplit_once('@') {

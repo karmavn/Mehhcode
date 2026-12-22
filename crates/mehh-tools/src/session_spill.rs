@@ -146,16 +146,7 @@ fn open_file_nofollow_read_unix(path: &Path) -> std::io::Result<std::fs::File> {
 
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
-    opts.custom_flags(0o200000); // O_NOFOLLOW on Linux
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    opts.custom_flags(0x0100); // O_NOFOLLOW on macOS/BSD
+    opts.custom_flags(mehh_sandbox::o_nofollow_flag());
 
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -238,6 +229,12 @@ fn component_eq_ignore_case(a: Component<'_>, b: Component<'_>) -> bool {
 fn matching_profile_root(target: &Path) -> Option<PathBuf> {
     let norm_target = strip_windows_verbatim_prefix(target);
     let target_comps: Vec<Component<'_>> = norm_target.components().collect();
+    if target_comps
+        .iter()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
     for var in ["LOCALAPPDATA", "USERPROFILE"] {
         let Some(root_os) = std::env::var_os(var).filter(|s| !s.is_empty()) else {
             continue;
@@ -250,6 +247,9 @@ fn matching_profile_root(target: &Path) -> Option<PathBuf> {
                 .iter()
                 .zip(target_comps.iter())
                 .all(|(r, t)| component_eq_ignore_case(*r, *t))
+            && target_comps[root_comps.len()..]
+                .iter()
+                .all(|c| matches!(c, Component::Normal(_)))
         {
             return Some(norm_root);
         }
@@ -267,6 +267,12 @@ fn verify_no_reparse_from_root(root: &Path, target: &Path) -> std::io::Result<()
     let target_comps: Vec<Component<'_>> = norm_target.components().collect();
     let mut cur = norm_root;
     for comp in &target_comps[root_len..] {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing non-normal path component in spill path: {}", target.display()),
+            ));
+        }
         cur.push(comp.as_os_str());
         let meta = match std::fs::symlink_metadata(&cur) {
             Ok(m) => m,
@@ -294,7 +300,11 @@ fn verify_and_optionally_create_dir(path: &Path, create: bool) -> std::io::Resul
     {
         use std::os::unix::fs::DirBuilderExt;
         if create && !path.exists() {
-            match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            match std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+            {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
@@ -929,6 +939,23 @@ mod tests {
         assert!(
             !null_reg.session_dir().exists(),
             "no session dir/file may be created in NULL DACL dir"
+        );
+
+        // 5. ParentDir (`..`) traversal escaping LOCALAPPDATA must fail closed
+        let traversal_base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .expect("LOCALAPPDATA")
+            .join("..")
+            .join("mehh-dc-spill-escape");
+        let esc_reg = SessionSpillRegistry::new_with_base_dir(
+            fake_hash('9'),
+            ws.path(),
+            traversal_base,
+        )
+        .unwrap();
+        assert!(
+            esc_reg.store(b"should fail on parent dir traversal").is_err(),
+            "store must reject `..` traversal escaping profile root"
         );
     }
 }

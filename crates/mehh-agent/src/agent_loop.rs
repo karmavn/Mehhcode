@@ -4747,5 +4747,43 @@ mod tests {
         assert_eq!(msgs_1.len(), 4);
         assert_eq!(peak_global.load(Ordering::SeqCst), 1);
         assert_eq!(limits_1.available_global(), 1);
+
+        // Verify try_acquire_owned exhaustion skips speculative spawn cleanly
+        let held_1 = limits_1
+            .try_acquire_owned(&crate::types::ConcurrencyBucket::Read)
+            .expect("first permit");
+        assert!(limits_1
+            .try_acquire_owned(&crate::types::ConcurrencyBucket::Read)
+            .is_err());
+        let mut pool_full = SpeculativePool::new(&cfg.cancel);
+        maybe_spawn_speculative(&mut pool_full, &calls[0], &tools, None, &cfg);
+        assert!(
+            pool_full.in_flight.is_empty() && pool_full.metas.is_empty(),
+            "speculative spawn must be skipped when ReadLimits is exhausted"
+        );
+        drop(held_1);
+        assert_eq!(limits_1.available_global(), 1);
+
+        // Verify cancelling an in-flight batch releases all permits
+        let cancel_batch = CancellationToken::new();
+        let mut cancel_cfg = cfg;
+        cancel_cfg.read_limits = Arc::clone(&limits);
+        cancel_cfg.cancel = cancel_batch.clone();
+        let empty_msgs = Arc::new(Vec::new());
+        let batch_fut = execute_tool_calls(
+            &assistant,
+            &calls[..12],
+            &tools,
+            None,
+            &empty_msgs,
+            &cancel_cfg,
+            &None,
+            None,
+        );
+        cancel_batch.cancel();
+        let (cancelled_msgs, _) = batch_fut.await;
+        assert_eq!(cancelled_msgs.len(), 12);
+        assert_eq!(limits.available_global(), 8);
+        assert_eq!(limits.tracked_web_hosts(), 0);
     }
 }
