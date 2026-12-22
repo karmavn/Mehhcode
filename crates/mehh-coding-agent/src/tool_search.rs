@@ -544,6 +544,28 @@ impl AgentTool for DeferredCallTool {
         None
     }
 
+    fn scheduling_policy(&self, args: &Map<String, Value>) -> mehh_agent::ToolSchedulingPolicy {
+        match unwrap_deferred_call_target(&self.catalog, args) {
+            Ok(unwrapped) => {
+                let target_policy = unwrapped.tool.scheduling_policy(&unwrapped.args);
+                if target_policy.mode == mehh_agent::ToolExecutionMode::Parallel
+                    && unwrapped.tool.is_read_only() == Some(true)
+                {
+                    target_policy
+                } else {
+                    mehh_agent::ToolSchedulingPolicy {
+                        mode: mehh_agent::ToolExecutionMode::Sequential,
+                        concurrency_bucket: target_policy.concurrency_bucket,
+                    }
+                }
+            }
+            Err(_) => mehh_agent::ToolSchedulingPolicy {
+                mode: mehh_agent::ToolExecutionMode::Sequential,
+                concurrency_bucket: mehh_agent::ConcurrencyBucket::Other,
+            },
+        }
+    }
+
     async fn execute(
         &self,
         tool_call_id: &str,
@@ -1042,5 +1064,96 @@ mod tests {
             recorded.get(mehh_agent::types::INSPECTED_TARGET_ARG),
             Some(&json!("/outer/approved"))
         );
+    }
+
+    #[test]
+    fn dc_limits_deferred_policy() {
+        struct FakeTool {
+            name: &'static str,
+            mode: mehh_agent::ToolExecutionMode,
+            read_only: Option<bool>,
+        }
+        #[async_trait]
+        impl AgentTool for FakeTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                "fake"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] })
+            }
+            fn execution_mode(&self) -> mehh_agent::ToolExecutionMode {
+                self.mode
+            }
+            fn is_read_only(&self) -> Option<bool> {
+                self.read_only
+            }
+            fn is_speculatable(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _params: Map<String, Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                Ok(AgentToolResult::text("ok"))
+            }
+        }
+
+        let catalog = Arc::new(DeferredToolCatalog::new(vec![
+            Arc::new(FakeTool {
+                name: "read",
+                mode: mehh_agent::ToolExecutionMode::Parallel,
+                read_only: Some(true),
+            }),
+            Arc::new(FakeTool {
+                name: "edit",
+                mode: mehh_agent::ToolExecutionMode::Parallel,
+                read_only: Some(false),
+            }),
+        ]));
+        let call_tool = DeferredCallTool::new(catalog);
+        assert!(!call_tool.is_speculatable(), "deferred tool must never be speculative");
+
+        // 1. Valid parallel read-only target -> Parallel + Read bucket
+        let read_args = json!({ "name": "read", "arguments": { "path": "a.rs" } })
+            .as_object()
+            .unwrap()
+            .clone();
+        let read_pol = call_tool.scheduling_policy(&read_args);
+        assert_eq!(read_pol.mode, mehh_agent::ToolExecutionMode::Parallel);
+        assert_eq!(read_pol.concurrency_bucket, mehh_agent::ConcurrencyBucket::Read);
+
+        // 2. Non-read-only edit target -> Sequential
+        let edit_args = json!({ "name": "edit", "arguments": { "path": "a.rs" } })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            call_tool.scheduling_policy(&edit_args).mode,
+            mehh_agent::ToolExecutionMode::Sequential
+        );
+
+        // 3. Unknown target -> Sequential + Other
+        let unknown_args = json!({ "name": "unknown_tool", "arguments": {} })
+            .as_object()
+            .unwrap()
+            .clone();
+        let unk_pol = call_tool.scheduling_policy(&unknown_args);
+        assert_eq!(unk_pol.mode, mehh_agent::ToolExecutionMode::Sequential);
+        assert_eq!(unk_pol.concurrency_bucket, mehh_agent::ConcurrencyBucket::Other);
+
+        // 4. Schema-invalid arguments for read -> Sequential + Other
+        let bad_args = json!({ "name": "read", "arguments": {} })
+            .as_object()
+            .unwrap()
+            .clone();
+        let bad_pol = call_tool.scheduling_policy(&bad_args);
+        assert_eq!(bad_pol.mode, mehh_agent::ToolExecutionMode::Sequential);
+        assert_eq!(bad_pol.concurrency_bucket, mehh_agent::ConcurrencyBucket::Other);
     }
 }

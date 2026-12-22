@@ -152,6 +152,7 @@ pub struct AgentLoopConfig {
     pub transform_context: Option<crate::types::TransformContextHook>,
     pub finish_turn: Option<crate::types::FinishTurnHook>,
     pub cancel: CancellationToken,
+    pub read_limits: Arc<crate::scheduling::ReadLimits>,
 }
 
 impl AgentLoopConfig {
@@ -177,6 +178,7 @@ impl AgentLoopConfig {
             transform_context: None,
             finish_turn: None,
             cancel: CancellationToken::new(),
+            read_limits: crate::scheduling::shared_read_limits(),
         }
     }
 }
@@ -826,7 +828,7 @@ fn maybe_spawn_speculative(
         pool.seen_sequential_barrier = true;
         return;
     };
-    if tool.execution_mode() == ToolExecutionMode::Sequential || tool.is_read_only() != Some(true) {
+    if tool.is_read_only() != Some(true) {
         pool.seen_sequential_barrier = true;
         return;
     }
@@ -844,6 +846,11 @@ fn maybe_spawn_speculative(
         return;
     };
     crate::types::strip_inspected_target_args(&mut validated_args);
+    let sched_policy = tool.scheduling_policy(&validated_args);
+    if sched_policy.mode == ToolExecutionMode::Sequential {
+        pool.seen_sequential_barrier = true;
+        return;
+    }
     if tool.is_safe_for_auto_approve(&validated_args) != Some(true) {
         return;
     }
@@ -859,6 +866,13 @@ fn maybe_spawn_speculative(
         crate::types::SpeculativeApproval::default()
     };
 
+    let Ok(spec_permit) = config
+        .read_limits
+        .try_acquire_owned(&sched_policy.concurrency_bucket)
+    else {
+        return;
+    };
+
     crate::types::bind_inspected_target_args(
         &mut validated_args,
         approval.approved_path.clone(),
@@ -871,6 +885,7 @@ fn maybe_spawn_speculative(
     let spec_cancel_meta = spec_cancel.clone();
     let fut: futures::future::BoxFuture<'static, (Result<AgentToolResult, String>, u64)> =
         Box::pin(async move {
+            let _spec_permit = spec_permit;
             let start = std::time::Instant::now();
             let res = tool_owned
                 .execute(&id_owned, validated_args, spec_cancel, None)
@@ -1418,21 +1433,31 @@ async fn execute_single_tool(
     let (exec_res, duration_ms) = match used_speculative {
         Some(pair) => pair,
         None => {
-            crate::types::bind_inspected_target_args(
-                &mut validated_args,
-                approved_path,
-                approved_paths,
-            );
-            let start = std::time::Instant::now();
-            let res = tool
-                .execute(
-                    &tool_call.id,
-                    validated_args,
-                    config.cancel.clone(),
-                    on_update_cb,
-                )
+            let sched_policy = tool.scheduling_policy(&validated_args);
+            let permit_res = config
+                .read_limits
+                .acquire_owned(&sched_policy.concurrency_bucket, &config.cancel)
                 .await;
-            (res, Some(start.elapsed().as_millis() as u64))
+            match permit_res {
+                Ok(_permit) => {
+                    crate::types::bind_inspected_target_args(
+                        &mut validated_args,
+                        approved_path,
+                        approved_paths,
+                    );
+                    let start = std::time::Instant::now();
+                    let res = tool
+                        .execute(
+                            &tool_call.id,
+                            validated_args,
+                            config.cancel.clone(),
+                            on_update_cb,
+                        )
+                        .await;
+                    (res, Some(start.elapsed().as_millis() as u64))
+                }
+                Err(err_msg) => (Err(err_msg), Some(0)),
+            }
         }
     };
 
@@ -1661,7 +1686,7 @@ fn is_tool_sequential(
     tool_index: Option<&HashMap<&str, usize>>,
 ) -> bool {
     find_tool_with_index(&tc.name, tools, tool_index)
-        .is_some_and(|(_, t)| t.execution_mode() == ToolExecutionMode::Sequential)
+        .is_some_and(|(_, t)| t.scheduling_policy(&tc.arguments).mode == ToolExecutionMode::Sequential)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4465,5 +4490,262 @@ mod tests {
         let snap = history_counters::snapshot();
         assert_eq!((snap.cow_clones, snap.explicit_clones, snap.growths), (1, 1, 1));
         assert_eq!(snap.allocations(), 3);
+    }
+
+    #[tokio::test]
+    async fn dc_limits_mixed_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct MeteredTool {
+            tool_name: String,
+            mode: ToolExecutionMode,
+            read_only: Option<bool>,
+            speculatable: bool,
+            active_global: Arc<AtomicUsize>,
+            peak_global: Arc<AtomicUsize>,
+            active_scan: Arc<AtomicUsize>,
+            peak_scan: Arc<AtomicUsize>,
+            active_web: Arc<AtomicUsize>,
+            peak_web: Arc<AtomicUsize>,
+            active_host: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+            peak_host: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+            exec_count: Arc<AtomicUsize>,
+        }
+
+        fn bump_peak(cur: &AtomicUsize, peak: &AtomicUsize) {
+            let v = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut p = peak.load(Ordering::SeqCst);
+            while v > p {
+                match peak.compare_exchange_weak(p, v, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break,
+                    Err(actual) => p = actual,
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for MeteredTool {
+            fn name(&self) -> &str {
+                &self.tool_name
+            }
+            fn description(&self) -> &str {
+                "metered"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } }
+                })
+            }
+            fn execution_mode(&self) -> ToolExecutionMode {
+                self.mode
+            }
+            fn is_read_only(&self) -> Option<bool> {
+                self.read_only
+            }
+            fn is_speculatable(&self) -> bool {
+                self.speculatable
+            }
+            fn scheduling_policy(
+                &self,
+                args: &serde_json::Map<String, serde_json::Value>,
+            ) -> crate::types::ToolSchedulingPolicy {
+                let bucket = match self.tool_name.as_str() {
+                    "read" | "ls" => crate::types::ConcurrencyBucket::Read,
+                    "grep" | "find" | "analyze" => crate::types::ConcurrencyBucket::Scan,
+                    "web_fetch" => crate::types::ConcurrencyBucket::Web(
+                        crate::scheduling::normalize_web_host(
+                            args.get("url").and_then(|v| v.as_str()),
+                        ),
+                    ),
+                    _ => crate::types::ConcurrencyBucket::Other,
+                };
+                crate::types::ToolSchedulingPolicy {
+                    mode: self.mode,
+                    concurrency_bucket: bucket,
+                }
+            }
+            async fn execute(
+                &self,
+                tool_call_id: &str,
+                params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<crate::types::AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                bump_peak(&self.active_global, &self.peak_global);
+                if matches!(self.tool_name.as_str(), "grep" | "find" | "analyze") {
+                    bump_peak(&self.active_scan, &self.peak_scan);
+                }
+                let host_key = if self.tool_name == "web_fetch" {
+                    bump_peak(&self.active_web, &self.peak_web);
+                    let h = crate::scheduling::normalize_web_host(
+                        params.get("url").and_then(|v| v.as_str()),
+                    )
+                    .unwrap_or_else(|| "<none>".to_string());
+                    let mut a = self.active_host.lock().unwrap();
+                    let v = {
+                        let e = a.entry(h.clone()).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    let mut p = self.peak_host.lock().unwrap();
+                    let pe = p.entry(h.clone()).or_insert(0);
+                    if v > *pe {
+                        *pe = v;
+                    }
+                    Some(h)
+                } else {
+                    None
+                };
+
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+                if let Some(h) = host_key {
+                    let mut a = self.active_host.lock().unwrap();
+                    if let Some(e) = a.get_mut(&h) {
+                        *e -= 1;
+                    }
+                }
+                if self.tool_name == "web_fetch" {
+                    self.active_web.fetch_sub(1, Ordering::SeqCst);
+                }
+                if matches!(self.tool_name.as_str(), "grep" | "find" | "analyze") {
+                    self.active_scan.fetch_sub(1, Ordering::SeqCst);
+                }
+                self.active_global.fetch_sub(1, Ordering::SeqCst);
+                Ok(AgentToolResult::text(format!("ok:{tool_call_id}")))
+            }
+        }
+
+        let active_global = Arc::new(AtomicUsize::new(0));
+        let peak_global = Arc::new(AtomicUsize::new(0));
+        let active_scan = Arc::new(AtomicUsize::new(0));
+        let peak_scan = Arc::new(AtomicUsize::new(0));
+        let active_web = Arc::new(AtomicUsize::new(0));
+        let peak_web = Arc::new(AtomicUsize::new(0));
+        let active_host = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let peak_host = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let exec_count = Arc::new(AtomicUsize::new(0));
+
+        let mk = |name: &str, spec: bool| -> Arc<dyn AgentTool> {
+            Arc::new(MeteredTool {
+                tool_name: name.to_string(),
+                mode: ToolExecutionMode::Parallel,
+                read_only: Some(true),
+                speculatable: spec,
+                active_global: Arc::clone(&active_global),
+                peak_global: Arc::clone(&peak_global),
+                active_scan: Arc::clone(&active_scan),
+                peak_scan: Arc::clone(&peak_scan),
+                active_web: Arc::clone(&active_web),
+                peak_web: Arc::clone(&peak_web),
+                active_host: Arc::clone(&active_host),
+                peak_host: Arc::clone(&peak_host),
+                exec_count: Arc::clone(&exec_count),
+            })
+        };
+
+        let tools = vec![mk("read", true), mk("grep", false), mk("web_fetch", false)];
+        let limits = Arc::new(crate::scheduling::ReadLimits::new(16));
+        let mut cfg = AgentLoopConfig::new(mehh_ai::faux_model(), Arc::new(mehh_ai::FauxProvider::new()));
+        cfg.read_limits = Arc::clone(&limits);
+        cfg.tools = tools.clone();
+
+        let make_tc = |id: &str, name: &str, url: Option<&str>| {
+            let mut arguments = serde_json::Map::new();
+            if let Some(u) = url {
+                arguments.insert("url".to_string(), serde_json::json!(u));
+            }
+            ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+                arguments_error: None,
+                thought_signature: None,
+            }
+        };
+
+        let calls = vec![
+            make_tc("r1", "read", None),
+            make_tc("r2", "read", None),
+            make_tc("r3", "read", None),
+            make_tc("r4", "read", None),
+            make_tc("r5", "read", None),
+            make_tc("g1", "grep", None),
+            make_tc("g2", "grep", None),
+            make_tc("g3", "grep", None),
+            make_tc("g4", "grep", None),
+            make_tc("g5", "grep", None),
+            make_tc("w1", "web_fetch", Some("https://Example.COM/1")),
+            make_tc("w2", "web_fetch", Some("https://example.com:443/2")),
+            make_tc("w3", "web_fetch", Some("https://example.com./3")),
+            make_tc("w4", "web_fetch", Some("https://other.example/1")),
+            make_tc("w5", "web_fetch", Some("https://other.example/2")),
+            make_tc("w6", "web_fetch", Some("https://third.example/1")),
+            make_tc("dup", "read", None),
+            make_tc("dup", "read", None),
+        ];
+        let requested_ids: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
+
+        // Spawn a speculative call for r1 and confirm it is reused without double execution.
+        let mut pool = SpeculativePool::new(&cfg.cancel);
+        maybe_spawn_speculative(&mut pool, &calls[0], &tools, None, &cfg);
+        let assistant = AssistantMessage {
+            content: Vec::new(),
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            usage: mehh_ai::Usage::default(),
+            stop_reason: mehh_ai::StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        };
+        let (msgs, _) = execute_tool_calls(
+            &assistant,
+            &calls,
+            &tools,
+            None,
+            &Arc::new(Vec::new()),
+            &cfg,
+            &None,
+            Some(&mut pool),
+        )
+        .await;
+        let returned_ids: Vec<String> = msgs.iter().map(|m| m.tool_call_id.clone()).collect();
+        assert_eq!(returned_ids, requested_ids);
+        assert_eq!(exec_count.load(Ordering::SeqCst), calls.len(), "speculative r1 reused once");
+
+        let global_peak = peak_global.load(Ordering::SeqCst);
+        let scan_peak = peak_scan.load(Ordering::SeqCst);
+        let web_peak = peak_web.load(Ordering::SeqCst);
+        let host_peak = peak_host.lock().unwrap().values().copied().max().unwrap_or(0);
+        assert!(
+            global_peak <= 8 && scan_peak <= 4 && web_peak <= 4 && host_peak <= 2,
+            "peaks exceeded: global={global_peak} scan={scan_peak} web={web_peak} host={host_peak}"
+        );
+        let available_after_cancel = limits.available_global();
+        assert_eq!(available_after_cancel, 8);
+        assert_eq!(limits.tracked_web_hosts(), 0);
+
+        // Repeat with 1 CPU cap
+        let limits_1 = Arc::new(crate::scheduling::ReadLimits::new(1));
+        assert_eq!(limits_1.global_limit(), 1);
+        peak_global.store(0, Ordering::SeqCst);
+        cfg.read_limits = Arc::clone(&limits_1);
+        let (msgs_1, _) = execute_tool_calls(
+            &assistant,
+            &calls[..4],
+            &tools,
+            None,
+            &Arc::new(Vec::new()),
+            &cfg,
+            &None,
+            None,
+        )
+        .await;
+        assert_eq!(msgs_1.len(), 4);
+        assert_eq!(peak_global.load(Ordering::SeqCst), 1);
+        assert_eq!(limits_1.available_global(), 1);
     }
 }

@@ -14,6 +14,20 @@ pub enum ToolExecutionMode {
     Parallel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ConcurrencyBucket {
+    Read,
+    Scan,
+    Web(Option<String>),
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSchedulingPolicy {
+    pub mode: ToolExecutionMode,
+    pub concurrency_bucket: ConcurrencyBucket,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum QueueMode {
@@ -78,6 +92,22 @@ pub trait AgentTool: Send + Sync {
     /// execution at `ToolCallEnd` (excludes network and MCP tools).
     fn is_speculatable(&self) -> bool {
         false
+    }
+    /// Declares execution mode and concurrency bucket for a specific call's arguments.
+    fn scheduling_policy(
+        &self,
+        _args: &serde_json::Map<String, serde_json::Value>,
+    ) -> ToolSchedulingPolicy {
+        let concurrency_bucket = match self.name() {
+            "read" | "ls" => ConcurrencyBucket::Read,
+            "grep" | "find" | "analyze" => ConcurrencyBucket::Scan,
+            "web_fetch" | "web_search" | "web_research" => ConcurrencyBucket::Web(None),
+            _ => ConcurrencyBucket::Other,
+        };
+        ToolSchedulingPolicy {
+            mode: self.execution_mode(),
+            concurrency_bucket,
+        }
     }
     /// Optional concise example inputs illustrating valid parameter shapes for this tool.
     fn input_examples(&self) -> Vec<serde_json::Value> {

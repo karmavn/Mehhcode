@@ -330,6 +330,7 @@ impl Agent {
             transform_context: self.transform_context.clone(),
             finish_turn: None,
             cancel: self.cancel.current(),
+            read_limits: crate::scheduling::shared_read_limits(),
         }
     }
 

@@ -253,6 +253,15 @@ impl AgentTool for WebFetchTool {
         Some(true)
     }
 
+    fn scheduling_policy(&self, args: &Map<String, Value>) -> mehh_agent::ToolSchedulingPolicy {
+        mehh_agent::ToolSchedulingPolicy {
+            mode: self.execution_mode(),
+            concurrency_bucket: mehh_agent::ConcurrencyBucket::Web(
+                mehh_agent::normalize_web_host(args.get("url").and_then(|v| v.as_str())),
+            ),
+        }
+    }
+
     async fn execute(
         &self,
         _tool_call_id: &str,
