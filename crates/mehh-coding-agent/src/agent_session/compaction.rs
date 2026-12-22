@@ -322,11 +322,15 @@ impl AgentSession {
         }
     }
 
+    fn compaction_flags(&self) -> crate::harness_policy::CompactionFlags {
+        self.session_policy.compaction_flags(self.settings.auto_compact)
+    }
+
     fn proactive_compaction_settings(&self) -> Option<crate::compaction::CompactionSettings> {
-        let auto_compact_enabled = self.settings.auto_compact.unwrap_or(true);
-        if !auto_compact_enabled {
+        if !self.compaction_flags().proactive_compaction {
             return None;
         }
+        let auto_compact_enabled = true;
         let budget = crate::compaction::ContextBudget {
             context_window: self.active_context_window(),
             overhead_tokens: self.effective_overhead_tokens(),
@@ -350,7 +354,7 @@ impl AgentSession {
 
     /// Prepares emergency overflow compaction metadata synchronously (falling back to 1024 recent tokens).
     pub fn prepare_overflow_compaction(&self) -> Option<crate::compaction::CompactionPreparation> {
-        if !self.settings.auto_compact.unwrap_or(true) {
+        if !self.compaction_flags().overflow_recovery {
             return None;
         }
         let comp_settings = crate::compaction::CompactionSettings::for_context_window(
@@ -429,7 +433,7 @@ impl AgentSession {
 
     /// Returns true if `messages` ended due to context overflow and auto-compaction is enabled.
     pub fn is_overflow_turn(&self, messages: &[Message]) -> bool {
-        if !self.settings.auto_compact.unwrap_or(true) {
+        if !self.compaction_flags().overflow_recovery {
             return false;
         }
         let Some((last_msg, ast)) = messages.iter().rev().find_map(|m| match m {
@@ -447,7 +451,7 @@ impl AgentSession {
         &self,
         ignore_estimate: bool,
     ) -> Vec<(String, crate::session::ContextEditableContent, usize, usize)> {
-        if !self.settings.auto_compact.unwrap_or(true) {
+        if !self.compaction_flags().overflow_recovery {
             return Vec::new();
         }
         let context_window = self.active_context_window() as usize;
@@ -516,7 +520,7 @@ impl AgentSession {
     }
 
     fn adaptive_prune_threshold_reached(&self) -> bool {
-        if !self.settings.auto_compact.unwrap_or(true) {
+        if !self.compaction_flags().adaptive_preturn_pruning {
             return false;
         }
         if self.proactive_compaction_settings().is_some() {

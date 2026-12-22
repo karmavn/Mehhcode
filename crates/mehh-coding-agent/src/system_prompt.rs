@@ -229,7 +229,28 @@ fn build_system_prompt_with_context_slice(
         (false, false, false) => {}
     }
     match harness_profile {
-        crate::settings::HarnessProfile::Minimal => {}
+        crate::settings::HarnessProfile::Minimal => {
+            for tool in tool_names {
+                match *tool {
+                    "read" => rules.push("Use read to inspect file contents before editing them"),
+                    "edit" => rules.push("Use edit for targeted changes to existing files"),
+                    "write" => rules.push("Use write to create new files or replace full contents"),
+                    "bash" => rules.push(
+                        "Use bash to run shell commands; pass a generous timeout up to 600s for long builds or tests",
+                    ),
+                    "powershell" => rules.push(
+                        "Use powershell to run shell commands; pass a generous timeout up to 600s for long builds or tests",
+                    ),
+                    "grep" => rules.push("Use grep to search file contents for patterns"),
+                    "find" => rules.push("Use find to locate files by name or path pattern"),
+                    "ls" => rules.push("Use ls to list directory contents"),
+                    _ => {}
+                }
+            }
+            rules.push("Keep edits small and focused; report file paths and command results concisely");
+            rules.push("Read relevant files before changing them and keep shell output brief in replies");
+            rules.push("Prefer short paths in messages and avoid dumping long logs into the conversation");
+        }
         crate::settings::HarnessProfile::Auto => {
             if tool_names.contains(&"apply_patch") {
                 rules.push("Prefer apply_patch for multi-file edits, renames, or deletions");
@@ -741,5 +762,53 @@ mod tests {
         assert!(guided.contains("Prefer apply_patch"));
         assert!(guided.contains("verify every change with targeted tests"));
         assert!(!auto.contains("verify every change with targeted tests"));
+    }
+
+    #[test]
+    fn dc_prompt_minimal() {
+        let minimal = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["read", "edit", "write", "bash"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Minimal,
+        );
+        let runtime = minimal
+            .split("<project_context>")
+            .next()
+            .unwrap_or(&minimal)
+            .split("<skills>")
+            .next()
+            .unwrap_or(&minimal)
+            .split("<current_date>")
+            .next()
+            .unwrap_or(&minimal)
+            .split("<cwd>")
+            .next()
+            .unwrap_or(&minimal);
+        let words = runtime.split_whitespace().count();
+        assert!(
+            (160..=240).contains(&words),
+            "minimal runtime words {words}: {minimal}"
+        );
+        assert!(minimal.contains("600"), "{minimal}");
+        assert!(!minimal.contains("nohup"), "{minimal}");
+        assert!(minimal.contains("<current_date>"), "{minimal}");
+        assert!(minimal.contains("<cwd>"), "{minimal}");
+        let bash_only = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["bash"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Minimal,
+        );
+        assert!(!bash_only.contains("grep"), "{bash_only}");
+        assert!(!bash_only.contains("read"), "{bash_only}");
     }
 }

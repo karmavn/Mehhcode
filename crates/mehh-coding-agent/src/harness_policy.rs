@@ -73,7 +73,31 @@ pub struct SessionHarnessPolicy {
     pub prompt_style: PromptStyle,
 }
 
+/// Independent compaction gates resolved from the session profile and the
+/// user's `autoCompact` setting (Task 14): overflow recovery stays available
+/// for `Minimal + None` so a full context can always recover, while adaptive
+/// pre-turn pruning and proactive compaction follow the explicit setting
+/// (default on for `Guided`, opt-in for `Minimal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionFlags {
+    pub adaptive_preturn_pruning: bool,
+    pub proactive_compaction: bool,
+    pub overflow_recovery: bool,
+}
+
 impl SessionHarnessPolicy {
+    pub fn compaction_flags(&self, auto_compact: Option<bool>) -> CompactionFlags {
+        let proactive = match auto_compact {
+            Some(v) => v,
+            None => self.profile == HarnessProfile::Guided,
+        };
+        CompactionFlags {
+            adaptive_preturn_pruning: proactive,
+            proactive_compaction: proactive,
+            overflow_recovery: auto_compact.unwrap_or(true),
+        }
+    }
+
     pub fn resolve(raw: HarnessProfile, model: &Model, filter: &CliToolFilter) -> Self {
         let profile = resolve_profile(raw, model.tier);
         let tool_exposure = if filter.include.is_some() {
@@ -350,6 +374,34 @@ pub(crate) fn needs_registry_for_global_authority(
 mod tests {
     use super::*;
     use crate::settings::{Settings, SettingsManager};
+
+    #[test]
+    fn dc_compaction_six_rows() {
+        let minimal = SessionHarnessPolicy {
+            profile: HarnessProfile::Minimal,
+            tool_exposure: ToolExposure::Core4WithDeferred,
+            prompt_style: PromptStyle::DescriptiveMinimal,
+        };
+        let guided = SessionHarnessPolicy {
+            profile: HarnessProfile::Guided,
+            tool_exposure: ToolExposure::Full,
+            prompt_style: PromptStyle::GuidedRules,
+        };
+        let triple = |p: &SessionHarnessPolicy, auto: Option<bool>| {
+            let f = p.compaction_flags(auto);
+            (
+                f.adaptive_preturn_pruning,
+                f.proactive_compaction,
+                f.overflow_recovery,
+            )
+        };
+        assert_eq!(triple(&minimal, None), (false, false, true));
+        assert_eq!(triple(&minimal, Some(true)), (true, true, true));
+        assert_eq!(triple(&minimal, Some(false)), (false, false, false));
+        assert_eq!(triple(&guided, None), (true, true, true));
+        assert_eq!(triple(&guided, Some(true)), (true, true, true));
+        assert_eq!(triple(&guided, Some(false)), (false, false, false));
+    }
 
     #[test]
     fn dc_tier_ceiling_matrix_and_project_immunity() {
