@@ -364,7 +364,16 @@ impl AgentSession {
         expand_input: bool,
     ) -> (Message, Vec<Message>, AgentLoopConfig) {
         // Routing decisions for the first turn must see a fresh prompt counter.
-        mehh_ai::lock_recover(&self.lead_worker).reset_for_new_prompt();
+        {
+            let mut lw = mehh_ai::lock_recover(&self.lead_worker);
+            lw.reset_for_new_prompt();
+            let active_model = lw.active_model();
+            let using_worker = lw.should_use_worker();
+            drop(lw);
+            let initial_turn_policy =
+                self.compute_turn_policy_for_role(&active_model, using_worker);
+            *mehh_ai::lock_recover(&self.turn_policy) = initial_turn_policy;
+        }
         let expanded_content = if !expand_input {
             content
         } else {
@@ -614,7 +623,26 @@ impl AgentSession {
         let after_audit = self.audit_log.clone();
         let after_deferred_catalog = self.deferred_catalog.clone();
         let after_savings = self.context_savings.clone();
-        let after_auto_verify = self.auto_verify_runtime();
+        let after_turn_policy = Arc::clone(&self.turn_policy);
+        let after_trusted = self.trusted;
+        let after_no_approve = self.cli_session_overrides.no_approve;
+        let after_verify_timeouts = self.settings.verify_timeouts.unwrap_or_default();
+        let runtime_from_policy = move |policy: crate::harness_policy::TurnHarnessPolicy| {
+            let allow_l1 =
+                policy.post_edit_verify == crate::harness_policy::PostEditVerifyLevel::L0L1;
+            crate::post_edit_check::AutoVerifyRuntime {
+                trusted: after_trusted,
+                no_approve: after_no_approve,
+                harness_profile: policy.profile,
+                auto_verify: Some(allow_l1),
+                l1_ceiling: if allow_l1 {
+                    crate::harness_policy::L1SubprocessCeiling::Allowed
+                } else {
+                    crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy
+                },
+                verify_timeouts: after_verify_timeouts,
+            }
+        };
         let after_cwd = self.cwd.clone();
         let after_inspection = self.inspection_manager.clone();
         let after_proxy_pool = self.proxy_pool.clone();
@@ -627,7 +655,7 @@ impl AgentSession {
         ));
         let finish_turn_modified = Arc::clone(&after_turn_modified);
         let finish_cwd = after_cwd.clone();
-        let finish_auto_verify = after_auto_verify;
+        let finish_turn_policy = Arc::clone(&after_turn_policy);
         let finish_sb = after_sb.clone();
         let finish_inspection = after_inspection.clone();
         let finish_proxy_pool = after_proxy_pool.clone();
@@ -640,6 +668,8 @@ impl AgentSession {
             let insp = finish_inspection.clone();
             let pool = finish_proxy_pool.clone();
             let warnings = Arc::clone(&finish_verify_warnings);
+            let policy = *mehh_ai::lock_recover(&finish_turn_policy);
+            let finish_auto_verify = runtime_from_policy(policy);
             Box::pin(async move {
                 if let Some(note) = crate::post_edit_check::flush_pending_level1(
                     &turn_ctx.assistant_message,
@@ -684,6 +714,7 @@ impl AgentSession {
             let after_recent_files = after_recent_files.clone();
             let after_path_policy = after_path_policy.clone();
             let after_turn_modified = after_turn_modified.clone();
+            let after_turn_policy = Arc::clone(&after_turn_policy);
             Box::pin(async move {
                 let mut unwrapped_ctx_opt = None;
                 if after_ctx.tool_call.name == "call_deferred_tool" {
@@ -730,6 +761,8 @@ impl AgentSession {
                     owned_ctx.tool_call.name.as_str(),
                     "write" | "edit" | "apply_patch"
                 ) {
+                    let current_policy = *mehh_ai::lock_recover(&after_turn_policy);
+                    let after_auto_verify = runtime_from_policy(current_policy);
                     if let Some(note) = crate::post_edit_check::verify_modified_files(
                         &owned_ctx,
                         &after_cwd,
@@ -1172,6 +1205,14 @@ impl AgentSession {
         let turn_key_inflight: crate::subagent::ApiKeyInflightLocks =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let turn_usage_ledger = usage_ledger;
+        let turn_policy_handle = Arc::clone(&self.turn_policy);
+        let turn_raw_profile = self
+            .cli_session_overrides
+            .harness_profile
+            .or(self.settings.harness_profile)
+            .unwrap_or_default();
+        let turn_merged_auto_verify = self.settings.auto_verify;
+        let turn_global_auth = self.global_l1_authority;
         config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
             let lead_worker = lead_worker_turn.clone();
             let lead_provider = lead_provider.clone();
@@ -1180,6 +1221,7 @@ impl AgentSession {
             let turn_key_cache = turn_key_cache.clone();
             let turn_key_inflight = turn_key_inflight.clone();
             let turn_usage_ledger = turn_usage_ledger.clone();
+            let turn_policy_handle = Arc::clone(&turn_policy_handle);
             Box::pin(async move {
                 let stop_reason = turn_ctx.assistant_message.stop_reason;
                 if stop_reason == mehh_ai::StopReason::PauseTurn {
@@ -1216,6 +1258,33 @@ impl AgentSession {
                         switched,
                     )
                 };
+                // Refresh turn-scoped policy immediately after selecting active model/role (never hold lock across await).
+                {
+                    let next_policy = match turn_global_auth.as_ref() {
+                        Some(auth) => crate::harness_policy::resolve_turn_policy_for_role(
+                            turn_raw_profile,
+                            &next_model,
+                            turn_merged_auto_verify,
+                            auth,
+                            using_worker,
+                        ),
+                        None => {
+                            let ceiling = crate::harness_policy::l1_ceiling(
+                                turn_raw_profile,
+                                turn_merged_auto_verify,
+                                next_model.tier,
+                                None,
+                            );
+                            crate::harness_policy::TurnHarnessPolicy::resolve(
+                                turn_raw_profile,
+                                &next_model,
+                                turn_merged_auto_verify,
+                                ceiling,
+                            )
+                        }
+                    };
+                    *mehh_ai::lock_recover(&turn_policy_handle) = next_policy;
+                }
 
                 let skip_explicit =
                     has_explicit_api_key && next_model.provider.eq_ignore_ascii_case(&lead_provider);

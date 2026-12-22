@@ -749,21 +749,11 @@ impl SettingsManager {
         let global_allows_level1 = global
             .auto_verify
             .unwrap_or(matches!(global_effective_profile, HarnessProfile::Guided));
-        if !global_allows_level1 {
-            if local.auto_verify == Some(true) {
-                local.auto_verify = None;
-            }
-            let project_escalates_profile = match local.harness_profile {
-                Some(HarnessProfile::Guided) => true,
-                Some(HarnessProfile::Auto) => global.harness_profile == Some(HarnessProfile::Minimal),
-                _ => false,
-            };
-            if project_escalates_profile
-                && global.auto_verify.is_none()
-                && local.auto_verify.is_none()
-            {
-                local.auto_verify = Some(false);
-            }
+        if !global_allows_level1 && local.auto_verify == Some(true) {
+            // Project settings may never opt in to Level 1 on the user's behalf.
+            // Per-role ceilings (without mutating `auto_verify` to a fake `Some(false)`)
+            // are enforced via `GlobalL1Authority` and `TurnHarnessPolicy`.
+            local.auto_verify = None;
         }
         let project_cwd = project_cwd_from_settings_path(project_path);
         enforce_sandbox_escalation_guard(&global.sandbox, &mut local.sandbox, project_cwd);
@@ -1775,15 +1765,33 @@ mod tests {
             },
         )
         .unwrap();
-        let merged_guided = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
-            .unwrap();
-        assert_eq!(merged_guided.auto_verify, Some(false));
+        let (merged_guided, meta_guided) =
+            SettingsManager::load_with_meta(&global_path, &project_path, true).unwrap();
+        // `merged_guided.auto_verify` is no longer rewritten to a fake `Some(false)`;
+        // the real L1 denial is enforced through pre-merge GlobalL1Authority + TurnHarnessPolicy.
+        let auth_guided = crate::harness_policy::resolve_global_l1_authority(
+            &meta_guided,
+            &crate::agent_session::CliSessionOverrides::default(),
+            None,
+        );
+        let turn_guided = crate::harness_policy::resolve_turn_policy_for_role(
+            merged_guided.harness_profile.unwrap_or(HarnessProfile::Auto),
+            &mehh_ai::faux_frontier_model(),
+            merged_guided.auto_verify,
+            &auth_guided,
+            false,
+        );
+        assert_eq!(
+            turn_guided.post_edit_verify,
+            crate::harness_policy::PostEditVerifyLevel::L0Only
+        );
         assert!(!crate::post_edit_check::level1_enabled(
             crate::post_edit_check::AutoVerifyRuntime {
                 trusted: true,
                 no_approve: false,
-                harness_profile: merged_guided.harness_profile.unwrap_or(HarnessProfile::Auto),
+                harness_profile: turn_guided.profile,
                 auto_verify: merged_guided.auto_verify,
+                l1_ceiling: crate::harness_policy::effective_role_l1_ceiling(&auth_guided, false),
                 verify_timeouts: VerifyTimeouts::default(),
             }
         ));

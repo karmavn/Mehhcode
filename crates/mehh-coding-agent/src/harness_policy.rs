@@ -5,11 +5,187 @@
 //! `.mehh/settings.json` files can never raise verification authority or swap model
 //! tiers to bypass the Auto+Frontier ceiling.
 
-use mehh_ai::ModelTier;
+use mehh_ai::{Model, ModelTier};
 
-use crate::agent_session::CliSessionOverrides;
+use crate::agent_session::{CliSessionOverrides, CliToolFilter};
 use crate::models_config::ModelRegistry;
 use crate::settings::{HarnessProfile, SettingsLoadMeta};
+
+/// Tool exposure strategy pinned for the lifetime of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolExposure {
+    Core4WithDeferred,
+    Full,
+    ExactAllowlist,
+}
+
+/// System prompt style pinned for the lifetime of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptStyle {
+    DescriptiveMinimal,
+    GuidedRules,
+}
+
+/// Post-edit verification level recomputed per turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostEditVerifyLevel {
+    L0Only,
+    L0L1,
+}
+
+/// Completion verification nudge policy recomputed per turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionGatePolicy {
+    Off,
+    SoftNudge { max_nudges: u8 },
+}
+
+/// Anti-loop policy recomputed per turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntiLoopPolicy {
+    ExactOnly,
+    SemanticNudge {
+        window: usize,
+        warn_at: usize,
+        deny_at: usize,
+    },
+}
+
+/// Resolves a raw [`HarnessProfile`] against a model's [`ModelTier`].
+/// `Auto` resolves to `Minimal` only for `ModelTier::Frontier`, else `Guided`.
+/// Explicit `Minimal` and `Guided` always override tier.
+pub fn resolve_profile(raw: HarnessProfile, tier: Option<ModelTier>) -> HarnessProfile {
+    match raw {
+        HarnessProfile::Auto => match tier {
+            Some(ModelTier::Frontier) => HarnessProfile::Minimal,
+            Some(ModelTier::Standard) | Some(ModelTier::Compact) | None => HarnessProfile::Guided,
+        },
+        explicit => explicit,
+    }
+}
+
+/// Session-scoped policy frozen at startup / `/new` / `/handoff` / resume
+/// (updated live only by explicit interactive `/settings` changes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionHarnessPolicy {
+    pub profile: HarnessProfile,
+    pub tool_exposure: ToolExposure,
+    pub prompt_style: PromptStyle,
+}
+
+impl SessionHarnessPolicy {
+    pub fn resolve(raw: HarnessProfile, model: &Model, filter: &CliToolFilter) -> Self {
+        let profile = resolve_profile(raw, model.tier);
+        let tool_exposure = if filter.include.is_some() {
+            ToolExposure::ExactAllowlist
+        } else if profile == HarnessProfile::Minimal {
+            ToolExposure::Core4WithDeferred
+        } else {
+            ToolExposure::Full
+        };
+        let prompt_style = if profile == HarnessProfile::Minimal {
+            PromptStyle::DescriptiveMinimal
+        } else {
+            PromptStyle::GuidedRules
+        };
+        Self {
+            profile,
+            tool_exposure,
+            prompt_style,
+        }
+    }
+}
+
+/// Turn-scoped policy refreshed before the first request, after active model
+/// switches in `prepare_next_turn`, on reload, and on explicit interactive settings changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnHarnessPolicy {
+    pub profile: HarnessProfile,
+    pub post_edit_verify: PostEditVerifyLevel,
+    pub completion_gate: CompletionGatePolicy,
+    pub anti_loop: AntiLoopPolicy,
+}
+
+impl TurnHarnessPolicy {
+    pub fn resolve(
+        raw: HarnessProfile,
+        model: &Model,
+        auto_verify: Option<bool>,
+        ceiling: L1SubprocessCeiling,
+    ) -> Self {
+        let profile = resolve_profile(raw, model.tier);
+        let wants_l1 = auto_verify.unwrap_or(matches!(profile, HarnessProfile::Guided));
+        let post_edit_verify = if ceiling == L1SubprocessCeiling::Allowed && wants_l1 {
+            PostEditVerifyLevel::L0L1
+        } else {
+            PostEditVerifyLevel::L0Only
+        };
+        let (completion_gate, anti_loop) = if profile == HarnessProfile::Minimal {
+            (CompletionGatePolicy::Off, AntiLoopPolicy::ExactOnly)
+        } else {
+            (
+                CompletionGatePolicy::SoftNudge { max_nudges: 1 },
+                AntiLoopPolicy::SemanticNudge {
+                    window: 8,
+                    warn_at: 3,
+                    deny_at: 5,
+                },
+            )
+        };
+        Self {
+            profile,
+            post_edit_verify,
+            completion_gate,
+            anti_loop,
+        }
+    }
+}
+
+/// Computes the independent Level 1 ceiling for the currently active role (`Lead` or `Worker`)
+/// without allowing cross-role escalation or project-introduced workers to inherit Lead's rights.
+pub fn effective_role_l1_ceiling(
+    auth: &GlobalL1Authority,
+    is_worker_role: bool,
+) -> L1SubprocessCeiling {
+    if auth.global_auto_verify == Some(false) {
+        return L1SubprocessCeiling::DeniedByGlobalPolicy;
+    }
+    if auth.global_auto_verify == Some(true) {
+        return L1SubprocessCeiling::Allowed;
+    }
+    if is_worker_role {
+        auth.worker_ceiling
+            .unwrap_or(L1SubprocessCeiling::DeniedByGlobalPolicy)
+    } else {
+        auth.main_ceiling
+    }
+}
+
+/// Resolves [`TurnHarnessPolicy`] for an active role using pre-merge [`GlobalL1Authority`].
+/// `merged_auto_verify` may only tighten (`Some(false)`); project `Some(true)` can never opt in.
+/// Likewise, a project escalating `harnessProfile` from `Auto`/`Minimal` to `Guided` can never
+/// opt the user into Level 1 verification — L1 intent is derived strictly from `auth.global_profile`
+/// (allowing project tightening down to `Minimal`).
+pub fn resolve_turn_policy_for_role(
+    raw: HarnessProfile,
+    model: &Model,
+    merged_auto_verify: Option<bool>,
+    auth: &GlobalL1Authority,
+    is_worker_role: bool,
+) -> TurnHarnessPolicy {
+    let ceiling = effective_role_l1_ceiling(auth, is_worker_role);
+    let effective_auto_verify = if merged_auto_verify == Some(false) {
+        Some(false)
+    } else {
+        auth.global_auto_verify
+    };
+    let effective_raw_for_l1 = match (auth.global_profile, raw) {
+        (HarnessProfile::Minimal, _) => HarnessProfile::Minimal,
+        (HarnessProfile::Auto, HarnessProfile::Guided) => HarnessProfile::Auto,
+        (_, chosen) => chosen,
+    };
+    TurnHarnessPolicy::resolve(effective_raw_for_l1, model, effective_auto_verify, ceiling)
+}
 
 /// Ceiling controlling whether Level 1 verification subprocesses may spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

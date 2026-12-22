@@ -6898,10 +6898,13 @@ async fn w2_2b_context_prune_applies_in_memory_with_moim_and_meter_and_persists_
 #[tokio::test]
 async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
     let dir = crate::TempTestDir::new("w2_2b_adaptive_pct");
-    let mut model = faux_model();
+    let mut model = mehh_ai::faux_frontier_model();
     // Window 100k tokens -> reserve 16,384 => proactive compaction is at 83,616 (83.6%).
-    // At ~70,000 tokens (70%), Guided (68%) MUST trigger prune while Auto (75%) MUST NOT!
+    // Under Auto, Frontier resolves to Minimal (75%), while Standard & unknown resolve to Guided (68%).
+    // At ~70,000 tokens (70%), Guided (68%) MUST trigger prune while Minimal (75%) MUST NOT!
     model.context_window = 100_000;
+    let mut std_model = mehh_ai::faux_standard_model();
+    std_model.context_window = 100_000;
 
     let build_sm = || {
         let mut sm = SessionManager::in_memory(dir.path());
@@ -6978,11 +6981,11 @@ async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
 
     let mut session_guided = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
-        model,
+        std_model,
         Arc::new(FauxProvider::new()),
         build_sm(),
         Settings {
-            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            harness_profile: Some(crate::settings::HarnessProfile::Auto),
             ..Settings::default()
         },
         false,
@@ -6990,9 +6993,28 @@ async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
     fill_to_70_percent(&mut session_guided);
     assert!(
         session_guided.prune_oversized_old_tool_results_async().await.unwrap(),
-        "70% utilization MUST trigger pruning under Guided (68%)"
+        "70% utilization MUST trigger pruning under Auto+Standard (Guided 68%)"
     );
     assert!(session_guided.context_savings_snapshot().saved_bytes() > 0);
+
+    let mut unknown_model = faux_model();
+    unknown_model.context_window = 100_000;
+    let mut session_unknown = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        unknown_model,
+        Arc::new(FauxProvider::new()),
+        build_sm(),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Auto),
+            ..Settings::default()
+        },
+        false,
+    );
+    fill_to_70_percent(&mut session_unknown);
+    assert!(
+        session_unknown.prune_oversized_old_tool_results_async().await.unwrap(),
+        "70% utilization MUST trigger pruning under Auto+unknown (Guided 68%)"
+    );
 }
 
 #[tokio::test]
@@ -9394,6 +9416,7 @@ async fn dc_verify_early_return_and_flush_pending() {
         no_approve: false,
         harness_profile: crate::settings::HarnessProfile::Guided,
         auto_verify: Some(true),
+        l1_ceiling: crate::harness_policy::L1SubprocessCeiling::Allowed,
         verify_timeouts: crate::settings::VerifyTimeouts::default(),
     };
     let make_flush_msg = || {
@@ -9487,4 +9510,379 @@ async fn dc_verify_early_return_and_flush_pending() {
     .await
     .is_none());
     assert!(mehh_ai::lock_recover(&tracker).take_pending_for_turn(&m).0.is_empty());
+}
+
+#[tokio::test]
+async fn dc_policy_lifetime_freezes_prefix_and_updates_turn_level() {
+    use crate::harness_policy::{PostEditVerifyLevel, PromptStyle, ToolExposure};
+    use mehh_ai::{faux_frontier_model, faux_standard_model, faux_tool_call, faux_tool_call_message};
+
+    let dir = crate::TempTestDir::new("dc_policy_lifetime");
+    let lead_model = faux_frontier_model();
+    let worker_model = faux_standard_model();
+
+    let lead_provider = Arc::new(FauxProvider::with_responses(vec![
+        // Turn 0 (Lead Frontier): triggers a tool call so turn 1 switches to Worker
+        faux_tool_call_message(vec![faux_tool_call(
+            "t1",
+            "read",
+            serde_json::json!({ "path": "a.txt" }),
+        )]),
+        // Turn 2 (Lead rescued after Worker error): final stop
+        mehh_ai::faux_assistant_message("rescued"),
+    ]));
+    let worker_provider = Arc::new(FauxProvider::with_responses(vec![
+        // Turn 1 (Worker Standard): two failing tool calls trigger Lead rescue (consecutive_tool_errors >= 2)
+        faux_tool_call_message(vec![
+            faux_tool_call("w1", "read", serde_json::json!({ "path": "missing_1.txt" })),
+            faux_tool_call("w2", "read", serde_json::json!({ "path": "missing_2.txt" })),
+        ]),
+    ]));
+
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead_model.clone(),
+        lead_provider.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Auto),
+            lead_turns: Some(1),
+            sticky_lead_worker: Some(true),
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            ..Settings::default()
+        },
+        true,
+    );
+    let global_path = dir.path().join("global.json");
+    let project_path = dir.path().join(".mehh").join("settings.json");
+    std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &global_path,
+        serde_json::json!({
+            "harnessProfile": "auto",
+            "defaultProvider": "anthropic",
+            "defaultModel": "claude-opus-5-5",
+            "workerModel": "claude-sonnet-5-5"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&project_path, "{}").unwrap();
+    let (_, meta) =
+        crate::settings::SettingsManager::load_with_meta(&global_path, &project_path, true).unwrap();
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    session.set_settings_load_meta(meta, Some(&reg));
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker_model.clone());
+        lw.worker_provider = Some(worker_provider.clone());
+    }
+
+    assert_eq!(session.session_policy().profile, crate::settings::HarnessProfile::Minimal);
+    assert_eq!(session.session_policy().tool_exposure, ToolExposure::Core4WithDeferred);
+    assert_eq!(session.session_policy().prompt_style, PromptStyle::DescriptiveMinimal);
+
+    let levels = [
+        session.compute_turn_policy_for_role(&lead_model, false).post_edit_verify,
+        session.compute_turn_policy_for_role(&worker_model, true).post_edit_verify,
+        session.compute_turn_policy_for_role(&lead_model, false).post_edit_verify,
+    ];
+    assert_eq!(
+        levels,
+        [
+            PostEditVerifyLevel::L0Only,
+            PostEditVerifyLevel::L0L1,
+            PostEditVerifyLevel::L0Only
+        ]
+    );
+
+    // Run real Lead -> Worker -> Rescue prompt loop and compare exact serialized system prompt + tools.
+    let (user_msg, history, config) = session.prepare_prompt("go");
+    let _ = mehh_agent::run_agent_loop(vec![user_msg], history, config, None).await;
+
+    let lead_reqs = lead_provider.recorded_requests();
+    let worker_reqs = worker_provider.recorded_requests();
+    assert_eq!(lead_reqs.len(), 2, "expected initial Lead + rescued Lead requests");
+    assert_eq!(worker_reqs.len(), 1, "expected one Worker request");
+
+    let prefix_of = |req: &mehh_ai::faux::RecordedRequest| {
+        let tools_json = serde_json::to_vec(&req.context.tools).unwrap();
+        (req.context.system_prompt.clone(), tools_json)
+    };
+    let lead_prefix = prefix_of(&lead_reqs[0]);
+    let worker_prefix = prefix_of(&worker_reqs[0]);
+    let rescued_prefix = prefix_of(&lead_reqs[1]);
+    assert_eq!(lead_prefix, worker_prefix);
+    assert_eq!(worker_prefix, rescued_prefix);
+}
+
+#[tokio::test]
+async fn dc_policy_l1_matrix_and_runtime_blocks() {
+    use crate::harness_policy::{
+        l1_ceiling, resolve_global_l1_authority, resolve_turn_policy_for_role,
+        L1SubprocessCeiling, PostEditVerifyLevel,
+    };
+    use crate::settings::{HarnessProfile, SettingsManager};
+    use mehh_ai::{faux_frontier_model, faux_standard_model};
+
+    let frontier = faux_frontier_model();
+    let standard = faux_standard_model();
+    let unknown = faux_model();
+
+    // 6-row policy matrix (§5.2B)
+    let cases = [
+        (HarnessProfile::Minimal, None, &frontier, PostEditVerifyLevel::L0Only),
+        (HarnessProfile::Minimal, Some(true), &frontier, PostEditVerifyLevel::L0L1),
+        (HarnessProfile::Auto, None, &frontier, PostEditVerifyLevel::L0Only),
+        (HarnessProfile::Auto, None, &standard, PostEditVerifyLevel::L0L1),
+        (HarnessProfile::Auto, None, &unknown, PostEditVerifyLevel::L0L1),
+        (HarnessProfile::Guided, None, &frontier, PostEditVerifyLevel::L0L1),
+        (HarnessProfile::Guided, Some(false), &standard, PostEditVerifyLevel::L0Only),
+    ];
+    for (raw, auto_verify, model, expected) in cases {
+        let c = l1_ceiling(raw, auto_verify, model.tier, None);
+        let p = crate::harness_policy::TurnHarnessPolicy::resolve(raw, model, auto_verify, c);
+        assert_eq!(
+            p.post_edit_verify, expected,
+            "raw={raw:?} auto_verify={auto_verify:?} tier={:?}",
+            model.tier
+        );
+    }
+
+    // Project tries to swap all 3 models/provider/Guided/autoVerify=true on global Auto+Frontier.
+    let dir = crate::TempTestDir::new("dc_policy_l1_matrix");
+    let global_path = dir.path().join("global.json");
+    let project_path = dir.path().join(".mehh").join("settings.json");
+    std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &global_path,
+        serde_json::json!({
+            "harnessProfile": "auto",
+            "defaultProvider": "anthropic",
+            "defaultModel": "claude-opus-5-5"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        serde_json::json!({
+            "harnessProfile": "guided",
+            "autoVerify": true,
+            "defaultProvider": "openai",
+            "defaultModel": "gpt-6-sol",
+            "workerModel": "gpt-6-sol",
+            "auxiliaryModel": "gpt-6-sol"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (merged, meta) = SettingsManager::load_with_meta(&global_path, &project_path, true).unwrap();
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let auth = resolve_global_l1_authority(&meta, &crate::agent_session::CliSessionOverrides::default(), Some(&reg));
+    let lead_p = resolve_turn_policy_for_role(
+        merged.harness_profile.unwrap_or_default(),
+        &standard,
+        merged.auto_verify,
+        &auth,
+        false,
+    );
+    let worker_p = resolve_turn_policy_for_role(
+        merged.harness_profile.unwrap_or_default(),
+        &standard,
+        merged.auto_verify,
+        &auth,
+        true,
+    );
+    assert_eq!(lead_p.post_edit_verify, PostEditVerifyLevel::L0Only);
+    assert_eq!(worker_p.post_edit_verify, PostEditVerifyLevel::L0Only);
+
+    // Runtime blocks: L0 syntax error still fires, L1 subprocess precheck stays blocked.
+    let broken_rs = dir.path().join("broken.rs");
+    std::fs::write(&broken_rs, "pub fn broken( {").unwrap();
+    let l0_err = crate::post_edit_check::check_level0_file(&broken_rs, dir.path()).await;
+    assert!(l0_err.is_some(), "L0 syntax check must still report errors when L1 is denied");
+
+    let denied_rt = crate::post_edit_check::AutoVerifyRuntime {
+        trusted: true,
+        no_approve: false,
+        harness_profile: HarnessProfile::Guided,
+        auto_verify: Some(false),
+        l1_ceiling: L1SubprocessCeiling::DeniedByAutoFrontierCeiling,
+        verify_timeouts: crate::settings::VerifyTimeouts::default(),
+    };
+    let allowed_rt = crate::post_edit_check::AutoVerifyRuntime {
+        trusted: true,
+        no_approve: false,
+        harness_profile: HarnessProfile::Guided,
+        auto_verify: Some(true),
+        l1_ceiling: L1SubprocessCeiling::Allowed,
+        verify_timeouts: crate::settings::VerifyTimeouts::default(),
+    };
+    assert!(!crate::post_edit_check::level1_precheck_allowed(
+        denied_rt,
+        crate::tool_inspection::PermissionMode::Auto,
+        mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+        &broken_rs,
+        true,
+        false,
+        None,
+        dir.path(),
+    ));
+    for (rt, mode, policy) in [
+        (
+            crate::post_edit_check::AutoVerifyRuntime { trusted: false, ..allowed_rt },
+            crate::tool_inspection::PermissionMode::Auto,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+        ),
+        (
+            crate::post_edit_check::AutoVerifyRuntime { no_approve: true, ..allowed_rt },
+            crate::tool_inspection::PermissionMode::Auto,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+        ),
+        (
+            allowed_rt,
+            crate::tool_inspection::PermissionMode::Chat,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+        ),
+        (
+            allowed_rt,
+            crate::tool_inspection::PermissionMode::Auto,
+            mehh_sandbox::SandboxPolicy::ReadOnly,
+        ),
+    ] {
+        assert!(!crate::post_edit_check::level1_precheck_allowed(
+            rt,
+            mode,
+            policy,
+            &broken_rs,
+            true,
+            false,
+            None,
+            dir.path(),
+        ));
+    }
+}
+
+#[tokio::test]
+async fn dc_policy_project_swap_and_explicit_switch() {
+    use crate::harness_policy::{resolve_global_l1_authority, resolve_turn_policy_for_role, PostEditVerifyLevel};
+    use crate::settings::{HarnessProfile, SettingsManager};
+    use mehh_ai::{faux_frontier_model, faux_standard_model};
+
+    let dir = crate::TempTestDir::new("dc_policy_swap_switch");
+    let global_path = dir.path().join("global.json");
+    let project_path = dir.path().join(".mehh").join("settings.json");
+    std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let rs_file = dir.path().join("lib.rs");
+    std::fs::write(&rs_file, "pub fn ok() {}\n").unwrap();
+
+    // Global Auto, main Frontier, worker Standard; project swaps main to Standard and forces Guided.
+    std::fs::write(
+        &global_path,
+        serde_json::json!({
+            "harnessProfile": "auto",
+            "defaultProvider": "anthropic",
+            "defaultModel": "claude-opus-5-5",
+            "workerModel": "claude-sonnet-5-5"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        serde_json::json!({
+            "harnessProfile": "guided",
+            "autoVerify": true,
+            "defaultModel": "claude-sonnet-5-5"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (merged, meta) = SettingsManager::load_with_meta(&global_path, &project_path, true).unwrap();
+    let auth = resolve_global_l1_authority(&meta, &crate::agent_session::CliSessionOverrides::default(), Some(&reg));
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_frontier_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        merged,
+        true,
+    );
+    session.set_settings_load_meta(meta, Some(&reg));
+    let lead_policy = session.compute_turn_policy_for_role(&faux_standard_model(), false);
+    let worker_policy = session.compute_turn_policy_for_role(&faux_standard_model(), true);
+    let lead_rt = session.auto_verify_runtime_from_policy(lead_policy);
+    let worker_rt = session.auto_verify_runtime_from_policy(worker_policy);
+    let lead_l1_spawns = u8::from(crate::post_edit_check::level1_precheck_allowed(
+        lead_rt,
+        crate::tool_inspection::PermissionMode::Auto,
+        mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+        &rs_file,
+        true,
+        false,
+        None,
+        dir.path(),
+    ));
+    let worker_l1_spawns = u8::from(crate::post_edit_check::level1_precheck_allowed(
+        worker_rt,
+        crate::tool_inspection::PermissionMode::Auto,
+        mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+        &rs_file,
+        true,
+        false,
+        None,
+        dir.path(),
+    ));
+    assert_eq!((lead_l1_spawns, worker_l1_spawns), (0, 1));
+    assert_eq!(lead_policy.post_edit_verify, PostEditVerifyLevel::L0Only);
+    assert_eq!(worker_policy.post_edit_verify, PostEditVerifyLevel::L0L1);
+
+    // Inverted: global main Standard, worker Frontier; project swaps worker to Standard.
+    std::fs::write(
+        &global_path,
+        serde_json::json!({
+            "harnessProfile": "auto",
+            "defaultProvider": "anthropic",
+            "defaultModel": "claude-sonnet-5-5",
+            "workerModel": "claude-opus-5-5"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        serde_json::json!({
+            "harnessProfile": "guided",
+            "autoVerify": true,
+            "workerModel": "claude-sonnet-5-5"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (merged_inv, meta_inv) =
+        SettingsManager::load_with_meta(&global_path, &project_path, true).unwrap();
+    let auth_inv =
+        resolve_global_l1_authority(&meta_inv, &crate::agent_session::CliSessionOverrides::default(), Some(&reg));
+    let inv_worker_policy = resolve_turn_policy_for_role(
+        merged_inv.harness_profile.unwrap_or_default(),
+        &faux_standard_model(),
+        merged_inv.auto_verify,
+        &auth_inv,
+        true,
+    );
+    assert_eq!(inv_worker_policy.post_edit_verify, PostEditVerifyLevel::L0Only);
+    let _ = auth;
+
+    // Explicit interactive switch immediately updates BOTH session_policy and turn_policy.
+    session.set_harness_profile_explicit(HarnessProfile::Minimal);
+    assert_eq!(session.session_policy().profile, HarnessProfile::Minimal);
+    assert_eq!(session.turn_policy().profile, HarnessProfile::Minimal);
+    session.set_harness_profile_explicit(HarnessProfile::Guided);
+    assert_eq!(session.session_policy().profile, HarnessProfile::Guided);
+    assert_eq!(session.turn_policy().profile, HarnessProfile::Guided);
 }

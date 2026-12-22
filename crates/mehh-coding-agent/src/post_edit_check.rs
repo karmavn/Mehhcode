@@ -35,14 +35,17 @@ pub struct AutoVerifyRuntime {
     pub no_approve: bool,
     pub harness_profile: HarnessProfile,
     pub auto_verify: Option<bool>,
+    pub l1_ceiling: crate::harness_policy::L1SubprocessCeiling,
     pub verify_timeouts: crate::settings::VerifyTimeouts,
 }
 
-/// Returns whether Level 1 toolchain verification is enabled by policy (`auto_verify`
-/// explicit setting, or defaulting on only under [`HarnessProfile::Guided`]).
+/// Returns whether Level 1 toolchain verification is enabled by policy (`l1_ceiling` must
+/// be `Allowed`, and `auto_verify` explicit setting or defaulting on only under `Guided`).
 pub fn level1_enabled(rt: AutoVerifyRuntime) -> bool {
-    rt.auto_verify
-        .unwrap_or(matches!(rt.harness_profile, HarnessProfile::Guided))
+    rt.l1_ceiling == crate::harness_policy::L1SubprocessCeiling::Allowed
+        && rt
+            .auto_verify
+            .unwrap_or(matches!(rt.harness_profile, HarnessProfile::Guided))
 }
 
 fn is_file_mutation_tool_call(
@@ -791,7 +794,7 @@ pub(crate) fn check_balanced_delimiters(source: &str, lang: DelimiterLang) -> Op
     None
 }
 
-async fn check_level0_file(path: &Path, cwd: &Path) -> Option<String> {
+pub(crate) async fn check_level0_file(path: &Path, cwd: &Path) -> Option<String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -1686,6 +1689,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            l1_ceiling: crate::harness_policy::L1SubprocessCeiling::Allowed,
             verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let rs_file = Path::new("src/lib.rs");
@@ -1829,6 +1833,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            l1_ceiling: crate::harness_policy::L1SubprocessCeiling::Allowed,
             verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let sb_cfg = SandboxConfig {
@@ -1968,6 +1973,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            l1_ceiling: crate::harness_policy::L1SubprocessCeiling::Allowed,
             verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let sb_cfg = SandboxConfig {
@@ -2051,6 +2057,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: Some(false),
+            l1_ceiling: crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy,
             verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let _ = verify_modified_files(
@@ -2129,6 +2136,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            l1_ceiling: crate::harness_policy::L1SubprocessCeiling::Allowed,
             verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let sb_cfg = SandboxConfig {
@@ -2229,6 +2237,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             auto_verify: Some(true),
             harness_profile: crate::settings::HarnessProfile::Auto,
+            l1_ceiling: crate::harness_policy::L1SubprocessCeiling::Allowed,
             verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let ts_path = dir.path().join("src").join("app.ts");

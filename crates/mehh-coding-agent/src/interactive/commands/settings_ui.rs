@@ -1266,8 +1266,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             let current = session.settings.harness_profile.unwrap_or_default();
             let curr_idx = order.iter().position(|&p| p == current).unwrap_or(0);
             let next = order[cycle_index(order.len(), curr_idx, forward)];
-            session.settings.harness_profile = Some(next);
-            session.rebuild_system_prompt();
+            session.set_harness_profile_explicit(next);
             Ok(format!("Harness profile → {}", next.as_str()))
         }
         SettingId::StickyLeadWorker => {
@@ -1298,7 +1297,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 .position(|&v| v == session.settings.auto_verify)
                 .unwrap_or(0);
             let next = order[cycle_index(order.len(), curr_idx, forward)];
-            session.settings.auto_verify = next;
+            session.set_auto_verify_explicit(next);
             let label = match next {
                 None => "auto",
                 Some(true) => "on",
@@ -1514,8 +1513,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             let profile = val
                 .parse::<crate::settings::HarnessProfile>()
                 .map_err(|e| anyhow::anyhow!(e))?;
-            session.settings.harness_profile = Some(profile);
-            session.rebuild_system_prompt();
+            session.set_harness_profile_explicit(profile);
             format!("Harness profile → {}", profile.as_str())
         }
         SettingId::StickyLeadWorker => {
@@ -1557,7 +1555,7 @@ pub(in crate::interactive) async fn apply_setting_value(
                 "off" | "false" | "no" | "0" => Some(false),
                 _ => anyhow::bail!("Invalid auto_verify '{val}'. Choose: auto, on, off"),
             };
-            session.settings.auto_verify = parsed;
+            session.set_auto_verify_explicit(parsed);
             let label = match parsed {
                 None => "auto",
                 Some(true) => "on",

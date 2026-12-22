@@ -526,7 +526,7 @@ impl AgentSession {
         if win == 0 {
             return false;
         }
-        let pct = match self.settings.harness_profile.unwrap_or_default() {
+        let pct = match self.session_policy.profile {
             crate::settings::HarnessProfile::Guided => 68,
             crate::settings::HarnessProfile::Auto | crate::settings::HarnessProfile::Minimal => 75,
         };

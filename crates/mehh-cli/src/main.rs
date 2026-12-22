@@ -834,6 +834,7 @@ async fn run_async_cli(
             &args,
             &boot.session.model,
             &boot.session.settings,
+            boot.session.session_policy().profile,
             ledger,
             exit_status,
             started_at,
@@ -2284,6 +2285,7 @@ mod tests {
             &args,
             &session.model,
             &session.settings,
+            session.session_policy().profile,
             &ledger,
             0,
             std::time::Instant::now(),
@@ -2294,7 +2296,7 @@ mod tests {
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["turns"], 2);
         assert_eq!(parsed["usage"]["main"]["cached"], 5);
-        assert!(parsed["effective_harness_profile"].is_null());
+        assert_eq!(parsed["effective_harness_profile"], "guided");
         assert!(parsed["semantic_loop_events"].is_null());
         assert!(parsed["solved"].is_null());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2320,6 +2322,7 @@ mod tests {
             &args,
             &model,
             &settings,
+            mehh_coding_agent::HarnessProfile::Guided,
             &ledger,
             130,
             std::time::Instant::now(),
@@ -2351,6 +2354,7 @@ mod tests {
             &args,
             &model,
             &settings,
+            mehh_coding_agent::HarnessProfile::Guided,
             &ledger,
             0,
             std::time::Instant::now(),

@@ -819,6 +819,8 @@ pub struct AgentSession {
     pub cli_session_overrides: CliSessionOverrides,
     settings_load_meta: Option<crate::settings::SettingsLoadMeta>,
     global_l1_authority: Option<crate::harness_policy::GlobalL1Authority>,
+    session_policy: crate::harness_policy::SessionHarnessPolicy,
+    turn_policy: Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
     system_prompt_deferred: bool,
     deferred_default_subagent: bool,
     #[cfg(test)]
@@ -1203,6 +1205,24 @@ impl AgentSession {
             LlmAutoModeClassifier::new(Arc::clone(&auxiliary_target), Arc::clone(&usage_ledger)),
         )));
         let skills_handle = Arc::new(RwLock::new(skills.clone()));
+        let initial_raw_profile = settings.harness_profile.unwrap_or_default();
+        let initial_session_policy = crate::harness_policy::SessionHarnessPolicy::resolve(
+            initial_raw_profile,
+            &model,
+            &CliToolFilter::default(),
+        );
+        let initial_ceiling = crate::harness_policy::l1_ceiling(
+            initial_raw_profile,
+            settings.auto_verify,
+            model.tier,
+            None,
+        );
+        let initial_turn_policy = crate::harness_policy::TurnHarnessPolicy::resolve(
+            initial_raw_profile,
+            &model,
+            settings.auto_verify,
+            initial_ceiling,
+        );
         let mut agent = Self {
             cwd,
             model,
@@ -1276,6 +1296,8 @@ impl AgentSession {
             },
             settings_load_meta: None,
             global_l1_authority: None,
+            session_policy: initial_session_policy,
+            turn_policy: Arc::new(Mutex::new(initial_turn_policy)),
             system_prompt_deferred: options.defer_system_prompt,
             deferred_default_subagent: options.defer_system_prompt && !options.skip_default_tools,
             #[cfg(test)]
@@ -1713,6 +1735,9 @@ impl AgentSession {
     /// so `reload()` reapplies them on top of disk settings.
     pub fn set_cli_session_overrides(&mut self, overrides: CliSessionOverrides) {
         self.cli_session_overrides = overrides;
+        if self.system_prompt_deferred {
+            self.refresh_session_policy_from_current_overrides();
+        }
         self.recompute_effective_sandbox_config();
     }
 
@@ -1730,11 +1755,143 @@ impl AgentSession {
         );
         self.settings_load_meta = Some(meta);
         self.global_l1_authority = Some(authority);
+        if self.system_prompt_deferred {
+            self.refresh_session_policy_from_current_overrides();
+        } else {
+            self.refresh_turn_policy_for_active_model();
+        }
     }
 
     /// Returns the active pre-merge Level 1 verification authority, if resolved.
     pub fn global_l1_authority(&self) -> Option<crate::harness_policy::GlobalL1Authority> {
         self.global_l1_authority
+    }
+
+    /// Returns the frozen session-scoped harness policy snapshot.
+    pub fn session_policy(&self) -> crate::harness_policy::SessionHarnessPolicy {
+        self.session_policy
+    }
+
+    /// Returns a snapshot of the live turn-scoped harness policy.
+    pub fn turn_policy(&self) -> crate::harness_policy::TurnHarnessPolicy {
+        *mehh_ai::lock_recover(&self.turn_policy)
+    }
+
+    fn active_cli_tool_filter(&self) -> CliToolFilter {
+        match &self.tool_reload_filter {
+            Some(ToolReloadFilter::Cli(f)) => f.clone(),
+            _ => CliToolFilter::default(),
+        }
+    }
+
+    pub(crate) fn compute_turn_policy_for_role(
+        &self,
+        model: &Model,
+        is_worker_role: bool,
+    ) -> crate::harness_policy::TurnHarnessPolicy {
+        let raw = self
+            .cli_session_overrides
+            .harness_profile
+            .or(self.settings.harness_profile)
+            .unwrap_or_default();
+        match &self.global_l1_authority {
+            Some(auth) => crate::harness_policy::resolve_turn_policy_for_role(
+                raw,
+                model,
+                self.settings.auto_verify,
+                auth,
+                is_worker_role,
+            ),
+            None => {
+                let ceiling = crate::harness_policy::l1_ceiling(
+                    raw,
+                    self.settings.auto_verify,
+                    model.tier,
+                    None,
+                );
+                crate::harness_policy::TurnHarnessPolicy::resolve(
+                    raw,
+                    model,
+                    self.settings.auto_verify,
+                    ceiling,
+                )
+            }
+        }
+    }
+
+    fn refresh_turn_policy_for_active_model(&self) {
+        let (active_model, using_worker) = {
+            let lw = mehh_ai::lock_recover(&self.lead_worker);
+            (lw.active_model(), lw.should_use_worker())
+        };
+        let next = self.compute_turn_policy_for_role(&active_model, using_worker);
+        *mehh_ai::lock_recover(&self.turn_policy) = next;
+    }
+
+    pub(crate) fn refresh_session_policy_from_current_overrides(&mut self) {
+        let raw = self
+            .cli_session_overrides
+            .harness_profile
+            .or(self.settings.harness_profile)
+            .unwrap_or_default();
+        let filter = self.active_cli_tool_filter();
+        self.session_policy =
+            crate::harness_policy::SessionHarnessPolicy::resolve(raw, &self.model, &filter);
+        self.refresh_turn_policy_for_active_model();
+    }
+
+    /// Explicitly updates the harness profile from interactive `/settings` UI.
+    /// Updates both `session_policy` and `turn_policy` immediately and rebuilds the system prompt.
+    pub fn set_harness_profile_explicit(&mut self, profile: crate::settings::HarnessProfile) {
+        self.settings.harness_profile = Some(profile);
+        self.cli_session_overrides.harness_profile = None;
+        if let Some(ref mut auth) = self.global_l1_authority {
+            auth.global_profile = profile;
+            auth.main_ceiling = crate::harness_policy::l1_ceiling(
+                profile,
+                auth.global_auto_verify,
+                auth.main_tier,
+                None,
+            );
+            auth.worker_ceiling = auth.worker_tier.map(|wt| {
+                crate::harness_policy::l1_ceiling(profile, auth.global_auto_verify, wt, None)
+            });
+            auth.combined = crate::harness_policy::l1_ceiling(
+                profile,
+                auth.global_auto_verify,
+                auth.main_tier,
+                auth.worker_tier,
+            );
+        }
+        let filter = self.active_cli_tool_filter();
+        self.session_policy =
+            crate::harness_policy::SessionHarnessPolicy::resolve(profile, &self.model, &filter);
+        self.refresh_turn_policy_for_active_model();
+        self.rebuild_system_prompt();
+    }
+
+    /// Explicitly updates `auto_verify` from interactive `/settings` UI and refreshes `turn_policy`.
+    pub fn set_auto_verify_explicit(&mut self, auto_verify: Option<bool>) {
+        self.settings.auto_verify = auto_verify;
+        if let Some(ref mut auth) = self.global_l1_authority {
+            auth.global_auto_verify = auto_verify;
+            auth.main_ceiling = crate::harness_policy::l1_ceiling(
+                auth.global_profile,
+                auto_verify,
+                auth.main_tier,
+                None,
+            );
+            auth.worker_ceiling = auth.worker_tier.map(|wt| {
+                crate::harness_policy::l1_ceiling(auth.global_profile, auto_verify, wt, None)
+            });
+            auth.combined = crate::harness_policy::l1_ceiling(
+                auth.global_profile,
+                auto_verify,
+                auth.main_tier,
+                auth.worker_tier,
+            );
+        }
+        self.refresh_turn_policy_for_active_model();
     }
 
     pub fn no_approve(&self) -> bool {
@@ -1995,14 +2152,28 @@ impl AgentSession {
         *mehh_ai::lock_recover(&self.context_savings)
     }
 
-    pub fn auto_verify_runtime(&self) -> crate::post_edit_check::AutoVerifyRuntime {
+    pub(crate) fn auto_verify_runtime_from_policy(
+        &self,
+        policy: crate::harness_policy::TurnHarnessPolicy,
+    ) -> crate::post_edit_check::AutoVerifyRuntime {
+        let allow_l1 = policy.post_edit_verify == crate::harness_policy::PostEditVerifyLevel::L0L1;
         crate::post_edit_check::AutoVerifyRuntime {
             trusted: self.trusted,
             no_approve: self.cli_session_overrides.no_approve,
-            harness_profile: self.settings.harness_profile.unwrap_or_default(),
-            auto_verify: self.settings.auto_verify,
+            harness_profile: policy.profile,
+            auto_verify: Some(allow_l1),
+            l1_ceiling: if allow_l1 {
+                crate::harness_policy::L1SubprocessCeiling::Allowed
+            } else {
+                crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy
+            },
             verify_timeouts: self.settings.verify_timeouts.unwrap_or_default(),
         }
+    }
+
+    pub fn auto_verify_runtime(&self) -> crate::post_edit_check::AutoVerifyRuntime {
+        let policy = self.turn_policy();
+        self.auto_verify_runtime_from_policy(policy)
     }
 
     pub fn record_context_savings(&self, raw_bytes: usize, sent_bytes: usize) {
@@ -2040,6 +2211,8 @@ impl AgentSession {
             .map(std::path::Path::to_path_buf);
         self.audit_log
             .set_session_id(self.session.session_id().to_string());
+        self.refresh_session_policy_from_current_overrides();
+        self.rebuild_system_prompt_if_ready();
     }
 
     /// Clears all ephemeral per-session state (`queues`, `todo_state`, `undo_store`,
@@ -2438,6 +2611,9 @@ impl AgentSession {
 
     fn set_tools_inner(&mut self, tools: Vec<Arc<dyn AgentTool>>, filter: Option<ToolReloadFilter>) {
         self.tool_reload_filter = filter;
+        if self.system_prompt_deferred {
+            self.refresh_session_policy_from_current_overrides();
+        }
         self.tools = tools;
         self.subagent_child_tools = None;
         self.subagent_reload_filter = None;
@@ -2509,7 +2685,7 @@ impl AgentSession {
                 &self.skills,
                 self.cached_context_files.as_deref().unwrap_or(&[]),
                 &self.session_date,
-                self.settings.harness_profile.unwrap_or_default(),
+                self.session_policy.profile,
             );
         self.cached_prompt_and_tools_tokens = self.system_prompt.chars().count().div_ceil(4)
             + crate::compaction::estimate_tool_definitions_tokens(&self.tools);
@@ -2872,6 +3048,7 @@ impl AgentSession {
         *mehh_ai::write_recover(&self.auxiliary_target) = prepared.auxiliary_target;
         self.inspection_manager
             .set_auto_mode_classifier_enabled(self.settings.auto_mode_classifier.unwrap_or(false));
+        self.refresh_turn_policy_for_active_model();
         self.refresh_web_tools();
     }
 
