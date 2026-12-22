@@ -1418,6 +1418,7 @@ async fn subagent_defaults_unset_cache_retention_to_short_and_sets_mode_reasonin
         headers: None,
         compat: None,
         thinking_level_map: None,
+        tier: None,
     };
 
     for (mode, expected_reasoning) in [

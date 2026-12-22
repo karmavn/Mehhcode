@@ -1367,6 +1367,7 @@ mod tests {
             headers: None,
             compat: None,
             thinking_level_map: None,
+            tier: None,
         };
         let provider = Arc::new(mehh_ai::FauxProvider::new());
         let session_mgr = crate::session::SessionManager::in_memory(temp_dir.path().to_path_buf());

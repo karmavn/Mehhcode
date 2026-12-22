@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use crate::stream::{create_event_stream, AssistantEventStream, LlmProvider};
 use crate::types::{
     now_ms, AssistantContentBlock, AssistantMessage, AssistantMessageEvent, Context, Model,
-    ModelCost, StopReason, StreamOptions, TextContent, ToolCall, Usage,
+    ModelCost, ModelTier, StopReason, StreamOptions, TextContent, ToolCall, Usage,
 };
 
 pub type FauxHandler =
@@ -343,6 +343,26 @@ pub fn faux_model() -> Model {
     }
 }
 
+/// Faux model fixture explicitly tagged as [`ModelTier::Frontier`].
+pub fn faux_frontier_model() -> Model {
+    Model {
+        id: "faux-frontier".to_string(),
+        name: "Faux Frontier Model".to_string(),
+        tier: Some(ModelTier::Frontier),
+        ..faux_model()
+    }
+}
+
+/// Faux model fixture explicitly tagged as [`ModelTier::Standard`].
+pub fn faux_standard_model() -> Model {
+    Model {
+        id: "faux-standard".to_string(),
+        name: "Faux Standard Model".to_string(),
+        tier: Some(ModelTier::Standard),
+        ..faux_model()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +387,56 @@ mod tests {
         let recorded = provider.recorded_requests();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].model.id, "faux-1");
+    }
+
+    #[test]
+    fn dc_tier_registry() {
+        assert_eq!(faux_model().tier, None);
+        assert_eq!(faux_frontier_model().tier, Some(ModelTier::Frontier));
+        assert_eq!(faux_standard_model().tier, Some(ModelTier::Standard));
+
+        let legacy_json = serde_json::to_value(faux_model()).unwrap();
+        assert!(legacy_json.get("tier").is_none());
+
+        let frontier_json = serde_json::to_value(faux_frontier_model()).unwrap();
+        assert_eq!(
+            frontier_json.get("tier").and_then(|v| v.as_str()),
+            Some("frontier")
+        );
+        let roundtrip: Model = serde_json::from_value(frontier_json).unwrap();
+        assert_eq!(roundtrip.tier, Some(ModelTier::Frontier));
+
+        let catalog = crate::catalog::builtin_models_slice();
+        let tier_of = |id: &str| catalog.iter().find(|m| m.id == id).and_then(|m| m.tier);
+        for id in [
+            "claude-opus-5-5",
+            "claude-fable-5-2",
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+        ] {
+            assert_eq!(
+                tier_of(id),
+                Some(ModelTier::Frontier),
+                "expected Frontier for {id}"
+            );
+        }
+        for id in ["claude-sonnet-5-5", "gpt-6-sol"] {
+            assert_eq!(
+                tier_of(id),
+                Some(ModelTier::Standard),
+                "expected Standard for {id}"
+            );
+        }
+        for id in [
+            "deepseek/deepseek-v4.1-flash",
+            "accounts/fireworks/models/deepseek-v4p1-flash",
+        ] {
+            assert_eq!(
+                tier_of(id),
+                Some(ModelTier::Compact),
+                "expected Compact for {id}"
+            );
+        }
     }
 
     #[tokio::test]

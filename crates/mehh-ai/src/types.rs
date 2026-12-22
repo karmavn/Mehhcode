@@ -629,6 +629,16 @@ pub enum AnthropicThinkingDisplay {
     Updates,
 }
 
+/// Model capability tier used to pick default harness profiles and L1 ceilings.
+/// Undeclared custom models stay `None` rather than inferring from arbitrary names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelTier {
+    Frontier,
+    Standard,
+    Compact,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
@@ -648,6 +658,8 @@ pub struct Model {
     pub compat: Option<ModelCompat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level_map: Option<ThinkingLevelMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ModelTier>,
 }
 
 impl std::fmt::Debug for Model {
@@ -669,6 +681,7 @@ impl std::fmt::Debug for Model {
             )
             .field("compat", &self.compat)
             .field("thinking_level_map", &self.thinking_level_map)
+            .field("tier", &self.tier)
             .finish()
     }
 }

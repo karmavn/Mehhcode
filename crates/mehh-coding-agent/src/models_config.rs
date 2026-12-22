@@ -497,6 +497,8 @@ pub struct CustomModelEntry {
     pub compat: Option<ModelCompat>,
     #[serde(default)]
     pub thinking_level_map: Option<ThinkingLevelMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<mehh_ai::ModelTier>,
 }
 
 /// Default staleness TTL (1 hour) after which cached `discovered-models.json` entries are refreshed in the background.
@@ -898,6 +900,7 @@ impl ModelRegistry {
                     thinking_level_map: entry
                         .thinking_level_map
                         .or_else(|| base_existing.and_then(|m| m.thinking_level_map.clone())),
+                    tier: entry.tier.or_else(|| base_existing.and_then(|m| m.tier)),
                 };
                 if base_existing.is_none() && (raw_context.is_none() || raw_max_tokens.is_none()) {
                     let enriched = mehh_ai::enrich_discovered_model(
@@ -1153,6 +1156,9 @@ impl ModelRegistry {
                 let key_pair = (provider_key.clone(), id_lower);
                 if let Some(&idx) = model_index.get(&key_pair) {
                     if !has_explicit_override {
+                        if model.tier.is_none() {
+                            model.tier = models[idx].tier;
+                        }
                         models[idx] = model;
                     }
                 } else {
@@ -2177,5 +2183,73 @@ mod tests {
             assert_eq!(model.cost.input, 2.0);
             assert_eq!(model.cost.output, 10.0);
         }
+    }
+
+    #[test]
+    fn dc_tier_registry_custom_and_discovery() {
+        let dir = crate::TempTestDir::new("dc_tier_models");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            serde_json::json!({
+                "providers": {
+                    "anthropic": {
+                        "models": [
+                            { "id": "claude-opus-5-5", "tier": "compact" },
+                            { "id": "claude-sonnet-5-5", "name": "Sonnet Inherited" },
+                            { "id": "my-custom-model", "contextWindow": 64000, "maxTokens": 4096 }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut reg = ModelRegistry::load_with_path(&models_path).unwrap();
+        let overridden = reg.resolve("anthropic", Some("claude-opus-5-5")).unwrap();
+        assert_eq!(overridden.tier, Some(mehh_ai::ModelTier::Compact));
+        let inherited = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+        assert_eq!(inherited.tier, Some(mehh_ai::ModelTier::Standard));
+        let unknown = reg.resolve("anthropic", Some("my-custom-model")).unwrap();
+        assert_eq!(unknown.tier, None);
+
+        // Discovery refresh must preserve both explicit overrides and built-in tiers.
+        let mut discovered = HashMap::new();
+        discovered.insert(
+            "anthropic".to_string(),
+            DiscoveredProviderModels {
+                fetched_at_ms: 1,
+                models: vec![
+                    Model {
+                        id: "claude-opus-5-5".to_string(),
+                        name: "Discovered Opus".to_string(),
+                        api: "anthropic-messages".to_string(),
+                        provider: "anthropic".to_string(),
+                        context_window: 1_000_000,
+                        max_tokens: 128_000,
+                        ..Default::default()
+                    },
+                    Model {
+                        id: "claude-fable-5-2".to_string(),
+                        name: "Discovered Fable".to_string(),
+                        api: "anthropic-messages".to_string(),
+                        provider: "anthropic".to_string(),
+                        context_window: 1_000_000,
+                        max_tokens: 128_000,
+                        ..Default::default()
+                    },
+                ],
+            },
+        );
+        reg.merge_discovered_models(discovered);
+        assert_eq!(
+            reg.resolve("anthropic", Some("claude-opus-5-5")).unwrap().tier,
+            Some(mehh_ai::ModelTier::Compact)
+        );
+        assert_eq!(
+            reg.resolve("anthropic", Some("claude-fable-5-2")).unwrap().tier,
+            Some(mehh_ai::ModelTier::Frontier)
+        );
     }
 }

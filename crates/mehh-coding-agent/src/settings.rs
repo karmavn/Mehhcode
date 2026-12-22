@@ -579,6 +579,14 @@ impl Settings {
     }
 }
 
+/// Pre-merge settings snapshot retained in memory for policy provenance checks.
+/// Never exposed as a public field on [`Settings`].
+#[derive(Debug, Clone, Default)]
+pub struct SettingsLoadMeta {
+    pub global: Settings,
+    pub trusted: bool,
+}
+
 /// Settings loader and merger.
 pub struct SettingsManager;
 
@@ -682,9 +690,34 @@ impl SettingsManager {
         project_path: &Path,
         trusted: bool,
     ) -> anyhow::Result<Settings> {
+        Self::load_with_meta(global_path, project_path, trusted).map(|(settings, _)| settings)
+    }
+
+    /// Loads global settings and optional trusted project overrides while returning the
+    /// pre-merge global snapshot in [`SettingsLoadMeta`].
+    pub fn load_with_meta_trust(
+        cwd: &Path,
+        trusted: bool,
+    ) -> anyhow::Result<(Settings, SettingsLoadMeta)> {
+        let global_path = Self::global_path()?;
+        let project_path = Self::project_path(cwd);
+        Self::load_with_meta(&global_path, &project_path, trusted)
+    }
+
+    /// Loads global and (when `trusted`) project settings from explicit paths, keeping the
+    /// pre-merge global snapshot separate from the merged [`Settings`].
+    pub fn load_with_meta(
+        global_path: &Path,
+        project_path: &Path,
+        trusted: bool,
+    ) -> anyhow::Result<(Settings, SettingsLoadMeta)> {
         let global = Self::load_file(global_path)?;
+        let meta = SettingsLoadMeta {
+            global: global.clone(),
+            trusted,
+        };
         if !trusted {
-            return Ok(global);
+            return Ok((global, meta));
         }
         let mut local = Self::load_file(project_path)?;
         // Escalation guard: a trusted project file may only tighten permissions, never loosen
@@ -734,7 +767,7 @@ impl SettingsManager {
         }
         let project_cwd = project_cwd_from_settings_path(project_path);
         enforce_sandbox_escalation_guard(&global.sandbox, &mut local.sandbox, project_cwd);
-        Ok(Self::merge(global, local))
+        Ok((Self::merge(global, local), meta))
     }
 }
 

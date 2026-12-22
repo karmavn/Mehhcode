@@ -23,6 +23,7 @@ pub(crate) struct BootstrappedSession {
     pub(crate) bench_started_at: Option<std::time::Instant>,
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_trust_and_settings(
     args: &CliArgs,
     cwd: &Path,
@@ -33,9 +34,27 @@ pub(crate) fn resolve_trust_and_settings(
     mehh_coding_agent::CliSandboxOverrides,
     mehh_coding_agent::CliSessionOverrides,
 )> {
+    let (trusted, settings, cli_overrides, session_overrides, _) =
+        resolve_trust_and_settings_with_meta(args, cwd, is_interactive)?;
+    Ok((trusted, settings, cli_overrides, session_overrides))
+}
+
+pub(crate) fn resolve_trust_and_settings_with_meta(
+    args: &CliArgs,
+    cwd: &Path,
+    is_interactive: bool,
+) -> anyhow::Result<(
+    bool,
+    Settings,
+    mehh_coding_agent::CliSandboxOverrides,
+    mehh_coding_agent::CliSessionOverrides,
+    mehh_coding_agent::SettingsLoadMeta,
+)> {
     let trusted = resolve_project_trust_with_override(cwd, args.trust_override(), is_interactive)?;
-    let mut settings = SettingsManager::try_load_with_trust(cwd, trusted)?;
+    let (mut settings, settings_load_meta) = SettingsManager::load_with_meta_trust(cwd, trusted)?;
     let mut session_overrides = mehh_coding_agent::CliSessionOverrides {
+        model: args.model.clone(),
+        provider: args.provider.clone(),
         skip_skills: args.no_skills,
         skip_prompt_templates: args.no_prompt_templates,
         no_approve: args.no_approve,
@@ -206,7 +225,7 @@ pub(crate) fn resolve_trust_and_settings(
         cli_overrides.network = Some(mehh_coding_agent::NetworkMode::Off);
         cli_overrides.allowed_domains.clear();
     }
-    Ok((trusted, settings, cli_overrides, session_overrides))
+    Ok((trusted, settings, cli_overrides, session_overrides, settings_load_meta))
 }
 
 pub(crate) fn resolve_startup_model_and_provider(
@@ -412,8 +431,8 @@ pub(crate) async fn bootstrap_session(
     model_registry: &ModelRegistry,
     is_interactive: bool,
 ) -> anyhow::Result<BootstrappedSession> {
-    let (trusted, settings, cli_sandbox_overrides, cli_session_overrides) =
-        resolve_trust_and_settings(args, &cwd, is_interactive)?;
+    let (trusted, settings, cli_sandbox_overrides, cli_session_overrides, settings_load_meta) =
+        resolve_trust_and_settings_with_meta(args, &cwd, is_interactive)?;
     let (model, provider) = resolve_startup_model_and_provider(args, &settings, model_registry)?;
     let session_mgr = resolve_session_manager(args, &cwd)?;
 
@@ -448,6 +467,7 @@ pub(crate) async fn bootstrap_session(
     );
     agent_session.set_cli_sandbox_overrides(cli_sandbox_overrides);
     agent_session.set_cli_session_overrides(cli_session_overrides);
+    agent_session.set_settings_load_meta(settings_load_meta, Some(model_registry));
     let (bench_ledger, bench_started_at) = if !is_interactive && args.bench_summary.is_some() {
         (Some(agent_session.enable_bench_meter()), Some(std::time::Instant::now()))
     } else {
@@ -1526,5 +1546,117 @@ pub(crate) mod tests {
             boot_default.session.settings.harness_profile,
             Some(HarnessProfile::Minimal)
         );
+    }
+
+    #[tokio::test]
+    async fn dc_tier_project_swap_startup_and_both_reloads() {
+        use mehh_coding_agent::{HarnessProfile, L1SubprocessCeiling};
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("dc_tier_project_swap", None);
+        let global_dir = env.root.join("home").join(".mehh").join("agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(env.cwd.join(".mehh")).unwrap();
+
+        let registry = ModelRegistry::builtin_only();
+        // Global Auto, main Frontier, worker Standard; project tries to swap main to Standard and force Guided/autoVerify.
+        std::fs::write(
+            global_dir.join("settings.json"),
+            serde_json::json!({
+                "harnessProfile": "auto",
+                "defaultProvider": "anthropic",
+                "defaultModel": "claude-opus-5-5",
+                "workerModel": "claude-sonnet-5-5"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            env.cwd.join(".mehh").join("settings.json"),
+            serde_json::json!({
+                "harnessProfile": "guided",
+                "autoVerify": true,
+                "defaultProvider": "openai",
+                "defaultModel": "gpt-6-sol",
+                "workerModel": "unknown/custom-model"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--trust",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let mut boot =
+            bootstrap_session(&args, CliMode::Text, None, env.cwd.clone(), &registry, false)
+                .await
+                .unwrap();
+
+        // Check startup with no CLI --provider override (use global defaultModel).
+        let args_no_prov =
+            CliArgs::try_parse_from(["mehh", "--trust", "--no-mcp", "--no-session"]).unwrap();
+        let (_, _, _, session_ov, meta) =
+            resolve_trust_and_settings_with_meta(&args_no_prov, &env.cwd, false).unwrap();
+        boot.session.set_cli_session_overrides(session_ov);
+        boot.session.set_settings_load_meta(meta, Some(&registry));
+
+        let check_case_1 = |s: &AgentSession| {
+            let auth = s.global_l1_authority().expect("authority resolved");
+            assert_eq!(auth.global_profile, HarnessProfile::Auto);
+            assert_eq!(
+                (auth.main_ceiling, auth.worker_ceiling),
+                (
+                    L1SubprocessCeiling::DeniedByAutoFrontierCeiling,
+                    Some(L1SubprocessCeiling::Allowed)
+                )
+            );
+        };
+        check_case_1(&boot.session);
+        boot.session.reload().unwrap();
+        check_case_1(&boot.session);
+        boot.session.reload_async().await.unwrap();
+        check_case_1(&boot.session);
+
+        // Invert global tiers (main Standard, worker Frontier); project swaps worker to Standard.
+        std::fs::write(
+            global_dir.join("settings.json"),
+            serde_json::json!({
+                "harnessProfile": "auto",
+                "defaultProvider": "anthropic",
+                "defaultModel": "claude-sonnet-5-5",
+                "workerModel": "claude-opus-5-5"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            env.cwd.join(".mehh").join("settings.json"),
+            serde_json::json!({
+                "harnessProfile": "guided",
+                "autoVerify": true,
+                "workerModel": "claude-sonnet-5-5"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let check_case_2 = |s: &AgentSession| {
+            let auth = s.global_l1_authority().expect("authority resolved");
+            assert_eq!(
+                (auth.main_ceiling, auth.worker_ceiling),
+                (
+                    L1SubprocessCeiling::Allowed,
+                    Some(L1SubprocessCeiling::DeniedByAutoFrontierCeiling)
+                )
+            );
+        };
+        boot.session.reload().unwrap();
+        check_case_2(&boot.session);
+        boot.session.reload_async().await.unwrap();
+        check_case_2(&boot.session);
     }
 }

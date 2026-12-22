@@ -3713,6 +3713,7 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 headers: None,
                 compat: None,
                 thinking_level_map: None,
+                tier: None,
             };
             let context = Context {
                 system_prompt: None,

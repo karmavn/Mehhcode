@@ -675,6 +675,9 @@ struct ReloadInputs {
     lead_provider: String,
     lead_api_key: Option<String>,
     has_explicit_api_key: bool,
+    override_harness_profile: Option<crate::settings::HarnessProfile>,
+    override_model: Option<String>,
+    override_provider: Option<String>,
     override_worker_model: Option<String>,
     override_lead_turns: Option<usize>,
     override_theme: Option<String>,
@@ -685,6 +688,8 @@ struct ReloadInputs {
 
 struct PreparedReload {
     settings: Settings,
+    settings_load_meta: crate::settings::SettingsLoadMeta,
+    global_l1_authority: crate::harness_policy::GlobalL1Authority,
     skills: Vec<Skill>,
     prompt_templates: Vec<PromptTemplate>,
     cached_context_files: Option<Vec<(PathBuf, String)>>,
@@ -812,6 +817,8 @@ pub struct AgentSession {
     sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
     /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
     pub cli_session_overrides: CliSessionOverrides,
+    settings_load_meta: Option<crate::settings::SettingsLoadMeta>,
+    global_l1_authority: Option<crate::harness_policy::GlobalL1Authority>,
     system_prompt_deferred: bool,
     deferred_default_subagent: bool,
     #[cfg(test)]
@@ -871,6 +878,8 @@ pub struct CliSessionOverrides {
     pub permission_mode: Option<crate::tool_inspection::PermissionMode>,
     pub default_permission_mode: Option<crate::tool_inspection::PermissionMode>,
     pub harness_profile: Option<crate::settings::HarnessProfile>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
     pub worker_model: Option<String>,
     pub lead_turns: Option<usize>,
     pub theme: Option<String>,
@@ -1265,6 +1274,8 @@ impl AgentSession {
                 skip_prompt_templates: options.skip_prompt_templates,
                 ..CliSessionOverrides::default()
             },
+            settings_load_meta: None,
+            global_l1_authority: None,
             system_prompt_deferred: options.defer_system_prompt,
             deferred_default_subagent: options.defer_system_prompt && !options.skip_default_tools,
             #[cfg(test)]
@@ -1703,6 +1714,27 @@ impl AgentSession {
     pub fn set_cli_session_overrides(&mut self, overrides: CliSessionOverrides) {
         self.cli_session_overrides = overrides;
         self.recompute_effective_sandbox_config();
+    }
+
+    /// Stores the pre-merge global settings snapshot and resolves [`GlobalL1Authority`]
+    /// strictly from global settings + CLI overrides + `registry`.
+    pub fn set_settings_load_meta(
+        &mut self,
+        meta: crate::settings::SettingsLoadMeta,
+        registry: Option<&crate::models_config::ModelRegistry>,
+    ) {
+        let authority = crate::harness_policy::resolve_global_l1_authority(
+            &meta,
+            &self.cli_session_overrides,
+            registry,
+        );
+        self.settings_load_meta = Some(meta);
+        self.global_l1_authority = Some(authority);
+    }
+
+    /// Returns the active pre-merge Level 1 verification authority, if resolved.
+    pub fn global_l1_authority(&self) -> Option<crate::harness_policy::GlobalL1Authority> {
+        self.global_l1_authority
     }
 
     pub fn no_approve(&self) -> bool {
@@ -2506,6 +2538,9 @@ impl AgentSession {
             lead_provider: self.model.provider.clone(),
             lead_api_key: self.api_key.clone(),
             has_explicit_api_key: self.has_explicit_api_key,
+            override_harness_profile: self.cli_session_overrides.harness_profile,
+            override_model: self.cli_session_overrides.model.clone(),
+            override_provider: self.cli_session_overrides.provider.clone(),
             override_worker_model: self.cli_session_overrides.worker_model.clone(),
             override_lead_turns: self.cli_session_overrides.lead_turns,
             override_theme: self.cli_session_overrides.theme.clone(),
@@ -2516,8 +2551,11 @@ impl AgentSession {
     }
 
     fn load_reload_inputs(inputs: &ReloadInputs) -> Result<PreparedReload> {
-        let mut settings =
-            crate::settings::SettingsManager::try_load_with_trust(&inputs.cwd, inputs.trusted)?;
+        let (mut settings, settings_load_meta) =
+            crate::settings::SettingsManager::load_with_meta_trust(&inputs.cwd, inputs.trusted)?;
+        if let Some(hp) = inputs.override_harness_profile {
+            settings.harness_profile = Some(hp);
+        }
         if let Some(ref wm) = inputs.override_worker_model {
             settings.worker_model = Some(wm.clone());
         }
@@ -2527,18 +2565,35 @@ impl AgentSession {
         if let Some(ref th) = inputs.override_theme {
             settings.theme = Some(th.clone());
         }
-        let worker_registry =
-            if settings.worker_model.is_some() || settings.auxiliary_model.is_some() {
-                Some(
-                    crate::models_config::ModelRegistry::load_with_discovered_or_default(
-                        inputs.models_file.as_deref(),
-                        None,
-                    )?
-                    .0,
-                )
-            } else {
-                None
-            };
+        let authority_cli = CliSessionOverrides {
+            harness_profile: inputs.override_harness_profile,
+            model: inputs.override_model.clone(),
+            provider: inputs.override_provider.clone(),
+            worker_model: inputs.override_worker_model.clone(),
+            ..CliSessionOverrides::default()
+        };
+        let needs_reg = settings.worker_model.is_some()
+            || settings.auxiliary_model.is_some()
+            || crate::harness_policy::needs_registry_for_global_authority(
+                &settings_load_meta,
+                &authority_cli,
+            );
+        let worker_registry = if needs_reg {
+            Some(
+                crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                    inputs.models_file.as_deref(),
+                    None,
+                )?
+                .0,
+            )
+        } else {
+            None
+        };
+        let global_l1_authority = crate::harness_policy::resolve_global_l1_authority(
+            &settings_load_meta,
+            &authority_cli,
+            worker_registry.as_ref(),
+        );
 
         let skills = if inputs.skip_skills {
             Vec::new()
@@ -2597,6 +2652,8 @@ impl AgentSession {
 
         Ok(PreparedReload {
             settings,
+            settings_load_meta,
+            global_l1_authority,
             skills,
             prompt_templates,
             cached_context_files,
@@ -2613,6 +2670,8 @@ impl AgentSession {
         let was_disk_off = self.settings.sandbox.as_ref().and_then(|s| s.network)
             == Some(mehh_sandbox::NetworkMode::Off);
         self.settings = prepared.settings;
+        self.settings_load_meta = Some(prepared.settings_load_meta);
+        self.global_l1_authority = Some(prepared.global_l1_authority);
         if let Some(hp) = self.cli_session_overrides.harness_profile {
             self.settings.harness_profile = Some(hp);
         }

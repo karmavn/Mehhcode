@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::types::{Model, ModelCompat, ModelCost};
+use crate::types::{Model, ModelCompat, ModelCost, ModelTier};
 
 static BUILTIN_MODELS: std::sync::LazyLock<Vec<Model>> =
     std::sync::LazyLock::new(build_builtin_models);
@@ -39,6 +39,7 @@ fn build_builtin_models() -> Vec<Model> {
                 force_adaptive_thinking: Some(true),
                 ..Default::default()
             }),
+            tier: Some(ModelTier::Standard),
             ..Default::default()
         },
         Model {
@@ -62,6 +63,7 @@ fn build_builtin_models() -> Vec<Model> {
                 force_adaptive_thinking: Some(true),
                 ..Default::default()
             }),
+            tier: Some(ModelTier::Frontier),
             ..Default::default()
         },
         Model {
@@ -85,6 +87,7 @@ fn build_builtin_models() -> Vec<Model> {
                 force_adaptive_thinking: Some(true),
                 ..Default::default()
             }),
+            tier: Some(ModelTier::Frontier),
             ..Default::default()
         },
         Model {
@@ -156,6 +159,7 @@ fn build_builtin_models() -> Vec<Model> {
                 supports_long_cache_retention: Some(true),
                 ..Default::default()
             }),
+            tier: Some(ModelTier::Frontier),
             ..Default::default()
         },
         Model {
@@ -248,6 +252,7 @@ fn build_builtin_models() -> Vec<Model> {
                 supports_long_cache_retention: Some(true),
                 ..Default::default()
             }),
+            tier: Some(ModelTier::Frontier),
             ..Default::default()
         },
         Model {
@@ -271,6 +276,7 @@ fn build_builtin_models() -> Vec<Model> {
                 supports_long_cache_retention: Some(true),
                 ..Default::default()
             }),
+            tier: Some(ModelTier::Standard),
             ..Default::default()
         },
         Model {
@@ -336,6 +342,7 @@ fn build_builtin_models() -> Vec<Model> {
             headers: None,
             ..Default::default()
         },
+        // Compact heuristic applies only to curated built-in flash/mini/small IDs; custom models stay `None`.
         Model {
             id: "deepseek/deepseek-v4.1-flash".to_string(),
             name: "DeepSeek V4.1 Flash (OpenRouter)".to_string(),
@@ -353,6 +360,7 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 1_000_000,
             max_tokens: 64_000,
             headers: None,
+            tier: Some(ModelTier::Compact),
             ..Default::default()
         },
 
@@ -734,6 +742,7 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 1_000_000,
             max_tokens: 64_000,
             headers: None,
+            tier: Some(ModelTier::Compact),
             ..Default::default()
         },
         Model {

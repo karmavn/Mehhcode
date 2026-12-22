@@ -115,6 +115,7 @@ fn model_for_case(case: &ProviderCase, base_url: &str) -> Model {
         headers: None,
         compat: None,
         thinking_level_map: None,
+        tier: None,
     }
 }
 

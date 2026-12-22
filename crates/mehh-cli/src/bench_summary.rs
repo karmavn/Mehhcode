@@ -76,7 +76,7 @@ pub(crate) fn build_summary(
         "trial": trial,
         "model": model.id,
         "provider": model.provider,
-        "tier": Value::Null,
+        "tier": model.tier,
         "solved": Value::Null,
         "exit_status": exit_status,
         "raw_harness_profile": raw_profile,

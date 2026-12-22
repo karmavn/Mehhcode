@@ -1012,6 +1012,7 @@ mod tests {
             headers: None,
             compat: None,
             thinking_level_map: None,
+            tier: None,
         };
         let entries = vec![SessionEntry {
             id: "u1".to_string(),

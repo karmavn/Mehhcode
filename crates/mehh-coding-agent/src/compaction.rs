@@ -2826,6 +2826,7 @@ mod tests {
             headers: None,
             compat: None,
             thinking_level_map: None,
+            tier: None,
         };
         model.reasoning = true;
         let prep = CompactionPreparation {
