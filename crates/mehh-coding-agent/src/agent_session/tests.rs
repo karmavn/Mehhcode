@@ -9387,4 +9387,104 @@ async fn dc_verify_early_return_and_flush_pending() {
             .0
             .is_empty()
     );
+
+    // Exercise real flush_pending_level1 fail-closed gates: cancelled, expired deadline, revoked mode
+    let guided_rt = crate::post_edit_check::AutoVerifyRuntime {
+        trusted: true,
+        no_approve: false,
+        harness_profile: crate::settings::HarnessProfile::Guided,
+        auto_verify: Some(true),
+        verify_timeouts: crate::settings::VerifyTimeouts::default(),
+    };
+    let make_flush_msg = || {
+        let mut m = mehh_ai::AssistantMessage::empty_for_model(&mehh_ai::faux_model());
+        m.timestamp = 777;
+        m.content = vec![AssistantContentBlock::ToolCall(ToolCall {
+            id: "w_flush".to_string(),
+            name: "write".to_string(),
+            arguments: serde_json::json!({ "path": "broken.py" }).as_object().unwrap().clone(),
+            arguments_error: None,
+            thought_signature: None,
+        })];
+        m
+    };
+    let make_ctx = |m: &mehh_ai::AssistantMessage| mehh_agent::types::AfterToolCallContext {
+        assistant_message: m.clone(),
+        tool_call: match &m.content[0] {
+            AssistantContentBlock::ToolCall(tc) => tc.clone(),
+            _ => unreachable!(),
+        },
+        args: serde_json::json!({ "path": "broken.py" }).as_object().unwrap().clone(),
+        result: mehh_agent::AgentToolResult::text("ok"),
+        is_error: false,
+        duration_ms: Some(1),
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: None,
+        },
+    };
+    let sb = Arc::new(RwLock::new(mehh_sandbox::SandboxConfig {
+        policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+        network: mehh_sandbox::NetworkMode::Off,
+        ..Default::default()
+    }));
+    let insp_chat = crate::tool_inspection::ToolInspectionManager::new_with_store(
+        crate::tool_inspection::PermissionMode::Chat,
+        dir.path().to_path_buf(),
+        crate::permissions::PermissionStore::default(),
+    );
+    let m = make_flush_msg();
+    let tracker = std::sync::Mutex::new(crate::post_edit_check::TurnModifiedFiles::default());
+    // 1) Cancelled token -> None & clears pending
+    mehh_ai::lock_recover(&tracker).record_succeeded(&make_ctx(&m), std::slice::from_ref(&py_file), false);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(crate::post_edit_check::flush_pending_level1(
+        &m,
+        dir.path(),
+        guided_rt,
+        Some(&sb),
+        Some(&insp_chat),
+        &tracker,
+        &cancelled,
+        None,
+        None,
+    )
+    .await
+    .is_none());
+    assert!(mehh_ai::lock_recover(&tracker).take_pending_for_turn(&m).0.is_empty());
+
+    // 2) Expired child deadline (0ms) -> None & clears pending
+    mehh_ai::lock_recover(&tracker).record_succeeded(&make_ctx(&m), std::slice::from_ref(&py_file), false);
+    assert!(crate::post_edit_check::flush_pending_level1(
+        &m,
+        dir.path(),
+        guided_rt,
+        Some(&sb),
+        Some(&insp_chat),
+        &tracker,
+        &CancellationToken::new(),
+        None,
+        Some(0),
+    )
+    .await
+    .is_none());
+    assert!(mehh_ai::lock_recover(&tracker).take_pending_for_turn(&m).0.is_empty());
+
+    // 3) Revoked permission mode (Chat) -> None & clears pending
+    mehh_ai::lock_recover(&tracker).record_succeeded(&make_ctx(&m), std::slice::from_ref(&py_file), false);
+    assert!(crate::post_edit_check::flush_pending_level1(
+        &m,
+        dir.path(),
+        guided_rt,
+        Some(&sb),
+        Some(&insp_chat),
+        &tracker,
+        &CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .is_none());
+    assert!(mehh_ai::lock_recover(&tracker).take_pending_for_turn(&m).0.is_empty());
 }

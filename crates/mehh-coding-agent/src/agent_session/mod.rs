@@ -1985,6 +1985,7 @@ impl AgentSession {
     /// and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
         self.pending_warnings.clear();
+        mehh_ai::lock_recover(&self.finish_verify_warnings).clear();
         self.session_sandbox_overrides = SessionSandboxOverrides::default();
         self.session_allowed_domains.clear();
         self.session_denied_domains.clear();

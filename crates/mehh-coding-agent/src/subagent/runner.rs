@@ -1547,18 +1547,11 @@ impl SubagentTool {
             });
             match final_ast {
                 Some(a) => {
-                    let mut text = a.text_content();
+                    let text = a.text_content();
                     let extra_verify = std::mem::take(
                         &mut *finish_warnings.lock().unwrap_or_else(PoisonError::into_inner),
                     );
-                    if !extra_verify.is_empty() {
-                        if !text.is_empty() {
-                            text.push_str("\n\n");
-                        }
-                        text.push_str("[post-edit verification]\n");
-                        text.push_str(&extra_verify.join("\n"));
-                    }
-                    if !text.trim().is_empty() {
+                    let mut res = if !text.trim().is_empty() {
                         Ok(ChildOutcome {
                             summary: text,
                             status: if budget_reached {
@@ -1590,7 +1583,15 @@ impl SubagentTool {
                             manifest,
                         )
                         .await
+                    };
+                    if let (Ok(ref mut child), false) = (&mut res, extra_verify.is_empty()) {
+                        if !child.summary.is_empty() {
+                            child.summary.push_str("\n\n");
+                        }
+                        child.summary.push_str("[auto-verify]\n");
+                        child.summary.push_str(&extra_verify.join("\n"));
                     }
+                    res
                 }
                 None => Err(ChildRunError::NoResponse),
             }

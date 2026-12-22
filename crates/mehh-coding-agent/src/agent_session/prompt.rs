@@ -1734,6 +1734,12 @@ impl AgentSession {
                             on_event.clone(),
                         )
                         .await;
+                        {
+                            let flushed: Vec<String> = std::mem::take(
+                                &mut *mehh_ai::lock_recover(&self.finish_verify_warnings),
+                            );
+                            self.pending_warnings.extend(flushed);
+                        }
                         continue;
                     }
                     Ok(false) => break,
@@ -1777,6 +1783,12 @@ impl AgentSession {
                         new_messages =
                             run_agent_loop(Vec::new(), retry_history, retry_config, on_event.clone())
                                 .await;
+                        {
+                            let flushed: Vec<String> = std::mem::take(
+                                &mut *mehh_ai::lock_recover(&self.finish_verify_warnings),
+                            );
+                            self.pending_warnings.extend(flushed);
+                        }
                         continue;
                     }
                     Ok(false) => {

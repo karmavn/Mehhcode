@@ -53,6 +53,9 @@ fn is_file_mutation_tool_call(
         return true;
     }
     if tc.name == "call_deferred_tool" {
+        if tc.arguments_error.is_some() {
+            return false;
+        }
         if let Some(cat) = catalog {
             if let Ok(unwrapped) =
                 crate::tool_search::unwrap_deferred_call_target(cat, &tc.arguments)
@@ -274,11 +277,7 @@ impl TurnModifiedFiles {
         &mut self,
         after_ctx: &AfterToolCallContext,
     ) -> (Vec<PathBuf>, bool) {
-        let snapshot = self.take_pending_for_turn(&after_ctx.assistant_message);
-        self.paths.clear();
-        self.cargo_meta_touched = false;
-        self.turn_key = None;
-        snapshot
+        self.take_pending_for_turn(&after_ctx.assistant_message)
     }
 
     /// Takes and clears the pending batch matching `assistant`'s batch key.
@@ -934,7 +933,11 @@ pub(crate) fn format_toolchain_outcome(
         | ToolchainCheckOutcome::NotFound
         | ToolchainCheckOutcome::Skipped => None,
         ToolchainCheckOutcome::Failed(msg) => {
-            (!msg.is_empty() && msg != "(no output)").then(|| format!("{label} failed:\n{msg}"))
+            if msg.is_empty() || msg == "(no output)" {
+                Some(format!("{label} failed (no output)"))
+            } else {
+                Some(format!("{label} failed:\n{msg}"))
+            }
         }
         ToolchainCheckOutcome::TimedOut(ms) => {
             Some(format!("{label} unverified: timed out after {ms}ms"))
@@ -984,11 +987,22 @@ fn classify_shell_outcome(
         }
         Err(err) => {
             let lower = err.to_ascii_lowercase();
-            if err.contains("Failed to spawn command")
-                || lower.contains("not found")
-                || lower.contains("no such file")
-                || lower.contains("cannot find")
-            {
+            let is_non_missing_error = lower.contains("permission denied")
+                || lower.contains("access is denied")
+                || lower.contains("sandbox")
+                || lower.contains("exec format")
+                || lower.contains("argument list too long")
+                || lower.contains("os error 5")
+                || lower.contains("os error 13");
+            let is_binary_missing = !is_non_missing_error
+                && (lower.contains("program not found")
+                    || lower.contains("command not found")
+                    || lower.contains("no such file or directory")
+                    || lower.contains("cannot find the file")
+                    || lower.contains("os error 2")
+                    || lower.contains("os error 3")
+                    || (lower.contains("not found") && !lower.contains("cwd")));
+            if is_binary_missing {
                 ToolchainCheckOutcome::NotFound
             } else if lower.contains("timed out") {
                 ToolchainCheckOutcome::TimedOut(timeout_ms)
@@ -1205,16 +1219,19 @@ async fn check_level1_batch(
         }
     }
 
-    let rust_timeout = effective_verify_timeout_ms(rt.verify_timeouts.rust_ms(), child_remaining_ms);
-    let python_timeout =
-        effective_verify_timeout_ms(rt.verify_timeouts.python_ms(), child_remaining_ms);
-    let ts_timeout = effective_verify_timeout_ms(rt.verify_timeouts.ts_ms(), child_remaining_ms);
-    let go_timeout = effective_verify_timeout_ms(rt.verify_timeouts.go_ms(), child_remaining_ms);
+    let batch_deadline = child_remaining_ms
+        .map(|rem| tokio::time::Instant::now() + std::time::Duration::from_millis(rem));
+    let next_timeout = |configured_ms: u64| -> u64 {
+        let rem = batch_deadline
+            .map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64);
+        effective_verify_timeout_ms(configured_ms, rem)
+    };
 
     for (manifest_dir, pkg_name) in checked_cargo_pkgs {
         if cancel.is_cancelled() {
             break;
         }
+        let rust_timeout = next_timeout(rt.verify_timeouts.rust_ms());
         let mut args = vec!["check".to_string()];
         if let Some(ref pkg) = pkg_name {
             args.push("-p".to_string());
@@ -1257,11 +1274,12 @@ async fn check_level1_batch(
             file_str,
         ];
         let mut outcome = if !python_denied {
+            let py_timeout = next_timeout(rt.verify_timeouts.python_ms());
             run_sandboxed_toolchain_check(
                 "python",
                 &args,
                 cwd,
-                python_timeout,
+                py_timeout,
                 sandbox_cfg,
                 cancel.clone(),
                 proxy_pool,
@@ -1271,11 +1289,12 @@ async fn check_level1_batch(
             ToolchainCheckOutcome::NotFound
         };
         if matches!(outcome, ToolchainCheckOutcome::NotFound) && !python3_denied {
+            let py_timeout = next_timeout(rt.verify_timeouts.python_ms());
             outcome = run_sandboxed_toolchain_check(
                 "python3",
                 &args,
                 cwd,
-                python_timeout,
+                py_timeout,
                 sandbox_cfg,
                 cancel.clone(),
                 proxy_pool,
@@ -1291,6 +1310,7 @@ async fn check_level1_batch(
         if cancel.is_cancelled() {
             break;
         }
+        let ts_timeout = next_timeout(rt.verify_timeouts.ts_ms());
         let args = vec![
             tsc_script.to_string_lossy().into_owned(),
             "--noEmit".to_string(),
@@ -1316,6 +1336,7 @@ async fn check_level1_batch(
         if cancel.is_cancelled() {
             break;
         }
+        let go_timeout = next_timeout(rt.verify_timeouts.go_ms());
         let temp_gocache =
             std::env::temp_dir().join(format!("mehh-gocache-{}", uuid::Uuid::now_v7()));
         let _ = tokio::fs::create_dir_all(&temp_gocache).await;
@@ -2047,11 +2068,12 @@ fn foo<'a>(x: &'a str) -> &'static str {
         .await;
         assert_eq!(tracker.lock().unwrap().paths.len(), 1);
 
-        let last_err = make_after_ctx(
+        let mut last_err = make_after_ctx(
             vec![("w1", "write", "a.rs"), ("p2", "apply_patch", "")],
             1,
             true,
         );
+        last_err.assistant_message = first_ok.assistant_message.clone();
         let _ = verify_modified_files(
             &last_err,
             dir.path(),
@@ -2315,8 +2337,25 @@ fn foo<'a>(x: &'a str) -> &'static str {
         let note = format_toolchain_outcome("cargo check", &missing_status).unwrap();
         assert!(!note.to_ascii_lowercase().contains("passed"));
 
-        let not_found = classify_shell_outcome(Err("Failed to spawn command: missing".into()), 4_000, false);
+        let not_found = classify_shell_outcome(
+            Err("Failed to spawn command: No such file or directory (os error 2)".into()),
+            4_000,
+            false,
+        );
         assert_eq!(not_found, ToolchainCheckOutcome::NotFound);
+
+        let perm_err = classify_shell_outcome(
+            Err("Failed to spawn command: Permission denied (os error 13)".into()),
+            4_000,
+            false,
+        );
+        assert!(
+            matches!(perm_err, ToolchainCheckOutcome::InfrastructureError(_)),
+            "permission denied must NOT be swallowed as NotFound: {perm_err:?}"
+        );
+
+        let aborted = classify_shell_outcome(mk("", None, Some("Command aborted")), 4_000, false);
+        assert_eq!(aborted, ToolchainCheckOutcome::Cancelled);
 
         let skipped = ToolchainCheckOutcome::Skipped;
         assert!(format_toolchain_outcome("cargo check", &skipped).is_none());
@@ -2324,6 +2363,13 @@ fn foo<'a>(x: &'a str) -> &'static str {
         let failed = ToolchainCheckOutcome::Failed("syntax error".to_string());
         let failed_note = format_toolchain_outcome("python ast check", &failed).unwrap();
         assert!(failed_note.contains("failed") && !failed_note.contains("passed"));
+
+        let empty_failed = format_toolchain_outcome(
+            "cargo check",
+            &ToolchainCheckOutcome::Failed(String::new()),
+        )
+        .expect("empty Failed output must still be reported");
+        assert!(empty_failed.contains("failed") && empty_failed.contains("no output"));
     }
 
     #[test]
@@ -2466,6 +2512,17 @@ fn foo<'a>(x: &'a str) -> &'static str {
 
         // Without catalog, invalid/unwrapped deferred call is not treated as mutation
         assert!(is_last_file_mutation_in_batch(&first, None));
+
+        // Malformed JSON arguments_error on deferred call must NOT count as mutation
+        let mut malformed = assistant.clone();
+        if let AssistantContentBlock::ToolCall(ref mut tc) = malformed.content[1] {
+            tc.arguments_error = Some("truncated JSON".to_string());
+        }
+        let first_with_malformed = AfterToolCallContext {
+            assistant_message: malformed,
+            ..first.clone()
+        };
+        assert!(is_last_file_mutation_in_batch(&first_with_malformed, Some(&catalog)));
 
         // TurnModifiedFiles::take_pending_for_turn only clears matching batch key
         let mut tracker = TurnModifiedFiles::with_catalog(Some(catalog));
