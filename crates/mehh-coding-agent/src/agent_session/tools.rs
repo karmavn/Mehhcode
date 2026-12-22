@@ -36,6 +36,54 @@ pub(crate) fn subagent_cache_retention(
     }
 }
 
+pub(super) fn is_mcp_tool_name(name: &str) -> bool {
+    name.starts_with("mcp__")
+        || matches!(
+            name,
+            "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+        )
+}
+
+fn is_deferred_proxy_name(name: &str) -> bool {
+    matches!(name, "tool_search" | "call_deferred_tool")
+}
+
+fn history_uses_deferred_proxies(session: &crate::session::SessionManager) -> bool {
+    session.active_path_entries().iter().any(|entry| match &entry.kind {
+        crate::session::SessionEntryKind::Message {
+            message: mehh_ai::Message::Assistant(ast),
+        } => ast.content.iter().any(|b| match b {
+            mehh_ai::AssistantContentBlock::ToolCall(tc) => is_deferred_proxy_name(&tc.name),
+            _ => false,
+        }),
+        crate::session::SessionEntryKind::Message {
+            message: mehh_ai::Message::ToolResult(tr),
+        } => is_deferred_proxy_name(&tr.tool_name),
+        _ => false,
+    })
+}
+
+fn allowed_by_tool_filter(
+    filter: Option<&super::ToolReloadFilter>,
+    name: &str,
+) -> bool {
+    match filter {
+        Some(super::ToolReloadFilter::Cli(f)) => f.allows_tool(name),
+        Some(super::ToolReloadFilter::Allowlist(set)) => set.contains(name),
+        None => true,
+    }
+}
+
+fn core4_shell_name(pool: &[Arc<dyn AgentTool>]) -> Option<&'static str> {
+    if pool.iter().any(|t| t.name() == "bash") {
+        Some("bash")
+    } else if pool.iter().any(|t| t.name() == "powershell") {
+        Some("powershell")
+    } else {
+        None
+    }
+}
+
 fn strip_mcp_tools(tools: &mut Vec<Arc<dyn AgentTool>>) {
     tools.retain(|t| {
         !t.name().starts_with("mcp__")
@@ -137,18 +185,9 @@ impl AgentSession {
         if let Some(ref mut custom) = self.subagent_child_tools {
             custom.extend(visible_mcp.iter().cloned());
         }
-        self.tools.extend(visible_mcp);
-
-        if !deferred_mcp.is_empty() {
-            self.enable_deferred_mcp_tools(deferred_mcp);
-            self.refresh_subagent_tool_only();
-        } else {
-            if self.deferred_catalog.is_some() {
-                self.clear_deferred_mcp_tools();
-            }
-            self.rebuild_system_prompt_if_ready();
-            self.refresh_subagent_tool_only();
-        }
+        self.visible_mcp_tools = visible_mcp;
+        self.deferred_mcp_tools = deferred_mcp;
+        self.rebuild_tool_exposure();
     }
 
     /// Synchronizes updated MCP tools into the session, updating the deferred catalog in-place.
@@ -162,12 +201,140 @@ impl AgentSession {
         mcp_tools: Vec<Arc<dyn AgentTool>>,
         policy: McpDeferralPolicy,
     ) {
-        strip_mcp_tools(&mut self.tools);
+        strip_mcp_tools(&mut self.visible_mcp_tools);
         if let Some(ref mut custom) = self.subagent_child_tools {
             strip_mcp_tools(custom);
         }
+        self.deferred_mcp_tools.clear();
         self.mcp_deferral_policy = policy.clone();
         self.apply_mcp_tools(mcp_tools, &policy);
+    }
+
+    /// Returns the deduplicated builtin tool pool permitted by the current filter
+    /// (including builtins currently deferred under Minimal `Core4WithDeferred`).
+    pub(crate) fn allowed_builtin_tools_pool(&self) -> Vec<Arc<dyn AgentTool>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for tool in &self.eager_builtin_source {
+            let name = tool.name();
+            if is_deferred_proxy_name(name) || is_mcp_tool_name(name) {
+                continue;
+            }
+            if !allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name) {
+                continue;
+            }
+            if seen.insert(name.to_string()) {
+                out.push(Arc::clone(tool));
+            }
+        }
+        out
+    }
+
+    /// Partitions allowed builtin and MCP tools into eager view vs deferred catalog
+    /// according to the frozen `session_policy.tool_exposure`, preserving `undo_store`
+    /// instances and keeping read-only fallback proxy schemas when history references them.
+    pub fn rebuild_tool_exposure(&mut self) {
+        self.rebuild_tool_exposure_inner(true);
+    }
+
+    pub(super) fn rebuild_tool_exposure_inner(&mut self, refresh_subagent: bool) {
+        let allowed_builtins = self.allowed_builtin_tools_pool();
+        let mut eager: Vec<Arc<dyn AgentTool>> = Vec::new();
+        let mut deferred_builtins: Vec<Arc<dyn AgentTool>> = Vec::new();
+
+        match self.session_policy.tool_exposure {
+            crate::harness_policy::ToolExposure::Core4WithDeferred => {
+                let shell_keep = core4_shell_name(&allowed_builtins);
+                let mut eager_names: Vec<&str> = vec!["read", "edit", "write"];
+                if let Some(sh) = shell_keep {
+                    eager_names.push(sh);
+                }
+                for target in eager_names {
+                    if let Some(tool) = allowed_builtins.iter().find(|t| t.name() == target) {
+                        eager.push(Arc::clone(tool));
+                    }
+                }
+                for tool in allowed_builtins {
+                    let name = tool.name();
+                    if !eager.iter().any(|e| e.name() == name) {
+                        deferred_builtins.push(tool);
+                    }
+                }
+            }
+            crate::harness_policy::ToolExposure::Full
+            | crate::harness_policy::ToolExposure::ExactAllowlist => {
+                eager = allowed_builtins;
+            }
+        }
+
+        // Append allowed visible MCP tools without duplicates.
+        let exclude_set = match &self.tool_reload_filter {
+            Some(super::ToolReloadFilter::Cli(f)) => Some(&f.exclude),
+            _ => None,
+        };
+        let mcp_allowed = |name: &str| !exclude_set.is_some_and(|ex| ex.contains(name));
+        for tool in &self.visible_mcp_tools {
+            let name = tool.name();
+            if is_deferred_proxy_name(name) || !mcp_allowed(name) {
+                continue;
+            }
+            if !eager.iter().any(|e| e.name() == name) {
+                eager.push(Arc::clone(tool));
+            }
+        }
+
+        self.deferred_builtin_tools = deferred_builtins;
+        let mut combined_deferred = Vec::new();
+        let mut deferred_seen = std::collections::HashSet::new();
+        for tool in self
+            .deferred_builtin_tools
+            .iter()
+            .chain(self.deferred_mcp_tools.iter())
+        {
+            let name = tool.name();
+            if is_deferred_proxy_name(name) {
+                continue;
+            }
+            if is_mcp_tool_name(name) && !mcp_allowed(name) {
+                continue;
+            }
+            if !is_mcp_tool_name(name)
+                && !allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name)
+            {
+                continue;
+            }
+            if !eager.iter().any(|e| e.name() == name) && deferred_seen.insert(name.to_string()) {
+                combined_deferred.push(Arc::clone(tool));
+            }
+        }
+
+        let need_proxy_history = history_uses_deferred_proxies(&self.session);
+        if !combined_deferred.is_empty() || need_proxy_history {
+            let catalog = if let Some(ref existing) = self.deferred_catalog {
+                existing.replace_deferred(combined_deferred);
+                Arc::clone(existing)
+            } else {
+                let catalog = Arc::new(DeferredToolCatalog::new(combined_deferred));
+                self.dynamic_tools = catalog.dynamic_tools_handle();
+                self.deferred_catalog = Some(Arc::clone(&catalog));
+                catalog
+            };
+            mehh_ai::write_recover(&self.dynamic_tools).clear();
+            eager.push(Arc::new(ToolSearchTool::new_cache_invariant(Arc::clone(
+                &catalog,
+            ))));
+            eager.push(Arc::new(DeferredCallTool::new(catalog)));
+        } else {
+            mehh_ai::write_recover(&self.dynamic_tools).clear();
+            self.deferred_catalog = None;
+        }
+
+        self.tools = eager;
+        if refresh_subagent {
+            self.refresh_subagent_tool_only();
+        }
+        self.sync_spill_hint();
+        self.rebuild_system_prompt_if_ready();
     }
 
     /// Returns the deferred tool catalog handle, if active.
@@ -180,40 +347,20 @@ impl AgentSession {
         &self.mcp_deferral_policy
     }
 
-    /// Clears deferred `tool_search` tools prior to resynchronizing MCP tools.
+    /// Clears deferred MCP tools without dropping deferred builtin tools.
     pub fn clear_deferred_mcp_tools(&mut self) {
-        mehh_ai::write_recover(&self.dynamic_tools).clear();
-        self.deferred_catalog = None;
-        self.tools
-            .retain(|t| t.name() != "tool_search" && t.name() != "call_deferred_tool");
-        self.sync_spill_hint();
+        self.deferred_mcp_tools.clear();
+        self.rebuild_tool_exposure();
     }
 
-    /// Registers deferred tools behind cache-invariant `tool_search` and `call_deferred_tool`
-    /// without mutating `dynamic_tools`.
+    /// Registers deferred MCP tools behind cache-invariant `tool_search` and `call_deferred_tool`
+    /// without mutating `dynamic_tools` or dropping deferred builtin tools.
     pub fn enable_deferred_mcp_tools(&mut self, deferred: Vec<Arc<dyn AgentTool>>) {
         if deferred.is_empty() {
             return;
         }
-        let catalog = if let Some(ref existing) = self.deferred_catalog {
-            existing.replace_deferred(deferred);
-            Arc::clone(existing)
-        } else {
-            let catalog = Arc::new(DeferredToolCatalog::new(deferred));
-            self.dynamic_tools = catalog.dynamic_tools_handle();
-            self.deferred_catalog = Some(Arc::clone(&catalog));
-            catalog
-        };
-        mehh_ai::write_recover(&self.dynamic_tools).clear();
-        self.tools
-            .retain(|t| t.name() != "tool_search" && t.name() != "call_deferred_tool");
-        self.tools
-            .push(Arc::new(ToolSearchTool::new_cache_invariant(Arc::clone(
-                &catalog,
-            ))));
-        self.tools.push(Arc::new(DeferredCallTool::new(catalog)));
-        self.sync_spill_hint();
-        self.rebuild_system_prompt_if_ready();
+        self.deferred_mcp_tools = deferred;
+        self.rebuild_tool_exposure();
     }
 
     pub(super) fn build_subagent_tool(&self, child_tools: Vec<Arc<dyn AgentTool>>) -> Arc<dyn AgentTool> {
@@ -335,10 +482,23 @@ impl AgentSession {
         self.subagent_reload_filter = filter;
         self.subagent_child_tools = Some(child_tools.clone());
         let updated = self.build_subagent_tool(child_tools);
+        if let Some(slot) = self
+            .eager_builtin_source
+            .iter_mut()
+            .find(|t| t.name() == "subagent")
+        {
+            *slot = Arc::clone(&updated);
+        } else {
+            self.eager_builtin_source.push(Arc::clone(&updated));
+        }
         if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == "subagent") {
             *slot = updated;
-        } else {
+        } else if self.session_policy.tool_exposure
+            != crate::harness_policy::ToolExposure::Core4WithDeferred
+        {
             self.tools.push(updated);
+        } else {
+            self.rebuild_tool_exposure();
         }
         self.rebuild_system_prompt_if_ready();
     }
@@ -349,14 +509,33 @@ impl AgentSession {
     }
 
     pub(super) fn refresh_subagent_tool_only(&mut self) {
-        if !self.tools.iter().any(|t| t.name() == "subagent") {
+        let has_in_tools = self.tools.iter().any(|t| t.name() == "subagent");
+        let has_in_source = self
+            .eager_builtin_source
+            .iter()
+            .any(|t| t.name() == "subagent");
+        if !has_in_tools && !has_in_source {
             return;
         }
         let child_tools = self
             .subagent_child_tools
             .clone()
-            .unwrap_or_else(|| self.tools.clone());
+            .unwrap_or_else(|| self.allowed_builtin_tools_pool());
         let updated = self.build_subagent_tool(child_tools);
+        if let Some(slot) = self
+            .eager_builtin_source
+            .iter_mut()
+            .find(|t| t.name() == "subagent")
+        {
+            *slot = Arc::clone(&updated);
+        }
+        if let Some(slot) = self
+            .deferred_builtin_tools
+            .iter_mut()
+            .find(|t| t.name() == "subagent")
+        {
+            *slot = Arc::clone(&updated);
+        }
         if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == "subagent") {
             *slot = updated;
         }

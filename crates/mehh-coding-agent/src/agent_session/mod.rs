@@ -760,6 +760,10 @@ pub struct AgentSession {
     pub models_file: Option<PathBuf>,
     dynamic_tools: Arc<RwLock<Vec<Arc<dyn AgentTool>>>>,
     deferred_catalog: Option<Arc<DeferredToolCatalog>>,
+    eager_builtin_source: Vec<Arc<dyn AgentTool>>,
+    visible_mcp_tools: Vec<Arc<dyn AgentTool>>,
+    deferred_builtin_tools: Vec<Arc<dyn AgentTool>>,
+    deferred_mcp_tools: Vec<Arc<dyn AgentTool>>,
     mcp_deferral_policy: McpDeferralPolicy,
     pub inspection_manager: Arc<crate::tool_inspection::ToolInspectionManager>,
     /// Shared with `before_tool_call` and the subagent interceptor so `set_approval_handler`
@@ -1258,6 +1262,10 @@ impl AgentSession {
             models_file: None,
             dynamic_tools: Arc::new(RwLock::new(Vec::new())),
             deferred_catalog: None,
+            eager_builtin_source: Vec::new(),
+            visible_mcp_tools: Vec::new(),
+            deferred_builtin_tools: Vec::new(),
+            deferred_mcp_tools: Vec::new(),
             mcp_deferral_policy: McpDeferralPolicy::default(),
             inspection_manager,
             approval_handler_slot,
@@ -1326,8 +1334,8 @@ impl AgentSession {
             if !options.skip_skills {
                 base_tools.push(agent.build_load_skill_tool());
             }
-            agent.tools = base_tools;
-            agent.sync_spill_hint();
+            agent.eager_builtin_source = base_tools;
+            agent.rebuild_tool_exposure();
         }
         agent.rebuild_system_prompt_if_ready();
         agent
@@ -1867,6 +1875,7 @@ impl AgentSession {
         self.session_policy =
             crate::harness_policy::SessionHarnessPolicy::resolve(profile, &self.model, &filter);
         self.refresh_turn_policy_for_active_model();
+        self.rebuild_tool_exposure();
         self.rebuild_system_prompt();
     }
 
@@ -2212,6 +2221,7 @@ impl AgentSession {
         self.audit_log
             .set_session_id(self.session.session_id().to_string());
         self.refresh_session_policy_from_current_overrides();
+        self.rebuild_tool_exposure();
         self.rebuild_system_prompt_if_ready();
     }
 
@@ -2610,23 +2620,33 @@ impl AgentSession {
     }
 
     fn set_tools_inner(&mut self, tools: Vec<Arc<dyn AgentTool>>, filter: Option<ToolReloadFilter>) {
+        let had_proxy = tools.iter().any(|t| t.name() == "tool_search")
+            && tools.iter().any(|t| t.name() == "call_deferred_tool");
         self.tool_reload_filter = filter;
         if self.system_prompt_deferred {
             self.refresh_session_policy_from_current_overrides();
         }
-        self.tools = tools;
+        let mut builtins = Vec::new();
+        let mut vis_mcp = Vec::new();
+        for tool in tools {
+            if matches!(tool.name(), "tool_search" | "call_deferred_tool") {
+                continue;
+            }
+            if tools::is_mcp_tool_name(tool.name()) {
+                vis_mcp.push(tool);
+            } else {
+                builtins.push(tool);
+            }
+        }
+        self.eager_builtin_source = builtins;
+        self.visible_mcp_tools = vis_mcp;
+        if !had_proxy {
+            self.deferred_mcp_tools.clear();
+        }
         self.subagent_child_tools = None;
         self.subagent_reload_filter = None;
         self.deferred_default_subagent = false;
-        if self.deferred_catalog.is_some()
-            && (!self.tools.iter().any(|t| t.name() == "tool_search")
-                || !self.tools.iter().any(|t| t.name() == "call_deferred_tool"))
-        {
-            self.clear_deferred_mcp_tools();
-        }
-        self.refresh_subagent_tool();
-        self.sync_spill_hint();
-        self.rebuild_system_prompt_if_ready();
+        self.rebuild_tool_exposure();
     }
 
     /// Returns a slice of the active tools.
@@ -2651,18 +2671,22 @@ impl AgentSession {
     /// Marks deferred bootstrap setup complete, attaches any deferred default `subagent` tool,
     /// and builds `system_prompt` once.
     pub fn finish_bootstrap_system_prompt(&mut self) {
-        self.system_prompt_deferred = false;
-        if std::mem::take(&mut self.deferred_default_subagent) {
-            let subagent = self.build_subagent_tool(self.tools.clone());
+        let was_deferred = std::mem::replace(&mut self.system_prompt_deferred, false);
+        let built_subagent = if std::mem::take(&mut self.deferred_default_subagent) {
+            let subagent = self.build_subagent_tool(self.allowed_builtin_tools_pool());
             let insert_pos = self
-                .tools
+                .eager_builtin_source
                 .iter()
                 .position(|t| t.name() == "todo")
-                .unwrap_or(self.tools.len());
-            self.tools.insert(insert_pos, subagent);
+                .unwrap_or(self.eager_builtin_source.len());
+            self.eager_builtin_source.insert(insert_pos, subagent);
+            true
+        } else {
+            false
+        };
+        if was_deferred || built_subagent {
+            self.rebuild_tool_exposure_inner(false);
         }
-        self.sync_spill_hint();
-        self.rebuild_system_prompt();
     }
 
     /// Rebuilds the structured system prompt from current tools, skills, and preserved prompt overrides.
@@ -3129,7 +3153,7 @@ impl AgentSession {
         };
 
         sync_web(
-            &mut self.tools,
+            &mut self.eager_builtin_source,
             self.tool_reload_filter.as_ref(),
             self.initial_web_tools_eligible,
         );
@@ -3137,9 +3161,7 @@ impl AgentSession {
             sync_web(child_tools, self.subagent_reload_filter.as_ref(), false);
         }
 
-        self.refresh_subagent_tool_only();
-
-        self.sync_spill_hint();
+        self.rebuild_tool_exposure();
         self.rebuild_system_prompt();
     }
 

@@ -2580,6 +2580,37 @@ fn all_workspace_agent_tools_declare_explicit_read_only_and_mcp_strip_stays_in_s
             "strip_mcp_tools in agent_session/tools.rs missing `{expected}` (has: {strip_literals:?})"
         );
     }
+
+    // Clearing deferred MCP tools must only clear `deferred_mcp_tools` and rebuild
+    // unified exposure so deferred builtin tools are never lost on MCP clear/resync.
+    let clear_start = session_tools_views
+        .comment_free
+        .find("fn clear_deferred_mcp_tools(")
+        .expect("clear_deferred_mcp_tools must exist in agent_session/tools.rs");
+    let clear_open = session_tools_views.code_only[clear_start..]
+        .find('{')
+        .map(|o| clear_start + o)
+        .expect("clear_deferred_mcp_tools body");
+    let clear_close = extract_brace_span(&session_tools_views.code_only, clear_open)
+        .expect("clear_deferred_mcp_tools brace span")
+        .1;
+    let clear_body = &session_tools_views.code_only[clear_open..=clear_close];
+    assert!(
+        clear_body.contains("self.deferred_mcp_tools.clear()"),
+        "clear_deferred_mcp_tools must clear only deferred_mcp_tools"
+    );
+    assert!(
+        clear_body.contains("self.rebuild_tool_exposure()"),
+        "clear_deferred_mcp_tools must delegate to rebuild_tool_exposure()"
+    );
+    assert!(
+        !clear_body.contains("self.deferred_catalog = None"),
+        "clear_deferred_mcp_tools must not drop deferred_catalog directly (would lose deferred builtins)"
+    );
+    assert!(
+        !clear_body.contains("deferred_builtin_tools"),
+        "clear_deferred_mcp_tools must never mutate deferred_builtin_tools"
+    );
 }
 
 #[test]

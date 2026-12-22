@@ -9886,3 +9886,192 @@ async fn dc_policy_project_swap_and_explicit_switch() {
     assert_eq!(session.session_policy().profile, HarnessProfile::Guided);
     assert_eq!(session.turn_policy().profile, HarnessProfile::Guided);
 }
+
+#[test]
+fn dc_exposure_minimal_and_allowlist() {
+    use crate::settings::HarnessProfile;
+
+    let dir = crate::TempTestDir::new("dc_exposure_minimal");
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_frontier_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(HarnessProfile::Minimal),
+            ..Settings::default()
+        },
+        true,
+    );
+    let eager: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
+    let expected_shell = if cfg!(windows) && !eager.contains(&"bash") {
+        "powershell"
+    } else {
+        "bash"
+    };
+    assert_eq!(
+        eager,
+        vec![
+            "read",
+            "edit",
+            "write",
+            expected_shell,
+            "tool_search",
+            "call_deferred_tool"
+        ]
+    );
+    let cat = session.deferred_catalog().expect("minimal defers non-core4 builtins");
+    assert!(!cat.lookup_by_names(&["grep".to_string()]).0.is_empty());
+
+    // Exact allowlist `--tools bash` must not add proxies when no history/deferred MCP exists.
+    let mut bash_only_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_frontier_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(HarnessProfile::Minimal),
+            ..Settings::default()
+        },
+        true,
+    );
+    let only_bash = mehh_tools::select_coding_tools_with_options(
+        dir.path().to_path_buf(),
+        Some(&[expected_shell.to_string()]),
+        &[],
+        bash_only_session.tool_runtime_options(),
+    )
+    .unwrap();
+    let inc = [expected_shell.to_string()].into_iter().collect();
+    let excl = ["grep".to_string()].into_iter().collect();
+    bash_only_session.set_tools_with_filter(
+        only_bash,
+        crate::agent_session::CliToolFilter {
+            no_builtin: false,
+            include: Some(inc),
+            exclude: excl,
+        },
+    );
+    let bash_only: Vec<&str> = bash_only_session.tools().iter().map(|t| t.name()).collect();
+    assert_eq!(bash_only, vec![expected_shell]);
+    assert!(bash_only_session.deferred_catalog().is_none());
+
+    // Excluded `grep` must never appear in eager or deferred catalog.
+    let mut excl_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_frontier_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(HarnessProfile::Minimal),
+            ..Settings::default()
+        },
+        true,
+    );
+    let all_builtins = excl_session.allowed_builtin_tools_pool();
+    excl_session.set_tools_with_filter(
+        all_builtins,
+        crate::agent_session::CliToolFilter {
+            no_builtin: false,
+            include: None,
+            exclude: ["grep".to_string()].into_iter().collect(),
+        },
+    );
+    let mut all_names: Vec<String> = excl_session
+        .tools()
+        .iter()
+        .map(|t| t.name().to_string())
+        .collect();
+    if let Some(c) = excl_session.deferred_catalog() {
+        all_names.extend(
+            c.lookup_by_names(&["grep".to_string()])
+                .0
+                .into_iter()
+                .map(|t| t.name().to_string()),
+        );
+    }
+    assert!(!all_names.contains(&"grep".to_string()));
+}
+
+#[tokio::test]
+async fn dc_exposure_resume_preserves_history_schemas_and_builtins() {
+    use crate::settings::HarnessProfile;
+
+    let dir = crate::TempTestDir::new("dc_exposure_resume");
+    let mut sm = SessionManager::in_memory(dir.path());
+    let mut ast = mehh_ai::faux_assistant_message("");
+    ast.content = vec![mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+        id: "disp1".to_string(),
+        name: "call_deferred_tool".to_string(),
+        arguments: serde_json::json!({ "name": "mcp__srv__echo", "arguments": {} })
+            .as_object()
+            .unwrap()
+            .clone(),
+        arguments_error: None,
+        thought_signature: None,
+    })];
+    sm.append_message(Message::Assistant(ast)).unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_frontier_model(),
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings {
+            harness_profile: Some(HarnessProfile::Minimal),
+            ..Settings::default()
+        },
+        true,
+    );
+    let old_builtin_ids: Vec<String> = session
+        .deferred_catalog()
+        .unwrap()
+        .lookup_by_names(&["grep".to_string(), "find".to_string(), "ls".to_string()])
+        .0
+        .into_iter()
+        .map(|t| t.name().to_string())
+        .collect();
+
+    // Sync/clear MCP twice and refresh web tools: deferred builtins must survive!
+    session.sync_mcp_tools(Vec::new());
+    session.clear_deferred_mcp_tools();
+    session.refresh_web_tools();
+    session.sync_mcp_tools(Vec::new());
+    session.clear_deferred_mcp_tools();
+
+    let new_builtin_ids: Vec<String> = session
+        .deferred_catalog()
+        .unwrap()
+        .lookup_by_names(&["grep".to_string(), "find".to_string(), "ls".to_string()])
+        .0
+        .into_iter()
+        .map(|t| t.name().to_string())
+        .collect();
+    assert_eq!(old_builtin_ids, new_builtin_ids);
+
+    // Switch to Guided (no deferred builtins, no deferred MCP) while history references dispatcher:
+    // both proxy schemas remain present, but forbidden dispatch fails closed!
+    session.set_harness_profile_explicit(HarnessProfile::Guided);
+    let names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
+    let schema_has_both =
+        names.contains(&"tool_search") && names.contains(&"call_deferred_tool");
+    assert!(schema_has_both);
+    let dispatcher = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "call_deferred_tool")
+        .unwrap()
+        .clone();
+    let forbidden_dispatch = dispatcher
+        .execute(
+            "t_forbid",
+            serde_json::json!({ "name": "mcp__srv__echo", "arguments": {} })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+    assert!(forbidden_dispatch.is_err());
+}
