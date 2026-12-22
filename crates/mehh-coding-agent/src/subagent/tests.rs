@@ -1937,3 +1937,198 @@ async fn subagent_reports_files_read_and_excludes_modified_files() {
     assert_eq!(files_read, &[json!("only_read.txt")]);
     assert_eq!(files_touched, &[json!("read_then_edit.txt")]);
 }
+
+#[test]
+fn dc_child_matrix_intersects_five_modes_and_two_profiles() {
+    use crate::harness_policy::SessionHarnessPolicy;
+    use crate::settings::HarnessProfile;
+    use std::collections::HashSet;
+
+    let dir = crate::TempTestDir::new("dc_child_matrix");
+    let mut all_tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub_parent = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        None,
+        all_tools.clone(),
+        0,
+    );
+    // Include nested subagent & deferred proxy tools in parent pool to prove they are always stripped.
+    let catalog = Arc::new(crate::tool_search::DeferredToolCatalog::new(Vec::new()));
+    all_tools.push(Arc::new(sub_parent));
+    all_tools.push(Arc::new(crate::tool_search::ToolSearchTool::new_cache_invariant(
+        Arc::clone(&catalog),
+    )));
+    all_tools.push(Arc::new(crate::tool_search::DeferredCallTool::new(catalog)));
+
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        None,
+        all_tools.clone(),
+        0,
+    );
+    let active_shell = if all_tools.iter().any(|t| t.name() == "bash") {
+        "bash"
+    } else {
+        "powershell"
+    };
+
+    let minimal_policy = SessionHarnessPolicy::resolve(
+        HarnessProfile::Minimal,
+        &mehh_ai::faux_frontier_model(),
+        &crate::agent_session::CliToolFilter::default(),
+    );
+    let guided_policy = SessionHarnessPolicy::resolve(
+        HarnessProfile::Guided,
+        &mehh_ai::faux_standard_model(),
+        &crate::agent_session::CliToolFilter::default(),
+    );
+
+    let allowed: HashSet<&str> = all_tools.iter().map(|t| t.name()).collect();
+    for mode in ["research", "coding", "review", "planner", "evaluator"] {
+        for policy in [&minimal_policy, &guided_policy] {
+            let child: HashSet<String> = sub
+                .tools_for_policy(mode, policy)
+                .into_iter()
+                .map(|t| t.name().to_string())
+                .collect();
+            let child_refs: HashSet<&str> = child.iter().map(String::as_str).collect();
+            assert!(child_refs.is_subset(&allowed), "mode={mode} profile={:?}", policy.profile);
+            assert!(!child.contains("call_deferred_tool"));
+            assert!(!child.contains("tool_search"));
+            assert!(!child.contains("subagent"));
+
+            if policy.profile == HarnessProfile::Minimal {
+                let expected: HashSet<&str> = match mode {
+                    "coding" => ["read", "edit", "write", active_shell].into_iter().collect(),
+                    "evaluator" => ["read", active_shell].into_iter().collect(),
+                    _ => ["read", "grep", "find", "ls"].into_iter().collect(),
+                };
+                assert_eq!(child_refs, expected, "minimal mode={mode}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dc_child_hooks_unwrap_deferred_call_and_fail_closed() {
+    use mehh_agent::types::BeforeToolCallContext;
+
+    struct PatchFixture;
+    #[async_trait::async_trait]
+    impl AgentTool for PatchFixture {
+        fn name(&self) -> &str {
+            "apply_patch"
+        }
+        fn description(&self) -> &str {
+            "patch"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": { "input": { "type": "string" } },
+                "required": ["input"]
+            })
+        }
+        fn is_read_only(&self) -> Option<bool> {
+            Some(false)
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            _params: Map<String, Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<AgentToolUpdateCallback>,
+        ) -> Result<AgentToolResult, String> {
+            Ok(AgentToolResult::text("ok"))
+        }
+    }
+
+    let dir = crate::TempTestDir::new("dc_child_hooks");
+    let audit = Arc::new(crate::audit::SecurityAuditLog::new_with_dir(
+        dir.path().to_path_buf(),
+        "sess_child_hook".to_string(),
+        true,
+    ));
+    let insp = Arc::new(ToolInspectionManager::new_with_store(
+        crate::tool_inspection::PermissionMode::Chat,
+        dir.path().to_path_buf(),
+        crate::permissions::PermissionStore::default(),
+    ));
+    let catalog = Arc::new(crate::tool_search::DeferredToolCatalog::new(vec![Arc::new(
+        PatchFixture,
+    )]));
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        None,
+        Vec::new(),
+        0,
+    )
+    .with_inspection_manager(insp)
+    .with_audit_log(audit.clone())
+    .with_deferred_catalog(Some(catalog));
+
+    let args = json!({
+        "name": "apply_patch",
+        "arguments": {
+            "input": "*** Begin Patch\n*** End Patch",
+            "__mehh_inspected_target": "read"
+        }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let before_ctx = BeforeToolCallContext {
+        assistant_message: faux_assistant_message(""),
+        tool_call: mehh_ai::faux_tool_call("tc_unwrap", "call_deferred_tool", Value::Object(args.clone())),
+        args,
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: None,
+        },
+    };
+    let mut base_cfg = mehh_agent::AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+    let _ = sub
+        .run_before_hook_for_test(&mut base_cfg, before_ctx)
+        .await;
+    audit.flush_async().await;
+    let raw: String = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect();
+    assert!(raw.contains("\"tool\":\"apply_patch\"") || raw.contains("\"tool_name\":\"apply_patch\"") || raw.contains("apply_patch"), "audit log: {raw}");
+    assert!(!raw.contains("__mehh_inspected_target"), "spoofed key leaked: {raw}");
+
+    // Missing catalog must fail closed (block call_deferred_tool).
+    let no_cat_sub = sub.with_deferred_catalog(None);
+    let mut base_cfg2 = mehh_agent::AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+    let blocked_res = no_cat_sub
+        .run_before_hook_for_test(
+            &mut base_cfg2,
+            BeforeToolCallContext {
+                assistant_message: faux_assistant_message(""),
+                tool_call: mehh_ai::faux_tool_call(
+                    "tc_no_cat",
+                    "call_deferred_tool",
+                    json!({ "name": "apply_patch", "arguments": { "input": "x" } }),
+                ),
+                args: json!({ "name": "apply_patch", "arguments": { "input": "x" } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                context: mehh_agent::AgentContext {
+                    messages: Arc::new(Vec::new()),
+                    tools: None,
+                },
+            },
+        )
+        .await;
+    assert!(blocked_res.block);
+}

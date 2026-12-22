@@ -125,6 +125,10 @@ pub struct SubagentTool {
     pub proxy_pool: Option<Arc<mehh_sandbox::ProxyPool>>,
     /// Optional shared provider-boundary usage ledger inherited from parent session.
     pub usage_ledger: Option<Arc<crate::usage_ledger::SessionUsageLedger>>,
+    /// Raw harness profile inherited from parent session (resolved per child model).
+    pub harness_profile: Option<crate::settings::HarnessProfile>,
+    /// Optional deferred catalog handle used solely to unwrap and audit `call_deferred_tool` in hooks.
+    pub deferred_catalog: Option<Arc<crate::tool_search::DeferredToolCatalog>>,
 }
 
 impl SubagentTool {
@@ -162,6 +166,8 @@ impl SubagentTool {
             auto_verify: None,
             proxy_pool: None,
             usage_ledger: None,
+            harness_profile: None,
+            deferred_catalog: None,
         }
     }
 
@@ -261,6 +267,24 @@ impl SubagentTool {
         self
     }
 
+    /// Inherits the parent session's raw harness profile for per-child policy resolution.
+    pub fn with_harness_profile(
+        mut self,
+        profile: Option<crate::settings::HarnessProfile>,
+    ) -> Self {
+        self.harness_profile = profile;
+        self
+    }
+
+    /// Attaches the parent deferred catalog handle solely for hook unwrapping and auditing.
+    pub fn with_deferred_catalog(
+        mut self,
+        catalog: Option<Arc<crate::tool_search::DeferredToolCatalog>>,
+    ) -> Self {
+        self.deferred_catalog = catalog;
+        self
+    }
+
     fn initial_model_id(&self, mode: &str, model_tier: Option<&str>) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
@@ -304,6 +328,8 @@ impl SubagentTool {
             auto_verify: self.auto_verify,
             proxy_pool: self.proxy_pool.clone(),
             usage_ledger: self.usage_ledger.clone(),
+            harness_profile: self.harness_profile,
+            deferred_catalog: self.deferred_catalog.clone(),
         }
     }
 
@@ -546,6 +572,47 @@ impl SubagentTool {
                 .collect(),
             _ => self.filter_tools_for_mode("research"),
         }
+    }
+
+    /// Intersects `filter_tools_for_mode(mode)` with the child's resolved
+    /// [`crate::harness_policy::SessionHarnessPolicy`] and recursion depth ceiling.
+    ///
+    /// - `Guided`: preserves the full mode toolset from `filter_tools_for_mode`.
+    /// - `Minimal`:
+    ///   - `coding`: `read`, `edit`, `write`, plus active shell (`bash` or `powershell`)
+    ///   - `evaluator`: `read`, plus active shell (`bash` or `powershell`)
+    ///   - `research` / `review` / `planner`: `read`, `grep`, `find`, `ls`
+    pub fn tools_for_policy(
+        &self,
+        mode: &str,
+        policy: &crate::harness_policy::SessionHarnessPolicy,
+    ) -> Vec<Arc<dyn AgentTool>> {
+        let mode_tools = self.filter_tools_for_mode(mode);
+        let scoped = if policy.profile == crate::settings::HarnessProfile::Minimal {
+            let shell = if mode_tools.iter().any(|t| t.name() == "bash") {
+                Some("bash")
+            } else if mode_tools.iter().any(|t| t.name() == "powershell") {
+                Some("powershell")
+            } else {
+                None
+            };
+            mode_tools
+                .into_iter()
+                .filter(|t| {
+                    let name = t.name();
+                    match mode {
+                        "coding" => {
+                            matches!(name, "read" | "edit" | "write") || shell == Some(name)
+                        }
+                        "evaluator" => name == "read" || shell == Some(name),
+                        _ => matches!(name, "read" | "grep" | "find" | "ls"),
+                    }
+                })
+                .collect()
+        } else {
+            mode_tools
+        };
+        self.depth_corrected_tools(scoped)
     }
 
     /// Rebuilds recursive tools at the correct nesting depth for this child.

@@ -363,6 +363,34 @@ impl AgentSession {
         self.rebuild_tool_exposure();
     }
 
+    /// Returns the allowed parent tool pool for subagents (including allowed deferred builtins),
+    /// excluding `subagent` and deferred proxy tools.
+    pub fn allowed_tools_for_subagent(&self) -> Vec<Arc<dyn AgentTool>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for tool in self
+            .allowed_builtin_tools_pool()
+            .into_iter()
+            .chain(self.visible_mcp_tools.iter().cloned())
+        {
+            let name = tool.name();
+            if name == "subagent" || is_deferred_proxy_name(name) {
+                continue;
+            }
+            if is_mcp_tool_name(name) {
+                if let Some(super::ToolReloadFilter::Cli(ref f)) = self.tool_reload_filter {
+                    if f.exclude.contains(name) {
+                        continue;
+                    }
+                }
+            }
+            if seen.insert(name.to_string()) {
+                out.push(tool);
+            }
+        }
+        out
+    }
+
     pub(super) fn build_subagent_tool(&self, child_tools: Vec<Arc<dyn AgentTool>>) -> Arc<dyn AgentTool> {
         #[cfg(test)]
         self.subagent_build_count
@@ -442,7 +470,13 @@ impl AgentSession {
             .with_sandbox_config(self.sandbox_config.clone())
             .with_audit_log(self.audit_log.clone())
             .with_auto_verify(self.auto_verify_runtime())
-            .with_proxy_pool(self.proxy_pool.clone());
+            .with_proxy_pool(self.proxy_pool.clone())
+            .with_harness_profile(
+                self.cli_session_overrides
+                    .harness_profile
+                    .or(self.settings.harness_profile),
+            )
+            .with_deferred_catalog(self.deferred_catalog.clone());
         if let Some(ledger) = self.usage_ledger_snapshot() {
             sub = sub.with_usage_ledger(ledger);
         }

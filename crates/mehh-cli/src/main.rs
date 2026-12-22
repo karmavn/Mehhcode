@@ -111,13 +111,9 @@ pub fn configure_cli_subagent(
 
     let mut child_tools: Vec<Arc<dyn mehh_agent::AgentTool>> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for tool in agent_session
-        .tools()
-        .iter()
-        .filter(|t| t.name() != "subagent")
-    {
+    for tool in agent_session.allowed_tools_for_subagent() {
         if seen.insert(tool.name().to_string()) {
-            child_tools.push(tool.clone());
+            child_tools.push(tool);
         }
     }
     if !args.no_tools
@@ -1916,6 +1912,40 @@ mod tests {
         assert!(sub_only_children.iter().any(|t| t.name() == "web_search"));
         assert!(sub_only_children.iter().any(|t| t.name() == "web_research"));
 
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn dc_child_subagent_only_respects_exclude_tools() {
+        let temp_dir = make_temp_dir("dc_child_subagent_only");
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--tools",
+            "subagent",
+            "--exclude-tools",
+            "write",
+        ])
+        .unwrap();
+        let parent_builtins = resolve_cli_tools(&args, temp_dir.clone()).unwrap();
+        assert!(parent_builtins.is_empty());
+
+        let mut session = AgentSession::new(
+            temp_dir.clone(),
+            faux::faux_model(),
+            Arc::new(faux::FauxProvider::new()),
+            SessionManager::in_memory(&temp_dir),
+            Settings::default(),
+        );
+        session.set_tools(parent_builtins);
+        configure_cli_subagent(&args, &temp_dir, &mut session).unwrap();
+        let child: Vec<&str> = session
+            .subagent_child_tools()
+            .unwrap()
+            .iter()
+            .map(|t| t.name())
+            .collect();
+        assert!(child.contains(&"read"));
+        assert!(!child.contains(&"write"));
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 

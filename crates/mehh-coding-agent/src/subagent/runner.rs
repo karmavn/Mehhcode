@@ -333,6 +333,12 @@ struct ChildRunIdentity<'a> {
     task_prefix: &'a str,
 }
 
+type ChildLoopSetup = (
+    AgentLoopConfig,
+    Option<Arc<Mutex<LeadWorkerManager>>>,
+    Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
+);
+
 /// Shared execution budget, cancellation, and routing context for a child run.
 struct AttemptLoopContext<'a> {
     mode: &'a str,
@@ -342,6 +348,7 @@ struct AttemptLoopContext<'a> {
     cancel: &'a CancellationToken,
     child_cancel: &'a CancellationToken,
     lead_worker: Option<&'a Arc<Mutex<LeadWorkerManager>>>,
+    turn_policy: &'a Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
     listener: &'a Arc<dyn Fn(AgentEvent) + Send + Sync>,
 }
 
@@ -603,13 +610,96 @@ impl SubagentTool {
 
     /// Builds the initial child `AgentLoopConfig` (mode-filtered tools, system
     /// prompt, stream options, steering queue) and per-child Lead/Worker router.
+    fn child_turn_policy_for_model(
+        &self,
+        model: &mehh_ai::Model,
+    ) -> crate::harness_policy::TurnHarnessPolicy {
+        let raw_profile = self.harness_profile.unwrap_or_default();
+        let parent_ceiling = self.auto_verify.map_or(
+            crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy,
+            |rt| rt.l1_ceiling,
+        );
+        let child_auto_verify = self.auto_verify.and_then(|rt| rt.auto_verify);
+        let child_own_ceiling = crate::harness_policy::l1_ceiling(
+            raw_profile,
+            child_auto_verify,
+            model.tier,
+            None,
+        );
+        let effective_ceiling = if parent_ceiling == crate::harness_policy::L1SubprocessCeiling::Allowed {
+            child_own_ceiling
+        } else {
+            parent_ceiling
+        };
+        crate::harness_policy::TurnHarnessPolicy::resolve(
+            raw_profile,
+            model,
+            child_auto_verify,
+            effective_ceiling,
+        )
+    }
+
     fn build_child_loop_config(
         &self,
         params: &ChildRunParams<'_>,
         child_agent_id: &str,
         manifest: &mut SubagentManifest,
-    ) -> (AgentLoopConfig, Option<Arc<Mutex<LeadWorkerManager>>>) {
-        let mut child_tools = self.depth_corrected_tools(self.filter_tools_for_mode(params.mode));
+    ) -> ChildLoopSetup {
+        let mut base_config = AgentLoopConfig::new(
+            self.model.clone(),
+            crate::usage_ledger::maybe_meter_provider(
+                Arc::clone(&self.provider),
+                self.usage_ledger.as_ref(),
+                crate::usage_ledger::CallKind::Subagent,
+            ),
+        );
+        // Resolve Lead/Worker routing first so session/turn policies reflect the child's actual model.
+        let lead_worker: Option<Arc<Mutex<LeadWorkerManager>>> =
+            self.lead_worker.as_ref().map(|template| {
+                let mut m = template.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                m.reset_for_new_prompt();
+                match params.model_tier {
+                    Some("lead") => {
+                        m.worker_model = None;
+                        m.worker_provider = None;
+                    }
+                    Some("worker") => {
+                        m.lead_turns = 0;
+                    }
+                    _ => match params.mode {
+                        "research" => m.lead_turns = 0,
+                        "review" | "planner" => {
+                            m.worker_model = None;
+                            m.worker_provider = None;
+                        }
+                        _ => {}
+                    },
+                }
+                Arc::new(Mutex::new(m))
+            });
+        if let Some(ref lw) = lead_worker {
+            let m = lw.lock().unwrap_or_else(PoisonError::into_inner);
+            base_config.model = m.active_model();
+            base_config.provider = crate::usage_ledger::maybe_meter_provider(
+                m.active_provider(),
+                self.usage_ledger.as_ref(),
+                crate::usage_ledger::CallKind::Subagent,
+            );
+            let active_key = m.active_api_key();
+            base_config.stream_options.api_key = active_key;
+            manifest.model_id = base_config.model.id.clone();
+        }
+        let raw_profile = self.harness_profile.unwrap_or_default();
+        let child_session_policy = crate::harness_policy::SessionHarnessPolicy::resolve(
+            raw_profile,
+            &base_config.model,
+            &crate::agent_session::CliToolFilter::default(),
+        );
+        let child_turn_policy = Arc::new(Mutex::new(
+            self.child_turn_policy_for_model(&base_config.model),
+        ));
+
+        let mut child_tools = self.tools_for_policy(params.mode, &child_session_policy);
         if let Some(ref pad) = self.scratchpad {
             child_tools.push(Arc::new(NoteWriteTool { pad: pad.clone() }));
             child_tools.push(Arc::new(NoteReadTool { pad: pad.clone() }));
@@ -654,14 +744,6 @@ impl SubagentTool {
             sys.push_str(handoff);
         }
 
-        let mut base_config = AgentLoopConfig::new(
-            self.model.clone(),
-            crate::usage_ledger::maybe_meter_provider(
-                Arc::clone(&self.provider),
-                self.usage_ledger.as_ref(),
-                crate::usage_ledger::CallKind::Subagent,
-            ),
-        );
         base_config.tools = child_tools;
         base_config.system_prompt = Some(sys);
         base_config.stream_options.session_id = Some(
@@ -685,45 +767,6 @@ impl SubagentTool {
         if let Some(m) = self.max_tokens {
             base_config.stream_options.max_tokens = Some(m);
         }
-
-        // Per-child Lead/Worker routing state, independent of parent and siblings.
-        // Mode policy: research = worker-first, review = lead-only,
-        // coding = template lead_turns; model_tier overrides the mode default.
-        let lead_worker: Option<Arc<Mutex<LeadWorkerManager>>> =
-            self.lead_worker.as_ref().map(|template| {
-                let mut m = template.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                m.reset_for_new_prompt();
-                match params.model_tier {
-                    Some("lead") => {
-                        m.worker_model = None;
-                        m.worker_provider = None;
-                    }
-                    Some("worker") => {
-                        m.lead_turns = 0;
-                    }
-                    _ => match params.mode {
-                        "research" => m.lead_turns = 0,
-                        "review" | "planner" => {
-                            m.worker_model = None;
-                            m.worker_provider = None;
-                        }
-                        _ => {}
-                    },
-                }
-                Arc::new(Mutex::new(m))
-            });
-        if let Some(ref lw) = lead_worker {
-            let m = lw.lock().unwrap_or_else(PoisonError::into_inner);
-            base_config.model = m.active_model();
-            base_config.provider = crate::usage_ledger::maybe_meter_provider(
-                m.active_provider(),
-                self.usage_ledger.as_ref(),
-                crate::usage_ledger::CallKind::Subagent,
-            );
-            let active_key = m.active_api_key();
-            base_config.stream_options.api_key = active_key;
-            manifest.model_id = base_config.model.id.clone();
-        }
         base_config.stream_options.reasoning =
             default_subagent_reasoning(&base_config.model, params.mode);
 
@@ -732,7 +775,7 @@ impl SubagentTool {
             base_config.steering_mode = QueueMode::OneAtATime;
         }
 
-        (base_config, lead_worker)
+        (base_config, lead_worker, child_turn_policy)
     }
 
     /// Wires `before_tool_call`, `after_tool_call`, and returns the `AgentEvent`
@@ -747,6 +790,7 @@ impl SubagentTool {
         on_update: Option<&AgentToolUpdateCallback>,
         deadline_slot: &Arc<Mutex<Option<tokio::time::Instant>>>,
         finish_warnings: &Arc<Mutex<Vec<String>>>,
+        turn_policy: &Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
     ) -> Arc<dyn Fn(AgentEvent) + Send + Sync> {
         let mode_owned = identity.mode.to_string();
         let listener_events = events.clone();
@@ -818,6 +862,24 @@ impl SubagentTool {
             let finish_insp = self.inspection_manager.clone();
             let finish_proxy_pool = self.proxy_pool.clone();
             let finish_warnings_slot = Arc::clone(finish_warnings);
+            let finish_turn_policy = Arc::clone(turn_policy);
+            let after_turn_policy = Arc::clone(turn_policy);
+            let after_deferred_catalog = self.deferred_catalog.clone();
+            let runtime_with_policy = |base: crate::post_edit_check::AutoVerifyRuntime,
+                                       p: crate::harness_policy::TurnHarnessPolicy| {
+                let allow_l1 = base.l1_ceiling == crate::harness_policy::L1SubprocessCeiling::Allowed
+                    && p.post_edit_verify == crate::harness_policy::PostEditVerifyLevel::L0L1;
+                crate::post_edit_check::AutoVerifyRuntime {
+                    harness_profile: p.profile,
+                    auto_verify: Some(allow_l1),
+                    l1_ceiling: if allow_l1 {
+                        crate::harness_policy::L1SubprocessCeiling::Allowed
+                    } else {
+                        crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy
+                    },
+                    ..base
+                }
+            };
             if let Some(rt) = finish_auto_verify {
                 base_config.finish_turn = Some(Arc::new(move |turn_ctx, cancel| {
                     let turn_modified = Arc::clone(&finish_turn_modified);
@@ -827,6 +889,8 @@ impl SubagentTool {
                     let pool = finish_proxy_pool.clone();
                     let dl_slot = Arc::clone(&finish_deadline_slot);
                     let warnings = Arc::clone(&finish_warnings_slot);
+                    let current_p = *mehh_ai::lock_recover(&finish_turn_policy);
+                    let rt_eff = runtime_with_policy(rt, current_p);
                     Box::pin(async move {
                         let rem_ms = dl_slot
                             .lock()
@@ -838,7 +902,7 @@ impl SubagentTool {
                         if let Some(note) = crate::post_edit_check::flush_pending_level1(
                             &turn_ctx.assistant_message,
                             &cwd,
-                            rt,
+                            rt_eff,
                             sb.as_ref(),
                             insp.as_deref(),
                             &turn_modified,
@@ -857,7 +921,7 @@ impl SubagentTool {
                     })
                 }));
             }
-            base_config.after_tool_call = Some(Arc::new(move |mut after_ctx, cancel| {
+            base_config.after_tool_call = Some(Arc::new(move |after_ctx, cancel| {
                 let lw = lw.clone();
                 let sb = sb.clone();
                 let audit = audit.clone();
@@ -867,7 +931,29 @@ impl SubagentTool {
                 let child_sid = child_sid.clone();
                 let turn_modified = turn_modified.clone();
                 let after_deadline_slot = Arc::clone(&after_deadline_slot);
+                let after_turn_policy = Arc::clone(&after_turn_policy);
+                let after_deferred_catalog = after_deferred_catalog.clone();
                 Box::pin(async move {
+                    let mut unwrapped_ctx_opt = None;
+                    if after_ctx.tool_call.name == "call_deferred_tool"
+                        && after_ctx.tool_call.arguments_error.is_none()
+                    {
+                        if let Some(Ok(target)) = after_deferred_catalog
+                            .as_deref()
+                            .map(|cat| {
+                                crate::tool_search::unwrap_deferred_call_target(
+                                    cat,
+                                    &after_ctx.args,
+                                )
+                            })
+                        {
+                            let mut cloned = after_ctx.clone();
+                            cloned.tool_call.name = target.name;
+                            cloned.args = target.args;
+                            unwrapped_ctx_opt = Some(cloned);
+                        }
+                    }
+                    let mut after_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
                     if let Some(ref lw) = lw {
                         lw.lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -879,6 +965,8 @@ impl SubagentTool {
                             after_ctx.tool_call.name.as_str(),
                             "write" | "edit" | "apply_patch"
                         ) {
+                            let current_p = *mehh_ai::lock_recover(&after_turn_policy);
+                            let rt_eff = runtime_with_policy(rt, current_p);
                             let rem_ms = after_deadline_slot
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
@@ -889,13 +977,13 @@ impl SubagentTool {
                             if let Some(note) = crate::post_edit_check::verify_modified_files(
                                 &after_ctx,
                                 &verify_cwd,
-                                rt,
+                                rt_eff,
                                 sb.as_ref(),
                                 verify_insp.as_deref(),
                                 &turn_modified,
                                 cancel,
                                 verify_proxy_pool.as_ref(),
-                                None,
+                                after_deferred_catalog.as_deref(),
                                 rem_ms,
                             )
                             .await
@@ -936,6 +1024,7 @@ impl SubagentTool {
             let before_agent_id = identity.agent_id.to_string();
             let before_mode = identity.mode.to_string();
             let before_prefix = identity.task_prefix.to_string();
+            let before_deferred_catalog = self.deferred_catalog.clone();
             base_config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
                 let mgr = mgr.clone();
                 let session_cwd = session_cwd.clone();
@@ -952,20 +1041,79 @@ impl SubagentTool {
                 let before_agent_id = before_agent_id.clone();
                 let before_mode = before_mode.clone();
                 let before_prefix = before_prefix.clone();
+                let before_deferred_catalog = before_deferred_catalog.clone();
                 Box::pin(async move {
-                    let tool_name = before_ctx.tool_call.name.clone();
                     let tool_call_id = before_ctx.tool_call.id.clone();
-                    let is_read_only = before_ctx
-                        .context
-                        .tools
-                        .as_ref()
-                        .and_then(|tools| tools.iter().find(|t| t.name() == tool_name))
-                        .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
+                    let (tool_name, inspect_args, is_read_only) =
+                        if before_ctx.tool_call.name == "call_deferred_tool" {
+                            if before_ctx.tool_call.arguments_error.is_some() {
+                                let reason = "Blocked malformed call_deferred_tool arguments".to_string();
+                                crate::audit::record_blocked_tool_call(
+                                    before_audit.as_deref(),
+                                    before_sb.as_ref(),
+                                    &tool_call_id,
+                                    "call_deferred_tool",
+                                    &before_ctx.args,
+                                    &before_sid,
+                                );
+                                return mehh_agent::BeforeToolCallResult {
+                                    block: true,
+                                    reason: Some(reason),
+                                    ..Default::default()
+                                };
+                            }
+                            let Some(cat) = before_deferred_catalog.as_deref() else {
+                                let reason = "Blocked call_deferred_tool: deferred catalog unavailable in subagent".to_string();
+                                crate::audit::record_blocked_tool_call(
+                                    before_audit.as_deref(),
+                                    before_sb.as_ref(),
+                                    &tool_call_id,
+                                    "call_deferred_tool",
+                                    &before_ctx.args,
+                                    &before_sid,
+                                );
+                                return mehh_agent::BeforeToolCallResult {
+                                    block: true,
+                                    reason: Some(reason),
+                                    ..Default::default()
+                                };
+                            };
+                            match crate::tool_search::unwrap_deferred_call_target(cat, &before_ctx.args) {
+                                Ok(unwrapped) => {
+                                    let ro = unwrapped.tool.is_safe_for_auto_approve(&unwrapped.args);
+                                    (unwrapped.name, unwrapped.args, ro)
+                                }
+                                Err(reason) => {
+                                    crate::audit::record_blocked_tool_call(
+                                        before_audit.as_deref(),
+                                        before_sb.as_ref(),
+                                        &tool_call_id,
+                                        "call_deferred_tool",
+                                        &before_ctx.args,
+                                        &before_sid,
+                                    );
+                                    return mehh_agent::BeforeToolCallResult {
+                                        block: true,
+                                        reason: Some(reason),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                        } else {
+                            let name = before_ctx.tool_call.name.clone();
+                            let ro = before_ctx
+                                .context
+                                .tools
+                                .as_ref()
+                                .and_then(|tools| tools.iter().find(|t| t.name() == name))
+                                .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
+                            (name, before_ctx.args.clone(), ro)
+                        };
 
                     let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
                         tool_call_id: tool_call_id.clone(),
                         tool_name: tool_name.clone(),
-                        args: before_ctx.args.clone(),
+                        args: inspect_args.clone(),
                         is_read_only,
                         cwd: session_cwd,
                         origin: Some(origin_label),
@@ -987,7 +1135,7 @@ impl SubagentTool {
                             before_sb.as_ref(),
                             &tool_call_id,
                             &tool_name,
-                            &before_ctx.args,
+                            &inspect_args,
                             &before_sid,
                         );
                         let raw_detail = match res
@@ -1091,6 +1239,7 @@ impl SubagentTool {
         lead_worker: Option<&Arc<Mutex<LeadWorkerManager>>>,
         switch_auth_err: &Arc<Mutex<Option<String>>>,
         child_cancel: &CancellationToken,
+        turn_policy: &Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
     ) -> mehh_agent::PrepareNextTurnHook {
         let lw_hook = lead_worker.cloned();
         let api_key_cache_hook = self.api_key_cache.clone();
@@ -1101,6 +1250,13 @@ impl SubagentTool {
         let hook_cancel = child_cancel.clone();
         let mode_for_hook = mode.to_string();
         let usage_ledger_hook = self.usage_ledger.clone();
+        let turn_policy_hook = Arc::clone(turn_policy);
+        let raw_profile_hook = self.harness_profile.unwrap_or_default();
+        let parent_ceiling_hook = self.auto_verify.map_or(
+            crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy,
+            |rt| rt.l1_ceiling,
+        );
+        let child_auto_verify_hook = self.auto_verify.and_then(|rt| rt.auto_verify);
         Arc::new(move |turn_ctx, _cancel| {
             let lw_hook = lw_hook.clone();
             let api_key_cache_hook = api_key_cache_hook.clone();
@@ -1111,6 +1267,7 @@ impl SubagentTool {
             let hook_cancel = hook_cancel.clone();
             let mode_for_hook = mode_for_hook.clone();
             let usage_ledger_hook = usage_ledger_hook.clone();
+            let turn_policy_hook = Arc::clone(&turn_policy_hook);
             Box::pin(async move {
                 if turn_ctx.assistant_message.stop_reason == StopReason::PauseTurn {
                     return None;
@@ -1174,6 +1331,26 @@ impl SubagentTool {
                         };
                         let next_thinking =
                             default_subagent_reasoning(&next_model, &mode_for_hook);
+                        let own_ceiling = crate::harness_policy::l1_ceiling(
+                            raw_profile_hook,
+                            child_auto_verify_hook,
+                            next_model.tier,
+                            None,
+                        );
+                        let eff_ceiling = if parent_ceiling_hook
+                            == crate::harness_policy::L1SubprocessCeiling::Allowed
+                        {
+                            own_ceiling
+                        } else {
+                            parent_ceiling_hook
+                        };
+                        *mehh_ai::lock_recover(&turn_policy_hook) =
+                            crate::harness_policy::TurnHarnessPolicy::resolve(
+                                raw_profile_hook,
+                                &next_model,
+                                child_auto_verify_hook,
+                                eff_ceiling,
+                            );
                         update.model = Some(next_model);
                         update.provider = Some(crate::usage_ledger::maybe_meter_provider(
                             next_provider,
@@ -1227,6 +1404,7 @@ impl SubagentTool {
                 ctx.lead_worker,
                 &switch_auth_err,
                 ctx.child_cancel,
+                ctx.turn_policy,
             ));
 
             let loop_fut = run_agent_loop(prompts, history, config, Some(ctx.listener.clone()));
@@ -1471,7 +1649,7 @@ impl SubagentTool {
             task_prefix: &task_prefix,
         };
 
-        let (mut base_config, lead_worker) =
+        let (mut base_config, lead_worker, child_turn_policy) =
             self.build_child_loop_config(&params, &child_agent_id, manifest);
 
         let started_event = SubagentEvent {
@@ -1498,6 +1676,7 @@ impl SubagentTool {
             on_update.as_ref(),
             &deadline_slot,
             &finish_warnings,
+            &child_turn_policy,
         );
 
         let user_msg = Message::User(UserMessage {
@@ -1524,6 +1703,7 @@ impl SubagentTool {
                 cancel: &cancel,
                 child_cancel: &child_cancel,
                 lead_worker: lead_worker.as_ref(),
+                turn_policy: &child_turn_policy,
                 listener: &listener,
             };
 
@@ -1722,6 +1902,9 @@ mod tests {
 
         let deadline_slot = Arc::new(Mutex::new(None));
         let finish_warnings = Arc::new(Mutex::new(Vec::new()));
+        let child_turn_policy = Arc::new(Mutex::new(
+            sub.child_turn_policy_for_model(&base_config.model),
+        ));
         let _listener = sub.wire_child_hooks(
             &mut base_config,
             &identity,
@@ -1730,6 +1913,7 @@ mod tests {
             Some(&on_update),
             &deadline_slot,
             &finish_warnings,
+            &child_turn_policy,
         );
         let before_hook = base_config
             .before_tool_call
@@ -1773,5 +1957,38 @@ mod tests {
             }),
             "expected blocked update callback: {ups:?}"
         );
+    }
+}
+
+#[cfg(test)]
+impl SubagentTool {
+    pub(super) async fn run_before_hook_for_test(
+        &self,
+        base_config: &mut AgentLoopConfig,
+        before_ctx: mehh_agent::BeforeToolCallContext,
+    ) -> mehh_agent::BeforeToolCallResult {
+        let identity = ChildRunIdentity {
+            agent_id: "child_test",
+            mode: "coding",
+            task_prefix: "",
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let deadline_slot = Arc::new(Mutex::new(None));
+        let finish_warnings = Arc::new(Mutex::new(Vec::new()));
+        let child_turn_policy = Arc::new(Mutex::new(
+            self.child_turn_policy_for_model(&base_config.model),
+        ));
+        let _ = self.wire_child_hooks(
+            base_config,
+            &identity,
+            None,
+            &events,
+            None,
+            &deadline_slot,
+            &finish_warnings,
+            &child_turn_policy,
+        );
+        let hook = base_config.before_tool_call.clone().expect("before hook");
+        hook(before_ctx, CancellationToken::new()).await
     }
 }
