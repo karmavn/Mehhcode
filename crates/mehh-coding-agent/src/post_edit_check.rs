@@ -11,9 +11,22 @@ use tokio_util::sync::CancellationToken;
 use crate::settings::HarnessProfile;
 use crate::tool_inspection::{PermissionMode, ToolInspectionManager};
 
-const LEVEL1_TIMEOUT_MS: u64 = 4_000;
 const MAX_VERIFY_OUTPUT_CHARS: usize = 1_500;
 const MAX_LEVEL0_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Computes the effective timeout for a single Level 1 check.
+/// Clamps the configured value to `[1_000, 60_000]` FIRST, then caps against
+/// `child_remaining_ms` without lifting a short remaining budget back up to 1s.
+pub fn effective_verify_timeout_ms(configured_ms: u64, child_remaining_ms: Option<u64>) -> u64 {
+    let clamped = configured_ms.clamp(
+        crate::settings::VERIFY_TIMEOUT_MIN_MS,
+        crate::settings::VERIFY_TIMEOUT_MAX_MS,
+    );
+    match child_remaining_ms {
+        Some(rem) => clamped.min(rem),
+        None => clamped,
+    }
+}
 
 /// Compact runtime flags controlling post-edit auto-verification across parent and subagents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +35,7 @@ pub struct AutoVerifyRuntime {
     pub no_approve: bool,
     pub harness_profile: HarnessProfile,
     pub auto_verify: Option<bool>,
+    pub verify_timeouts: crate::settings::VerifyTimeouts,
 }
 
 /// Returns whether Level 1 toolchain verification is enabled by policy (`auto_verify`
@@ -31,18 +45,42 @@ pub fn level1_enabled(rt: AutoVerifyRuntime) -> bool {
         .unwrap_or(matches!(rt.harness_profile, HarnessProfile::Guided))
 }
 
+fn is_file_mutation_tool_call(
+    tc: &mehh_ai::ToolCall,
+    catalog: Option<&crate::tool_search::DeferredToolCatalog>,
+) -> bool {
+    if matches!(tc.name.as_str(), "write" | "edit" | "apply_patch") {
+        return true;
+    }
+    if tc.name == "call_deferred_tool" {
+        if let Some(cat) = catalog {
+            if let Ok(unwrapped) =
+                crate::tool_search::unwrap_deferred_call_target(cat, &tc.arguments)
+            {
+                return matches!(
+                    unwrapped.name.as_str(),
+                    "write" | "edit" | "apply_patch"
+                );
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` when `after_ctx` is the final file-mutation tool call
-/// (`write`/`edit`/`apply_patch`) emitted in the current `AssistantMessage`.
-pub fn is_last_file_mutation_in_batch(after_ctx: &AfterToolCallContext) -> bool {
+/// (`write`/`edit`/`apply_patch`, including validated deferred targets) emitted in
+/// the current `AssistantMessage`.
+pub fn is_last_file_mutation_in_batch(
+    after_ctx: &AfterToolCallContext,
+    catalog: Option<&crate::tool_search::DeferredToolCatalog>,
+) -> bool {
     let last_id = after_ctx
         .assistant_message
         .content
         .iter()
         .rev()
         .find_map(|block| match block {
-            AssistantContentBlock::ToolCall(tc)
-                if matches!(tc.name.as_str(), "write" | "edit" | "apply_patch") =>
-            {
+            AssistantContentBlock::ToolCall(tc) if is_file_mutation_tool_call(tc, catalog) => {
                 Some(tc.id.as_str())
             }
             _ => None,
@@ -160,21 +198,28 @@ fn extract_current_paths(after_ctx: &AfterToolCallContext, cwd: &Path) -> Vec<Pa
     paths
 }
 
-fn assistant_batch_key(after_ctx: &AfterToolCallContext) -> (i64, Vec<String>) {
-    let ids = after_ctx
-        .assistant_message
+fn assistant_batch_key_for_message(
+    assistant: &mehh_ai::AssistantMessage,
+    catalog: Option<&crate::tool_search::DeferredToolCatalog>,
+) -> (i64, Vec<String>) {
+    let ids = assistant
         .content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::ToolCall(tc)
-                if matches!(tc.name.as_str(), "write" | "edit" | "apply_patch") =>
-            {
+            AssistantContentBlock::ToolCall(tc) if is_file_mutation_tool_call(tc, catalog) => {
                 Some(tc.id.clone())
             }
             _ => None,
         })
         .collect();
-    (after_ctx.assistant_message.timestamp, ids)
+    (assistant.timestamp, ids)
+}
+
+fn assistant_batch_key(
+    after_ctx: &AfterToolCallContext,
+    catalog: Option<&crate::tool_search::DeferredToolCatalog>,
+) -> (i64, Vec<String>) {
+    assistant_batch_key_for_message(&after_ctx.assistant_message, catalog)
 }
 
 /// Tracks succeeded file modifications within the current assistant tool-call batch
@@ -182,19 +227,29 @@ fn assistant_batch_key(after_ctx: &AfterToolCallContext) -> (i64, Vec<String>) {
 /// `cargo check` for the whole batch whenever Cargo manifests or build scripts change.
 #[derive(Default)]
 pub(crate) struct TurnModifiedFiles {
+    catalog: Option<std::sync::Arc<crate::tool_search::DeferredToolCatalog>>,
     turn_key: Option<(i64, Vec<String>)>,
     paths: Vec<PathBuf>,
     cargo_meta_touched: bool,
 }
 
 impl TurnModifiedFiles {
+    pub(crate) fn with_catalog(
+        catalog: Option<std::sync::Arc<crate::tool_search::DeferredToolCatalog>>,
+    ) -> Self {
+        Self {
+            catalog,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record_succeeded(
         &mut self,
         after_ctx: &AfterToolCallContext,
         current_paths: &[PathBuf],
         finalize_batch: bool,
     ) -> (Vec<PathBuf>, bool) {
-        let key = assistant_batch_key(after_ctx);
+        let key = assistant_batch_key(after_ctx, self.catalog.as_deref());
         if self.turn_key.as_ref() != Some(&key) {
             self.turn_key = Some(key);
             self.paths.clear();
@@ -219,13 +274,24 @@ impl TurnModifiedFiles {
         &mut self,
         after_ctx: &AfterToolCallContext,
     ) -> (Vec<PathBuf>, bool) {
-        let key = assistant_batch_key(after_ctx);
-        let snapshot = if self.turn_key.as_ref() == Some(&key) {
-            (self.paths.clone(), self.cargo_meta_touched)
-        } else {
-            (Vec::new(), false)
-        };
+        let snapshot = self.take_pending_for_turn(&after_ctx.assistant_message);
         self.paths.clear();
+        self.cargo_meta_touched = false;
+        self.turn_key = None;
+        snapshot
+    }
+
+    /// Takes and clears the pending batch matching `assistant`'s batch key.
+    /// Returns empty when the key does not match (leaving unrelated batches untouched).
+    pub(crate) fn take_pending_for_turn(
+        &mut self,
+        assistant: &mehh_ai::AssistantMessage,
+    ) -> (Vec<PathBuf>, bool) {
+        let key = assistant_batch_key_for_message(assistant, self.catalog.as_deref());
+        if self.turn_key.as_ref() != Some(&key) {
+            return (Vec::new(), false);
+        }
+        let snapshot = (std::mem::take(&mut self.paths), self.cargo_meta_touched);
         self.cargo_meta_touched = false;
         self.turn_key = None;
         snapshot
@@ -848,42 +914,62 @@ fn clip_verify_output(s: &str) -> String {
     format!("{}\n... [verification output truncated]", clipped.trim_end())
 }
 
-enum ToolchainCheckOutcome {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolchainCheckOutcome {
     Passed,
     Failed(String),
+    TimedOut(u64),
+    Cancelled,
     NotFound,
+    Skipped,
+    InfrastructureError(String),
 }
 
-async fn run_sandboxed_toolchain_check_with_env(
-    program: &str,
-    args: &[String],
-    run_cwd: &Path,
-    sandbox_cfg: &SandboxConfig,
-    cancel: CancellationToken,
-    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
-    extra_env: Vec<(String, String)>,
-) -> ToolchainCheckOutcome {
-    if cancel.is_cancelled() {
-        return ToolchainCheckOutcome::Passed;
+pub(crate) fn format_toolchain_outcome(
+    label: &str,
+    outcome: &ToolchainCheckOutcome,
+) -> Option<String> {
+    match outcome {
+        ToolchainCheckOutcome::Passed
+        | ToolchainCheckOutcome::NotFound
+        | ToolchainCheckOutcome::Skipped => None,
+        ToolchainCheckOutcome::Failed(msg) => {
+            (!msg.is_empty() && msg != "(no output)").then(|| format!("{label} failed:\n{msg}"))
+        }
+        ToolchainCheckOutcome::TimedOut(ms) => {
+            Some(format!("{label} unverified: timed out after {ms}ms"))
+        }
+        ToolchainCheckOutcome::Cancelled => Some(format!("{label} unverified: cancelled")),
+        ToolchainCheckOutcome::InfrastructureError(err) => {
+            Some(format!("{label} unverified: infrastructure error ({err})"))
+        }
     }
-    match mehh_tools::core::shell::run_program_sandboxed_with_env(
-        program,
-        args,
-        run_cwd,
-        LEVEL1_TIMEOUT_MS,
-        cancel,
-        Some(sandbox_cfg),
-        proxy_pool,
-        extra_env,
-    )
-    .await
-    {
+}
+
+fn classify_shell_outcome(
+    res: Result<mehh_tools::core::shell::ShellOutcome, String>,
+    timeout_ms: u64,
+    cancelled: bool,
+) -> ToolchainCheckOutcome {
+    if cancelled {
+        return ToolchainCheckOutcome::Cancelled;
+    }
+    match res {
         Ok(outcome) => {
-            if outcome.aborted_reason.is_some() {
-                return ToolchainCheckOutcome::Passed;
+            if let Some(reason) = outcome.aborted_reason {
+                let lower = reason.to_ascii_lowercase();
+                if lower.contains("timed out") {
+                    return ToolchainCheckOutcome::TimedOut(timeout_ms);
+                }
+                if lower.contains("abort") || lower.contains("cancel") {
+                    return ToolchainCheckOutcome::Cancelled;
+                }
+                return ToolchainCheckOutcome::InfrastructureError(reason);
             }
             let Some(status) = outcome.exit_status else {
-                return ToolchainCheckOutcome::Passed;
+                return ToolchainCheckOutcome::InfrastructureError(
+                    "missing exit status".to_string(),
+                );
             };
             if status.success() {
                 ToolchainCheckOutcome::Passed
@@ -904,17 +990,52 @@ async fn run_sandboxed_toolchain_check_with_env(
                 || lower.contains("cannot find")
             {
                 ToolchainCheckOutcome::NotFound
+            } else if lower.contains("timed out") {
+                ToolchainCheckOutcome::TimedOut(timeout_ms)
             } else {
-                ToolchainCheckOutcome::Passed
+                ToolchainCheckOutcome::InfrastructureError(err)
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_sandboxed_toolchain_check_with_env(
+    program: &str,
+    args: &[String],
+    run_cwd: &Path,
+    timeout_ms: u64,
+    sandbox_cfg: &SandboxConfig,
+    cancel: CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    extra_env: Vec<(String, String)>,
+) -> ToolchainCheckOutcome {
+    if cancel.is_cancelled() {
+        return ToolchainCheckOutcome::Cancelled;
+    }
+    if timeout_ms == 0 {
+        return ToolchainCheckOutcome::TimedOut(0);
+    }
+    let res = mehh_tools::core::shell::run_program_sandboxed_with_env(
+        program,
+        args,
+        run_cwd,
+        timeout_ms,
+        cancel.clone(),
+        Some(sandbox_cfg),
+        proxy_pool,
+        extra_env,
+    )
+    .await;
+    classify_shell_outcome(res, timeout_ms, cancel.is_cancelled())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_sandboxed_toolchain_check(
     program: &str,
     args: &[String],
     run_cwd: &Path,
+    timeout_ms: u64,
     sandbox_cfg: &SandboxConfig,
     cancel: CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
@@ -923,6 +1044,7 @@ async fn run_sandboxed_toolchain_check(
         program,
         args,
         run_cwd,
+        timeout_ms,
         sandbox_cfg,
         cancel,
         proxy_pool,
@@ -1003,6 +1125,7 @@ async fn check_level1_batch(
     inspector: Option<&ToolInspectionManager>,
     cancel: &CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    child_remaining_ms: Option<u64>,
 ) -> Vec<String> {
     if cancel.is_cancelled() {
         return Vec::new();
@@ -1082,6 +1205,12 @@ async fn check_level1_batch(
         }
     }
 
+    let rust_timeout = effective_verify_timeout_ms(rt.verify_timeouts.rust_ms(), child_remaining_ms);
+    let python_timeout =
+        effective_verify_timeout_ms(rt.verify_timeouts.python_ms(), child_remaining_ms);
+    let ts_timeout = effective_verify_timeout_ms(rt.verify_timeouts.ts_ms(), child_remaining_ms);
+    let go_timeout = effective_verify_timeout_ms(rt.verify_timeouts.go_ms(), child_remaining_ms);
+
     for (manifest_dir, pkg_name) in checked_cargo_pkgs {
         if cancel.is_cancelled() {
             break;
@@ -1096,19 +1225,18 @@ async fn check_level1_batch(
         if sandbox_cfg.network == NetworkMode::Off {
             args.push("--offline".to_string());
         }
-        if let ToolchainCheckOutcome::Failed(msg) = run_sandboxed_toolchain_check(
+        let outcome = run_sandboxed_toolchain_check(
             "cargo",
             &args,
             &manifest_dir,
+            rust_timeout,
             sandbox_cfg,
             cancel.clone(),
             proxy_pool,
         )
-        .await
-        {
-            if !msg.is_empty() && msg != "(no output)" {
-                diagnostics.push(format!("cargo check failed:\n{msg}"));
-            }
+        .await;
+        if let Some(note) = format_toolchain_outcome("cargo check", &outcome) {
+            diagnostics.push(note);
         }
     }
 
@@ -1133,6 +1261,7 @@ async fn check_level1_batch(
                 "python",
                 &args,
                 cwd,
+                python_timeout,
                 sandbox_cfg,
                 cancel.clone(),
                 proxy_pool,
@@ -1146,16 +1275,15 @@ async fn check_level1_batch(
                 "python3",
                 &args,
                 cwd,
+                python_timeout,
                 sandbox_cfg,
                 cancel.clone(),
                 proxy_pool,
             )
             .await;
         }
-        if let ToolchainCheckOutcome::Failed(msg) = outcome {
-            if !msg.is_empty() && msg != "(no output)" {
-                diagnostics.push(format!("python ast check failed:\n{msg}"));
-            }
+        if let Some(note) = format_toolchain_outcome("python ast check", &outcome) {
+            diagnostics.push(note);
         }
     }
 
@@ -1169,19 +1297,18 @@ async fn check_level1_batch(
             "--pretty".to_string(),
             "false".to_string(),
         ];
-        if let ToolchainCheckOutcome::Failed(msg) = run_sandboxed_toolchain_check(
+        let outcome = run_sandboxed_toolchain_check(
             "node",
             &args,
             &tsconfig_dir,
+            ts_timeout,
             sandbox_cfg,
             cancel.clone(),
             proxy_pool,
         )
-        .await
-        {
-            if !msg.is_empty() && msg != "(no output)" {
-                diagnostics.push(format!("tsc --noEmit failed:\n{msg}"));
-            }
+        .await;
+        if let Some(note) = format_toolchain_outcome("tsc --noEmit", &outcome) {
+            diagnostics.push(note);
         }
     }
 
@@ -1207,6 +1334,7 @@ async fn check_level1_batch(
             "go",
             &args,
             &go_mod_dir,
+            go_timeout,
             &go_sandbox,
             cancel.clone(),
             proxy_pool,
@@ -1214,14 +1342,62 @@ async fn check_level1_batch(
         )
         .await;
         let _ = tokio::fs::remove_dir_all(&temp_gocache).await;
-        if let ToolchainCheckOutcome::Failed(msg) = outcome {
-            if !msg.is_empty() && msg != "(no output)" {
-                diagnostics.push(format!("go vet failed:\n{msg}"));
-            }
+        if let Some(note) = format_toolchain_outcome("go vet", &outcome) {
+            diagnostics.push(note);
         }
     }
 
     diagnostics
+}
+
+/// Flushes any pending succeeded mutations for `assistant` at `finish_turn` when an
+/// earlier mutation succeeded and a later mutation failed validation or was blocked before
+/// `after_tool_call`. Takes and clears under lock before awaiting.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn flush_pending_level1(
+    assistant: &mehh_ai::AssistantMessage,
+    cwd: &Path,
+    rt: AutoVerifyRuntime,
+    sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+    inspector: Option<&ToolInspectionManager>,
+    turn_modified: &std::sync::Mutex<TurnModifiedFiles>,
+    cancel: &CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    child_remaining_ms: Option<u64>,
+) -> Option<String> {
+    let (batch_paths, cargo_meta_touched) =
+        mehh_ai::lock_recover(turn_modified).take_pending_for_turn(assistant);
+    if batch_paths.is_empty() {
+        return None;
+    }
+    if cancel.is_cancelled()
+        || !level1_enabled(rt)
+        || !rt.trusted
+        || rt.no_approve
+        || child_remaining_ms == Some(0)
+    {
+        return None;
+    }
+    let insp = inspector?;
+    let mode = insp.current_permission_mode();
+    let sb_cfg = sandbox_config
+        .map(|sb| mehh_ai::read_recover(sb).clone())
+        .unwrap_or_default();
+    let l1_notes = check_level1_batch(
+        &batch_paths,
+        cargo_meta_touched,
+        cwd,
+        rt,
+        mode,
+        &sb_cfg,
+        true,
+        Some(insp),
+        cancel,
+        proxy_pool,
+        child_remaining_ms,
+    )
+    .await;
+    (!l1_notes.is_empty()).then(|| l1_notes.join("\n"))
 }
 
 /// Runs Level 0 syntax checks on the current file-mutation tool call and (when gated)
@@ -1236,6 +1412,8 @@ pub(crate) async fn verify_modified_files(
     turn_modified: &std::sync::Mutex<TurnModifiedFiles>,
     cancel: CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    catalog: Option<&crate::tool_search::DeferredToolCatalog>,
+    child_remaining_ms: Option<u64>,
 ) -> Option<String> {
     if !matches!(
         after_ctx.tool_call.name.as_str(),
@@ -1244,7 +1422,7 @@ pub(crate) async fn verify_modified_files(
         return None;
     }
 
-    let is_last = is_last_file_mutation_in_batch(after_ctx);
+    let is_last = is_last_file_mutation_in_batch(after_ctx, catalog);
     if after_ctx.is_error {
         if !is_last {
             return None;
@@ -1264,6 +1442,7 @@ pub(crate) async fn verify_modified_files(
                 && level1_enabled(rt)
                 && rt.trusted
                 && !rt.no_approve
+                && child_remaining_ms != Some(0)
             {
                 let l1_notes = check_level1_batch(
                     &batch_paths,
@@ -1276,6 +1455,7 @@ pub(crate) async fn verify_modified_files(
                     Some(insp),
                     &cancel,
                     proxy_pool,
+                    child_remaining_ms,
                 )
                 .await;
                 notes.extend(l1_notes);
@@ -1313,6 +1493,7 @@ pub(crate) async fn verify_modified_files(
                 && level1_enabled(rt)
                 && rt.trusted
                 && !rt.no_approve
+                && child_remaining_ms != Some(0)
             {
                 let l1_notes = check_level1_batch(
                     &batch_paths,
@@ -1325,6 +1506,7 @@ pub(crate) async fn verify_modified_files(
                     Some(insp),
                     &cancel,
                     proxy_pool,
+                    child_remaining_ms,
                 )
                 .await;
                 notes.extend(l1_notes);
@@ -1473,16 +1655,17 @@ fn foo<'a>(x: &'a str) -> &'static str {
             1,
             false,
         );
-        assert!(!is_last_file_mutation_in_batch(&first));
-        assert!(is_last_file_mutation_in_batch(&second));
+        assert!(!is_last_file_mutation_in_batch(&first, None));
+        assert!(is_last_file_mutation_in_batch(&second, None));
         let patch_ctx = make_after_ctx(vec![("p1", "apply_patch", "")], 0, false);
-        assert!(is_last_file_mutation_in_batch(&patch_ctx));
+        assert!(is_last_file_mutation_in_batch(&patch_ctx, None));
 
         let guided = AutoVerifyRuntime {
             trusted: true,
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let rs_file = Path::new("src/lib.rs");
         let cwd = Path::new(".");
@@ -1625,6 +1808,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let sb_cfg = SandboxConfig {
             policy: SandboxPolicy::WorkspaceWrite,
@@ -1658,6 +1842,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             &tracker,
             CancellationToken::new(),
             None,
+            None,
+            None,
         )
         .await
         .is_none());
@@ -1682,6 +1868,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             &tracker,
             CancellationToken::new(),
             None,
+            None,
+            None,
         )
         .await;
 
@@ -1703,6 +1891,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             Some(&insp),
             &tracker,
             CancellationToken::new(),
+            None,
+            None,
             None,
         )
         .await
@@ -1726,6 +1916,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             true,
             Some(&insp),
             &cancelled,
+            None,
             None,
         )
         .await;
@@ -1756,6 +1947,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let sb_cfg = SandboxConfig {
             policy: SandboxPolicy::WorkspaceWrite,
@@ -1779,6 +1971,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             Some(&insp),
             &CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(ok_diag.is_empty(), "valid python must pass: {ok_diag:?}");
@@ -1793,6 +1986,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             true,
             Some(&insp),
             &CancellationToken::new(),
+            None,
             None,
         )
         .await;
@@ -1816,8 +2010,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             1,
             false,
         );
-        assert!(!is_last_file_mutation_in_batch(&patch_ctx));
-        assert!(is_last_file_mutation_in_batch(&write_ctx));
+        assert!(!is_last_file_mutation_in_batch(&patch_ctx, None));
+        assert!(is_last_file_mutation_in_batch(&write_ctx, None));
     }
 
     #[tokio::test]
@@ -1836,6 +2030,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: Some(false),
+            verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let _ = verify_modified_files(
             &first_ok,
@@ -1845,6 +2040,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             None,
             &tracker,
             CancellationToken::new(),
+            None,
+            None,
             None,
         )
         .await;
@@ -1863,6 +2060,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             None,
             &tracker,
             CancellationToken::new(),
+            None,
+            None,
             None,
         )
         .await;
@@ -1908,6 +2107,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             harness_profile: HarnessProfile::Guided,
             auto_verify: None,
+            verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let sb_cfg = SandboxConfig {
             policy: SandboxPolicy::WorkspaceWrite,
@@ -1936,6 +2136,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             &tracker,
             CancellationToken::new(),
             None,
+            None,
+            None,
         )
         .await;
         assert_eq!(tracker.lock().unwrap().paths.len(), 1);
@@ -1958,6 +2160,8 @@ fn foo<'a>(x: &'a str) -> &'static str {
             Some(&insp),
             &tracker,
             CancellationToken::new(),
+            None,
+            None,
             None,
         )
         .await;
@@ -2003,6 +2207,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             no_approve: false,
             auto_verify: Some(true),
             harness_profile: crate::settings::HarnessProfile::Auto,
+            verify_timeouts: crate::settings::VerifyTimeouts::default(),
         };
         let ts_path = dir.path().join("src").join("app.ts");
         let tsx_path = dir.path().join("src").join("App.tsx");
@@ -2063,5 +2268,214 @@ fn foo<'a>(x: &'a str) -> &'static str {
             Some(&mgr),
             dir.path(),
         ));
+    }
+
+    #[test]
+    fn dc_verify_outcomes() {
+        let mk = |text: &str, exit_status: Option<std::process::ExitStatus>, aborted: Option<&str>| {
+            Ok(mehh_tools::core::shell::ShellOutcome {
+                text: text.to_string(),
+                raw_bytes: text.len(),
+                sent_bytes: text.len(),
+                exit_status,
+                aborted_reason: aborted.map(str::to_string),
+                sandbox: None,
+                spilled_path: None,
+                spilled_bytes: 0,
+            })
+        };
+
+        let passed = classify_shell_outcome(mk("ok", Some(std::process::ExitStatus::default()), None), 15_000, false);
+        assert_eq!(passed, ToolchainCheckOutcome::Passed);
+
+        let timeout = classify_shell_outcome(
+            mk("", None, Some("Command timed out after 15000ms")),
+            15_000,
+            false,
+        );
+        assert!(matches!(timeout, ToolchainCheckOutcome::TimedOut(15_000)));
+        let timeout_note = format_toolchain_outcome("cargo check", &timeout).unwrap();
+        assert!(!timeout_note.to_ascii_lowercase().contains("passed"));
+
+        let cancelled = classify_shell_outcome(
+            mk("", None, Some("Command timed out after 15000ms")),
+            15_000,
+            true,
+        );
+        assert_eq!(cancelled, ToolchainCheckOutcome::Cancelled);
+        assert!(
+            !format_toolchain_outcome("cargo check", &cancelled)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("passed")
+        );
+
+        let missing_status = classify_shell_outcome(mk("", None, None), 15_000, false);
+        assert!(matches!(missing_status, ToolchainCheckOutcome::InfrastructureError(_)));
+        let note = format_toolchain_outcome("cargo check", &missing_status).unwrap();
+        assert!(!note.to_ascii_lowercase().contains("passed"));
+
+        let not_found = classify_shell_outcome(Err("Failed to spawn command: missing".into()), 4_000, false);
+        assert_eq!(not_found, ToolchainCheckOutcome::NotFound);
+
+        let skipped = ToolchainCheckOutcome::Skipped;
+        assert!(format_toolchain_outcome("cargo check", &skipped).is_none());
+
+        let failed = ToolchainCheckOutcome::Failed("syntax error".to_string());
+        let failed_note = format_toolchain_outcome("python ast check", &failed).unwrap();
+        assert!(failed_note.contains("failed") && !failed_note.contains("passed"));
+    }
+
+    #[test]
+    fn dc_verify_limits() {
+        let vt = crate::settings::VerifyTimeouts::default();
+        let defaults = [vt.python_ms(), vt.go_ms(), vt.ts_ms(), vt.rust_ms()];
+        assert_eq!(defaults, [4000, 8000, 12000, 15000]);
+
+        let bounds = [
+            effective_verify_timeout_ms(10, None),
+            effective_verify_timeout_ms(999_999, None),
+        ];
+        assert_eq!(bounds, [1000, 60000]);
+
+        // Project cannot raise above global 2500ms
+        let dir = crate::TempTestDir::new("dc_verify_limits_proj");
+        let global_path = dir.path().join("global.json");
+        let project_path = dir.path().join("project.json");
+        crate::settings::SettingsManager::save_file(
+            &global_path,
+            &crate::settings::Settings {
+                verify_timeouts: Some(crate::settings::VerifyTimeouts {
+                    python: Some(2500),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::settings::SettingsManager::save_file(
+            &project_path,
+            &crate::settings::Settings {
+                verify_timeouts: Some(crate::settings::VerifyTimeouts {
+                    python: Some(10_000),
+                    rust: Some(30_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged =
+            crate::settings::SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+                .unwrap();
+        let mvt = merged.verify_timeouts.unwrap();
+        let project_over_global = mvt.python_ms();
+        assert_eq!(project_over_global, 2500);
+        // Global None caps project at default 15_000
+        assert_eq!(mvt.rust_ms(), 15_000);
+
+        // Child remaining 350ms is NOT lifted back up to 1000ms
+        let child_remaining_ms = effective_verify_timeout_ms(15_000, Some(350));
+        assert_eq!(child_remaining_ms, 350);
+        assert_eq!(effective_verify_timeout_ms(15_000, Some(0)), 0);
+    }
+
+    #[tokio::test]
+    async fn dc_verify_deferred_last_and_pending_key_isolation() {
+        use std::sync::Arc;
+
+        struct StubPatch;
+        #[async_trait::async_trait]
+        impl mehh_agent::AgentTool for StubPatch {
+            fn name(&self) -> &str {
+                "apply_patch"
+            }
+            fn description(&self) -> &str {
+                "patch"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "input": { "type": "string" } },
+                    "required": ["input"]
+                })
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+            ) -> Result<mehh_agent::AgentToolResult, String> {
+                Ok(mehh_agent::AgentToolResult::text("ok"))
+            }
+        }
+
+        let catalog = Arc::new(crate::tool_search::DeferredToolCatalog::new(vec![Arc::new(
+            StubPatch,
+        )]));
+
+        let assistant = mehh_ai::AssistantMessage {
+            content: vec![
+                AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+                    id: "tc1".to_string(),
+                    name: "write".to_string(),
+                    arguments: serde_json::json!({ "path": "a.py" }).as_object().unwrap().clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                }),
+                AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+                    id: "tc2".to_string(),
+                    name: "call_deferred_tool".to_string(),
+                    arguments: serde_json::json!({
+                        "name": "apply_patch",
+                        "arguments": { "input": "*** Begin Patch\n*** End Patch" }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                }),
+            ],
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            usage: mehh_ai::Usage::default(),
+            stop_reason: mehh_ai::StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 42,
+        };
+        let first = AfterToolCallContext {
+            assistant_message: assistant.clone(),
+            tool_call: match &assistant.content[0] {
+                AssistantContentBlock::ToolCall(tc) => tc.clone(),
+                _ => unreachable!(),
+            },
+            args: serde_json::json!({ "path": "a.py" }).as_object().unwrap().clone(),
+            result: mehh_agent::AgentToolResult::text("ok"),
+            is_error: false,
+            duration_ms: Some(1),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        assert!(!is_last_file_mutation_in_batch(&first, Some(&catalog)));
+
+        // Without catalog, invalid/unwrapped deferred call is not treated as mutation
+        assert!(is_last_file_mutation_in_batch(&first, None));
+
+        // TurnModifiedFiles::take_pending_for_turn only clears matching batch key
+        let mut tracker = TurnModifiedFiles::with_catalog(Some(catalog));
+        let p = PathBuf::from("a.py");
+        tracker.record_succeeded(&first, std::slice::from_ref(&p), false);
+
+        let mut other = assistant.clone();
+        other.timestamp = 999;
+        assert!(tracker.take_pending_for_turn(&other).0.is_empty());
+        assert_eq!(tracker.take_pending_for_turn(&assistant), (vec![p], false));
+        assert!(tracker.take_pending_for_turn(&assistant).0.is_empty());
     }
 }

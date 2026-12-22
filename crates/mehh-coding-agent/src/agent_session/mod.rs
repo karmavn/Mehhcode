@@ -820,6 +820,7 @@ pub struct AgentSession {
     session_date: String,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pub(crate) pending_warnings: Vec<String>,
+    finish_verify_warnings: Arc<std::sync::Mutex<Vec<String>>>,
     /// Optional provider-boundary usage ledger shared across parent, compaction, auxiliary, and subagents.
     usage_ledger: Arc<RwLock<Option<Arc<crate::usage_ledger::SessionUsageLedger>>>>,
 }
@@ -1270,6 +1271,7 @@ impl AgentSession {
             subagent_build_count: std::sync::atomic::AtomicUsize::new(0),
             session_date: crate::system_prompt::current_utc_date(),
             pending_warnings: Vec::new(),
+            finish_verify_warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
             usage_ledger,
         };
 
@@ -1967,6 +1969,7 @@ impl AgentSession {
             no_approve: self.cli_session_overrides.no_approve,
             harness_profile: self.settings.harness_profile.unwrap_or_default(),
             auto_verify: self.settings.auto_verify,
+            verify_timeouts: self.settings.verify_timeouts.unwrap_or_default(),
         }
     }
 

@@ -621,8 +621,44 @@ impl AgentSession {
         let after_recent_files = Arc::clone(&self.recent_files);
         let after_path_policy = self.path_policy();
         let after_turn_modified = Arc::new(std::sync::Mutex::new(
-            crate::post_edit_check::TurnModifiedFiles::default(),
+            crate::post_edit_check::TurnModifiedFiles::with_catalog(
+                after_deferred_catalog.clone(),
+            ),
         ));
+        let finish_turn_modified = Arc::clone(&after_turn_modified);
+        let finish_cwd = after_cwd.clone();
+        let finish_auto_verify = after_auto_verify;
+        let finish_sb = after_sb.clone();
+        let finish_inspection = after_inspection.clone();
+        let finish_proxy_pool = after_proxy_pool.clone();
+        let finish_verify_warnings = Arc::clone(&self.finish_verify_warnings);
+        mehh_ai::lock_recover(&self.finish_verify_warnings).clear();
+        config.finish_turn = Some(Arc::new(move |turn_ctx, cancel| {
+            let turn_modified = Arc::clone(&finish_turn_modified);
+            let cwd = finish_cwd.clone();
+            let sb = finish_sb.clone();
+            let insp = finish_inspection.clone();
+            let pool = finish_proxy_pool.clone();
+            let warnings = Arc::clone(&finish_verify_warnings);
+            Box::pin(async move {
+                if let Some(note) = crate::post_edit_check::flush_pending_level1(
+                    &turn_ctx.assistant_message,
+                    &cwd,
+                    finish_auto_verify,
+                    Some(&sb),
+                    Some(&insp),
+                    &turn_modified,
+                    &cancel,
+                    Some(&pool),
+                    None,
+                )
+                .await
+                {
+                    mehh_ai::lock_recover(&warnings).push(note);
+                }
+                None
+            })
+        }));
         config.after_tool_call = Some(Arc::new(move |after_ctx, cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
             if let Some(savings) = after_ctx
@@ -703,6 +739,8 @@ impl AgentSession {
                         &after_turn_modified,
                         cancel,
                         Some(&after_proxy_pool),
+                        after_deferred_catalog.as_deref(),
+                        None,
                     )
                     .await
                     {
@@ -1648,6 +1686,11 @@ impl AgentSession {
         cancel_guard.set_token(turn_cancel.clone());
         let mut new_messages =
             run_agent_loop(vec![user_msg], history, config, on_event.clone()).await;
+        {
+            let flushed: Vec<String> =
+                std::mem::take(&mut *mehh_ai::lock_recover(&self.finish_verify_warnings));
+            self.pending_warnings.extend(flushed);
+        }
 
         while self.is_overflow_turn(&new_messages) {
             if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {

@@ -737,6 +737,7 @@ impl SubagentTool {
 
     /// Wires `before_tool_call`, `after_tool_call`, and returns the `AgentEvent`
     /// listener that records child tool lifecycle events and forwards updates.
+    #[allow(clippy::too_many_arguments)]
     fn wire_child_hooks(
         &self,
         base_config: &mut AgentLoopConfig,
@@ -744,6 +745,8 @@ impl SubagentTool {
         lead_worker: Option<&Arc<Mutex<LeadWorkerManager>>>,
         events: &Arc<Mutex<Vec<SubagentEvent>>>,
         on_update: Option<&AgentToolUpdateCallback>,
+        deadline_slot: &Arc<Mutex<Option<tokio::time::Instant>>>,
+        finish_warnings: &Arc<Mutex<Vec<String>>>,
     ) -> Arc<dyn Fn(AgentEvent) + Send + Sync> {
         let mode_owned = identity.mode.to_string();
         let listener_events = events.clone();
@@ -806,6 +809,54 @@ impl SubagentTool {
             let turn_modified = Arc::new(std::sync::Mutex::new(
                 crate::post_edit_check::TurnModifiedFiles::default(),
             ));
+            let finish_turn_modified = Arc::clone(&turn_modified);
+            let after_deadline_slot = Arc::clone(deadline_slot);
+            let finish_deadline_slot = Arc::clone(deadline_slot);
+            let finish_auto_verify = self.auto_verify;
+            let finish_cwd = self.cwd.clone();
+            let finish_sb = self.sandbox_config.clone();
+            let finish_insp = self.inspection_manager.clone();
+            let finish_proxy_pool = self.proxy_pool.clone();
+            let finish_warnings_slot = Arc::clone(finish_warnings);
+            if let Some(rt) = finish_auto_verify {
+                base_config.finish_turn = Some(Arc::new(move |turn_ctx, cancel| {
+                    let turn_modified = Arc::clone(&finish_turn_modified);
+                    let cwd = finish_cwd.clone();
+                    let sb = finish_sb.clone();
+                    let insp = finish_insp.clone();
+                    let pool = finish_proxy_pool.clone();
+                    let dl_slot = Arc::clone(&finish_deadline_slot);
+                    let warnings = Arc::clone(&finish_warnings_slot);
+                    Box::pin(async move {
+                        let rem_ms = dl_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .map(|dl| {
+                                dl.saturating_duration_since(tokio::time::Instant::now())
+                                    .as_millis() as u64
+                            });
+                        if let Some(note) = crate::post_edit_check::flush_pending_level1(
+                            &turn_ctx.assistant_message,
+                            &cwd,
+                            rt,
+                            sb.as_ref(),
+                            insp.as_deref(),
+                            &turn_modified,
+                            &cancel,
+                            pool.as_ref(),
+                            rem_ms,
+                        )
+                        .await
+                        {
+                            warnings
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(note);
+                        }
+                        None
+                    })
+                }));
+            }
             base_config.after_tool_call = Some(Arc::new(move |mut after_ctx, cancel| {
                 let lw = lw.clone();
                 let sb = sb.clone();
@@ -815,6 +866,7 @@ impl SubagentTool {
                 let verify_proxy_pool = verify_proxy_pool.clone();
                 let child_sid = child_sid.clone();
                 let turn_modified = turn_modified.clone();
+                let after_deadline_slot = Arc::clone(&after_deadline_slot);
                 Box::pin(async move {
                     if let Some(ref lw) = lw {
                         lw.lock()
@@ -827,6 +879,13 @@ impl SubagentTool {
                             after_ctx.tool_call.name.as_str(),
                             "write" | "edit" | "apply_patch"
                         ) {
+                            let rem_ms = after_deadline_slot
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .map(|dl| {
+                                    dl.saturating_duration_since(tokio::time::Instant::now())
+                                        .as_millis() as u64
+                                });
                             if let Some(note) = crate::post_edit_check::verify_modified_files(
                                 &after_ctx,
                                 &verify_cwd,
@@ -836,6 +895,8 @@ impl SubagentTool {
                                 &turn_modified,
                                 cancel,
                                 verify_proxy_pool.as_ref(),
+                                None,
+                                rem_ms,
                             )
                             .await
                             {
@@ -1427,12 +1488,16 @@ impl SubagentTool {
             ));
         }
 
+        let deadline_slot = Arc::new(Mutex::new(None));
+        let finish_warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let listener = self.wire_child_hooks(
             &mut base_config,
             &identity,
             lead_worker.as_ref(),
             &events,
             on_update.as_ref(),
+            &deadline_slot,
+            &finish_warnings,
         );
 
         let user_msg = Message::User(UserMessage {
@@ -1450,6 +1515,7 @@ impl SubagentTool {
             base_config.cancel = child_cancel.clone();
 
             let deadline = tokio::time::Instant::now() + params.timeout;
+            *deadline_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(deadline);
             let attempt_ctx = AttemptLoopContext {
                 mode: params.mode,
                 max_turns: params.max_turns,
@@ -1481,7 +1547,17 @@ impl SubagentTool {
             });
             match final_ast {
                 Some(a) => {
-                    let text = a.text_content();
+                    let mut text = a.text_content();
+                    let extra_verify = std::mem::take(
+                        &mut *finish_warnings.lock().unwrap_or_else(PoisonError::into_inner),
+                    );
+                    if !extra_verify.is_empty() {
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str("[post-edit verification]\n");
+                        text.push_str(&extra_verify.join("\n"));
+                    }
                     if !text.trim().is_empty() {
                         Ok(ChildOutcome {
                             summary: text,
@@ -1643,12 +1719,16 @@ mod tests {
             updates_cb.lock().unwrap().push(res);
         });
 
+        let deadline_slot = Arc::new(Mutex::new(None));
+        let finish_warnings = Arc::new(Mutex::new(Vec::new()));
         let _listener = sub.wire_child_hooks(
             &mut base_config,
             &identity,
             None,
             &events,
             Some(&on_update),
+            &deadline_slot,
+            &finish_warnings,
         );
         let before_hook = base_config
             .before_tool_call

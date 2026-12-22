@@ -348,6 +348,110 @@ impl std::str::FromStr for HarnessProfile {
     }
 }
 
+pub const VERIFY_TIMEOUT_MIN_MS: u64 = 1_000;
+pub const VERIFY_TIMEOUT_MAX_MS: u64 = 60_000;
+
+/// Per-language Level 1 verification timeouts (milliseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyTimeouts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust: Option<u64>,
+}
+
+impl VerifyTimeouts {
+    pub const DEFAULT_PYTHON_MS: u64 = 4_000;
+    pub const DEFAULT_GO_MS: u64 = 8_000;
+    pub const DEFAULT_TS_MS: u64 = 12_000;
+    pub const DEFAULT_RUST_MS: u64 = 15_000;
+
+    pub fn python_ms(&self) -> u64 {
+        self.python
+            .unwrap_or(Self::DEFAULT_PYTHON_MS)
+            .clamp(VERIFY_TIMEOUT_MIN_MS, VERIFY_TIMEOUT_MAX_MS)
+    }
+
+    pub fn go_ms(&self) -> u64 {
+        self.go
+            .unwrap_or(Self::DEFAULT_GO_MS)
+            .clamp(VERIFY_TIMEOUT_MIN_MS, VERIFY_TIMEOUT_MAX_MS)
+    }
+
+    pub fn ts_ms(&self) -> u64 {
+        self.ts
+            .unwrap_or(Self::DEFAULT_TS_MS)
+            .clamp(VERIFY_TIMEOUT_MIN_MS, VERIFY_TIMEOUT_MAX_MS)
+    }
+
+    pub fn rust_ms(&self) -> u64 {
+        self.rust
+            .unwrap_or(Self::DEFAULT_RUST_MS)
+            .clamp(VERIFY_TIMEOUT_MIN_MS, VERIFY_TIMEOUT_MAX_MS)
+    }
+}
+
+fn merge_verify_timeouts(
+    base: Option<VerifyTimeouts>,
+    overlay: Option<VerifyTimeouts>,
+) -> Option<VerifyTimeouts> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(b), Some(o)) => Some(VerifyTimeouts {
+            python: o.python.or(b.python),
+            go: o.go.or(b.go),
+            ts: o.ts.or(b.ts),
+            rust: o.rust.or(b.rust),
+        }),
+    }
+}
+
+fn enforce_verify_timeouts_guard(
+    global: &Option<VerifyTimeouts>,
+    local: &mut Option<VerifyTimeouts>,
+) {
+    let Some(loc) = local.as_mut() else {
+        return;
+    };
+    let clamp_field = |g: Option<u64>, l: &mut Option<u64>, default_ms: u64| {
+        let ceiling = g
+            .unwrap_or(default_ms)
+            .clamp(VERIFY_TIMEOUT_MIN_MS, VERIFY_TIMEOUT_MAX_MS);
+        if let Some(v) = l.as_mut() {
+            *v = (*v)
+                .clamp(VERIFY_TIMEOUT_MIN_MS, VERIFY_TIMEOUT_MAX_MS)
+                .min(ceiling);
+        }
+    };
+    clamp_field(
+        global.and_then(|t| t.python),
+        &mut loc.python,
+        VerifyTimeouts::DEFAULT_PYTHON_MS,
+    );
+    clamp_field(
+        global.and_then(|t| t.go),
+        &mut loc.go,
+        VerifyTimeouts::DEFAULT_GO_MS,
+    );
+    clamp_field(
+        global.and_then(|t| t.ts),
+        &mut loc.ts,
+        VerifyTimeouts::DEFAULT_TS_MS,
+    );
+    clamp_field(
+        global.and_then(|t| t.rust),
+        &mut loc.rust,
+        VerifyTimeouts::DEFAULT_RUST_MS,
+    );
+}
+
 /// Application and session settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,6 +490,8 @@ pub struct Settings {
     pub harness_profile: Option<HarnessProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_verify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_timeouts: Option<VerifyTimeouts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,6 +655,7 @@ impl SettingsManager {
             sticky_lead_worker: overlay.sticky_lead_worker.or(base.sticky_lead_worker),
             harness_profile: overlay.harness_profile.or(base.harness_profile),
             auto_verify: overlay.auto_verify.or(base.auto_verify),
+            verify_timeouts: merge_verify_timeouts(base.verify_timeouts, overlay.verify_timeouts),
             web: merge_web_settings(base.web, overlay.web),
             cache_retention: overlay.cache_retention.or(base.cache_retention),
             sandbox: merge_sandbox_settings(base.sandbox, overlay.sandbox),
@@ -596,6 +703,7 @@ impl SettingsManager {
             local.auto_mode_classifier = None;
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
+        enforce_verify_timeouts_guard(&global.verify_timeouts, &mut local.verify_timeouts);
         if global.harness_profile == Some(HarnessProfile::Minimal)
             && matches!(
                 local.harness_profile,
@@ -895,6 +1003,7 @@ mod tests {
             sticky_lead_worker: Some(false),
             harness_profile: Some(HarnessProfile::Guided),
             auto_verify: Some(true),
+            verify_timeouts: None,
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -930,6 +1039,7 @@ mod tests {
             sticky_lead_worker: Some(false),
             harness_profile: Some(HarnessProfile::Minimal),
             auto_verify: Some(false),
+            verify_timeouts: None,
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -954,6 +1064,7 @@ mod tests {
             sticky_lead_worker: None,
             harness_profile: Some(HarnessProfile::Guided),
             auto_verify: Some(true),
+            verify_timeouts: None,
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -1640,6 +1751,7 @@ mod tests {
                 no_approve: false,
                 harness_profile: merged_guided.harness_profile.unwrap_or(HarnessProfile::Auto),
                 auto_verify: merged_guided.auto_verify,
+                verify_timeouts: VerifyTimeouts::default(),
             }
         ));
 

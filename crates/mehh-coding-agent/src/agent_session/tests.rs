@@ -9229,3 +9229,162 @@ async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
         ss_tool.description()
     );
 }
+
+#[tokio::test]
+async fn dc_verify_early_return_and_flush_pending() {
+    use mehh_agent::agent_loop::{run_agent_loop, AgentLoopConfig};
+    use mehh_ai::{AssistantContentBlock, StopReason, ToolCall, UserContent, UserMessage};
+
+    let dir = crate::TempTestDir::new("dc_verify_early_return");
+    let py_file = dir.path().join("broken.py");
+    std::fs::write(&py_file, "def broken(:\n    pass\n").unwrap();
+
+    struct StubWrite;
+    #[async_trait::async_trait]
+    impl mehh_agent::AgentTool for StubWrite {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "write"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            })
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            _params: serde_json::Map<String, serde_json::Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+        ) -> Result<mehh_agent::AgentToolResult, String> {
+            Ok(mehh_agent::AgentToolResult::text("written"))
+        }
+    }
+
+    struct StubPatch;
+    #[async_trait::async_trait]
+    impl mehh_agent::AgentTool for StubPatch {
+        fn name(&self) -> &str {
+            "apply_patch"
+        }
+        fn description(&self) -> &str {
+            "patch"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "input": { "type": "string" } },
+                "required": ["input"]
+            })
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            _params: serde_json::Map<String, serde_json::Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+        ) -> Result<mehh_agent::AgentToolResult, String> {
+            Ok(mehh_agent::AgentToolResult::text("patched"))
+        }
+    }
+
+    let model = mehh_ai::faux_model();
+    let faux = Arc::new(mehh_ai::FauxProvider::new());
+    let mut turn_msg = mehh_ai::AssistantMessage::empty_for_model(&model);
+    turn_msg.stop_reason = StopReason::ToolUse;
+    turn_msg.timestamp = 1234;
+    turn_msg.content = vec![
+        AssistantContentBlock::ToolCall(ToolCall {
+            id: "w1".to_string(),
+            name: "write".to_string(),
+            arguments: serde_json::json!({ "path": "broken.py" }).as_object().unwrap().clone(),
+            arguments_error: None,
+            thought_signature: None,
+        }),
+        AssistantContentBlock::ToolCall(ToolCall {
+            id: "p2".to_string(),
+            name: "apply_patch".to_string(),
+            arguments: serde_json::json!({ "input": "*** Begin Patch\n*** End Patch" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            arguments_error: None,
+            thought_signature: None,
+        }),
+    ];
+    let mut done_msg = mehh_ai::AssistantMessage::empty_for_model(&model);
+    done_msg.stop_reason = StopReason::Stop;
+    done_msg.content = vec![AssistantContentBlock::Text(mehh_ai::TextContent {
+        text: "done".to_string(),
+        text_signature: None,
+    })];
+    faux.add_response(turn_msg);
+    faux.add_response(done_msg);
+
+    let after_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let after_ids_cb = Arc::clone(&after_ids);
+    let turn_modified = Arc::new(std::sync::Mutex::new(
+        crate::post_edit_check::TurnModifiedFiles::default(),
+    ));
+    let tm_after = Arc::clone(&turn_modified);
+    let tm_finish = Arc::clone(&turn_modified);
+    let flushed_batches = Arc::new(std::sync::Mutex::new(Vec::<Vec<PathBuf>>::new()));
+    let flushed_cb = Arc::clone(&flushed_batches);
+    let cwd = dir.path().to_path_buf();
+
+    let mut cfg = AgentLoopConfig::new(model, faux);
+    cfg.tools = vec![Arc::new(StubWrite), Arc::new(StubPatch)];
+    cfg.before_tool_call = Some(Arc::new(|ctx, _cancel| {
+        Box::pin(async move {
+            if ctx.tool_call.id == "p2" {
+                mehh_agent::types::BeforeToolCallResult {
+                    block: true,
+                    reason: Some("blocked by policy".to_string()),
+                    ..Default::default()
+                }
+            } else {
+                mehh_agent::types::BeforeToolCallResult::default()
+            }
+        })
+    }));
+    cfg.after_tool_call = Some(Arc::new(move |ctx, _cancel| {
+        after_ids_cb.lock().unwrap().push(ctx.tool_call.id.clone());
+        let p = cwd.join("broken.py");
+        mehh_ai::lock_recover(&tm_after).record_succeeded(&ctx, &[p], false);
+        Box::pin(async { mehh_agent::types::AfterToolCallResult::default() })
+    }));
+    cfg.finish_turn = Some(Arc::new(move |turn_ctx, _cancel| {
+        let (pending, _) =
+            mehh_ai::lock_recover(&tm_finish).take_pending_for_turn(&turn_ctx.assistant_message);
+        if !pending.is_empty() {
+            flushed_cb.lock().unwrap().push(pending);
+        }
+        Box::pin(async { None })
+    }));
+
+    let user = Message::User(UserMessage {
+        content: UserContent::Text("go".to_string()),
+        timestamp: 1,
+    });
+    let _ = run_agent_loop(vec![user], Vec::new(), cfg, None).await;
+
+    assert_eq!(
+        *after_ids.lock().unwrap(),
+        vec!["w1".to_string()],
+        "after_tool_call must NOT run for blocked apply_patch"
+    );
+    let batches = flushed_batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1, "finish_turn must flush pending batch exactly once");
+    assert_eq!(batches[0], vec![dir.path().join("broken.py")]);
+    assert!(
+        mehh_ai::lock_recover(&turn_modified)
+            .take_pending_for_turn(&mehh_ai::AssistantMessage::empty_for_model(&mehh_ai::faux_model()))
+            .0
+            .is_empty()
+    );
+}
