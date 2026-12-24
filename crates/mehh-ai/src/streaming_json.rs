@@ -68,7 +68,10 @@ pub fn repair_json(json: &str) -> String {
                 '\n' => repaired.push_str("\\n"),
                 '\r' => repaired.push_str("\\r"),
                 '\t' => repaired.push_str("\\t"),
-                _ => repaired.push_str(&format!("\\u{:04x}", ch as u32)),
+                _ => {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut repaired, "\\u{:04x}", ch as u32);
+                }
             }
         } else {
             repaired.push(ch);
@@ -105,12 +108,16 @@ pub fn parse_tool_call_arguments(
             Map::new(),
             Some(format!(
                 "Tool arguments must be a JSON object\n\nReceived arguments:\n{}",
-                text
+                crate::truncate_with_ellipsis(text, crate::retry::MAX_ERROR_BODY_CHARS)
             )),
         ),
         Err(err) => (
             Map::new(),
-            Some(format!("{}\n\nReceived arguments:\n{}", err, text)),
+            Some(format!(
+                "{}\n\nReceived arguments:\n{}",
+                err,
+                crate::truncate_with_ellipsis(text, crate::retry::MAX_ERROR_BODY_CHARS)
+            )),
         ),
     }
 }
@@ -142,6 +149,10 @@ impl ToolCallArgumentsStream {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn has_overflowed(&self) -> bool {
+        self.overflowed
     }
 
     pub fn push(&mut self, delta: &str) {
@@ -310,5 +321,29 @@ mod tests {
         let (args, err) = reset_stream.finish();
         assert!(err.is_none());
         assert_eq!(args.get("c").and_then(|v| v.as_i64()), Some(3));
+    }
+
+    #[test]
+    fn parse_tool_call_arguments_truncates_oversized_error_payloads() {
+        let cap = crate::retry::MAX_ERROR_BODY_CHARS;
+        let oversized_invalid = format!("{{\"bad\": \"{}\"", "a".repeat(cap + 500));
+        let (_args1, err1) = parse_tool_call_arguments(Some(&oversized_invalid));
+        let msg1 = err1.expect("invalid JSON must error");
+        let tail1 = msg1.split("Received arguments:\n").nth(1).unwrap();
+        assert!(
+            tail1.chars().count() <= cap,
+            "invalid JSON error payload not truncated: {} > {cap}",
+            tail1.chars().count()
+        );
+
+        let oversized_non_obj = format!("[{}]", "1,".repeat(cap + 500).trim_end_matches(','));
+        let (_args2, err2) = parse_tool_call_arguments(Some(&oversized_non_obj));
+        let msg2 = err2.expect("non-object JSON must error");
+        let tail2 = msg2.split("Received arguments:\n").nth(1).unwrap();
+        assert!(
+            tail2.chars().count() <= cap,
+            "non-object JSON error payload not truncated: {} > {cap}",
+            tail2.chars().count()
+        );
     }
 }

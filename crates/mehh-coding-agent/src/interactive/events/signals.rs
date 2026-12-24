@@ -1,5 +1,5 @@
 use super::*;
-use super::tasks::{start_continuation_turn, start_overflow_compaction, start_turn};
+use super::tasks::{start_continuation_turn, start_overflow_compaction, start_retry_turn, start_turn};
 
 pub(super) fn format_assistant_stop_notice(msg: &mehh_ai::AssistantMessage) -> String {
     let err_text = msg
@@ -666,6 +666,12 @@ async fn finish_turn_signal_async(
             "Failed to persist turn: {e}"
         )));
     }
+    for warn in session.take_finish_verify_warnings() {
+        state.push_item(TranscriptItem::System(warn));
+    }
+    for warn in session.take_warnings() {
+        state.push_item(TranscriptItem::System(warn));
+    }
     state.invalidate_context_tokens();
     SignalOutcome::TurnEnded
 }
@@ -897,6 +903,9 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
         }
         AgentSignal::Finished(messages) => {
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
+            for warn in session.take_finish_verify_warnings() {
+                state.push_item(TranscriptItem::System(warn));
+            }
             if session.is_overflow_turn(&messages) {
                 let has_progress_before_overflow = messages.len() >= 2
                     && messages[..messages.len() - 1].iter().any(|m| {
@@ -946,7 +955,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                             "Context overflow detected; truncated oversized tool output and retrying turn..."
                                                 .to_string(),
                                         ));
-                                        start_turn(session, state, &retry_text, retry_blocks.to_vec(), agent_tx);
+                                        start_retry_turn(session, state, &retry_text, retry_blocks.to_vec(), agent_tx);
                                         return SignalOutcome::RetryStarted;
                                     }
                                 }
@@ -1121,7 +1130,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                         .to_string(),
                                 ));
                                 state.bound_items_after_compaction();
-                                start_turn(session, state, &retry_text, retry_blocks.to_vec(), agent_tx);
+                                start_retry_turn(session, state, &retry_text, retry_blocks.to_vec(), agent_tx);
                                 return SignalOutcome::RetryStarted;
                             }
                             Err(e) => {

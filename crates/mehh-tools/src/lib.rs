@@ -27,6 +27,7 @@ pub use read::ReadTool;
 pub use session_spill::{SessionSpillRegistry, SpillAccessHint};
 #[cfg(unix)]
 pub use mehh_sandbox::o_nofollow_flag;
+pub use mehh_sandbox::create_restricted_file;
 pub use undo_edit::{
     EditUndoStore, FileSnapshot, TransactionUndoReport, UndoEditTool, UndoOp, UndoTarget,
     UndoTransaction,

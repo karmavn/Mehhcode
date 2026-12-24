@@ -244,8 +244,9 @@ impl Drop for WaitingGuard {
 
 /// Shared concurrency limiter bounding normal and speculative read/scan/web tool calls together.
 ///
-/// Permits are always acquired in strict global -> bucket -> host order, with no mutex held across
-/// `.await`, guaranteeing deadlock freedom and immediate release on completion, cancel, or drop.
+/// Permits are always acquired in strict `host -> web_total -> global` (and `read`/`scan -> global`)
+/// order, with no mutex held across `.await`, guaranteeing deadlock freedom and immediate release on
+/// completion, cancel, or drop.
 pub struct ReadLimits {
     global_limit: usize,
     global: Arc<Semaphore>,
@@ -286,6 +287,17 @@ impl ReadLimits {
         mehh_ai::lock_recover(&self.web_hosts).len()
     }
 
+    fn cleanup_host(&self, host_key: &Option<String>) {
+        let mut map = mehh_ai::lock_recover(&self.web_hosts);
+        if let Some(sem) = map.get(host_key) {
+            if Arc::strong_count(sem) == 1
+                && sem.available_permits() == MAX_WEB_PER_HOST_CONCURRENCY
+            {
+                map.remove(host_key);
+            }
+        }
+    }
+
     fn get_or_insert_host_sem(&self, host_key: Option<String>) -> Arc<Semaphore> {
         let mut map = mehh_ai::lock_recover(&self.web_hosts);
         map.retain(|k, sem| {
@@ -317,7 +329,7 @@ impl ReadLimits {
 
     /// Non-blocking permit acquisition for speculative tool execution before spawning.
     /// Returns `Ok(None)` for `ConcurrencyBucket::Other` (no read-pool permit needed),
-    /// `Ok(Some(permit))` when acquired, or `Err(())` when capacity is currently unavailable.
+    /// `Ok(Some(permit))` when acquired, or `Err(TryAcquireError)` when capacity is currently unavailable.
     pub fn try_acquire_owned(
         &self,
         bucket: &ConcurrencyBucket,
@@ -325,15 +337,15 @@ impl ReadLimits {
         if matches!(bucket, ConcurrencyBucket::Other) {
             return Ok(None);
         }
-        let global = self
-            .global
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| TryAcquireError)?;
         match bucket {
             ConcurrencyBucket::Read => {
                 let read = self
                     .read
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| TryAcquireError)?;
+                let global = self
+                    .global
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| TryAcquireError)?;
@@ -351,6 +363,11 @@ impl ReadLimits {
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| TryAcquireError)?;
+                let global = self
+                    .global
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| TryAcquireError)?;
                 Ok(Some(ReadPermit {
                     _host: None,
                     _bucket: Some(scan),
@@ -360,42 +377,50 @@ impl ReadLimits {
                 }))
             }
             ConcurrencyBucket::Web(raw_host) => {
-                let web_total = self
-                    .web_total
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| TryAcquireError)?;
+                // Acquire host -> web_total -> global to stay in lockstep with acquire_owned.
                 let host_key = raw_host
                     .as_deref()
                     .and_then(|h| normalize_web_host(Some(h)));
                 let host_sem = self.get_or_insert_host_sem(host_key.clone());
-                match host_sem.try_acquire_owned() {
-                    Ok(host_permit) => Ok(Some(ReadPermit {
-                        _host: Some(host_permit),
-                        _bucket: Some(web_total),
-                        _global: global,
-                        host_key: Some(host_key),
-                        web_hosts: Some(Arc::clone(&self.web_hosts)),
-                    })),
+                let host_permit = match host_sem.try_acquire_owned() {
+                    Ok(p) => p,
                     Err(_) => {
-                        // Drop host semaphore reference and clean up if unused.
-                        let mut map = mehh_ai::lock_recover(&self.web_hosts);
-                        if let Some(sem) = map.get(&host_key) {
-                            if Arc::strong_count(sem) == 1
-                                && sem.available_permits() == MAX_WEB_PER_HOST_CONCURRENCY
-                            {
-                                map.remove(&host_key);
-                            }
-                        }
-                        Err(TryAcquireError)
+                        self.cleanup_host(&host_key);
+                        return Err(TryAcquireError);
                     }
-                }
+                };
+                let web_total = match self.web_total.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        drop(host_permit);
+                        self.cleanup_host(&host_key);
+                        return Err(TryAcquireError);
+                    }
+                };
+                let global = match self.global.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        drop(web_total);
+                        drop(host_permit);
+                        self.cleanup_host(&host_key);
+                        return Err(TryAcquireError);
+                    }
+                };
+                Ok(Some(ReadPermit {
+                    _host: Some(host_permit),
+                    _bucket: Some(web_total),
+                    _global: global,
+                    host_key: Some(host_key),
+                    web_hosts: Some(Arc::clone(&self.web_hosts)),
+                }))
             }
             ConcurrencyBucket::Other => unreachable!(),
         }
     }
 
-    /// Acquires permits in strict global -> bucket -> host order without holding any mutex across `.await`.
+    /// Acquires permits in strict host -> bucket -> global order without holding
+    /// any mutex across `.await`, preventing a single slow host from holding
+    /// shared `web_total` or `global` permits while blocked.
     pub async fn acquire_owned(
         &self,
         bucket: &ConcurrencyBucket,
@@ -409,10 +434,10 @@ impl ReadLimits {
         }
         let _waiter = self.try_enter_waiter()?;
 
-        let global = acquire_or_cancel(Arc::clone(&self.global), cancel).await?;
         match bucket {
             ConcurrencyBucket::Read => {
                 let read = acquire_or_cancel(Arc::clone(&self.read), cancel).await?;
+                let global = acquire_or_cancel(Arc::clone(&self.global), cancel).await?;
                 Ok(Some(ReadPermit {
                     _host: None,
                     _bucket: Some(read),
@@ -423,6 +448,7 @@ impl ReadLimits {
             }
             ConcurrencyBucket::Scan => {
                 let scan = acquire_or_cancel(Arc::clone(&self.scan), cancel).await?;
+                let global = acquire_or_cancel(Arc::clone(&self.global), cancel).await?;
                 Ok(Some(ReadPermit {
                     _host: None,
                     _bucket: Some(scan),
@@ -432,7 +458,6 @@ impl ReadLimits {
                 }))
             }
             ConcurrencyBucket::Web(raw_host) => {
-                let web_total = acquire_or_cancel(Arc::clone(&self.web_total), cancel).await?;
                 let host_key = raw_host
                     .as_deref()
                     .and_then(|h| normalize_web_host(Some(h)));
@@ -440,14 +465,24 @@ impl ReadLimits {
                 let host_permit = match acquire_or_cancel(host_sem, cancel).await {
                     Ok(p) => p,
                     Err(e) => {
-                        let mut map = mehh_ai::lock_recover(&self.web_hosts);
-                        if let Some(sem) = map.get(&host_key) {
-                            if Arc::strong_count(sem) == 1
-                                && sem.available_permits() == MAX_WEB_PER_HOST_CONCURRENCY
-                            {
-                                map.remove(&host_key);
-                            }
-                        }
+                        self.cleanup_host(&host_key);
+                        return Err(e);
+                    }
+                };
+                let web_total = match acquire_or_cancel(Arc::clone(&self.web_total), cancel).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        drop(host_permit);
+                        self.cleanup_host(&host_key);
+                        return Err(e);
+                    }
+                };
+                let global = match acquire_or_cancel(Arc::clone(&self.global), cancel).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        drop(web_total);
+                        drop(host_permit);
+                        self.cleanup_host(&host_key);
                         return Err(e);
                     }
                 };
@@ -544,5 +579,30 @@ mod tests {
         drop(p2);
         assert_eq!(limits.available_global(), 8);
         assert_eq!(limits.tracked_web_hosts(), 0);
+    }
+
+    #[test]
+    fn dc_read_limits_try_acquire_evicts_unused_host_on_err() {
+        let limits = ReadLimits::new(8);
+        let mut held = Vec::new();
+        for i in 0..MAX_WEB_TOTAL_CONCURRENCY {
+            let host = format!("busy-{i}.example");
+            held.push(
+                limits
+                    .try_acquire_owned(&ConcurrencyBucket::Web(Some(host)))
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let hosts_before = limits.tracked_web_hosts();
+        assert!(limits
+            .try_acquire_owned(&ConcurrencyBucket::Web(Some("evict-me.example".into())))
+            .is_err());
+        assert_eq!(
+            limits.tracked_web_hosts(),
+            hosts_before,
+            "failed try_acquire_owned must evict the newly inserted unused host semaphore"
+        );
+        drop(held);
     }
 }

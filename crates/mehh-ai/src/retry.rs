@@ -14,10 +14,20 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum bytes read from an HTTP error response body before truncation.
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Maximum characters included in a formatted error message from an HTTP error body.
-const MAX_ERROR_BODY_CHARS: usize = 4_096;
+pub(crate) const MAX_ERROR_BODY_CHARS: usize = 4_096;
+
+/// Maximum characters included in compact discovery/OAuth error snippets.
+pub(crate) const MAX_COMPACT_ERROR_CHARS: usize = 512;
+
+/// Controls what [`read_body_bytes_bounded`] does when a response exceeds `max_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyOverflowMode {
+    Truncate,
+    Error,
+}
 
 /// Policy controlling retries for transient provider HTTP and transport failures.
 #[derive(Debug, Clone)]
@@ -41,9 +51,9 @@ impl RetryPolicy {
     /// Computes exponential backoff duration for the zero-based retry attempt
     /// with bounded +/-20% jitter to avoid thundering-herd retries.
     pub fn backoff_for_attempt(&self, attempt: u32) -> Duration {
-        let mult = 1u64.checked_shl(attempt.min(10)).unwrap_or(1024);
+        let mult = 1u64 << attempt.min(10);
         let base = self.initial_backoff.saturating_mul(mult as u32).min(self.max_backoff);
-        let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+        let base_ms = base.as_millis();
         if base_ms <= 5 {
             return base;
         }
@@ -54,10 +64,16 @@ impl RetryPolicy {
             .unwrap_or_default()
             .subsec_nanos() as u64;
         let mix = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        // Map into [80%, 120%] of base_ms without exceeding max_backoff.
-        let pct = 80 + (mix % 41);
-        let jittered = Duration::from_millis((base_ms.saturating_mul(pct)) / 100);
-        jittered.min(self.max_backoff)
+        let max_ms = self.max_backoff.as_millis();
+        // Full jitter window inside [80%, 100%] when already at max_backoff so samples
+        // spread evenly instead of piling up ~51% at the ceiling; [80%, 120%] otherwise.
+        let pct = if base_ms >= max_ms {
+            80 + u128::from(mix % 21)
+        } else {
+            80 + u128::from(mix % 41)
+        };
+        let jittered_ms = ((base_ms * pct) / 100).min(max_ms);
+        Duration::from_millis(u64::try_from(jittered_ms).unwrap_or(u64::MAX))
     }
 }
 
@@ -123,12 +139,16 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 /// Parses an RFC 7231 IMF-fixdate (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`) into epoch seconds.
 fn parse_http_date(value: &str) -> Option<u64> {
-    let parts: Vec<&str> = value.split_whitespace().collect();
-    if parts.len() != 6 || !parts[0].ends_with(',') || parts[5] != "GMT" {
+    let mut parts = value.split_whitespace();
+    let weekday = parts.next()?;
+    if !matches!(
+        weekday,
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun,"
+    ) {
         return None;
     }
-    let day = parts[1].parse::<i64>().ok()?;
-    let month = match parts[2] {
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -143,7 +163,7 @@ fn parse_http_date(value: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year = parts[3].parse::<i64>().ok()?;
+    let year = parts.next()?.parse::<i64>().ok()?;
     if !(1970..=9999).contains(&year) {
         return None;
     }
@@ -157,11 +177,14 @@ fn parse_http_date(value: &str) -> Option<u64> {
     if day < 1 || day > days_in_month {
         return None;
     }
-    let mut clock = parts[4].split(':');
+    let mut clock = parts.next()?.split(':');
     let hour = clock.next()?.parse::<u64>().ok()?;
     let minute = clock.next()?.parse::<u64>().ok()?;
     let second = clock.next()?.parse::<u64>().ok()?;
     if clock.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    if parts.next()? != "GMT" || parts.next().is_some() {
         return None;
     }
     let days = days_from_civil(year, month, day) as u64;
@@ -188,10 +211,13 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         }
         if let Ok(secs_f) = value.parse::<f64>() {
             if secs_f.is_finite() && secs_f >= 0.0 {
-                let rounded = secs_f.ceil().min(MAX_RETRY_DELAY.as_secs() as f64) as u64;
-                return Some(
-                    Duration::from_secs(rounded).clamp(MIN_RETRY_AFTER_DELAY, MAX_RETRY_DELAY),
-                );
+                let dur = if secs_f < 1.0 {
+                    Duration::from_secs_f64(secs_f)
+                } else {
+                    let rounded = secs_f.ceil().min(MAX_RETRY_DELAY.as_secs_f64()) as u64;
+                    Duration::from_secs(rounded)
+                };
+                return Some(dur.clamp(MIN_RETRY_AFTER_DELAY, MAX_RETRY_DELAY));
             }
         }
         if let Some(epoch) = parse_http_date(value) {
@@ -221,6 +247,11 @@ pub fn truncate_error_body(body: &str, max_chars: usize) -> String {
     }
 }
 
+/// Redacts credentials from an error body and caps it to `MAX_COMPACT_ERROR_CHARS`.
+pub(crate) fn redact_error_body_compact(body: &str, secrets: &[&str]) -> String {
+    redact_error_body_with_limit(body, secrets, MAX_COMPACT_ERROR_CHARS)
+}
+
 /// Removes credentials from a provider error body and caps its length to `max_chars`.
 pub(crate) fn redact_error_body_with_limit(
     body: &str,
@@ -230,51 +261,81 @@ pub(crate) fn redact_error_body_with_limit(
     #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static JSON_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)("(?:(?:access|refresh|id|client|api|auth|session)[_-]?(?:token|secret|key)|token|device_code|secret|authorization|password)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)"#,
+            r#"(?i)("(?:(?:access|refresh|id|client|api|auth|session|oauth|bearer|private)[_-]?(?:token|secret|key)|x[-_]api[-_]key|token|device_code|secret|authorization|password|cookie)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)"#,
         )
         .expect("valid secret-key regex")
     });
     #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static FORM_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)((?:^|[&?\s])(?:(?:access|refresh|id|client|api|auth|session)[_-]?(?:token|secret|key)|device_code|password)=)[^&\s"'<>]+"#,
+            r#"(?i)((?:^|[&?\s;])(?:(?:access|refresh|id|client|api|auth|session|oauth|private)[_-]?(?:token|secret|key)|(?:aws[_-]?)?access[_-]?key[_-]?id|token|secret|authorization|key|signature|device_code|password)=)[^&\s"'<>]+"#,
         )
         .expect("valid form-secret regex")
     });
     #[expect(clippy::expect_used, reason = "compile-time constant regex")]
-    static BEARER_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer regex")
+    static AUTH_SCHEME_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+").expect("valid auth regex")
     });
     #[expect(clippy::expect_used, reason = "compile-time constant regex")]
-    static TOKEN_SHAPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?:\bsk-[A-Za-z0-9_-]{8,}|\bxai-[A-Za-z0-9_-]{8,}|\bgsk_[A-Za-z0-9_-]{12,}|\bfw_[A-Za-z0-9_-]{12,}|\bcsk-[A-Za-z0-9_-]{12,}|\bpplx-[A-Za-z0-9_-]{12,}|\bhf_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{10,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|gloas-[A-Za-z0-9_-]{16,}|glrt-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{24,}|pypi-[A-Za-z0-9_-]{32,}|dop_v1_[0-9a-fA-F]{32,}|doo_v1_[0-9a-fA-F]{32,}|whsec_[A-Za-z0-9_-]{16,}|[sr]k_live_[A-Za-z0-9_-]{16,}|xox[bpsa]-[A-Za-z0-9_-]{15,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|ABSK[A-Za-z0-9+/=_-]{16,}|bedrock-api-key-[A-Za-z0-9+/=_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
-        )
-        .expect("valid token-shaped regex")
+    static X_API_KEY_HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(x-api-key\s*:\s*)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"'<>]+)"#)
+            .expect("valid x-api-key regex")
     });
 
-    // Replace exact request secrets (longest first, including JSON-escaped and
-    // percent-encoded forms) before regex/truncation.
-    let mut redacted = body.to_string();
-    let mut sorted_secrets: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
-    sorted_secrets.sort_unstable_by_key(|a| std::cmp::Reverse(a.len()));
-    for secret in sorted_secrets {
-        redacted = redacted.replace(secret, "[REDACTED]");
+    // Replace exact request secrets in a single pass (longest alternative first)
+    // so short values can never corrupt `[REDACTED]` markers inserted earlier.
+    let mut candidates: Vec<String> = Vec::new();
+    for secret in secrets.iter().copied().filter(|s| !s.is_empty()) {
+        candidates.push(secret.to_string());
         if let Ok(quoted) = serde_json::to_string(secret) {
             let escaped = &quoted[1..quoted.len() - 1];
             if escaped != secret && !escaped.is_empty() {
-                redacted = redacted.replace(escaped, "[REDACTED]");
+                candidates.push(escaped.to_string());
             }
         }
-        let encoded = crate::oauth::percent_encode(secret);
+        let encoded = crate::http_safety::percent_encode(secret);
         if encoded != secret && !encoded.is_empty() {
-            redacted = redacted.replace(&encoded, "[REDACTED]");
+            candidates.push(encoded);
         }
     }
+    let redacted = if !candidates.is_empty() {
+        candidates.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        candidates.dedup();
+        let pattern = candidates
+            .iter()
+            .map(|s| regex::escape(s))
+            .collect::<Vec<_>>()
+            .join("|");
+        if let Ok(re) = regex::Regex::new(&pattern) {
+            re.replace_all(body, "[REDACTED]").into_owned()
+        } else {
+            // Fail closed: single-pass longest-match scan that never re-matches inside `[REDACTED]`.
+            let mut out = String::with_capacity(body.len());
+            let mut pos = 0;
+            while pos < body.len() {
+                if let Some(matched) = candidates
+                    .iter()
+                    .find(|s| body[pos..].starts_with(s.as_str()))
+                {
+                    out.push_str("[REDACTED]");
+                    pos += matched.len();
+                } else if let Some(ch) = body[pos..].chars().next() {
+                    out.push(ch);
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out
+        }
+    } else {
+        body.to_string()
+    };
     let redacted = JSON_SECRET.replace_all(&redacted, r#"$1"[REDACTED]""#);
     let redacted = FORM_SECRET.replace_all(&redacted, "${1}[REDACTED]");
-    let redacted = BEARER_TOKEN.replace_all(&redacted, "Bearer [REDACTED]");
-    let redacted = TOKEN_SHAPED.replace_all(&redacted, "[REDACTED]");
+    let redacted = AUTH_SCHEME_TOKEN.replace_all(&redacted, "$1 [REDACTED]");
+    let redacted = X_API_KEY_HEADER.replace_all(&redacted, "${1}[REDACTED]");
+    let redacted = crate::http_safety::sensitive_token_regex().replace_all(&redacted, "[REDACTED]");
     // Truncate last: cutting first can remove the closing quote a regex needs,
     // leaving a secret prefix intact.
     truncate_error_body(&redacted, max_chars)
@@ -380,7 +441,11 @@ fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     }
     let mut source = err.source();
     while let Some(cur) = source {
-        if is_non_retryable_transport_message(&cur.to_string().to_ascii_lowercase()) {
+        if cur
+            .downcast_ref::<crate::http_safety::DnsPolicyBlockedError>()
+            .is_some()
+            || is_non_retryable_transport_message(&cur.to_string().to_ascii_lowercase())
+        {
             return false;
         }
         source = cur.source();
@@ -411,30 +476,92 @@ fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     false
 }
 
+/// Reads up to `max_bytes` from `resp` within `timeout`.
+/// In [`BodyOverflowMode::Truncate`], stops cleanly on overflow or read timeout;
+/// in [`BodyOverflowMode::Error`], rejects oversized `Content-Length`, overflow, and timeouts.
+pub(crate) async fn read_body_bytes_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    overflow_mode: BodyOverflowMode,
+    secrets: &[&str],
+) -> Result<Vec<u8>, String> {
+    if overflow_mode == BodyOverflowMode::Error
+        && resp
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("Response body exceeded {max_bytes} byte limit"));
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|l| usize::try_from(l).unwrap_or(max_bytes).min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(initial_cap);
+    let read_fut = async {
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    return match overflow_mode {
+                        BodyOverflowMode::Truncate => Ok(()),
+                        BodyOverflowMode::Error => {
+                            let clean = redact_error_body_compact(
+                                &e.without_url().to_string(),
+                                secrets,
+                            );
+                            Err(format!("Failed to read response body: {clean}"))
+                        }
+                    };
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let remaining = max_bytes.saturating_sub(buf.len());
+            match overflow_mode {
+                BodyOverflowMode::Truncate => {
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if buf.len() >= max_bytes {
+                        break;
+                    }
+                }
+                BodyOverflowMode::Error => {
+                    if chunk.len() > remaining {
+                        return Err(format!("Response body exceeded {max_bytes} byte limit"));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(timeout, read_fut).await {
+        Ok(Ok(())) => Ok(buf),
+        Ok(Err(e)) => Err(e),
+        Err(_) => match overflow_mode {
+            BodyOverflowMode::Truncate => Ok(buf),
+            BodyOverflowMode::Error => Err("Timed out reading response body".to_string()),
+        },
+    }
+}
+
 /// Reads at most `MAX_ERROR_BODY_BYTES` from a non-2xx response as raw text,
 /// without character truncation. Callers that redact before truncating must use
 /// this so a secret's closing delimiter is not cut off by an earlier cap.
 pub async fn read_error_body_bytes_capped(resp: reqwest::Response) -> String {
-    let mut stream = resp.bytes_stream();
-    let mut buf = Vec::new();
-    let read_fut = async {
-        while let Some(chunk_res) = stream.next().await {
-            let Ok(chunk) = chunk_res else {
-                break;
-            };
-            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
-            if remaining == 0 {
-                break;
-            }
-            let take = chunk.len().min(remaining);
-            buf.extend_from_slice(&chunk[..take]);
-            if buf.len() >= MAX_ERROR_BODY_BYTES {
-                break;
-            }
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(10), read_fut).await;
-    String::from_utf8_lossy(&buf).into_owned()
+    let bytes = read_body_bytes_bounded(
+        resp,
+        MAX_ERROR_BODY_BYTES,
+        Duration::from_secs(10),
+        BodyOverflowMode::Truncate,
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Executes an HTTP request built by `build_request` with retry on transient errors.
@@ -1356,5 +1483,38 @@ mod tests {
         assert!(!is_retryable_transport_message(
             "tls handshake failed: certificate verify failed"
         ));
+    }
+
+    #[test]
+    fn retry_wave2_fixes_single_pass_redaction_patterns_float_retry_after_and_weekday() {
+        // 1. Single-pass exact redaction does not corrupt `[REDACTED]` when secret is `"RED"`.
+        let out = redact_error_body_with_limit("tok=SECRET123 and RED", &["SECRET123", "RED"], 512);
+        assert_eq!(out, "tok=[REDACTED] and [REDACTED]");
+
+        // 2. Expanded JSON/form/header redaction covers x-api-key, private_key, Basic, bare token=.
+        let json = r#"{"x-api-key":"abc","private_key":"pem","other":"ok"}"#;
+        let red_json = redact_error_body_with_limit(json, &[], 512);
+        assert!(!red_json.contains("abc") && !red_json.contains("pem") && red_json.contains("ok"));
+        let hdr = "Authorization: Basic dXNlcjpwYXNz x-api-key: k12345 x-api-key: 'qsecret' token=t999 aws_access_key_id=AKIA1234567890TEST";
+        let red_hdr = redact_error_body_with_limit(hdr, &[], 512);
+        assert!(
+            !red_hdr.contains("dXNlcjpwYXNz")
+                && !red_hdr.contains("k12345")
+                && !red_hdr.contains("qsecret")
+                && !red_hdr.contains("t999")
+                && !red_hdr.contains("AKIA1234567890TEST")
+        );
+        let unclosed = redact_error_body_with_limit("x-api-key: \"unclosed-opaque-key", &[], 512);
+        assert!(!unclosed.contains("unclosed-opaque-key"), "{unclosed}");
+
+        // 3. Float Retry-After < 1s clamps accurately instead of rounding up to 1s.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("retry-after", reqwest::header::HeaderValue::from_static("0.3"));
+        assert_eq!(parse_retry_after(&hdrs), Some(Duration::from_millis(300)));
+
+        // 4. Invalid weekday name rejected by parse_http_date.
+        assert!(parse_http_date("Foo, 21 Oct 2015 07:28:00 GMT").is_none());
+        assert!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT").is_some());
+        assert!(parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT").is_some());
     }
 }

@@ -277,7 +277,7 @@ const INTENT_EXTRACT_MAX_CHARS: usize = 3_600;
 /// Async fetch formatter with optional intent-focused passage extraction (`> 8,000` chars
 /// for non-HTML outputs): always writes the full spill file to `spill_dir()` and returns
 /// ~3–4 KB relevant passages when `intent` hits, falling back cleanly to `format_fetch_content`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) async fn format_fetch_content_with_intent_async(
     content: String,
     extension: String,
@@ -294,6 +294,7 @@ pub(crate) async fn format_fetch_content_with_intent_async(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn format_fetch_content_with_intent_and_url_async(
     content: String,
     extension: String,
@@ -618,16 +619,6 @@ pub(crate) fn extract_line_range(
         joined.push_str("\n... [line range truncated]");
     }
     Ok((start, clamped_end, joined))
-}
-
-/// Async version of [`format_fetch_content`] that offloads disk spill I/O to a blocking worker thread.
-#[allow(dead_code)]
-pub(crate) async fn format_fetch_content_async(
-    content: String,
-    extension: String,
-) -> Result<FormattedOutput, String> {
-    tokio::task::spawn_blocking(move || format_fetch_content_with_url(content, &extension, None, None))
-        .await.map_err(|e| format!("Failed joining web fetch spill task: {e}"))?
 }
 
 fn format_fetch_content_with_url(

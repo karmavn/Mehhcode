@@ -115,6 +115,20 @@ impl LlmProvider for FauxProvider {
             }
         };
 
+        if cancel.is_cancelled() {
+            let mut aborted = AssistantMessage::empty_for_model(model);
+            aborted.stop_reason = StopReason::Aborted;
+            aborted.error_message = Some("Request was cancelled".to_string());
+            let _ = sender.push(AssistantMessageEvent::Start {
+                partial: aborted.clone(),
+            });
+            let _ = sender.push(AssistantMessageEvent::Error {
+                reason: StopReason::Aborted,
+                error: aborted,
+            });
+            return stream;
+        }
+
         let mut partial = AssistantMessage {
             content: Vec::new(),
             api: message.api.clone(),
@@ -226,14 +240,32 @@ impl LlmProvider for FauxProvider {
             });
         }
 
+        let make_aborted = || {
+            let mut aborted = AssistantMessage::empty_for_model(model);
+            aborted.stop_reason = StopReason::Aborted;
+            aborted.error_message = Some("Request was cancelled".to_string());
+            aborted
+        };
         sender.record_usage_presence(true, true);
+        let mut saw_terminal = false;
         let mut iter = events.into_iter();
         while let Some(ev) = iter.next() {
             if cancel.is_cancelled() {
+                if !saw_terminal {
+                    let _ = sender.try_push(AssistantMessageEvent::Error {
+                        reason: StopReason::Aborted,
+                        error: make_aborted(),
+                    });
+                }
                 break;
             }
+            let is_terminal = matches!(
+                ev,
+                AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+            );
             if let Err(err) = sender.try_push(ev) {
                 if let tokio::sync::mpsc::error::TrySendError::Full(unsent) = *err {
+                    let aborted_template = make_aborted();
                     let mut rest = Vec::with_capacity(iter.len() + 1);
                     rest.push(unsent);
                     rest.extend(iter);
@@ -241,11 +273,28 @@ impl LlmProvider for FauxProvider {
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
                             for pending in rest {
+                                let pending_terminal = matches!(
+                                    pending,
+                                    AssistantMessageEvent::Done { .. }
+                                        | AssistantMessageEvent::Error { .. }
+                                );
                                 tokio::select! {
-                                    _ = cancel_bg.cancelled() => break,
+                                    biased;
+                                    _ = cancel_bg.cancelled() => {
+                                        if !saw_terminal {
+                                            let _ = sender.try_push(AssistantMessageEvent::Error {
+                                                reason: StopReason::Aborted,
+                                                error: aborted_template,
+                                            });
+                                        }
+                                        break;
+                                    }
                                     sent = sender.send(pending) => {
                                         if !sent {
                                             break;
+                                        }
+                                        if pending_terminal {
+                                            saw_terminal = true;
                                         }
                                     }
                                 }
@@ -254,14 +303,48 @@ impl LlmProvider for FauxProvider {
                     } else {
                         std::thread::spawn(move || {
                             for pending in rest {
-                                if cancel_bg.is_cancelled() || !sender.blocking_send(pending) {
-                                    break;
+                                let pending_terminal = matches!(
+                                    pending,
+                                    AssistantMessageEvent::Done { .. }
+                                        | AssistantMessageEvent::Error { .. }
+                                );
+                                let mut current = pending;
+                                loop {
+                                    if cancel_bg.is_cancelled() {
+                                        if !saw_terminal {
+                                            let _ = sender.try_push(AssistantMessageEvent::Error {
+                                                reason: StopReason::Aborted,
+                                                error: aborted_template,
+                                            });
+                                        }
+                                        return;
+                                    }
+                                    match sender.try_push(current) {
+                                        Ok(()) => {
+                                            if pending_terminal {
+                                                saw_terminal = true;
+                                            }
+                                            break;
+                                        }
+                                        Err(err) => match *err {
+                                            tokio::sync::mpsc::error::TrySendError::Full(ev) => {
+                                                current = ev;
+                                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                            }
+                                            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                                                return;
+                                            }
+                                        },
+                                    }
                                 }
                             }
                         });
                     }
                 }
                 break;
+            }
+            if is_terminal {
+                saw_terminal = true;
             }
         }
 
@@ -551,5 +634,66 @@ mod tests {
         }
         assert!(saw_text_start_empty, "TextStart partial must contain empty placeholder text before TextDelta");
         assert!(done_seen, "400 blocks (>1024 events) must not drop trailing Done event");
+    }
+
+    #[tokio::test]
+    async fn faux_provider_cancels_after_handler_and_sync_overflow_drain() {
+        // 1. Handler cancelling token emits Error(Aborted) instead of Done
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let provider = FauxProvider::new();
+        provider.add_handler(move |_m, _c, _o| {
+            cancel_clone.cancel();
+            faux_assistant_message("should be aborted")
+        });
+        let mut stream = provider.stream(
+            &faux_model(),
+            &Context::default(),
+            &StreamOptions::default(),
+            cancel,
+        );
+        let mut terminal = None;
+        while let Some(ev) = stream.next().await {
+            if matches!(ev, AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }) {
+                assert!(terminal.is_none(), "must emit exactly one terminal event");
+                terminal = Some(ev);
+            }
+        }
+        assert!(
+            matches!(
+                terminal,
+                Some(AssistantMessageEvent::Error {
+                    reason: StopReason::Aborted,
+                    ..
+                })
+            ),
+            "expected Error(Aborted), got {terminal:?}"
+        );
+
+        // 2. Sync (no Tokio runtime) overflow drain stops promptly on cancel without leaking
+        let blocks: Vec<AssistantContentBlock> = (0..450)
+            .map(|i| {
+                AssistantContentBlock::Text(TextContent {
+                    text: format!("b-{i}"),
+                    text_signature: None,
+                })
+            })
+            .collect();
+        let mut big = faux_assistant_message("");
+        big.content = blocks;
+        let sync_cancel = CancellationToken::new();
+        let sync_cancel_bg = sync_cancel.clone();
+        let join = std::thread::spawn(move || {
+            let p = FauxProvider::with_responses(vec![big]);
+            let s = p.stream(
+                &faux_model(),
+                &Context::default(),
+                &StreamOptions::default(),
+                sync_cancel_bg,
+            );
+            sync_cancel.cancel();
+            drop(s);
+        });
+        join.join().expect("sync faux overflow thread must not panic");
     }
 }

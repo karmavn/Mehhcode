@@ -24,6 +24,7 @@ static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)exceeded model token limit",
         r"(?i)too large for model with \d+ maximum context length",
         r"(?i)model_context_window_exceeded",
+        r"(?i)context[_ ]window[_ ]exceeded",
         r"(?i)context[_ ]length[_ ]exceeded",
         r"(?i)too many tokens",
         r"(?i)token limit exceeded",
@@ -34,21 +35,38 @@ static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
 });
 
 #[expect(clippy::expect_used, reason = "compile-time constant regex")]
+static RATE_LIMIT_429_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)(?:\b(?:http|status)\s*:?\s*429\b|\b429\s+status\s+code\b|\berror\s+429\b)")
+        .expect("429 rate-limit regex must compile")
+});
+
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static RATE_LIMIT_SHORT_TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\b(?:tpm|tpd|rpm|rpd)\b").expect("rate-limit regex must compile")
+    regex::Regex::new(r"(?i)\b(?:tpm|tpd|rpm|rpd|tps|itpm|otpm)\b")
+        .expect("rate-limit regex must compile")
+});
+
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
+static OUTPUT_LIMIT_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"(?i)max_tokens exceeds the limit of",
+        r"(?i)output token limit exceeded",
+    ])
+    .expect("output-limit regex set must compile")
 });
 
 fn is_rate_limit_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    lower.contains("http 429")
-        || lower.contains("status 429")
-        || lower.contains("status: 429")
+    RATE_LIMIT_429_PATTERN.is_match(&lower)
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("rate-limit")
+        || lower.contains("ratelimit")
         || lower.contains("too many requests")
         || lower.contains("tokens per min")
         || lower.contains("requests per min")
+        || lower.contains("tokens per sec")
+        || lower.contains("requests per sec")
         || lower.contains("tokens per day")
         || lower.contains("requests per day")
         || RATE_LIMIT_SHORT_TOKENS.is_match(&lower)
@@ -69,7 +87,10 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: u64) -> b
 
     if message.stop_reason == StopReason::Error {
         if let Some(err) = message.error_message.as_deref() {
-            if !is_rate_limit_error(err) && OVERFLOW_PATTERNS.is_match(err) {
+            if !is_rate_limit_error(err)
+                && !OUTPUT_LIMIT_PATTERNS.is_match(err)
+                && OVERFLOW_PATTERNS.is_match(err)
+            {
                 return true;
             }
         }
@@ -254,5 +275,29 @@ mod tests {
         tool_use_msg.stop_reason = StopReason::ToolUse;
         tool_use_msg.usage.input = 205_000;
         assert!(is_context_overflow(&tool_use_msg, 200_000));
+    }
+
+    #[test]
+    fn overflow_audit_fixes_429_output_limits_and_context_window_exceeded() {
+        for msg in [
+            "429 status code: token limit exceeded",
+            "Error 429: too many tokens per second",
+            "HTTP 400: max_tokens exceeds the limit of 8192 tokens",
+            "HTTP 400: Output token limit exceeded",
+        ] {
+            assert!(
+                !is_context_overflow(&err_msg(msg), 200_000),
+                "expected false for: {msg}"
+            );
+        }
+        for msg in [
+            "HTTP 400: context_window_exceeded",
+            "HTTP 400: context window exceeded",
+        ] {
+            assert!(
+                is_context_overflow(&err_msg(msg), 200_000),
+                "expected true for: {msg}"
+            );
+        }
     }
 }

@@ -183,7 +183,19 @@ impl AgentSession {
         }
 
         if let Some(ref mut custom) = self.subagent_child_tools {
-            custom.extend(visible_mcp.iter().cloned());
+            let parent_filter = self.tool_reload_filter.as_ref();
+            let sub_filter = self.subagent_reload_filter.as_ref();
+            custom.extend(
+                visible_mcp
+                    .iter()
+                    .filter(|t| {
+                        let name = t.name();
+                        !is_deferred_proxy_name(name)
+                            && allowed_by_tool_filter(parent_filter, name)
+                            && allowed_by_tool_filter(sub_filter, name)
+                    })
+                    .cloned(),
+            );
         }
         self.visible_mcp_tools = visible_mcp;
         self.deferred_mcp_tools = deferred_mcp;
@@ -268,11 +280,7 @@ impl AgentSession {
         }
 
         // Append allowed visible MCP tools without duplicates.
-        let exclude_set = match &self.tool_reload_filter {
-            Some(super::ToolReloadFilter::Cli(f)) => Some(&f.exclude),
-            _ => None,
-        };
-        let mcp_allowed = |name: &str| !exclude_set.is_some_and(|ex| ex.contains(name));
+        let mcp_allowed = |name: &str| allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name);
         for tool in &self.visible_mcp_tools {
             let name = tool.name();
             if is_deferred_proxy_name(name) || !mcp_allowed(name) {
@@ -284,6 +292,10 @@ impl AgentSession {
         }
 
         self.deferred_builtin_tools = deferred_builtins;
+        if refresh_subagent {
+            self.refresh_subagent_tool_only();
+        }
+        let mcp_allowed = |name: &str| allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name);
         let mut combined_deferred = Vec::new();
         let mut deferred_seen = std::collections::HashSet::new();
         for tool in self
@@ -309,6 +321,8 @@ impl AgentSession {
         }
 
         let need_proxy_history = history_uses_deferred_proxies(&self.session);
+        let mut created_catalog = false;
+        let mut removed_catalog = false;
         if !combined_deferred.is_empty() || need_proxy_history {
             let catalog = if let Some(ref existing) = self.deferred_catalog {
                 existing.replace_deferred(combined_deferred);
@@ -317,6 +331,7 @@ impl AgentSession {
                 let catalog = Arc::new(DeferredToolCatalog::new(combined_deferred));
                 self.dynamic_tools = catalog.dynamic_tools_handle();
                 self.deferred_catalog = Some(Arc::clone(&catalog));
+                created_catalog = true;
                 catalog
             };
             mehh_ai::write_recover(&self.dynamic_tools).clear();
@@ -326,11 +341,14 @@ impl AgentSession {
             eager.push(Arc::new(DeferredCallTool::new(catalog)));
         } else {
             mehh_ai::write_recover(&self.dynamic_tools).clear();
-            self.deferred_catalog = None;
+            removed_catalog = self.deferred_catalog.take().is_some();
         }
 
         self.tools = eager;
-        if refresh_subagent {
+        if created_catalog || removed_catalog {
+            // Rebind subagent whenever catalog identity changes (created during
+            // deferred bootstrap or removed on Minimal -> Guided) so it never
+            // holds `None` for an active catalog or a stale discarded handle.
             self.refresh_subagent_tool_only();
         }
         self.sync_spill_hint();
@@ -377,12 +395,8 @@ impl AgentSession {
             if name == "subagent" || is_deferred_proxy_name(name) {
                 continue;
             }
-            if is_mcp_tool_name(name) {
-                if let Some(super::ToolReloadFilter::Cli(ref f)) = self.tool_reload_filter {
-                    if f.exclude.contains(name) {
-                        continue;
-                    }
-                }
+            if is_mcp_tool_name(name) && !allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name) {
+                continue;
             }
             if seen.insert(name.to_string()) {
                 out.push(tool);
@@ -419,21 +433,29 @@ impl AgentSession {
             let mut child_opts = self.tool_runtime_options();
             child_opts.spill_registry = None;
             child_opts.spill_hint = mehh_tools::SpillAccessHint::Disabled;
-            if let Ok(fresh) = mehh_tools::select_coding_tools_with_options(
+            let fresh = mehh_tools::select_coding_tools_with_options(
                 self.cwd.clone(),
                 Some(&shell_names),
                 &[],
                 child_opts,
-            ) {
-                for tool in &mut filtered {
-                    if let Some(replacement) = fresh.iter().find(|f| f.name() == tool.name()) {
-                        *tool = Arc::clone(replacement);
-                    }
+            )
+            .unwrap_or_default();
+            // Fail closed: never retain a parent shell tool bound to the live parent spill registry.
+            filtered.retain_mut(|tool| {
+                if !mehh_execpolicy::is_shell_tool(tool.name()) {
+                    return true;
                 }
-            }
+                if let Some(replacement) = fresh.iter().find(|f| f.name() == tool.name()) {
+                    *tool = Arc::clone(replacement);
+                    true
+                } else {
+                    false
+                }
+            });
         }
-        let (subagent_model, subagent_provider, subagent_api_key) = {
+        let (subagent_model, subagent_provider, subagent_api_key, is_worker_role) = {
             let lw = mehh_ai::lock_recover(&self.lead_worker);
+            let is_worker = lw.worker_model().is_some();
             let wm = lw
                 .worker_model()
                 .cloned()
@@ -448,7 +470,28 @@ impl AgentSession {
                 wm.provider.as_str(),
                 self.model.provider.as_str(),
             );
-            (wm, wp, ak)
+            (wm, wp, ak, is_worker)
+        };
+        let mut child_auto_verify = self.auto_verify_runtime();
+        if self.global_l1_authority.is_none() {
+            // Preserve raw auto_verify instead of flattened allow_l1 when no pre-merge authority exists.
+            child_auto_verify.auto_verify = self.settings.auto_verify;
+        }
+        let global_profile = self
+            .global_l1_authority
+            .map(|a| a.global_profile)
+            .or(self.cli_session_overrides.harness_profile)
+            .or(self.settings.harness_profile);
+        // Project settings may tighten (Guided -> Auto -> Minimal), never escalate Auto/Minimal to Guided.
+        let child_harness_profile = match (global_profile, self.settings.harness_profile) {
+            (_, Some(crate::settings::HarnessProfile::Minimal)) => {
+                Some(crate::settings::HarnessProfile::Minimal)
+            }
+            (
+                Some(crate::settings::HarnessProfile::Guided),
+                Some(crate::settings::HarnessProfile::Auto),
+            ) => Some(crate::settings::HarnessProfile::Auto),
+            (gp, _) => gp,
         };
         let mut sub = SubagentTool::new(
                 self.cwd.clone(),
@@ -469,14 +512,16 @@ impl AgentSession {
             .with_max_tokens(self.settings.max_tokens)
             .with_sandbox_config(self.sandbox_config.clone())
             .with_audit_log(self.audit_log.clone())
-            .with_auto_verify(self.auto_verify_runtime())
-            .with_proxy_pool(self.proxy_pool.clone())
-            .with_harness_profile(
-                self.cli_session_overrides
-                    .harness_profile
-                    .or(self.settings.harness_profile),
+            .with_auto_verify(child_auto_verify)
+            .with_l1_authority(
+                self.global_l1_authority,
+                self.settings.auto_verify,
+                is_worker_role,
             )
-            .with_deferred_catalog(self.deferred_catalog.clone());
+            .with_proxy_pool(self.proxy_pool.clone())
+            .with_harness_profile(child_harness_profile)
+            .with_deferred_catalog(self.deferred_catalog.clone())
+            .with_trusted(self.trusted);
         if let Some(ledger) = self.usage_ledger_snapshot() {
             sub = sub.with_usage_ledger(ledger);
         }
@@ -548,13 +593,17 @@ impl AgentSession {
             .eager_builtin_source
             .iter()
             .any(|t| t.name() == "subagent");
-        if !has_in_tools && !has_in_source {
+        let has_in_deferred = self
+            .deferred_builtin_tools
+            .iter()
+            .any(|t| t.name() == "subagent");
+        if !has_in_tools && !has_in_source && !has_in_deferred {
             return;
         }
         let child_tools = self
             .subagent_child_tools
             .clone()
-            .unwrap_or_else(|| self.allowed_builtin_tools_pool());
+            .unwrap_or_else(|| self.allowed_tools_for_subagent());
         let updated = self.build_subagent_tool(child_tools);
         if let Some(slot) = self
             .eager_builtin_source
@@ -569,6 +618,9 @@ impl AgentSession {
             .find(|t| t.name() == "subagent")
         {
             *slot = Arc::clone(&updated);
+        }
+        if let Some(ref catalog) = self.deferred_catalog {
+            catalog.replace_tool(Arc::clone(&updated));
         }
         if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == "subagent") {
             *slot = updated;

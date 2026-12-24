@@ -63,12 +63,12 @@ class MicroBenchTests(unittest.TestCase):
         self.assertRaises(ValueError, validate_micro, rows_missing_loop)
 
         ref_rows = [
-            self._sample(turns, points=["a", "b"])
+            self._sample(turns, points=["session.a", "loop.b"])
             for turns in (10, 50, 100, 200)
             for _ in range(7)
         ]
         cand_rows = [
-            self._sample(turns, points=["a", "c"])
+            self._sample(turns, points=["session.a", "loop.c"])
             for turns in (10, 50, 100, 200)
             for _ in range(7)
         ]
@@ -103,6 +103,7 @@ class RunnerTests(unittest.TestCase):
         missing_data=False,
     ):
         return {
+            "schema_version": 1,
             "suite": suite,
             "task_id": task_id,
             "trial": trial,
@@ -143,6 +144,71 @@ class RunnerTests(unittest.TestCase):
             )
         ]
         self.assertFalse(gate("3", zero_solved)["pass"])
+
+    def test_compare_rejects_incomplete_evidence(self):
+        from run import pair_trials
+        from harbor_agent import score_harbor_trial
+
+        rows = [self._trial(trial=i) for i in (1, 2, 3)]
+        for bad in ([], rows[:1], [*rows[:2], self._trial(trial=4)],
+                    [dict(r, usage={}) for r in rows], [dict(r, solved='false') for r in rows]):
+            with self.subTest(rows=bad):
+                self.assertRaises(ValueError, pair_trials, bad, bad)
+        result = score_harbor_trial(sidecar=dict(rows[0], usage={}), verifier_ok=True, reward=1)
+        self.assertTrue(result['missing_data'])
+        self.assertIsNone(result['cost_usd'])
+
+    def test_compare_cli_groups_by_model_and_pairs_loop_with_auto(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout, redirect_stderr
+        from unittest.mock import patch
+        import run
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, 'REPO_ROOT', Path(tmp)):
+            root = Path(tmp) / 'target' / 'bench'
+            manifest = Path(tmp) / 'manifest.json'
+            manifest.write_text(json.dumps({'regression_thresholds': {
+                'score_pp': 1, 'cost_per_solved_pct': 5}}), encoding='utf-8')
+            for stage in ('C', '3-loop'):
+                (root / stage).mkdir(parents=True)
+                (root / stage / 'trials.json').write_text('[]', encoding='utf-8')
+            args = ['compare', '--stage', '3-loop', '--against', 'C', '--manifest', str(manifest)]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.subTest('empty'):
+                self.assertNotEqual(run.main(args), 0)
+            rows = [self._trial(model=model, tier=tier, trial=i)
+                    for model, tier in [('a', 'standard'), ('b', 'compact')] for i in (1, 2, 3)]
+            candidate = [dict(r, variant='loop', binary_digest='b', build_variant='loop') for r in rows]
+            for stage, data in [('C', rows), ('3-loop', candidate)]:
+                (root / stage / 'trials.json').write_text(json.dumps(data), encoding='utf-8')
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(run.main(args), 0)
+            self.assertEqual([g['pairs'] for g in json.loads(output.getvalue())['cohorts']], [3, 3])
+            for stage, data in [('C', rows), ('3-loop', candidate)]:
+                shortened = [dict(r, suite='dev', rounds=1) for r in data if r['trial'] == 1]
+                (root / stage / 'trials.json').write_text(json.dumps(shortened), encoding='utf-8')
+            manifest.write_text(json.dumps({'dev': {'rounds': 3}, 'regression_thresholds': {
+                'score_pp': 1, 'cost_per_solved_pct': 5}}), encoding='utf-8')
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertNotEqual(run.main(args), 0)
+
+    def test_gate_requires_thresholds_and_corrected_interval(self):
+        from run import gate
+
+        pairs = [(self._trial(task_id=str(i), solved=i != 0, rounds=1),
+                  self._trial(task_id=str(i), solved=i != 1, rounds=1, binary_digest='b'))
+                 for i in range(12)]
+        for thresholds in (None, {'score_pp': None, 'cost_per_solved_pct': None}):
+            with self.subTest(thresholds=thresholds):
+                result = gate('3-loop', pairs, regression_thresholds=thresholds, resamples=100)
+                self.assertEqual(result['status'], 'inconclusive')
+                self.assertFalse(result['pass'])
+        result = gate('3-loop', pairs, regression_thresholds={'score_pp': 27, 'cost_per_solved_pct': 100})
+        self.assertGreater(result['bootstrap_95']['score_ci'][0], -0.27)
+        self.assertLess(result['bootstrap_9875']['score_ci'][0], -0.27)
+        self.assertEqual(result['status'], 'inconclusive')
+        self.assertFalse(result['pass'])
 
     def test_pairing_uncertainty(self):
         from run import bootstrap_paired
@@ -220,6 +286,12 @@ class RunnerTests(unittest.TestCase):
         )
         self.assertRaises(ValueError, resolve_variant, "C", "minimal-bash", "standard")
         self.assertRaises(ValueError, resolve_variant, "3-loop", "verify", "standard")
+        # cohort='guided' must be rejected on all non-guided stages/variants.
+        self.assertRaises(ValueError, resolve_variant, "A", "pi", "standard", cohort="guided")
+        self.assertRaises(ValueError, resolve_variant, "C", "minimal-core4", "frontier", cohort="guided")
+        self.assertRaises(ValueError, resolve_variant, "C", "minimal-bash", "frontier", cohort="guided")
+        self.assertRaises(ValueError, resolve_variant, "3-loop", "loop", "standard", cohort="guided")
+        self.assertRaises(ValueError, resolve_variant, "3-final", "bundle", "standard", cohort="guided")
 
         # Same binary + same behavioral argv must be rejected; same binary + different --tools allowed
         a = self._trial(binary_digest="sha256:same", behavior_argv=["--harness-profile", "minimal"])
@@ -271,6 +343,22 @@ class RunnerTests(unittest.TestCase):
         bad_schema = self._trial()
         bad_schema["schema_version"] = 2
         self.assertRaises(ValueError, validate_sidecar, bad_schema)
+        float_schema = self._trial()
+        float_schema["schema_version"] = 1.0
+        self.assertRaises(ValueError, validate_sidecar, float_schema)
+
+        from harbor_agent import score_harbor_trial
+        neg_inc = score_harbor_trial(sidecar=self._trial(incomplete_calls=-1), reward=1.0, verifier_ok=True)
+        self.assertTrue(neg_inc["missing_data"])
+        nan_rew = score_harbor_trial(sidecar=self._trial(), reward=float("nan"), verifier_ok=True)
+        self.assertTrue(nan_rew["missing_data"])
+        self.assertFalse(nan_rew["solved"])
+
+        from run import check_distinct_artifacts
+        bad_argv = self._trial()
+        bad_argv["behavior_argv"] = "bare-string"
+        self.assertRaises(ValueError, check_distinct_artifacts, [(self._trial(), bad_argv)])
+        self.assertRaises(ValueError, pair_trials, [self._trial(timeout_s=0)], [self._trial(timeout_s=0)])
 
         # micro validator rejects bool and inf
         micro_rows = [
@@ -295,6 +383,122 @@ class RunnerTests(unittest.TestCase):
             (self._trial(suite="tb", task_id="t1"), self._trial(suite="tb", task_id="t1", binary_digest="sha256:b")),
         ]
         self.assertRaises(ValueError, bootstrap_paired, mixed_pairs, seed=1, resamples=10)
+
+    def test_perf_gate(self):
+        from micro import summarize_micro
+        from run import perf_gate
+
+        def _make_payload(wall_10, wall_200, s_cow_200, s_alloc_200, l_alloc_200, s_cow_10=0):
+            rows = []
+            for t in (10, 50, 100, 200):
+                wall = wall_10 if t == 10 else (wall_200 if t == 200 else 100.0)
+                s_cow = s_cow_10 if t == 10 else (s_cow_200 if t == 200 else 0)
+                s_alloc = 1 if t != 200 else s_alloc_200
+                l_alloc = 10 if t != 200 else l_alloc_200
+                for _ in range(7):
+                    rows.append(
+                        {
+                            "turns": t,
+                            "provider_calls": t,
+                            "owned_calls": 0,
+                            "retained_requests": 0,
+                            "wall_ms": wall,
+                            "session": {
+                                "cow_clones": s_cow,
+                                "explicit_clones": 0,
+                                "growths": 1,
+                                "allocations": s_alloc,
+                            },
+                            "loop": {
+                                "cow_clones": 0,
+                                "explicit_clones": 0,
+                                "growths": 1,
+                                "allocations": l_alloc,
+                            },
+                            "measurement_points": ["session.cow", "loop.alloc"],
+                        }
+                    )
+            return summarize_micro(rows)
+
+        ref = _make_payload(20.0, 1000.0, 200, 200, 0, s_cow_10=10)
+        boundary = _make_payload(20.0, 800.0, 100, 100, 0, s_cow_10=10)
+        regressed_10 = _make_payload(20.1, 700.0, 0, 1, 0, s_cow_10=0)
+
+        at_boundary = perf_gate(ref, boundary)
+        regressed_at_10 = perf_gate(ref, regressed_10)
+        self.assertTrue(at_boundary["pass"], at_boundary)
+        self.assertFalse(regressed_at_10["pass"], regressed_at_10)
+
+        # Per-kind check: session.cow_clones passes, session.explicit_clones regresses above 0.5x
+        ref_exp = _make_payload(20.0, 1000.0, 200, 200, 0, s_cow_10=10)
+        for row in ref_exp["raw"]:
+            if row["turns"] == 200:
+                row["session"]["explicit_clones"] = 10
+        cand_exp = _make_payload(20.0, 700.0, 0, 10, 0, s_cow_10=0)
+        for row in cand_exp["raw"]:
+            if row["turns"] == 200:
+                row["session"]["explicit_clones"] = 10
+        self.assertFalse(
+            perf_gate(summarize_micro(ref_exp["raw"]), summarize_micro(cand_exp["raw"]))["pass"]
+        )
+
+    def test_validate_sidecar_requires_schema_version_and_valid_semantic_loop_events(self):
+        from harbor_agent import score_harbor_trial, validate_sidecar
+
+        missing_sv = self._trial()
+        del missing_sv["schema_version"]
+        self.assertRaises(ValueError, validate_sidecar, missing_sv)
+        self.assertTrue(score_harbor_trial(sidecar=missing_sv, reward=1.0, verifier_ok=True)["missing_data"])
+
+        for bad_sv in (True, False, 2, 1.0, "1", None):
+            with self.subTest(schema_version=bad_sv):
+                row = self._trial()
+                row["schema_version"] = bad_sv
+                self.assertRaises(ValueError, validate_sidecar, row)
+                self.assertTrue(score_harbor_trial(sidecar=row, reward=1.0, verifier_ok=True)["missing_data"])
+
+        for bad_sle in (True, False, -1, 1.5, "0"):
+            with self.subTest(semantic_loop_events=bad_sle):
+                row = self._trial()
+                row["semantic_loop_events"] = bad_sle
+                self.assertRaises(ValueError, validate_sidecar, row)
+                self.assertTrue(score_harbor_trial(sidecar=row, reward=1.0, verifier_ok=True)["missing_data"])
+
+        # Invalid CallKind and missing/bool/negative tokens must fail validate_sidecar directly.
+        bad_kind = self._trial()
+        bad_kind["usage"] = {"bogus": {"input": 1, "cached": 0, "cache_write": 0, "output": 1, "cost_usd": 0.01}}
+        self.assertRaises(ValueError, validate_sidecar, bad_kind)
+        for bad_entry in (
+            {"input": 1, "cached": 0, "output": 1, "cost_usd": 0.01},
+            {"input": True, "cached": 0, "cache_write": 0, "output": 1, "cost_usd": 0.01},
+            {"input": 1, "cached": -1, "cache_write": 0, "output": 1, "cost_usd": 0.01},
+        ):
+            with self.subTest(bad_usage_entry=bad_entry):
+                row = self._trial()
+                row["usage"] = {"main": bad_entry}
+                self.assertRaises(ValueError, validate_sidecar, row)
+
+        ok_null = self._trial()
+        ok_null["semantic_loop_events"] = None
+        validate_sidecar(ok_null)
+        ok_zero = self._trial()
+        ok_zero["semantic_loop_events"] = 0
+        validate_sidecar(ok_zero)
+
+    def test_gate_rejects_mixed_tiers(self):
+        from run import gate
+
+        p1 = (self._trial(task_id="t1", tier="standard", rounds=1), self._trial(task_id="t1", tier="standard", rounds=1, binary_digest="sha256:b"))
+        p2 = (self._trial(task_id="t2", tier="compact", rounds=1), self._trial(task_id="t2", tier="compact", rounds=1, binary_digest="sha256:b"))
+        self.assertRaises(ValueError, gate, "3-loop", [p1, p2], regression_thresholds={"score_pp": 1, "cost_per_solved_pct": 5})
+
+    def test_manifest_dev_jsonl_path_resolves_without_double_prefix(self):
+        from run import load_manifest
+
+        manifest_path = BENCH_DIR / "manifest.json"
+        manifest = load_manifest(manifest_path)
+        self.assertEqual(manifest["dev"]["path"], "dev.jsonl")
+        self.assertEqual((manifest_path.parent / manifest["dev"]["path"]).resolve(), (BENCH_DIR / "dev.jsonl").resolve())
 
 
 if __name__ == "__main__":

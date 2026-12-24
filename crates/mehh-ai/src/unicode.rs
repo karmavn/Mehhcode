@@ -73,7 +73,10 @@ pub fn truncate_utf8_with_ellipsis(text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
     }
-    let end = floor_char_boundary(&text, max_bytes.saturating_sub(3));
+    if max_bytes < 3 {
+        return clip_utf8_prefix(&text, max_bytes).to_string();
+    }
+    let end = floor_char_boundary(&text, max_bytes - 3);
     format!("{}...", &text[..end])
 }
 
@@ -132,7 +135,12 @@ pub fn truncate_chars_with_suffix(
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
-    let keep = max_chars.saturating_sub(suffix.chars().count());
+    let suffix_chars = suffix.chars().count();
+    if max_chars < suffix_chars {
+        let cut = byte_index_at_char(s, max_chars);
+        return s[..cut].to_string();
+    }
+    let keep = max_chars - suffix_chars;
     let byte_end = byte_index_at_char(s, keep);
     let prefix = if trim_end_before_suffix {
         s[..byte_end].trim_end()
@@ -224,8 +232,9 @@ pub fn strip_ansi_control_and_bidi(
                     chars.next();
                     skip_string_terminated_seq(&mut chars);
                 }
-                // 3-char charset designator sequences: ESC ( X, ESC ) X, ESC * X, ESC + X
-                Some('(' | ')' | '*' | '+') => {
+                // 3-char charset designator sequences: ESC ( X, ESC ) X, ESC * X, ESC + X,
+                // plus ISO-2022 96-char / coding-system designators ESC -/./ / % X
+                Some('(' | ')' | '*' | '+' | '-' | '.' | '/' | '%') => {
                     chars.next();
                     if let Some(&nc) = chars.peek() {
                         if ('\u{0020}'..='\u{007e}').contains(&nc) {
@@ -311,6 +320,26 @@ pub fn user_home_dir() -> Option<std::path::PathBuf> {
     resolve_home_dir_with(|k| std::env::var_os(k), cfg!(windows))
 }
 
+/// Strips Windows verbatim `\\?\` / `\\?\UNC\` prefixes without changing case.
+pub fn strip_win_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{}", &raw[8..]))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 fn resolve_path_components_inner(
     anchored: &std::path::Path,
     depth: u8,
@@ -331,12 +360,18 @@ fn resolve_path_components_inner(
             }
             Component::RootDir => {
                 acc.push(Component::RootDir);
-                if let Ok(canon) = std::fs::canonicalize(&acc) {
-                    acc = if strip_verbatim {
-                        crate::oauth::strip_win_verbatim_path(&canon)
-                    } else {
-                        canon
-                    };
+                match std::fs::canonicalize(&acc) {
+                    Ok(canon) => {
+                        acc = if strip_verbatim {
+                            strip_win_verbatim_path(&canon)
+                        } else {
+                            canon
+                        };
+                    }
+                    Err(e) if fail_closed => {
+                        return Err(format!("Failed to canonicalize '{}': {e}", acc.display()));
+                    }
+                    Err(_) => {}
                 }
             }
             Component::CurDir => {}
@@ -369,15 +404,19 @@ fn resolve_path_components_inner(
                         )?;
                         return Ok((resolved, escaped_above_root || sub_escaped));
                     }
-                    Ok(_) => {
-                        if let Ok(canon) = std::fs::canonicalize(&acc) {
+                    Ok(_) => match std::fs::canonicalize(&acc) {
+                        Ok(canon) => {
                             acc = if strip_verbatim {
-                                crate::oauth::strip_win_verbatim_path(&canon)
+                                strip_win_verbatim_path(&canon)
                             } else {
                                 canon
                             };
                         }
-                    }
+                        Err(e) if fail_closed => {
+                            return Err(format!("Failed to canonicalize '{}': {e}", acc.display()));
+                        }
+                        Err(_) => {}
+                    },
                     Err(e) if fail_closed && e.kind() != std::io::ErrorKind::NotFound => {
                         return Err(format!("Failed to inspect '{}': {e}", acc.display()));
                     }
@@ -532,5 +571,86 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn unicode_truncation_guards_short_caps_and_iso2022_designators() {
+        let s = "ab\u{1F600}cd";
+        assert_eq!(truncate_utf8_with_ellipsis(s.to_string(), 0), "");
+        assert_eq!(truncate_utf8_with_ellipsis(s.to_string(), 1), "a");
+        assert_eq!(truncate_utf8_with_ellipsis(s.to_string(), 2), "ab");
+        assert_eq!(truncate_utf8_with_ellipsis(s.to_string(), 3), "...");
+        assert!(truncate_utf8_with_ellipsis("éé".to_string(), 2).len() <= 2);
+
+        assert_eq!(truncate_chars_with_suffix("abcdef", 0, "...", false), "");
+        assert_eq!(truncate_chars_with_suffix("abcdef", 2, "...", false), "ab");
+        assert_eq!(
+            truncate_chars_with_suffix("ab\u{00E9}cd", 2, "...", true),
+            "ab"
+        );
+        assert_eq!(truncate_chars_with_suffix("abcdef", 3, "...", false), "...");
+
+        let raw = concat!("\x1b%G", "\x1b-A", "\x1b.A", "\x1b/A", "clean");
+        assert_eq!(strip_ansi_control_and_bidi(raw, true, true), "clean");
+    }
+
+    #[test]
+    fn resolve_path_components_fail_closed_propagates_canonicalize_error() {
+        #[cfg(windows)]
+        {
+            let missing_drive = ('J'..='Z')
+                .map(|letter| std::path::PathBuf::from(format!("{letter}:\\")))
+                .find(|p| std::fs::canonicalize(p).is_err());
+            if let Some(root) = missing_drive {
+                let err = resolve_path_components(&root, true, true)
+                    .expect_err("fail_closed must propagate RootDir canonicalize error");
+                assert!(
+                    err.contains("canonicalize"),
+                    "unexpected error message: {err}"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("mehh-unicode-fc-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let child = dir.join("child");
+            std::fs::write(&child, b"x").unwrap();
+            let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+            perms.set_mode(0o000);
+            let _ = std::fs::set_permissions(&dir, perms);
+            let res = if std::fs::symlink_metadata(&child).is_ok()
+                && std::fs::canonicalize(&child).is_err()
+            {
+                Some(resolve_path_components(&child, true, true))
+            } else {
+                None
+            };
+            let mut restore = std::fs::metadata(&dir).unwrap().permissions();
+            restore.set_mode(0o700);
+            let _ = std::fs::set_permissions(&dir, restore);
+            let _ = std::fs::remove_dir_all(&dir);
+            if let Some(r) = res {
+                assert!(r.is_err(), "fail_closed must propagate Normal canonicalize error");
+            }
+        }
+        let target = std::env::temp_dir().join(format!(
+            "mehh-unicode-fc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&target).unwrap();
+        let ok = resolve_path_components(&target, true, true);
+        let _ = std::fs::remove_dir_all(&target);
+        assert!(ok.is_ok());
     }
 }

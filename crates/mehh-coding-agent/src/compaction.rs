@@ -990,72 +990,103 @@ pub(crate) async fn run_summarization_request(
     // A reactive overflow compaction starts from a context that is already too
     // large. Clamp the summarization payload (including previous summary and
     // custom instructions) so the summary request itself cannot overflow.
+    const PREV_TRUNC_MARKER: &str = "\n[... previous summary truncated]";
+    const INSTR_TRUNC_MARKER: &str = "\n[... custom instructions truncated]";
+    const CONV_TRUNC_MARKER: &str = "[... older history truncated for summarization]\n\n";
+
+    fn truncate_head_with_marker(s: &str, max_chars: usize, marker: &str) -> String {
+        if s.chars().count() <= max_chars {
+            return s.to_string();
+        }
+        let marker_chars = marker.chars().count();
+        if max_chars <= marker_chars {
+            return String::new();
+        }
+        let keep = max_chars - marker_chars;
+        let end = s.char_indices().nth(keep).map_or(s.len(), |(idx, _)| idx);
+        format!("{}{marker}", &s[..end])
+    }
+
     let context_window = if model.context_window > 0 {
         model.context_window as usize
     } else {
         128_000
     };
-    let total_budget_chars = context_window
-        .saturating_sub(8192)
-        .saturating_mul(3)
-        .max(4096);
+    let default_output = if model.max_tokens > 0 {
+        4096u64.min(model.max_tokens)
+    } else {
+        1024
+    };
+    let requested_output = req.max_tokens.filter(|&n| n > 0).unwrap_or(default_output);
+    // Keep room for input on small summary models instead of letting output
+    // reservation consume the entire context window.
+    let reserved_output_u64 = requested_output.min((context_window / 2).max(1) as u64);
+    let reserved_output = reserved_output_u64 as usize;
+    let input_budget_tokens = context_window.saturating_sub(reserved_output);
+    // Use 3 chars/token conservatively (token estimator uses 4 chars/token)
+    // and never impose a floor above the summary model's actual input budget.
+    let total_budget_chars = input_budget_tokens.saturating_mul(3);
 
-    let prev_summary_capped: Option<String> = req.previous_summary.map(|prev| {
-        let max_prev_chars = total_budget_chars.saturating_mul(2) / 5;
-        if prev.chars().count() > max_prev_chars {
-            let mut clipped = prev
-                .char_indices()
-                .nth(max_prev_chars)
-                .map(|(idx, _)| prev[..idx].to_string())
-                .unwrap_or_else(|| prev.to_string());
-            clipped.push_str("\n[... previous summary truncated]");
-            clipped
-        } else {
-            prev.to_string()
-        }
+    let conv_wrapper_chars = if req.wrap_conversation_tag {
+        "<conversation>\n\n</conversation>".chars().count()
+    } else {
+        0
+    };
+    let base_overhead_chars = SUMMARIZATION_SYSTEM_PROMPT.chars().count()
+        + req.prompt_template.chars().count()
+        + 2 // "\n\n" separator before prompt_template
+        + conv_wrapper_chars;
+    if base_overhead_chars > total_budget_chars {
+        return Err(anyhow!(
+            "{} summarization prompt exceeds model context budget ({base_overhead_chars} > {total_budget_chars} chars after reserving {reserved_output} output tokens for window {context_window})",
+            req.error_prefix
+        ));
+    }
+    let available_chars = total_budget_chars - base_overhead_chars;
+
+    let prev_tag_chars = "<previous-summary>\n\n</previous-summary>\n\n".chars().count();
+    let prev_summary_capped: Option<String> = req.previous_summary.and_then(|prev| {
+        let max_prev_total = available_chars.saturating_mul(2) / 5;
+        let max_prev_chars = max_prev_total.saturating_sub(prev_tag_chars);
+        (max_prev_chars > 0)
+            .then(|| truncate_head_with_marker(prev, max_prev_chars, PREV_TRUNC_MARKER))
+            .filter(|s| !s.is_empty())
     });
 
     const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4_000;
-    let max_instr_chars = MAX_CUSTOM_INSTRUCTIONS_CHARS.min((total_budget_chars / 5).max(256));
+    let instr_prefix_chars = req.custom_instructions_prefix.chars().count();
+    let max_instr_total = available_chars / 5;
+    let max_instr_chars = MAX_CUSTOM_INSTRUCTIONS_CHARS.min(max_instr_total.saturating_sub(instr_prefix_chars));
     let instructions_capped: Option<String> = req
         .custom_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.chars().count() > max_instr_chars {
-                let end = s
-                    .char_indices()
-                    .nth(max_instr_chars)
-                    .map_or(s.len(), |(idx, _)| idx);
-                format!("{}\n[... custom instructions truncated]", &s[..end])
-            } else {
-                s.to_string()
-            }
-        });
+        .filter(|_| max_instr_chars > 0)
+        .map(|s| truncate_head_with_marker(s, max_instr_chars, INSTR_TRUNC_MARKER))
+        .filter(|s| !s.is_empty());
     let instructions_text = instructions_capped.as_deref();
-    let overhead_chars = SUMMARIZATION_SYSTEM_PROMPT.chars().count()
-        + req.prompt_template.chars().count()
-        + prev_summary_capped
-            .as_ref()
-            .map_or(0, |s| s.chars().count() + 48)
-        + instructions_text.map_or(0, |s| {
-            req.custom_instructions_prefix.chars().count() + s.chars().count() + 16
-        })
-        + if req.wrap_conversation_tag { 36 } else { 0 };
-    let conv_budget_chars = total_budget_chars.saturating_sub(overhead_chars).max(1024);
+    let prev_wrapper_chars = prev_summary_capped
+        .as_ref()
+        .map_or(0, |s| prev_tag_chars + s.chars().count());
+    let instr_wrapper_chars = instructions_text.map_or(0, |s| instr_prefix_chars + s.chars().count());
+    let fixed_chars = base_overhead_chars + prev_wrapper_chars + instr_wrapper_chars;
+    let conv_budget_chars = total_budget_chars.saturating_sub(fixed_chars);
 
     let mut serialized_conv = req.serialized_conv;
     if serialized_conv.chars().count() > conv_budget_chars {
-        // Keep the newest tail: a chronological transcript truncated at the head
-        // would drop the most recent context while claiming to drop the oldest.
-        if let Some((byte_start, _)) = serialized_conv
-            .char_indices()
-            .rev()
-            .nth(conv_budget_chars - 1)
-        {
-            let newest = serialized_conv[byte_start..].to_string();
-            serialized_conv =
-                format!("[... older history truncated for summarization]\n\n{newest}");
+        let marker_chars = CONV_TRUNC_MARKER.chars().count();
+        if conv_budget_chars <= marker_chars {
+            return Err(anyhow!(
+                "{} summarization conversation budget exhausted ({conv_budget_chars} chars after reserving {reserved_output} output tokens for window {context_window})",
+                req.error_prefix
+            ));
+        }
+        // Keep the newest tail and reserve space for the truncation marker
+        // before slicing so the final payload stays within budget.
+        let keep = conv_budget_chars - marker_chars;
+        if let Some((byte_start, _)) = serialized_conv.char_indices().rev().nth(keep - 1) {
+            let newest = &serialized_conv[byte_start..];
+            serialized_conv = format!("{CONV_TRUNC_MARKER}{newest}");
         }
     }
 
@@ -1092,9 +1123,7 @@ pub(crate) async fn run_summarization_request(
 
     let options = StreamOptions {
         api_key: api_key.map(str::to_string),
-        max_tokens: req
-            .max_tokens
-            .or_else(|| Some(4096.min(model.max_tokens.max(1024)))),
+        max_tokens: Some(reserved_output_u64),
         reasoning: mehh_ai::model_thinking_profile(model)
             .can_disable
             .then_some(mehh_ai::ThinkingLevel::Off),
@@ -2921,6 +2950,39 @@ mod tests {
         };
         assert!(prompt.starts_with("<previous-summary>\nprior checkpoint\n</previous-summary>\n\n<conversation>\n[User]: hello\n</conversation>\n\nPROMPT_BODY\n\nAdditional focus: focus on tests"));
 
+        let zero_faux = FauxProvider::with_responses(vec![mehh_ai::faux_assistant_message(
+            "Fallback summary",
+        )]);
+        run_summarization_request(
+            SummarizationRequest {
+                serialized_conv: "[User]: hi".to_string(),
+                previous_summary: None,
+                prompt_template: "PROMPT",
+                wrap_conversation_tag: false,
+                custom_instructions: None,
+                custom_instructions_prefix: "\n\nCustom Instructions:\n",
+                read_files: &[],
+                modified_files: &[],
+                summary_preamble: None,
+                empty_summary_error: "Empty test error",
+                error_prefix: "CustomPrefix",
+                max_tokens: Some(0),
+            },
+            &model,
+            &zero_faux,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let zero_reqs = zero_faux.recorded_requests();
+        assert_eq!(zero_reqs.len(), 1);
+        assert_eq!(
+            zero_reqs[0].options.max_tokens,
+            Some(4096u64.min(model.max_tokens)),
+            "max_tokens: Some(0) must fall back to default_output instead of sending Some(0)"
+        );
+
         let err_faux = FauxProvider::with_responses(vec![AssistantMessage {
             content: Vec::new(),
             api: "faux".to_string(),
@@ -3099,7 +3161,7 @@ mod tests {
 
     #[tokio::test]
     async fn compact_with_provider_sets_bounded_max_tokens() {
-        for (model_max, expected_max) in [(16_384u64, 4_096u64), (2_048, 2_048), (0, 1_024)] {
+        for (model_max, expected_max) in [(16_384u64, 4_096u64), (2_048, 2_048), (256, 256), (0, 1_024)] {
             let mut model = make_test_model();
             model.max_tokens = model_max;
             let prep = CompactionPreparation {
@@ -3122,7 +3184,7 @@ mod tests {
             let reqs = faux.recorded_requests();
             assert_eq!(
                 reqs[0].options.max_tokens,
-                Some(4096.min(model.max_tokens.max(1024))),
+                Some(expected_max),
                 "expected bounded max_tokens={expected_max} for model.max_tokens={model_max}"
             );
         }

@@ -265,6 +265,11 @@ pub enum TurnAction {
 #[derive(Debug, Clone)]
 pub struct FinishTurnDecision {
     pub action: TurnAction,
+    /// Provider-only continuation, superseded by queued user messages.
+    pub inject_message: Option<Message>,
+    /// Set to `true` only when `agent_loop` actually delivers `inject_message`
+    /// to the provider after re-checking steering and follow-up queues.
+    pub inject_consumed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]

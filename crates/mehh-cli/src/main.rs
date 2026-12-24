@@ -2327,7 +2327,7 @@ mod tests {
         assert_eq!(parsed["turns"], 2);
         assert_eq!(parsed["usage"]["main"]["cached"], 5);
         assert_eq!(parsed["effective_harness_profile"], "guided");
-        assert!(parsed["semantic_loop_events"].is_null());
+        assert_eq!(parsed["semantic_loop_events"], 0);
         assert!(parsed["solved"].is_null());
         let _ = std::fs::remove_dir_all(&dir);
     }

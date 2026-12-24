@@ -1,7 +1,7 @@
 {
   "version": 1,
   "legacy_verbatim_strip_files": [
-    "crates/mehh-ai/src/oauth.rs",
+    "crates/mehh-ai/src/unicode.rs",
     "crates/mehh-coding-agent/src/settings.rs",
     "crates/mehh-sandbox/src/prepare.rs"
   ],
@@ -159,6 +159,20 @@
     "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs": [
       "crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs",
       "crates/mehh-coding-agent/src/interactive/commands/mod.rs"
+    ],
+    "crates/mehh-coding-agent/src/harness_policy.rs": [
+      "crates/mehh-coding-agent/src/agent_session/mod.rs",
+      "crates/mehh-coding-agent/src/agent_session/tools.rs",
+      "crates/mehh-coding-agent/src/agent_session/prompt.rs",
+      "crates/mehh-coding-agent/src/subagent/mod.rs",
+      "crates/mehh-coding-agent/src/subagent/runner.rs"
+    ],
+    "crates/mehh-coding-agent/src/verification_state.rs": [
+      "crates/mehh-coding-agent/src/agent_session/prompt.rs",
+      "crates/mehh-coding-agent/src/subagent/runner.rs",
+      "crates/mehh-coding-agent/src/post_edit_check.rs",
+      "crates/mehh-coding-agent/src/interactive/events/tasks.rs",
+      "crates/mehh-coding-agent/src/interactive/events/signals.rs"
     ]
   }
 }

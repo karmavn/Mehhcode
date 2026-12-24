@@ -347,6 +347,34 @@ pub(crate) fn last_working_checklist_in_messages(messages: &[Message]) -> Option
     None
 }
 
+pub(crate) struct PendingPromptSnapshot {
+    verification: Arc<std::sync::Mutex<crate::verification_state::VerificationState>>,
+    cwd: std::path::PathBuf,
+    trusted: bool,
+    gate_enabled: bool,
+}
+
+impl PendingPromptSnapshot {
+    pub(crate) async fn finish(self, cancel: &CancellationToken) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let snap = if self.gate_enabled {
+            crate::verification_state::VerificationState::snapshot_for_new_prompt(
+                &self.cwd,
+                self.trusted,
+                cancel,
+            )
+            .await
+        } else {
+            crate::verification_state::VerificationState::default()
+        };
+        if !cancel.is_cancelled() {
+            *mehh_ai::lock_recover(&self.verification) = snap;
+        }
+    }
+}
+
 impl AgentSession {
     /// Prepares input, history, and agent loop configuration for a prompt turn with arbitrary user content.
     pub fn prepare_prompt_content(
@@ -363,10 +391,11 @@ impl AgentSession {
         content: UserContent,
         expand_input: bool,
     ) -> (Message, Vec<Message>, AgentLoopConfig) {
-        // Routing decisions for the first turn must see a fresh prompt counter.
+        // NOTE: This prepare path is also reused by overflow retries and continuations,
+        // so neither lead_worker nor semantic anti-loop state may reset here — resets
+        // live only in begin_new_external_user_prompt / on_new_external_user_prompt.
         {
-            let mut lw = mehh_ai::lock_recover(&self.lead_worker);
-            lw.reset_for_new_prompt();
+            let lw = mehh_ai::lock_recover(&self.lead_worker);
             let active_model = lw.active_model();
             let using_worker = lw.should_use_worker();
             drop(lw);
@@ -661,6 +690,10 @@ impl AgentSession {
         let finish_proxy_pool = after_proxy_pool.clone();
         let finish_verify_warnings = Arc::clone(&self.finish_verify_warnings);
         mehh_ai::lock_recover(&self.finish_verify_warnings).clear();
+        let finish_gate = self.verification.clone();
+        let after_gate = self.verification.clone();
+        let finish_semantic = Arc::clone(&self.semantic_anti_loop);
+        let finish_lead_worker = self.lead_worker.clone();
         config.finish_turn = Some(Arc::new(move |turn_ctx, cancel| {
             let turn_modified = Arc::clone(&finish_turn_modified);
             let cwd = finish_cwd.clone();
@@ -670,8 +703,30 @@ impl AgentSession {
             let warnings = Arc::clone(&finish_verify_warnings);
             let policy = *mehh_ai::lock_recover(&finish_turn_policy);
             let finish_auto_verify = runtime_from_policy(policy);
+            let gate = finish_gate.clone();
+            let semantic = finish_semantic.clone();
+            let lead_worker = finish_lead_worker.clone();
             Box::pin(async move {
-                if let Some(note) = crate::post_edit_check::flush_pending_level1(
+                // finish_turn is the sole owner of semantic-break outcomes.
+                // Record at most once per turn; prepare_next_turn checks this
+                // guard and must not record the same turn again.
+                let semantic_break = {
+                    let mut anti = mehh_ai::lock_recover(&semantic);
+                    anti.take_break_pending()
+                };
+                let mut rescued_to_lead = false;
+                if semantic_break
+                    && crate::tool_inspection::semantic_nudge_enabled(policy.anti_loop)
+                {
+                    let mut mgr = mehh_ai::lock_recover(&lead_worker);
+                    let was_worker = mgr.should_use_worker();
+                    mgr.record_semantic_break_outcome(
+                        turn_ctx.turn_index,
+                        turn_ctx.assistant_message.stop_reason,
+                    );
+                    rescued_to_lead = was_worker && !mgr.should_use_worker();
+                }
+                let (flush_note, l1_passed) = crate::post_edit_check::flush_pending_level1(
                     &turn_ctx.assistant_message,
                     &cwd,
                     finish_auto_verify,
@@ -682,13 +737,39 @@ impl AgentSession {
                     Some(&pool),
                     None,
                 )
-                .await
-                {
+                .await;
+                if let Some(note) = flush_note {
                     mehh_ai::lock_recover(&warnings).push(note);
+                }
+                mehh_ai::lock_recover(&gate).record_l1_outcome(l1_passed);
+                if rescued_to_lead && !cancel.is_cancelled() {
+                    // Give Lead a fresh semantic window so it does not abort on its first matching failure.
+                    mehh_ai::lock_recover(&semantic).reset();
+                    return Some(mehh_agent::types::FinishTurnDecision {
+                        action: mehh_agent::types::TurnAction::Continue,
+                        inject_message: None,
+                        inject_consumed: None,
+                    });
+                }
+                if !cancel.is_cancelled()
+                    && crate::verification_state::enabled(policy.completion_gate)
+                {
+                    let max_nudges = match policy.completion_gate {
+                        crate::harness_policy::CompletionGatePolicy::SoftNudge { max_nudges } => {
+                            max_nudges
+                        }
+                        crate::harness_policy::CompletionGatePolicy::Off => 0,
+                    };
+                    return mehh_ai::lock_recover(&gate).finish(&turn_ctx, max_nudges);
                 }
                 None
             })
         }));
+        let after_semantic_handle = Arc::clone(&self.semantic_anti_loop);
+        let after_ledger_handle = {
+            let slot = self.usage_ledger.read().unwrap_or_else(|e| e.into_inner());
+            slot.clone()
+        };
         config.after_tool_call = Some(Arc::new(move |after_ctx, cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
             if let Some(savings) = after_ctx
@@ -714,10 +795,15 @@ impl AgentSession {
             let after_recent_files = after_recent_files.clone();
             let after_path_policy = after_path_policy.clone();
             let after_turn_modified = after_turn_modified.clone();
+            let gate = after_gate.clone();
             let after_turn_policy = Arc::clone(&after_turn_policy);
+            let after_semantic = Arc::clone(&after_semantic_handle);
+            let after_ledger = after_ledger_handle.clone();
             Box::pin(async move {
                 let mut unwrapped_ctx_opt = None;
-                if after_ctx.tool_call.name == "call_deferred_tool" {
+                if after_ctx.tool_call.name == "call_deferred_tool"
+                    && after_ctx.tool_call.arguments_error.is_none()
+                {
                     if let Some(Ok(target)) = after_deferred_catalog
                         .as_deref()
                         .map(|cat| crate::tool_search::unwrap_deferred_call_target(cat, &after_ctx.args))
@@ -729,6 +815,16 @@ impl AgentSession {
                     }
                 }
                 let mut owned_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
+                if crate::verification_state::enabled(mehh_ai::lock_recover(&after_turn_policy).completion_gate) {
+                    crate::verification_state::observe_after_tool_call(
+                        &gate,
+                        &owned_ctx,
+                        &after_cwd,
+                        after_trusted,
+                        &cancel,
+                    )
+                    .await;
+                }
                 if !owned_ctx.is_error
                     && matches!(
                         owned_ctx.tool_call.name.as_str(),
@@ -763,7 +859,7 @@ impl AgentSession {
                 ) {
                     let current_policy = *mehh_ai::lock_recover(&after_turn_policy);
                     let after_auto_verify = runtime_from_policy(current_policy);
-                    if let Some(note) = crate::post_edit_check::verify_modified_files(
+                    let (verify_note, l1_passed) = crate::post_edit_check::verify_modified_files_with_outcome(
                         &owned_ctx,
                         &after_cwd,
                         after_auto_verify,
@@ -775,8 +871,9 @@ impl AgentSession {
                         after_deferred_catalog.as_deref(),
                         None,
                     )
-                    .await
-                    {
+                    .await;
+                    mehh_ai::lock_recover(&gate).record_l1_outcome(l1_passed);
+                    if let Some(note) = verify_note {
                         crate::post_edit_check::append_verification_note_to_content(
                             &mut owned_ctx.result.content,
                             &note,
@@ -792,6 +889,18 @@ impl AgentSession {
                 );
                 if outcome.content.is_none() {
                     outcome.content = attached_verify_content;
+                }
+                // Semantic anti-loop (Task 16): observe passively for every profile;
+                // intervene only when `semantic_nudge_enabled` is true.
+                {
+                    let policy = *mehh_ai::lock_recover(&after_turn_policy);
+                    crate::tool_inspection::apply_semantic_anti_loop(
+                        &owned_ctx,
+                        &mut outcome,
+                        &after_semantic,
+                        after_ledger.as_deref(),
+                        policy.anti_loop,
+                    );
                 }
                 outcome
             })
@@ -1165,6 +1274,16 @@ impl AgentSession {
                     }
                 }
 
+                if let (Some(ref tail), Some(prev_last)) = (&tail_replacement, ctx.messages.last())
+                {
+                    mehh_ai::lock_recover(&prepare_accountant).record_replacement(
+                        ctx.messages.len() - 1,
+                        prev_last,
+                        tail,
+                        meter_overhead_tokens,
+                    );
+                }
+
                 if changed {
                     if let Some(tail) = tail_replacement {
                         #[cfg(test)]
@@ -1241,8 +1360,14 @@ impl AgentSession {
                         .tool_results
                         .iter()
                         .any(crate::tool_inspection::is_repetition_block_result);
+                    // finish_turn already recorded any semantic-break outcome
+                    // for this turn (exactly once). Never record it again here;
+                    // only record the ordinary outcome when finish_turn did not.
+                    let already_recorded = mgr.semantic_outcome_recorded(turn_ctx.turn_index);
                     let is_repetition_break = is_empty_assistant || repetition_detected;
-                    mgr.record_turn_outcome(stop_reason, is_repetition_break);
+                    if !already_recorded {
+                        mgr.record_turn_outcome(stop_reason, is_repetition_break);
+                    }
 
                     let active_model = mgr.active_model();
                     let active_provider = mgr.active_provider();
@@ -1680,6 +1805,43 @@ impl AgentSession {
             .await
     }
 
+    pub(crate) fn begin_new_external_user_prompt(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<PendingPromptSnapshot> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        // Fresh external prompt resets the semantic window (Task 16). Overflow
+        // retries/continuations never reach this hook, so state survives them.
+        mehh_ai::lock_recover(&self.semantic_anti_loop).reset();
+        // Refresh initial Lead policy before checking gate_enabled so a prior
+        // prompt ending on a Worker (completion_gate = Off) cannot suppress snapshotting.
+        let gate_enabled = {
+            let mut lw = mehh_ai::lock_recover(&self.lead_worker);
+            lw.reset_for_new_prompt();
+            let active_model = lw.active_model();
+            let using_worker = lw.should_use_worker();
+            drop(lw);
+            let initial_turn_policy =
+                self.compute_turn_policy_for_role(&active_model, using_worker);
+            *mehh_ai::lock_recover(&self.turn_policy) = initial_turn_policy;
+            crate::verification_state::enabled(initial_turn_policy.completion_gate)
+        };
+        Some(PendingPromptSnapshot {
+            verification: Arc::clone(&self.verification),
+            cwd: self.cwd.clone(),
+            trusted: self.trusted,
+            gate_enabled,
+        })
+    }
+
+    pub(crate) async fn on_new_external_user_prompt(&self, cancel: &CancellationToken) {
+        if let Some(pending) = self.begin_new_external_user_prompt(cancel) {
+            pending.finish(cancel).await;
+        }
+    }
+
     pub(super) fn wrap_bench_event_listener(
         &self,
         on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
@@ -1745,6 +1907,10 @@ impl AgentSession {
             self.pending_warnings.push(warning);
         }
 
+        self.on_new_external_user_prompt(&pre_cancel).await;
+        if pre_cancel.is_cancelled() {
+            anyhow::bail!("Operation aborted");
+        }
         const MAX_OVERFLOW_RETRIES: u8 = 3;
         let mut overflow_streak: u8 = 0;
         let mut combined_prefix: Vec<Message> = Vec::new();
@@ -1791,6 +1957,7 @@ impl AgentSession {
                             self.clear_pending_context_prunes();
                             anyhow::bail!("Operation aborted");
                         }
+                        self.clear_semantic_recorded_turn_for_retry();
                         let (retry_user, retry_history, retry_config) =
                             self.prepare_prompt_content_with_expand(content.clone(), expand_input);
                         let retry_cancel = retry_config.cancel.clone();
@@ -1844,6 +2011,7 @@ impl AgentSession {
                             self.clear_pending_context_prunes();
                             anyhow::bail!("Operation aborted");
                         }
+                        self.clear_semantic_recorded_turn_for_retry();
                         let (_, retry_history, retry_config) =
                             self.prepare_prompt_content_with_expand(UserContent::Text(String::new()), false);
                         let retry_cancel = retry_config.cancel.clone();

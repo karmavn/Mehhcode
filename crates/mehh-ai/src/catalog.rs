@@ -136,6 +136,7 @@ fn build_builtin_models() -> Vec<Model> {
                 supports_long_cache_retention: Some(true),
                 ..Default::default()
             }),
+            tier: Some(ModelTier::Standard),
             ..Default::default()
         },
         Model {
@@ -321,6 +322,7 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 1_000_000,
             max_tokens: 128_000,
             headers: None,
+            tier: Some(ModelTier::Standard),
             ..Default::default()
         },
         Model {
@@ -340,6 +342,7 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 1_050_000,
             max_tokens: 128_000,
             headers: None,
+            tier: Some(ModelTier::Standard),
             ..Default::default()
         },
         // Compact heuristic applies only to curated built-in flash/mini/small IDs; custom models stay `None`.
@@ -557,6 +560,7 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 1_000_000,
             max_tokens: 64_000,
             headers: None,
+            tier: Some(ModelTier::Compact),
             ..Default::default()
         },
 
@@ -702,6 +706,7 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 1_000_000,
             max_tokens: 64_000,
             headers: None,
+            tier: Some(ModelTier::Compact),
             ..Default::default()
         },
         Model {
@@ -780,35 +785,21 @@ pub fn canonical_catalog_provider(provider: &str) -> &str {
 }
 
 /// Returns the primary environment variable name storing the API key for a provider.
+/// Keeps `openai-codex` and `openai-chatgpt` isolated (returns `"API_KEY"`).
 pub fn env_api_key_name(provider: &str) -> &'static str {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "openai" | "openai-responses" => "OPENAI_API_KEY",
-        "openrouter" => "OPENROUTER_API_KEY",
-        "groq" => "GROQ_API_KEY",
-        "deepseek" => "DEEPSEEK_API_KEY",
-        "xai" => "XAI_API_KEY",
-        "cerebras" => "CEREBRAS_API_KEY",
-        "together" => "TOGETHER_API_KEY",
-        "fireworks" => "FIREWORKS_API_KEY",
-        _ => "API_KEY",
-    }
+    crate::model_discovery::find_provider_spec(provider)
+        .map_or("API_KEY", |spec| spec.env_var)
 }
 
 /// Returns the default base URL for a provider if standard/applicable.
 pub fn default_base_url(provider: &str) -> Option<&'static str> {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => Some("https://api.anthropic.com/v1"),
-        "openai" | "openai-responses" => Some("https://api.openai.com/v1"),
-        "openrouter" => Some("https://openrouter.ai/api/v1"),
-        "groq" => Some("https://api.groq.com/openai/v1"),
-        "deepseek" => Some("https://api.deepseek.com/v1"),
-        "xai" => Some("https://api.x.ai/v1"),
-        "cerebras" => Some("https://api.cerebras.ai/v1"),
-        "together" => Some("https://api.together.xyz/v1"),
-        "fireworks" => Some("https://api.fireworks.ai/inference/v1"),
-        _ => None,
+    let trimmed = provider.trim();
+    if trimmed.eq_ignore_ascii_case("openai-codex")
+        || trimmed.eq_ignore_ascii_case("openai-chatgpt")
+    {
+        return Some("https://api.openai.com/v1");
     }
+    crate::model_discovery::find_provider_spec(trimmed).map(|spec| spec.default_base_url)
 }
 
 /// Resolves a model given either (provider, Some(model_id)) or a single identifier string
@@ -1051,5 +1042,76 @@ mod tests {
         assert_eq!(by_provider.id, "gpt-6.2-sol");
         assert_eq!(by_provider.api, "openai-responses");
         assert_eq!(by_provider.provider, "openai-responses");
+    }
+
+    #[test]
+    fn catalog_invariants_aliases_and_tiers() {
+        assert_eq!(
+            default_base_url("openai-codex"),
+            Some("https://api.openai.com/v1")
+        );
+        assert_eq!(
+            default_base_url("openai-chatgpt"),
+            Some("https://api.openai.com/v1")
+        );
+        // Keep OAuth aliases isolated from ambient OPENAI_API_KEY
+        assert_eq!(env_api_key_name("openai-codex"), "API_KEY");
+        assert_eq!(env_api_key_name("openai-chatgpt"), "API_KEY");
+
+        let mut seen = std::collections::HashSet::new();
+        for m in builtin_models_slice() {
+            assert!(
+                seen.insert((m.provider.to_ascii_lowercase(), m.id.to_ascii_lowercase())),
+                "duplicate builtin model: {}/{}",
+                m.provider,
+                m.id
+            );
+            assert!(
+                m.max_tokens > 0 && m.max_tokens < m.context_window,
+                "invalid window bounds for {}/{}: max={} ctx={}",
+                m.provider,
+                m.id,
+                m.max_tokens,
+                m.context_window
+            );
+            for rate in [
+                m.cost.input,
+                m.cost.output,
+                m.cost.cache_read,
+                m.cost.cache_write,
+            ] {
+                assert!(
+                    rate.is_finite() && rate >= 0.0,
+                    "invalid cost for {}/{}: {rate}",
+                    m.provider,
+                    m.id
+                );
+            }
+            let spec = crate::model_discovery::find_provider_spec(&m.provider)
+                .unwrap_or_else(|| panic!("provider {} missing from KNOWN_PROVIDERS", m.provider));
+            assert_eq!(default_base_url(&m.provider), Some(spec.default_base_url));
+            assert_eq!(env_api_key_name(&m.provider), spec.env_var);
+        }
+
+        assert_eq!(
+            resolve_model("deepseek", Some("deepseek-flash")).unwrap().tier,
+            Some(ModelTier::Compact)
+        );
+        assert_eq!(
+            resolve_model("together", Some("deepseek-ai/DeepSeek-V4.1-Flash")).unwrap().tier,
+            Some(ModelTier::Compact)
+        );
+        assert_eq!(
+            resolve_model("openai", Some("gpt-6.2-sol")).unwrap().tier,
+            Some(ModelTier::Standard)
+        );
+        assert_eq!(
+            resolve_model("openrouter", Some("openai/gpt-6.2-sol")).unwrap().tier,
+            Some(ModelTier::Standard)
+        );
+        assert_eq!(
+            resolve_model("openrouter", Some("anthropic/claude-sonnet-5.5")).unwrap().tier,
+            Some(ModelTier::Standard)
+        );
     }
 }

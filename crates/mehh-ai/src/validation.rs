@@ -1,32 +1,86 @@
+use crate::http_safety::percent_decode_ascii;
+use crate::retry::{redact_error_body_with_limit, MAX_ERROR_BODY_BYTES};
 use crate::types::{ToolCall, ToolDefinition};
-use serde_json::{Map, Value};
-use std::collections::HashMap;
+use serde_json::{Map, Number, Value};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 const MAX_CACHED_PATTERN_BYTES: usize = 2048;
 const MAX_PATTERN_CACHE_ENTRIES: usize = 256;
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
+const MAX_SCHEMA_DEPTH: usize = 16;
+const MAX_SCHEMA_STEPS: usize = 16_384;
+const ERROR_SNIPPET_CHARS: usize = 160;
 
-static PATTERN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<regex::Regex>>>> =
+enum ValidationError {
+    Fatal(String),
+    Mismatch(String),
+}
+
+impl ValidationError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Fatal(m) | Self::Mismatch(m) => m,
+        }
+    }
+}
+
+fn consume_step(
+    steps_remaining: &mut usize,
+    path: &str,
+    tool_name: &str,
+) -> Result<(), ValidationError> {
+    if *steps_remaining == 0 {
+        return Err(ValidationError::Fatal(format!(
+            "Schema validation step budget exceeded maximum {MAX_SCHEMA_STEPS} at \"{path}\" in tool \"{tool_name}\""
+        )));
+    }
+    *steps_remaining -= 1;
+    Ok(())
+}
+
+fn format_redacted_snippet(raw: &str, snippet_cap: usize) -> String {
+    let bounded = if raw.len() > MAX_ERROR_BODY_BYTES {
+        let mut end = MAX_ERROR_BODY_BYTES;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    redact_error_body_with_limit(bounded, &[], snippet_cap)
+}
+
+fn format_value_snippet(val: &Value) -> String {
+    format_redacted_snippet(&val.to_string(), ERROR_SNIPPET_CHARS)
+}
+
+static PATTERN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Result<regex::Regex, String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn compile_pattern_regex(pat: &str) -> Option<regex::Regex> {
+fn compile_pattern_regex(pat: &str) -> Result<regex::Regex, String> {
     regex::RegexBuilder::new(pat)
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build()
-        .ok()
+        .map_err(|e| format!("Invalid or unsupported pattern regex: {e}"))
 }
 
-fn get_or_compile_pattern_regex(pat: &str) -> Option<regex::Regex> {
+fn get_or_compile_pattern_regex(pat: &str) -> Result<regex::Regex, String> {
     if pat.len() > MAX_CACHED_PATTERN_BYTES {
         return compile_pattern_regex(pat);
     }
-    let mut cache = crate::lock_recover(&PATTERN_REGEX_CACHE);
-    if let Some(cached) = cache.get(pat) {
-        return cached.clone();
+    {
+        let cache = crate::lock_recover(&PATTERN_REGEX_CACHE);
+        if let Some(cached) = cache.get(pat) {
+            return cached.clone();
+        }
     }
+    // Compile outside the global cache mutex so slow/adversarial patterns never block other validations.
     let compiled = compile_pattern_regex(pat);
+    let mut cache = crate::lock_recover(&PATTERN_REGEX_CACHE);
     if cache.len() >= MAX_PATTERN_CACHE_ENTRIES {
         cache.clear();
     }
@@ -34,59 +88,116 @@ fn get_or_compile_pattern_regex(pat: &str) -> Option<regex::Regex> {
     compiled
 }
 
-fn resolve_local_ref<'a>(root_schema: &'a Value, schema: &'a Value) -> &'a Value {
-    let mut cur = schema;
-    for _ in 0..=MAX_SCHEMA_DEPTH {
-        let Some(ref_str) = cur.get("$ref").and_then(|v| v.as_str()) else {
-            return cur;
-        };
-        let target = ref_str
-            .strip_prefix("#/$defs/")
-            .and_then(|k| root_schema.get("$defs").and_then(|d| d.get(k)))
-            .or_else(|| {
-                ref_str
-                    .strip_prefix("#/definitions/")
-                    .and_then(|k| root_schema.get("definitions").and_then(|d| d.get(k)))
-            });
-        match target {
-            Some(next) if !std::ptr::eq(next, cur) => cur = next,
-            _ => return cur,
-        }
-    }
-    cur
-}
-
-fn schema_allows_null(root_schema: &Value, schema: &Value) -> bool {
-    fn check(root_schema: &Value, schema: &Value, depth: usize) -> bool {
-        if depth > 8 {
-            return false;
-        }
-        let schema = resolve_local_ref(root_schema, schema);
-        match schema.get("type") {
-            Some(Value::String(s)) if s == "null" => return true,
-            Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some("null")) => {
-                return true;
-            }
-            _ => {}
-        }
-        if schema.get("const").is_some_and(Value::is_null) {
-            return true;
-        }
-        for key in ["anyOf", "oneOf"] {
-            if let Some(Value::Array(variants)) = schema.get(key) {
-                if variants.iter().any(|sub| check(root_schema, sub, depth + 1)) {
-                    return true;
+fn unescape_json_pointer_segment(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            match chars.next() {
+                Some('1') => out.push('/'),
+                Some('0') => out.push('~'),
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid JSON Pointer escape '~{other}' in $ref segment"
+                    ));
+                }
+                None => {
+                    return Err("Trailing '~' in $ref JSON Pointer segment".to_string());
                 }
             }
+        } else {
+            out.push(ch);
         }
-        if let Some(Value::Array(variants)) = schema.get("allOf") {
-            if !variants.is_empty() && variants.iter().all(|sub| check(root_schema, sub, depth + 1)) {
-                return true;
-            }
-        }
-        false
     }
-    check(root_schema, schema, 0)
+    Ok(out)
+}
+
+fn resolve_json_pointer<'a>(root_schema: &'a Value, ref_str: &str) -> Result<&'a Value, String> {
+    if ref_str == "#" {
+        return Ok(root_schema);
+    }
+    let Some(pointer) = ref_str.strip_prefix("#/") else {
+        return Err(format!("Unsupported or non-local $ref \"{ref_str}\""));
+    };
+    let decoded = percent_decode_ascii(pointer);
+    let mut cur = root_schema;
+    for raw_seg in decoded.split('/') {
+        let seg = unescape_json_pointer_segment(raw_seg)?;
+        cur = match cur {
+            Value::Object(map) => map
+                .get(&seg)
+                .ok_or_else(|| format!("Unresolved $ref target \"{ref_str}\""))?,
+            Value::Array(arr) => {
+                let valid_index = seg == "0"
+                    || (!seg.is_empty()
+                        && !seg.starts_with('0')
+                        && seg.bytes().all(|b| b.is_ascii_digit()));
+                if !valid_index {
+                    return Err(format!(
+                        "Invalid array index \"{seg}\" in $ref \"{ref_str}\""
+                    ));
+                }
+                let idx = seg
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid array index \"{seg}\" in $ref \"{ref_str}\""))?;
+                arr.get(idx)
+                    .ok_or_else(|| format!("Unresolved $ref target \"{ref_str}\""))?
+            }
+            _ => return Err(format!("Unresolved $ref target \"{ref_str}\"")),
+        };
+    }
+    Ok(cur)
+}
+
+/// Resolves a schema object and any Draft 2020-12 `$ref` chain into the ordered list of
+/// schemas to evaluate (original referencing node first, then each resolved target).
+fn resolve_local_ref_chain<'a>(
+    root_schema: &'a Value,
+    schema: &'a Value,
+) -> Result<Vec<&'a Value>, String> {
+    let mut chain = vec![schema];
+    let mut visited: Vec<*const Value> = vec![std::ptr::from_ref(schema)];
+    let mut cur = schema;
+    for _ in 0..=MAX_SCHEMA_DEPTH {
+        let Some(ref_val) = cur.get("$ref") else {
+            return Ok(chain);
+        };
+        let Some(ref_str) = ref_val.as_str() else {
+            return Err("Schema $ref must be a string".to_string());
+        };
+        let target = resolve_json_pointer(root_schema, ref_str)?;
+        let ptr = std::ptr::from_ref(target);
+        if visited.contains(&ptr) {
+            return Err(format!("Cyclic $ref detected for \"{ref_str}\""));
+        }
+        visited.push(ptr);
+        chain.push(target);
+        cur = target;
+    }
+    Err(format!(
+        "Schema $ref resolution exceeded maximum depth {MAX_SCHEMA_DEPTH}"
+    ))
+}
+
+fn schema_allows_null(
+    root_schema: &Value,
+    schema: &Value,
+    depth: usize,
+    steps_remaining: &mut usize,
+) -> Result<bool, ValidationError> {
+    match validate_schema_depth(
+        "$",
+        root_schema,
+        schema,
+        &Value::Null,
+        "",
+        depth.saturating_add(1),
+        steps_remaining,
+    ) {
+        Ok(()) => Ok(true),
+        Err(ValidationError::Mismatch(_)) => Ok(false),
+        Err(fatal @ ValidationError::Fatal(_)) => Err(fatal),
+    }
 }
 
 /// Validates and coerces tool call arguments against a tool's JSON Schema definition.
@@ -98,159 +209,78 @@ pub fn validate_tool_arguments(
         return Err(err.clone());
     }
 
-    let root = resolve_local_ref(&tool.parameters, &tool.parameters);
-    let args = tool_call.arguments.clone();
-    if let Some(allowed) = root.as_bool() {
-        return if allowed {
-            Ok(args)
-        } else {
-            Err(format!(
-                "Tool \"{}\" arguments are disallowed by boolean schema false",
-                tool.name
-            ))
-        };
-    }
-
-    // 0. Coerce root-level arguments before reading properties for validation.
-    let mut root_val = Value::Object(args);
-    coerce_value(&tool.parameters, root, &mut root_val);
-    let args = match root_val {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-
-    let properties = root.get("properties").and_then(|p| p.as_object());
-
-    // 2. Check required properties
-    let required = root.get("required").and_then(|r| r.as_array());
-    if let Some(required) = required {
-        for req in required {
-            if let Some(req_name) = req.as_str() {
-                let allows_null = properties
-                    .and_then(|props| props.get(req_name))
-                    .is_some_and(|s| schema_allows_null(&tool.parameters, s));
-                match args.get(req_name) {
-                    None => {
-                        return Err(format!(
-                            "Missing required property \"{}\" for tool \"{}\"",
-                            req_name, tool.name
-                        ));
-                    }
-                    Some(Value::Null) if !allows_null => {
-                        return Err(format!(
-                            "Missing required property \"{}\" for tool \"{}\"",
-                            req_name, tool.name
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // 3. Validate types, constraints and nested schemas of all present properties.
-    if let Some(props) = properties {
-        for (prop_name, val) in &args {
-            if let Some(prop_schema) = props.get(prop_name) {
-                let is_required = required
-                    .is_some_and(|req| req.iter().any(|r| r.as_str() == Some(prop_name)));
-                if val.is_null() && !is_required {
-                    continue;
-                }
-                validate_schema(prop_name, &tool.parameters, prop_schema, val, &tool.name)?;
-            }
-        }
-    }
-    check_additional_properties(
-        None,
+    let mut steps_remaining = MAX_SCHEMA_STEPS;
+    let mut root_val = Value::Object(tool_call.arguments.clone());
+    coerce_value_depth(
         &tool.parameters,
-        root,
-        properties,
-        &args,
+        &tool.parameters,
+        &mut root_val,
+        0,
+        &mut steps_remaining,
+    )
+    .map_err(ValidationError::into_message)?;
+
+    validate_schema_depth(
+        "$",
+        &tool.parameters,
+        &tool.parameters,
+        &root_val,
         &tool.name,
         0,
-    )?;
+        &mut steps_remaining,
+    )
+    .map_err(ValidationError::into_message)?;
 
-    // 4. Enforce root-level schema combinators without duplicating property checks.
-    let root_value = Value::Object(args.clone());
-    if let Some(variants) = root.get("allOf").and_then(|v| v.as_array()) {
-        for sub in variants {
-            validate_schema_depth("$", &tool.parameters, sub, &root_value, &tool.name, 0)?;
-        }
+    match root_val {
+        Value::Object(map) => Ok(map),
+        _ => Ok(Map::new()),
     }
-    if let Some(variants) = root.get("anyOf").and_then(|v| v.as_array()) {
-        if !variants.is_empty() {
-            let mut matched = false;
-            for sub in variants {
-                match validate_schema_depth("$", &tool.parameters, sub, &root_value, &tool.name, 0) {
-                    Ok(()) => {
-                        matched = true;
-                        break;
-                    }
-                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
-                        return Err(e);
-                    }
-                    Err(_) => {}
-                }
-            }
-            if !matched {
-                return Err(format!(
-                    "Tool \"{}\" arguments did not match any anyOf variant",
-                    tool.name
-                ));
-            }
-        }
-    }
-    if let Some(variants) = root.get("oneOf").and_then(|v| v.as_array()) {
-        if !variants.is_empty() {
-            let mut match_count = 0usize;
-            for sub in variants {
-                match validate_schema_depth("$", &tool.parameters, sub, &root_value, &tool.name, 0) {
-                    Ok(()) => match_count += 1,
-                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
-                        return Err(e);
-                    }
-                    Err(_) => {}
-                }
-            }
-            if match_count != 1 {
-                return Err(format!(
-                    "Tool \"{}\" arguments matched {match_count} oneOf variants (expected 1)",
-                    tool.name
-                ));
-            }
-        }
-    }
+}
 
-    Ok(args)
+fn pattern_property_regexes(schema: &Value) -> Result<Vec<(regex::Regex, &Value)>, ValidationError> {
+    let Some(map) = schema.get("patternProperties").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (pat, sub) in map {
+        let re = get_or_compile_pattern_regex(pat).map_err(ValidationError::Fatal)?;
+        out.push((re, sub));
+    }
+    Ok(out)
 }
 
 /// Rejects undeclared properties when a schema sets `additionalProperties: false`,
 /// and validates them against a schema object when one is supplied.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal schema validator forwarding recursion and budget state"
+)]
 fn check_additional_properties(
     parent_path: Option<&str>,
     root_schema: &Value,
     schema: &Value,
     properties: Option<&Map<String, Value>>,
+    pattern_props: &[(regex::Regex, &Value)],
     map: &Map<String, Value>,
     tool_name: &str,
     depth: usize,
-) -> Result<(), String> {
+    steps_remaining: &mut usize,
+) -> Result<(), ValidationError> {
     let format_path = |name: &str| match parent_path {
         Some(prefix) => format!("{prefix}.{name}"),
         None => name.to_string(),
     };
+    let is_declared = |name: &str| {
+        properties.is_some_and(|p| p.contains_key(name))
+            || pattern_props.iter().any(|(re, _)| re.is_match(name))
+    };
     let additional = match schema.get("additionalProperties") {
         Some(Value::Bool(false)) => {
-            if let Some(name) = map.keys().find(|name| {
-                !properties
-                    .map(|p| p.contains_key(*name))
-                    .unwrap_or(false)
-            }) {
+            if let Some(name) = map.keys().find(|name| !is_declared(name)) {
                 let prop_path = format_path(name);
-                return Err(format!(
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{prop_path}\" in tool \"{tool_name}\" is not allowed (additionalProperties: false)"
-                ));
+                )));
             }
             return Ok(());
         }
@@ -258,38 +288,184 @@ fn check_additional_properties(
         _ => return Ok(()),
     };
     for (name, val) in map {
-        let declared = properties
-            .map(|p| p.contains_key(name))
-            .unwrap_or(false);
-        if !declared {
+        if !is_declared(name) {
             let prop_path = format_path(name);
-            validate_schema_depth(&prop_path, root_schema, additional, val, tool_name, depth + 1)?;
+            validate_schema_depth(
+                &prop_path,
+                root_schema,
+                additional,
+                val,
+                tool_name,
+                depth + 1,
+                steps_remaining,
+            )?;
         }
     }
     Ok(())
 }
 
-const MAX_SCHEMA_DEPTH: usize = 16;
-
-fn json_enum_matches(allowed: &Value, val: &Value) -> bool {
-    if allowed == val {
-        return true;
-    }
-    match (allowed.as_f64(), val.as_f64()) {
-        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => a == b,
-        _ => false,
+fn number_to_i128(n: &Number) -> Option<i128> {
+    if let Some(i) = n.as_i64() {
+        Some(i128::from(i))
+    } else {
+        n.as_u64().map(i128::from)
     }
 }
 
-/// Validates a value against every supported JSON Schema keyword used by tools.
-fn validate_schema(
-    path: &str,
-    root_schema: &Value,
-    schema: &Value,
-    val: &Value,
-    tool_name: &str,
-) -> Result<(), String> {
-    validate_schema_depth(path, root_schema, schema, val, tool_name, 0)
+fn cmp_json_numbers(a: &Number, b: &Number) -> Option<Ordering> {
+    if let (Some(ai), Some(bi)) = (number_to_i128(a), number_to_i128(b)) {
+        return Some(ai.cmp(&bi));
+    }
+    let cmp_int_f64 = |i: i128, f: f64| -> Option<Ordering> {
+        if !f.is_finite() {
+            return None;
+        }
+        if f < -9_223_372_036_854_775_808.0 {
+            return Some(Ordering::Greater);
+        }
+        if f >= 18_446_744_073_709_551_616.0 {
+            return Some(Ordering::Less);
+        }
+        if f.fract() == 0.0 {
+            let fi = f as i128;
+            return Some(i.cmp(&fi));
+        }
+        let fl = f.floor() as i128;
+        if i <= fl {
+            Some(Ordering::Less)
+        } else {
+            Some(Ordering::Greater)
+        }
+    };
+    if let (Some(ai), Some(bf)) = (number_to_i128(a), b.as_f64()) {
+        return cmp_int_f64(ai, bf);
+    }
+    if let (Some(af), Some(bi)) = (a.as_f64(), number_to_i128(b)) {
+        return cmp_int_f64(bi, af).map(Ordering::reverse);
+    }
+    match (a.as_f64(), b.as_f64()) {
+        (Some(af), Some(bf)) if af.is_finite() && bf.is_finite() => af.partial_cmp(&bf),
+        _ => None,
+    }
+}
+
+fn json_enum_matches(allowed: &Value, val: &Value) -> bool {
+    match (allowed, val) {
+        (Value::Number(a), Value::Number(b)) => cmp_json_numbers(a, b) == Some(Ordering::Equal),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| json_enum_matches(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|bv| json_enum_matches(v, bv)))
+        }
+        _ => allowed == val,
+    }
+}
+
+fn canonical_json_key(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Number(n) => {
+            if let Some(i) = number_to_i128(n) {
+                format!("i:{i}")
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                if f == 0.0 {
+                    "i:0".to_string()
+                } else if f.fract() == 0.0
+                    && (-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&f)
+                {
+                    format!("i:{}", f as i128)
+                } else {
+                    format!("f:{:x}", f.to_bits())
+                }
+            } else {
+                format!("n:{n}")
+            }
+        }
+        Value::String(s) => format!("s:{}", serde_json::to_string(s).unwrap_or_default()),
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_key(item));
+            }
+            out.push(']');
+            out
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            let mut out = String::from("{");
+            for (idx, k) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_key(&map[*k]));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn non_negative_u64_bound(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    let f = val.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 18_446_744_073_709_551_616.0 {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+fn json_number_to_exact_i128(n: &Number) -> Option<i128> {
+    if let Some(i) = number_to_i128(n) {
+        return Some(i);
+    }
+    let f = n.as_f64()?;
+    if f.is_finite()
+        && f.fract() == 0.0
+        && f >= i128::MIN as f64
+        && f < 170_141_183_460_469_231_731_687_303_715_884_105_728.0_f64
+    {
+        Some(f as i128)
+    } else {
+        None
+    }
+}
+
+fn is_multiple_of(val: &Number, divisor: &Value) -> bool {
+    let Some(div_num) = divisor.as_number() else {
+        return false;
+    };
+    if let (Some(vi), Some(di)) = (
+        json_number_to_exact_i128(val),
+        json_number_to_exact_i128(div_num),
+    ) {
+        return di > 0 && vi % di == 0;
+    }
+    let (Some(vf), Some(df)) = (val.as_f64(), div_num.as_f64()) else {
+        return false;
+    };
+    if !vf.is_finite() || !df.is_finite() || df <= 0.0 {
+        return false;
+    }
+    let q = vf / df;
+    if !q.is_finite() {
+        return false;
+    }
+    let diff = (q - q.round()).abs();
+    let tol = (1e-12 * q.abs()).clamp(1e-12, 1e-6);
+    diff <= tol
 }
 
 fn validate_schema_depth(
@@ -299,177 +475,282 @@ fn validate_schema_depth(
     val: &Value,
     tool_name: &str,
     depth: usize,
-) -> Result<(), String> {
+    steps_remaining: &mut usize,
+) -> Result<(), ValidationError> {
+    consume_step(steps_remaining, path, tool_name)?;
     if depth > MAX_SCHEMA_DEPTH {
-        return Err(format!(
+        return Err(ValidationError::Fatal(format!(
             "Schema validation depth exceeded maximum {MAX_SCHEMA_DEPTH} at \"{path}\" in tool \"{tool_name}\""
-        ));
+        )));
     }
+    let chain = resolve_local_ref_chain(root_schema, schema).map_err(ValidationError::Fatal)?;
+    for node in chain {
+        validate_schema_node(path, root_schema, node, val, tool_name, depth, steps_remaining)?;
+    }
+    Ok(())
+}
 
-    let schema = resolve_local_ref(root_schema, schema);
+fn evaluate_combinators(
+    path: &str,
+    root_schema: &Value,
+    schema: &Value,
+    val: &Value,
+    tool_name: &str,
+    depth: usize,
+    steps_remaining: &mut usize,
+) -> Result<(), ValidationError> {
+    if let Some(variants) = schema.get("allOf").and_then(Value::as_array) {
+        for sub in variants {
+            validate_schema_depth(
+                path,
+                root_schema,
+                sub,
+                val,
+                tool_name,
+                depth + 1,
+                steps_remaining,
+            )?;
+        }
+    }
+    if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
+        let mut matched = false;
+        for sub in variants {
+            match validate_schema_depth(
+                path,
+                root_schema,
+                sub,
+                val,
+                tool_name,
+                depth + 1,
+                steps_remaining,
+            ) {
+                Ok(()) => {
+                    matched = true;
+                    break;
+                }
+                Err(fatal @ ValidationError::Fatal(_)) => return Err(fatal),
+                Err(ValidationError::Mismatch(_)) => {}
+            }
+        }
+        if !matched {
+            return Err(ValidationError::Mismatch(format!(
+                "Property \"{path}\" in tool \"{tool_name}\" did not match anyOf variants"
+            )));
+        }
+    }
+    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+        let mut match_count = 0usize;
+        for sub in variants {
+            match validate_schema_depth(
+                path,
+                root_schema,
+                sub,
+                val,
+                tool_name,
+                depth + 1,
+                steps_remaining,
+            ) {
+                Ok(()) => {
+                    match_count += 1;
+                    if match_count >= 2 {
+                        break;
+                    }
+                }
+                Err(fatal @ ValidationError::Fatal(_)) => return Err(fatal),
+                Err(ValidationError::Mismatch(_)) => {}
+            }
+        }
+        if match_count != 1 {
+            return Err(ValidationError::Mismatch(format!(
+                "Property \"{path}\" in tool \"{tool_name}\" matched {match_count} oneOf variants (expected 1)"
+            )));
+        }
+    }
+    if let Some(not_schema) = schema.get("not") {
+        match validate_schema_depth(
+            path,
+            root_schema,
+            not_schema,
+            val,
+            tool_name,
+            depth + 1,
+            steps_remaining,
+        ) {
+            Ok(()) => {
+                return Err(ValidationError::Mismatch(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" matched forbidden 'not' schema"
+                )));
+            }
+            Err(fatal @ ValidationError::Fatal(_)) => return Err(fatal),
+            Err(ValidationError::Mismatch(_)) => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_schema_node(
+    path: &str,
+    root_schema: &Value,
+    schema: &Value,
+    val: &Value,
+    tool_name: &str,
+    depth: usize,
+    steps_remaining: &mut usize,
+) -> Result<(), ValidationError> {
     if let Some(allowed) = schema.as_bool() {
         return if allowed {
             Ok(())
         } else {
-            Err(format!(
+            Err(ValidationError::Mismatch(format!(
                 "Property \"{path}\" in tool \"{tool_name}\" is disallowed by boolean schema false"
-            ))
+            )))
         };
     }
 
-    if let Some(variants) = schema.get("allOf").and_then(|v| v.as_array()) {
-        for sub in variants {
-            validate_schema_depth(path, root_schema, sub, val, tool_name, depth + 1)?;
-        }
-    }
-
-    if let Some(variants) = schema.get("anyOf").and_then(|v| v.as_array()) {
-        if !variants.is_empty() {
-            let mut matched = false;
-            for sub in variants {
-                match validate_schema_depth(path, root_schema, sub, val, tool_name, depth + 1) {
-                    Ok(()) => {
-                        matched = true;
-                        break;
-                    }
-                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
-                        return Err(e);
-                    }
-                    Err(_) => {}
-                }
-            }
-            if !matched {
-                return Err(format!(
-                    "Property \"{path}\" in tool \"{tool_name}\" did not match anyOf variants"
-                ));
-            }
-        }
-    }
-
-    if let Some(variants) = schema.get("oneOf").and_then(|v| v.as_array()) {
-        if !variants.is_empty() {
-            let mut match_count = 0usize;
-            for sub in variants {
-                match validate_schema_depth(path, root_schema, sub, val, tool_name, depth + 1) {
-                    Ok(()) => match_count += 1,
-                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
-                        return Err(e);
-                    }
-                    Err(_) => {}
-                }
-            }
-            if match_count != 1 {
-                return Err(format!(
-                    "Property \"{path}\" in tool \"{tool_name}\" matched {match_count} oneOf variants (expected 1)"
-                ));
-            }
-        }
-    }
-
+    evaluate_combinators(path, root_schema, schema, val, tool_name, depth, steps_remaining)?;
     validate_type(path, schema, val, tool_name)?;
 
     if let Some(const_val) = schema.get("const") {
         if !json_enum_matches(const_val, val) {
-            return Err(format!(
-                "Property \"{path}\" in tool \"{tool_name}\" has value {val} != const {const_val}"
-            ));
+            let got = format_value_snippet(val);
+            let want = format_value_snippet(const_val);
+            return Err(ValidationError::Mismatch(format!(
+                "Property \"{path}\" in tool \"{tool_name}\" has value {got} != const {want}"
+            )));
         }
     }
 
-    if let Some(allowed) = schema.get("enum").and_then(|e| e.as_array()) {
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
         if !allowed.iter().any(|v| json_enum_matches(v, val)) {
-            return Err(format!(
-                "Property \"{path}\" in tool \"{tool_name}\" has value {val} not in enum {allowed:?}"
-            ));
+            let got = format_value_snippet(val);
+            let allowed_json = serde_json::to_string(allowed).unwrap_or_else(|_| "[]".to_string());
+            let allowed_snip = format_redacted_snippet(&allowed_json, ERROR_SNIPPET_CHARS);
+            return Err(ValidationError::Mismatch(format!(
+                "Property \"{path}\" in tool \"{tool_name}\" has value {got} not in enum {allowed_snip}"
+            )));
         }
     }
 
     if let Some(s) = val.as_str() {
         let char_len = s.chars().count() as u64;
-        if let Some(min_len) = schema.get("minLength").and_then(|m| m.as_u64()) {
+        if let Some(min_len) = schema.get("minLength").and_then(non_negative_u64_bound) {
             if char_len < min_len {
-                return Err(format!(
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" has length {char_len}, below minLength {min_len}"
-                ));
+                )));
             }
         }
-        if let Some(max_len) = schema.get("maxLength").and_then(|m| m.as_u64()) {
+        if let Some(max_len) = schema.get("maxLength").and_then(non_negative_u64_bound) {
             if char_len > max_len {
-                return Err(format!(
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" has length {char_len}, exceeding maxLength {max_len}"
-                ));
+                )));
             }
         }
-        if let Some(pat) = schema.get("pattern").and_then(|p| p.as_str()) {
-            if let Some(re) = get_or_compile_pattern_regex(pat) {
-                if !re.is_match(s) {
-                    return Err(format!(
-                        "Property \"{path}\" in tool \"{tool_name}\" did not match pattern \"{pat}\""
-                    ));
-                }
+        if let Some(pat) = schema.get("pattern").and_then(Value::as_str) {
+            let re = get_or_compile_pattern_regex(pat).map_err(ValidationError::Fatal)?;
+            if !re.is_match(s) {
+                return Err(ValidationError::Mismatch(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" did not match pattern \"{pat}\""
+                )));
             }
         }
     }
 
-    if let Some(number) = val.as_f64() {
-        if let Some(min) = schema.get("minimum").and_then(|m| m.as_f64()) {
+    if let Some(number) = val.as_number() {
+        if let Some(mult) = schema.get("multipleOf") {
+            if !is_multiple_of(number, mult) {
+                return Err(ValidationError::Mismatch(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" is not a multipleOf {mult}: {number}"
+                )));
+            }
+        }
+        if let Some(min) = schema.get("minimum").and_then(Value::as_number) {
             let ex_bool = schema
                 .get("exclusiveMinimum")
-                .and_then(|m| m.as_bool())
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if number < min || (ex_bool && number <= min) {
-                return Err(format!(
+            let ord = cmp_json_numbers(number, min);
+            if matches!(ord, None | Some(Ordering::Less))
+                || (ex_bool && ord == Some(Ordering::Equal))
+            {
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" is below minimum {min}: {number}"
-                ));
+                )));
             }
         }
-        if let Some(ex_min) = schema.get("exclusiveMinimum").and_then(|m| m.as_f64()) {
-            if number <= ex_min {
-                return Err(format!(
+        if let Some(ex_min) = schema.get("exclusiveMinimum").and_then(Value::as_number) {
+            if !matches!(cmp_json_numbers(number, ex_min), Some(Ordering::Greater)) {
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" is not greater than exclusiveMinimum {ex_min}: {number}"
-                ));
+                )));
             }
         }
-        if let Some(max) = schema.get("maximum").and_then(|m| m.as_f64()) {
+        if let Some(max) = schema.get("maximum").and_then(Value::as_number) {
             let ex_bool = schema
                 .get("exclusiveMaximum")
-                .and_then(|m| m.as_bool())
+                .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if number > max || (ex_bool && number >= max) {
-                return Err(format!(
+            let ord = cmp_json_numbers(number, max);
+            if matches!(ord, None | Some(Ordering::Greater))
+                || (ex_bool && ord == Some(Ordering::Equal))
+            {
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" is above maximum {max}: {number}"
-                ));
+                )));
             }
         }
-        if let Some(ex_max) = schema.get("exclusiveMaximum").and_then(|m| m.as_f64()) {
-            if number >= ex_max {
-                return Err(format!(
+        if let Some(ex_max) = schema.get("exclusiveMaximum").and_then(Value::as_number) {
+            if !matches!(cmp_json_numbers(number, ex_max), Some(Ordering::Less)) {
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" is not less than exclusiveMaximum {ex_max}: {number}"
-                ));
+                )));
             }
         }
     }
 
     if let Some(obj) = val.as_object() {
-        let nested_props = schema.get("properties").and_then(|p| p.as_object());
-        let required = schema.get("required").and_then(|r| r.as_array());
-        // `required` applies to an object schema even when it declares no
-        // `properties` (e.g. `{"type":"object","required":["x"]}`).
+        if let Some(min_props) = schema.get("minProperties").and_then(non_negative_u64_bound) {
+            if (obj.len() as u64) < min_props {
+                return Err(ValidationError::Mismatch(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" has {} properties, below minProperties {min_props}",
+                    obj.len()
+                )));
+            }
+        }
+        if let Some(max_props) = schema.get("maxProperties").and_then(non_negative_u64_bound) {
+            if obj.len() as u64 > max_props {
+                return Err(ValidationError::Mismatch(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" has {} properties, exceeding maxProperties {max_props}",
+                    obj.len()
+                )));
+            }
+        }
+        let nested_props = schema.get("properties").and_then(Value::as_object);
+        let pattern_props = pattern_property_regexes(schema)?;
+        let required = schema.get("required").and_then(Value::as_array);
+        let is_root = path == "$";
         if let Some(required) = required {
             for req in required {
                 if let Some(req_name) = req.as_str() {
-                    let allows_null = nested_props
-                        .and_then(|props| props.get(req_name))
-                        .is_some_and(|s| schema_allows_null(root_schema, s));
                     let present = match obj.get(req_name) {
                         None => false,
-                        Some(Value::Null) => allows_null,
+                        Some(Value::Null) => match nested_props.and_then(|props| props.get(req_name)) {
+                            Some(s) => schema_allows_null(root_schema, s, depth, steps_remaining)?,
+                            None => false,
+                        },
                         Some(_) => true,
                     };
                     if !present {
-                        return Err(format!(
-                            "Missing required property \"{req_name}\" in \"{path}\" for tool \"{tool_name}\""
-                        ));
+                        return Err(ValidationError::Mismatch(if is_root {
+                            format!(
+                                "Missing required property \"{req_name}\" for tool \"{tool_name}\""
+                            )
+                        } else {
+                            format!(
+                                "Missing required property \"{req_name}\" in \"{path}\" for tool \"{tool_name}\""
+                            )
+                        }));
                     }
                 }
             }
@@ -482,7 +763,11 @@ fn validate_schema_depth(
                     if child.is_null() && !is_required {
                         continue;
                     }
-                    let child_path = format!("{path}.{name}");
+                    let child_path = if is_root {
+                        name.clone()
+                    } else {
+                        format!("{path}.{name}")
+                    };
                     validate_schema_depth(
                         &child_path,
                         root_schema,
@@ -490,94 +775,221 @@ fn validate_schema_depth(
                         child,
                         tool_name,
                         depth + 1,
+                        steps_remaining,
                     )?;
                 }
             }
         }
+        if !pattern_props.is_empty() {
+            for (name, child) in obj {
+                for (re, pat_schema) in &pattern_props {
+                    if re.is_match(name) {
+                        let child_path = if is_root {
+                            name.clone()
+                        } else {
+                            format!("{path}.{name}")
+                        };
+                        validate_schema_depth(
+                            &child_path,
+                            root_schema,
+                            pat_schema,
+                            child,
+                            tool_name,
+                            depth + 1,
+                            steps_remaining,
+                        )?;
+                    }
+                }
+            }
+        }
         check_additional_properties(
-            Some(path),
+            (!is_root).then_some(path),
             root_schema,
             schema,
             nested_props,
+            &pattern_props,
             obj,
             tool_name,
             depth,
+            steps_remaining,
         )?;
     }
 
     if let Some(arr) = val.as_array() {
-        if let Some(min_items) = schema.get("minItems").and_then(|m| m.as_u64()) {
+        if let Some(min_items) = schema.get("minItems").and_then(non_negative_u64_bound) {
             if (arr.len() as u64) < min_items {
-                return Err(format!(
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" has {} items, below minItems {min_items}",
                     arr.len()
-                ));
+                )));
             }
         }
-        if let Some(max_items) = schema.get("maxItems").and_then(|m| m.as_u64()) {
+        if let Some(max_items) = schema.get("maxItems").and_then(non_negative_u64_bound) {
             if arr.len() as u64 > max_items {
-                return Err(format!(
+                return Err(ValidationError::Mismatch(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" has {} items, exceeding maxItems {max_items}",
                     arr.len()
-                ));
+                )));
             }
         }
-        match schema.get("items") {
-            Some(Value::Array(tuple_schemas)) => {
-                for (index, item) in arr.iter().enumerate() {
-                    let item_path = format!("{path}[{index}]");
-                    if let Some(item_schema) = tuple_schemas.get(index) {
-                        validate_schema_depth(&item_path, root_schema, item_schema, item, tool_name, depth + 1)?;
-                    } else if let Some(add_items) = schema.get("additionalItems") {
-                        validate_schema_depth(&item_path, root_schema, add_items, item, tool_name, depth + 1)?;
+        if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+            let mut seen = HashSet::with_capacity(arr.len());
+            for item in arr {
+                consume_step(steps_remaining, path, tool_name)?;
+                if !seen.insert(canonical_json_key(item)) {
+                    return Err(ValidationError::Mismatch(format!(
+                        "Property \"{path}\" in tool \"{tool_name}\" must contain unique items"
+                    )));
+                }
+            }
+        }
+        if let Some(prefix_schemas) = schema.get("prefixItems").and_then(Value::as_array) {
+            let rest_schema = schema.get("items");
+            for (index, item) in arr.iter().enumerate() {
+                let item_path = format!("{path}[{index}]");
+                if let Some(item_schema) = prefix_schemas.get(index) {
+                    validate_schema_depth(
+                        &item_path,
+                        root_schema,
+                        item_schema,
+                        item,
+                        tool_name,
+                        depth + 1,
+                        steps_remaining,
+                    )?;
+                } else if let Some(items_schema) = rest_schema {
+                    validate_schema_depth(
+                        &item_path,
+                        root_schema,
+                        items_schema,
+                        item,
+                        tool_name,
+                        depth + 1,
+                        steps_remaining,
+                    )?;
+                }
+            }
+        } else {
+            match schema.get("items") {
+                Some(Value::Array(tuple_schemas)) => {
+                    for (index, item) in arr.iter().enumerate() {
+                        let item_path = format!("{path}[{index}]");
+                        if let Some(item_schema) = tuple_schemas.get(index) {
+                            validate_schema_depth(
+                                &item_path,
+                                root_schema,
+                                item_schema,
+                                item,
+                                tool_name,
+                                depth + 1,
+                                steps_remaining,
+                            )?;
+                        } else if let Some(add_items) = schema.get("additionalItems") {
+                            validate_schema_depth(
+                                &item_path,
+                                root_schema,
+                                add_items,
+                                item,
+                                tool_name,
+                                depth + 1,
+                                steps_remaining,
+                            )?;
+                        }
                     }
                 }
-            }
-            Some(items) => {
-                for (index, item) in arr.iter().enumerate() {
-                    let item_path = format!("{path}[{index}]");
-                    validate_schema_depth(&item_path, root_schema, items, item, tool_name, depth + 1)?;
+                Some(items) => {
+                    for (index, item) in arr.iter().enumerate() {
+                        let item_path = format!("{path}[{index}]");
+                        validate_schema_depth(
+                            &item_path,
+                            root_schema,
+                            items,
+                            item,
+                            tool_name,
+                            depth + 1,
+                            steps_remaining,
+                        )?;
+                    }
                 }
+                None => {}
             }
-            None => {}
         }
     }
 
     Ok(())
 }
 
-fn coerce_value(root_schema: &Value, schema: &Value, val: &mut Value) {
-    coerce_value_depth(root_schema, schema, val, 0);
+fn coerce_value_depth(
+    root_schema: &Value,
+    schema: &Value,
+    val: &mut Value,
+    depth: usize,
+    steps_remaining: &mut usize,
+) -> Result<(), ValidationError> {
+    consume_step(steps_remaining, "$", "")?;
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(ValidationError::Fatal(format!(
+            "Schema validation depth exceeded maximum {MAX_SCHEMA_DEPTH} during coercion"
+        )));
+    }
+    let chain = resolve_local_ref_chain(root_schema, schema).map_err(ValidationError::Fatal)?;
+    for node in chain {
+        coerce_value_node(root_schema, node, val, depth, steps_remaining)?;
+    }
+    Ok(())
 }
 
-fn coerce_value_depth(root_schema: &Value, schema: &Value, val: &mut Value, depth: usize) {
-    if depth > MAX_SCHEMA_DEPTH {
-        return;
+fn coerce_value_node(
+    root_schema: &Value,
+    schema: &Value,
+    val: &mut Value,
+    depth: usize,
+    steps_remaining: &mut usize,
+) -> Result<(), ValidationError> {
+    if !schema.is_object() {
+        return Ok(());
     }
-
-    let schema = resolve_local_ref(root_schema, schema);
-
-    if let Some(all_of) = schema.get("allOf").and_then(|v| v.as_array()) {
+    if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
         for sub in all_of {
-            coerce_value_depth(root_schema, sub, val, depth + 1);
+            coerce_value_depth(root_schema, sub, val, depth + 1, steps_remaining)?;
         }
     }
 
     for key in ["anyOf", "oneOf"] {
-        if let Some(variants) = schema.get(key).and_then(|v| v.as_array()) {
-            if variants
-                .iter()
-                .any(|sub| validate_schema_depth("$", root_schema, sub, val, "", depth + 1).is_ok())
-            {
+        if let Some(variants) = schema.get(key).and_then(Value::as_array) {
+            let mut already_matches = false;
+            for sub in variants {
+                match validate_schema_depth("$", root_schema, sub, val, "", depth + 1, steps_remaining)
+                {
+                    Ok(()) => {
+                        already_matches = true;
+                        break;
+                    }
+                    Err(fatal @ ValidationError::Fatal(_)) => return Err(fatal),
+                    Err(ValidationError::Mismatch(_)) => {}
+                }
+            }
+            if already_matches {
                 continue;
             }
             for sub in variants {
                 let mut candidate = val.clone();
-                coerce_value_depth(root_schema, sub, &mut candidate, depth + 1);
-                if validate_schema_depth("$", root_schema, sub, &candidate, "", depth + 1).is_ok()
-                {
-                    *val = candidate;
-                    break;
+                coerce_value_depth(root_schema, sub, &mut candidate, depth + 1, steps_remaining)?;
+                match validate_schema_depth(
+                    "$",
+                    root_schema,
+                    sub,
+                    &candidate,
+                    "",
+                    depth + 1,
+                    steps_remaining,
+                ) {
+                    Ok(()) => {
+                        *val = candidate;
+                        break;
+                    }
+                    Err(fatal @ ValidationError::Fatal(_)) => return Err(fatal),
+                    Err(ValidationError::Mismatch(_)) => {}
                 }
             }
         }
@@ -597,7 +1009,7 @@ fn coerce_value_depth(root_schema: &Value, schema: &Value, val: &mut Value, dept
             if let Value::String(s) = val {
                 if let Ok(i) = s.trim().parse::<i64>() {
                     *val = Value::Number(i.into());
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -605,9 +1017,9 @@ fn coerce_value_depth(root_schema: &Value, schema: &Value, val: &mut Value, dept
         if matches_type("number") {
             if let Value::String(s) = val {
                 if let Ok(f) = s.trim().parse::<f64>() {
-                    if let Some(num) = serde_json::Number::from_f64(f) {
+                    if let Some(num) = Number::from_f64(f) {
                         *val = Value::Number(num);
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -618,10 +1030,10 @@ fn coerce_value_depth(root_schema: &Value, schema: &Value, val: &mut Value, dept
                 let lower = s.trim().to_lowercase();
                 if lower == "true" {
                     *val = Value::Bool(true);
-                    return;
+                    return Ok(());
                 } else if lower == "false" {
                     *val = Value::Bool(false);
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -643,41 +1055,63 @@ fn coerce_value_depth(root_schema: &Value, schema: &Value, val: &mut Value, dept
         }
     }
 
-    // Coerce nested values too: models routinely stringify nested numbers and
-    // arrays, and the type check runs after this pass.
     match val {
         Value::Object(map) => {
-            let props = schema.get("properties").and_then(|p| p.as_object());
+            let props = schema.get("properties").and_then(Value::as_object);
+            let pattern_props = pattern_property_regexes(schema)?;
             let additional = schema.get("additionalProperties").filter(|v| v.is_object());
             for (name, child) in map {
+                let mut matched_declared_or_pattern = false;
                 if let Some(child_schema) = props.and_then(|p| p.get(name)) {
-                    coerce_value_depth(root_schema, child_schema, child, depth + 1);
-                } else if let Some(add_schema) = additional {
-                    coerce_value_depth(root_schema, add_schema, child, depth + 1);
+                    matched_declared_or_pattern = true;
+                    coerce_value_depth(root_schema, child_schema, child, depth + 1, steps_remaining)?;
+                }
+                for (re, pat_schema) in &pattern_props {
+                    if re.is_match(name) {
+                        matched_declared_or_pattern = true;
+                        coerce_value_depth(root_schema, pat_schema, child, depth + 1, steps_remaining)?;
+                    }
+                }
+                if !matched_declared_or_pattern {
+                    if let Some(add_schema) = additional {
+                        coerce_value_depth(root_schema, add_schema, child, depth + 1, steps_remaining)?;
+                    }
                 }
             }
         }
         Value::Array(arr) => {
-            match schema.get("items") {
-                Some(Value::Array(tuple_schemas)) => {
-                    for (index, item) in arr.iter_mut().enumerate() {
-                        if let Some(item_schema) = tuple_schemas.get(index) {
-                            coerce_value_depth(root_schema, item_schema, item, depth + 1);
-                        } else if let Some(add_schema) = schema.get("additionalItems") {
-                            coerce_value_depth(root_schema, add_schema, item, depth + 1);
+            if let Some(prefix_schemas) = schema.get("prefixItems").and_then(Value::as_array) {
+                let rest_schema = schema.get("items");
+                for (index, item) in arr.iter_mut().enumerate() {
+                    if let Some(item_schema) = prefix_schemas.get(index) {
+                        coerce_value_depth(root_schema, item_schema, item, depth + 1, steps_remaining)?;
+                    } else if let Some(items_schema) = rest_schema {
+                        coerce_value_depth(root_schema, items_schema, item, depth + 1, steps_remaining)?;
+                    }
+                }
+            } else {
+                match schema.get("items") {
+                    Some(Value::Array(tuple_schemas)) => {
+                        for (index, item) in arr.iter_mut().enumerate() {
+                            if let Some(item_schema) = tuple_schemas.get(index) {
+                                coerce_value_depth(root_schema, item_schema, item, depth + 1, steps_remaining)?;
+                            } else if let Some(add_schema) = schema.get("additionalItems") {
+                                coerce_value_depth(root_schema, add_schema, item, depth + 1, steps_remaining)?;
+                            }
                         }
                     }
-                }
-                Some(items) => {
-                    for item in arr {
-                        coerce_value_depth(root_schema, items, item, depth + 1);
+                    Some(items) => {
+                        for item in arr {
+                            coerce_value_depth(root_schema, items, item, depth + 1, steps_remaining)?;
+                        }
                     }
+                    None => {}
                 }
-                None => {}
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn validate_type(
@@ -685,7 +1119,7 @@ fn validate_type(
     schema: &Value,
     val: &Value,
     tool_name: &str,
-) -> Result<(), String> {
+) -> Result<(), ValidationError> {
     let type_val = match schema.get("type") {
         Some(t) => t,
         None => return Ok(()),
@@ -708,7 +1142,7 @@ fn validate_type(
             "array" => val.is_array(),
             "object" => val.is_object(),
             "null" => val.is_null(),
-            _ => true,
+            _ => false,
         }
     };
 
@@ -717,14 +1151,16 @@ fn validate_type(
         Value::Array(arr) => arr
             .iter()
             .any(|item| item.as_str().is_some_and(check_single)),
-        _ => true,
+        _ => false,
     };
 
     if !ok {
-        return Err(format!(
-            "Property \"{}\" in tool \"{}\" expected type {:?}, got {:?}",
-            prop_name, tool_name, type_val, val
-        ));
+        let got = format_value_snippet(val);
+        let want = format_redacted_snippet(&format!("{type_val:?}"), ERROR_SNIPPET_CHARS);
+        return Err(ValidationError::Mismatch(format!(
+            "Property \"{}\" in tool \"{}\" expected type {want}, got {got}",
+            prop_name, tool_name
+        )));
     }
 
     Ok(())
@@ -1451,8 +1887,8 @@ mod tests {
             serde_json::json!({ "oversized": "a", "long": long_pattern }),
         );
         assert!(
-            result.is_ok(),
-            "oversized/long pattern must return cleanly: {result:?}"
+            result.is_err(),
+            "oversized pattern regex must fail closed without panicking: {result:?}"
         );
 
         let _ = get_or_compile_pattern_regex(&long_pattern);
@@ -1470,5 +1906,178 @@ mod tests {
         }
         let cache = crate::lock_recover(&PATTERN_REGEX_CACHE);
         assert!(cache.len() <= 256, "pattern cache must stay bounded: {}", cache.len());
+    }
+
+    #[test]
+    fn validation_audit_fixes_dos_refs_keywords_precision_and_redaction() {
+        // 1. Exponential combinator DAG bounded by MAX_SCHEMA_STEPS.
+        let mut defs = Map::new();
+        for i in 0..16 {
+            let next = if i == 15 {
+                serde_json::json!({ "type": "object" })
+            } else {
+                let r = format!("#/$defs/n{}", i + 1);
+                serde_json::json!({ "oneOf": [{ "$ref": r }, { "$ref": r }, { "$ref": r }, { "$ref": r }] })
+            };
+            defs.insert(format!("n{i}"), next);
+        }
+        let dag_schema = serde_json::json!({ "$defs": defs, "$ref": "#/$defs/n0" });
+        let dag_err = call_with("t", dag_schema, serde_json::json!({ "x": 1 })).unwrap_err();
+        assert!(dag_err.contains("step budget"), "{dag_err}");
+
+        // 2. RFC 6901 escaped/nested/root/invalid/cyclic $ref + Draft 2020-12 sibling keywords.
+        let esc = serde_json::json!({
+            "$defs": { "a/b": { "type": "integer", "minimum": 1 } },
+            "type": "object",
+            "properties": { "x": { "$ref": "#/$defs/a~1b", "maximum": 10 } }
+        });
+        assert!(call_with("t", esc.clone(), serde_json::json!({ "x": 5 })).is_ok());
+        assert!(call_with("t", esc.clone(), serde_json::json!({ "x": "bad" })).is_err());
+        assert!(call_with("t", esc, serde_json::json!({ "x": 99 })).is_err());
+
+        for bad_ref in [
+            serde_json::json!("#/$defs/missing"),
+            serde_json::json!("#foo"),
+            serde_json::json!("https://evil.example/schema"),
+            serde_json::json!(123),
+            serde_json::json!("#/$defs/a~2b"),
+            serde_json::json!("#/$defs/a~"),
+        ] {
+            let s = serde_json::json!({ "type": "object", "properties": { "x": { "$ref": bad_ref } } });
+            assert!(call_with("t", s, serde_json::json!({ "x": 1 })).is_err());
+        }
+        let cyc = serde_json::json!({
+            "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" } },
+            "type": "object",
+            "properties": { "x": { "$ref": "#/$defs/a" } }
+        });
+        assert!(call_with("t", cyc, serde_json::json!({ "x": 1 })).is_err());
+        let root_ref = serde_json::json!({ "$ref": "#/$defs/base", "required": ["extra"], "$defs": { "base": { "type": "object" } } });
+        assert!(call_with("t", root_ref, serde_json::json!({})).is_err());
+
+        // 3. Root type/const/enum, empty anyOf/oneOf, prefixItems + items: false, patternProperties + additionalProperties: false.
+        assert!(call_with("t", serde_json::json!({ "const": { "mode": "safe" } }), serde_json::json!({ "mode": "unsafe" })).is_err());
+        assert!(call_with("t", serde_json::json!({ "enum": [{ "mode": "safe" }] }), serde_json::json!({ "mode": "unsafe" })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "x": { "anyOf": [] } } }), serde_json::json!({ "x": 1 })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "x": { "oneOf": [] } } }), serde_json::json!({ "x": 1 })).is_err());
+        let tuple = serde_json::json!({
+            "type": "object",
+            "properties": { "pair": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "string" }], "items": false } }
+        });
+        assert!(call_with("t", tuple.clone(), serde_json::json!({ "pair": [1, "ok"] })).is_ok());
+        assert!(call_with("t", tuple.clone(), serde_json::json!({ "pair": ["1", "ok"] })).is_ok());
+        assert!(call_with("t", tuple, serde_json::json!({ "pair": [1, "ok", true] })).is_err());
+
+        let pat_obj = serde_json::json!({
+            "type": "object",
+            "patternProperties": { "^x-": { "type": "integer" } },
+            "additionalProperties": false
+        });
+        assert!(call_with("t", pat_obj.clone(), serde_json::json!({ "x-n": "42" })).is_ok());
+        assert!(call_with("t", pat_obj.clone(), serde_json::json!({ "x-n": "bad" })).is_err());
+        assert!(call_with("t", pat_obj, serde_json::json!({ "other": 1 })).is_err());
+
+        // 4. not, uniqueItems, multipleOf, minProperties, maxProperties.
+        assert!(call_with("t", serde_json::json!({ "not": { "required": ["bad"] } }), serde_json::json!({ "bad": 1 })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "ids": { "type": "array", "uniqueItems": true } } }), serde_json::json!({ "ids": [1, 1.0] })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "s": { "type": "number", "multipleOf": 0.1 } } }), serde_json::json!({ "s": 0.3 })).is_ok());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "s": { "type": "number", "multipleOf": 0.1 } } }), serde_json::json!({ "s": 1e308 })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "s": { "type": "number", "multipleOf": 0 } } }), serde_json::json!({ "s": 0 })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "minProperties": 1, "maxProperties": 1 }), serde_json::json!({})).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "minProperties": 1, "maxProperties": 1 }), serde_json::json!({ "a": 1, "b": 2 })).is_err());
+
+        // 5. Exact >2^53 integer comparison and nested [1] vs [1.0].
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "id": { "const": 9007199254740992_u64 } } }), serde_json::json!({ "id": 9007199254740993_u64 })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "n": { "type": "integer", "minimum": 9007199254740994_u64 } } }), serde_json::json!({ "n": 9007199254740993_u64 })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "n": { "type": "integer", "exclusiveMinimum": 9007199254740992_u64 } } }), serde_json::json!({ "n": 9007199254740993_u64 })).is_ok());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "v": { "const": [1] } } }), serde_json::json!({ "v": [1.0] })).is_ok());
+
+        // 6. Error redaction & bounding (truncate-last protects token prefixes).
+        let huge_secret = format!("sk-live-secret1234567890 {}", "x".repeat(500));
+        let red_err = call_with(
+            "t",
+            serde_json::json!({ "type": "object", "properties": { "api_key": { "type": "string", "enum": ["a", "b"] } } }),
+            serde_json::json!({ "api_key": huge_secret }),
+        )
+        .unwrap_err();
+        assert!(red_err.contains("api_key"), "{red_err}");
+        assert!(!red_err.contains("sk-live-secret1234567890"), "{red_err}");
+
+        // 7. schema_allows_null, float bounds, unknown type, and misleading depth property name.
+        assert!(call_with("t", serde_json::json!({ "type": "object", "required": ["c"], "properties": { "c": { "enum": ["a", null] } } }), serde_json::json!({ "c": null })).is_ok());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "required": ["c"], "properties": { "c": true } }), serde_json::json!({ "c": null })).is_ok());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "required": ["c"], "properties": { "c": { "allOf": [] } } }), serde_json::json!({ "c": null })).is_ok());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "required": ["c"], "properties": { "c": { "type": "string", "allOf": [] } } }), serde_json::json!({ "c": null })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "s": { "type": "string", "minLength": 2.0 } } }), serde_json::json!({ "s": "a" })).is_err());
+        assert!(call_with("t", serde_json::json!({ "type": "object", "properties": { "n": { "type": "int" } } }), serde_json::json!({ "n": "x" })).is_err());
+        let tricky = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "x": { "anyOf": [{ "type": "object", "additionalProperties": { "type": "integer" } }, { "type": "object" }] }
+            }
+        });
+        assert!(call_with("t", tricky, serde_json::json!({ "x": { "Schema validation depth exceeded maximum": "nope" } })).is_ok());
+
+        // 8. schema_allows_null propagates Fatal inside `not` (must NOT fail-open),
+        //    is_multiple_of rejects large half-integers & >2^53 odd integers with float divisor,
+        //    and oneOf fails closed on sibling uncompilable pattern.
+        let fatal_in_not = serde_json::json!({
+            "not": {
+                "type": "object",
+                "required": ["x"],
+                "properties": {
+                    "x": { "$ref": "#/$defs/missing" }
+                }
+            }
+        });
+        assert!(
+            call_with("t", fatal_in_not, serde_json::json!({ "x": null })).is_err(),
+            "Fatal error in schema_allows_null inside `not` must not fail open"
+        );
+        assert!(
+            call_with(
+                "t",
+                serde_json::json!({ "type": "object", "properties": { "n": { "type": "number", "multipleOf": 1.0 } } }),
+                serde_json::json!({ "n": 500_000_000.5 })
+            )
+            .is_err()
+        );
+        assert!(
+            call_with(
+                "t",
+                serde_json::json!({ "type": "object", "properties": { "n": { "type": "integer", "multipleOf": 2.0 } } }),
+                serde_json::json!({ "n": 9007199254740993_u64 })
+            )
+            .is_err()
+        );
+        let one_of_fatal = serde_json::json!({
+            "oneOf": [
+                { "type": "object" },
+                { "type": "object", "properties": { "s": { "type": "string", "pattern": "[" } } }
+            ]
+        });
+        let one_of_err = call_with("t", one_of_fatal, serde_json::json!({ "s": "ok" }))
+            .expect_err("oneOf with valid branch + uncompilable sibling pattern must fail closed");
+        assert!(
+            one_of_err.to_ascii_lowercase().contains("pattern"),
+            "expected fatal pattern error, got: {one_of_err}"
+        );
+
+        // 9. Exact >2^53 integer divisor float and JSON-formatted enum mismatch.
+        assert!(
+            call_with(
+                "t",
+                serde_json::json!({ "type": "object", "properties": { "n": { "type": "integer", "multipleOf": 18_014_398_509_481_984.0 } } }),
+                serde_json::json!({ "n": 18_014_398_509_481_985_u64 })
+            )
+            .is_err()
+        );
+        let enum_err = call_with(
+            "t",
+            serde_json::json!({ "type": "object", "properties": { "k": { "type": "string", "enum": ["a", "b"] } } }),
+            serde_json::json!({ "k": "z" }),
+        )
+        .unwrap_err();
+        assert!(enum_err.contains("[\"a\",\"b\"]"), "{enum_err}");
     }
 }

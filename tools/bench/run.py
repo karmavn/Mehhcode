@@ -4,9 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
+import re
+import tomllib
 import json
 import math
+import os
 import random
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -16,7 +22,20 @@ REPO_ROOT = BENCH_DIR.parent.parent
 if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
-from harbor_agent import extract_behavioral_argv, total_cost_from_usage, validate_sidecar  # noqa: E402
+import harbor_agent
+from harbor_agent import (
+    HarborTrialError,
+    REQUIRED_TOKEN_KEYS,
+    VALID_CALL_KINDS,
+    build_external_argv,
+    build_mehh_argv,
+    extract_behavioral_argv,
+    sha256_file,
+    total_cost_from_usage,
+    validate_sidecar,
+    validate_usage_map,
+)
+from micro import summarize_micro, validate_micro_scope_match
 
 VALID_PHASE3_IDS = ("verify", "loop", "map", "handoff", "bundle")
 PAIR_KEY_FIELDS = (
@@ -56,6 +75,8 @@ def resolve_variant(
         if variant in ("pi", "freehand"):
             if stage != "A":
                 raise ValueError(f"External baseline {variant!r} is only defined for stage 'A'")
+            if cohort != "default":
+                raise ValueError(f"External baseline {variant!r} only allows cohort='default'")
             return {
                 "agent": variant,
                 "profile": None,
@@ -85,8 +106,8 @@ def resolve_variant(
                 "artifact_id": f"{stage}-mehh-{t}",
             }
         if stage == "C" and variant == "minimal-core4":
-            if t != "frontier":
-                raise ValueError("variant 'minimal-core4' is only allowed on frontier tier in stage C")
+            if t != "frontier" or cohort != "default":
+                raise ValueError("variant 'minimal-core4' is only allowed on frontier tier with cohort='default' in stage C")
             return {
                 "agent": "mehh",
                 "profile": "minimal",
@@ -96,8 +117,8 @@ def resolve_variant(
                 "artifact_id": "C-minimal-core4-frontier",
             }
         if stage == "C" and variant == "minimal-bash":
-            if t != "frontier":
-                raise ValueError("variant 'minimal-bash' is only allowed on frontier tier in stage C")
+            if t != "frontier" or cohort != "default":
+                raise ValueError("variant 'minimal-bash' is only allowed on frontier tier with cohort='default' in stage C")
             return {
                 "agent": "mehh",
                 "profile": "minimal",
@@ -127,6 +148,8 @@ def resolve_variant(
             raise ValueError(f"Stage {stage!r} only accepts variant {pid!r}, got {variant!r}")
         if t not in ("standard", "compact"):
             raise ValueError(f"Stage {stage!r} only accepts standard/compact tier, got {t!r}")
+        if cohort != "default":
+            raise ValueError(f"Stage {stage!r} only allows cohort='default'")
         return {
             "agent": "mehh",
             "profile": "auto",
@@ -140,6 +163,8 @@ def resolve_variant(
             raise ValueError("Stage '3-final' only accepts variant 'bundle'")
         if t not in ("standard", "compact"):
             raise ValueError(f"Stage '3-final' only accepts standard/compact tier, got {t!r}")
+        if cohort != "default":
+            raise ValueError("Stage '3-final' only allows cohort='default'")
         return {
             "agent": "mehh",
             "profile": "auto",
@@ -173,6 +198,8 @@ def _require_non_empty(row: Mapping[str, Any], field: str, label: str) -> Any:
     val = row[field]
     if val is None or (isinstance(val, str) and not val.strip()):
         raise ValueError(f"{label} trial has empty/null required field {field!r}")
+    if type(val) is bool or (isinstance(val, float) and not math.isfinite(val)):
+        raise ValueError(f"{label} trial has invalid required field {field!r}: {val!r}")
     return val
 
 
@@ -181,7 +208,10 @@ def _pair_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _index_rows(rows: Sequence[Mapping[str, Any]], label: str) -> dict[tuple[Any, ...], dict[str, Any]]:
+    if not rows:
+        raise ValueError(f"Empty {label} trial set")
     indexed: dict[tuple[Any, ...], dict[str, Any]] = {}
+    counts: dict[tuple[Any, ...], int] = {}
     for row in rows:
         if row.get("missing_data"):
             raise ValueError(f"{label} trial {row.get('task_id')} has missing_data=True")
@@ -191,7 +221,20 @@ def _index_rows(rows: Sequence[Mapping[str, Any]], label: str) -> dict[tuple[Any
         key = _pair_key(row)
         if key in indexed:
             raise ValueError(f"Duplicate {label} trial key: {key!r}")
+        trial, rounds = row['trial'], row['rounds']
+        if type(trial) is not int or type(rounds) is not int or not 1 <= trial <= rounds:
+            raise ValueError(f"Invalid trial number or rounds for {key!r}")
+        timeout_s = row['timeout_s']
+        if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"Invalid timeout_s for {key!r}: {timeout_s!r}")
+        if not isinstance(row.get('solved'), bool):
+            raise ValueError(f"Missing verifier verdict for {key!r}")
+        task = tuple(row[f] for f in PAIR_KEY_FIELDS if f != 'trial') + (rounds,)
+        counts[task] = counts.get(task, 0) + 1
         indexed[key] = dict(row)
+    for task, count in counts.items():
+        if count != task[-1]:
+            raise ValueError(f"Incomplete {label} rounds for {task!r}: got {count}")
     return indexed
 
 
@@ -239,9 +282,12 @@ def check_distinct_artifacts(
                     f"Missing binary_digest on candidate Mehh trial for task {cand.get('task_id')!r}"
                 )
             same_bin = ref_bin == cand_bin
-            same_argv = extract_behavioral_argv(ref.get("behavior_argv", ())) == extract_behavioral_argv(
-                cand.get("behavior_argv", ())
-            )
+            ref_argv = ref.get("behavior_argv", ())
+            cand_argv = cand.get("behavior_argv", ())
+            for side_name, argv in (("reference", ref_argv), ("candidate", cand_argv)):
+                if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence) or not all(isinstance(x, str) for x in argv):
+                    raise ValueError(f"Invalid behavior_argv on {side_name} Mehh trial for task {ref.get('task_id')!r}")
+            same_argv = extract_behavioral_argv(ref_argv) == extract_behavioral_argv(cand_argv)
             if same_bin and same_argv:
                 raise ValueError(
                     f"Non-distinct Mehh artifacts for task {ref.get('task_id')!r}: same binary digest and behavioral argv"
@@ -285,8 +331,8 @@ def bootstrap_paired(
         raise ValueError("Cannot bootstrap empty pairs")
 
     round_counts = {len(v) for v in by_task.values()}
-    if len(round_counts) != 1:
-        raise ValueError(f"Uneven round counts across tasks: {sorted(round_counts)}")
+    if len(round_counts) != 1 or any(row.get('rounds') not in round_counts for pair in pairs for row in pair):
+        raise ValueError(f"Incomplete or uneven round counts across tasks: {sorted(round_counts)}")
 
     task_ids = sorted(by_task.keys())
     rng = random.Random(seed)
@@ -337,6 +383,209 @@ def bootstrap_paired(
     }
 
 
+_SAFE_STAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_RAW_FIELDS = (
+    "schema_version",
+    "task_id",
+    "trial",
+    "model",
+    "provider",
+    "tier",
+    "build_variant",
+    "raw_harness_profile",
+    "effective_harness_profile",
+    "solved",
+    "exit_status",
+    "incomplete_calls",
+    "wall_ms",
+    "peak_rss_mb",
+    "turns",
+    "compactions",
+    "repetition_loop_events",
+    "semantic_loop_events",
+    "usage",
+)
+_REQUIRED_USAGE_KEYS = (*REQUIRED_TOKEN_KEYS, "cost_usd")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _assert_not_symlink_or_reparse(path: Path, label: str) -> None:
+    if _is_symlink_or_reparse(path):
+        raise ValueError(f"Symlink or reparse point not allowed in {label} path: {path}")
+
+
+def _safe_bench_dir(stage: str) -> Path:
+    if not isinstance(stage, str) or not _SAFE_STAGE_RE.fullmatch(stage):
+        raise ValueError(f"Invalid benchmark stage name: {stage!r}")
+    bench_root = REPO_ROOT / "target" / "bench"
+    target = bench_root / stage
+    cur = REPO_ROOT
+    for part in ("target", "bench", stage):
+        cur = cur / part
+        _assert_not_symlink_or_reparse(cur, "benchmark")
+    if not target.resolve().is_relative_to(bench_root.resolve()):
+        raise ValueError(f"Benchmark stage path escapes {bench_root}: {stage!r}")
+    return target
+
+
+def _resolve_contained_path(base: Path, raw_path: str, label: str) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError(f"Invalid {label} path: {raw_path!r}")
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            rel = candidate.relative_to(base)
+        except ValueError as err:
+            raise ValueError(f"{label} path escapes {base}: {raw_path!r}") from err
+        if ".." in rel.parts:
+            raise ValueError(f"{label} path must not contain '..': {raw_path!r}")
+    else:
+        if candidate.drive or candidate.root:
+            raise ValueError(f"{label} path must not be drive-relative or rooted: {raw_path!r}")
+        if ".." in candidate.parts:
+            raise ValueError(f"{label} path must not contain '..': {raw_path!r}")
+        rel = candidate
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        _assert_not_symlink_or_reparse(cur, label)
+    resolved_base = base.resolve()
+    resolved = (base / rel).resolve()
+    if not resolved.is_relative_to(resolved_base):
+        raise ValueError(f"{label} path escapes {resolved_base}: {raw_path!r}")
+    return resolved
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+_RAW_INT_KEYS = (
+    "schema_version",
+    "trial",
+    "exit_status",
+    "incomplete_calls",
+    "wall_ms",
+    "turns",
+    "compactions",
+    "repetition_loop_events",
+    "semantic_loop_events",
+)
+_RAW_STR_KEYS = (
+    "task_id",
+    "model",
+    "provider",
+    "tier",
+    "build_variant",
+    "raw_harness_profile",
+    "effective_harness_profile",
+)
+
+
+def _sanitize_raw_evidence(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, Any] = {}
+    for key in _RAW_INT_KEYS:
+        if key in raw:
+            val = raw[key]
+            out[key] = val if (val is None or type(val) is int) else None
+    for key in _RAW_STR_KEYS:
+        if key in raw:
+            val = raw[key]
+            out[key] = val if (val is None or (isinstance(val, str) and len(val) <= 256)) else None
+    if "solved" in raw:
+        val = raw["solved"]
+        out["solved"] = val if (val is None or type(val) is bool) else None
+    if "peak_rss_mb" in raw:
+        val = raw["peak_rss_mb"]
+        out["peak_rss_mb"] = (
+            float(val)
+            if (type(val) in (int, float) and math.isfinite(float(val)) and float(val) >= 0.0)
+            else None
+        )
+    if "usage" in raw and isinstance(raw["usage"], Mapping):
+        clean_usage: dict[str, dict[str, Any]] = {}
+        for kind in VALID_CALL_KINDS:
+            entry = raw["usage"].get(kind)
+            if not isinstance(entry, Mapping):
+                continue
+            clean_entry: dict[str, Any] = {}
+            for key in REQUIRED_TOKEN_KEYS:
+                val = entry.get(key)
+                clean_entry[key] = val if type(val) is int else None
+            cost = entry.get("cost_usd")
+            clean_entry["cost_usd"] = (
+                float(cost)
+                if (type(cost) in (int, float) and math.isfinite(float(cost)) and float(cost) >= 0.0)
+                else None
+            )
+            clean_usage[kind] = clean_entry
+        out["usage"] = clean_usage
+    return out
+
+
+def _trial_tokens(row: Mapping[str, Any]) -> dict[str, int]:
+    validated = validate_usage_map(row.get("usage"))
+    totals = {k: 0 for k in REQUIRED_TOKEN_KEYS}
+    for entry in validated.values():
+        for key in REQUIRED_TOKEN_KEYS:
+            totals[key] += entry[key]
+    return totals
+
+
+def _trial_failure_reason(row: Mapping[str, Any]) -> str:
+    if row.get("timed_out"):
+        return "timeout"
+    if row.get("missing_data"):
+        return "missing_data"
+    inc = row.get("incomplete_calls")
+    if type(inc) is int and inc > 0:
+        return "incomplete_calls"
+    exit_status = row.get("exit_status")
+    if type(exit_status) is int and exit_status != 0:
+        return "nonzero_exit"
+    return "verifier_failed"
+
+
+def _side_stats(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, int], float | None, dict[str, int]]:
+    tokens = {"input": 0, "cached": 0, "cache_write": 0, "output": 0}
+    peak_rss: float | None = None
+    reasons: dict[str, int] = {}
+    for row in rows:
+        t = _trial_tokens(row)
+        for key in tokens:
+            tokens[key] += t[key]
+        rss = row.get("peak_rss_mb")
+        if type(rss) in (int, float) and math.isfinite(rss) and rss >= 0:
+            peak_rss = rss if peak_rss is None else max(peak_rss, float(rss))
+        if not row.get("solved"):
+            reason = _trial_failure_reason(row)
+            reasons[reason] = reasons.get(reason, 0) + 1
+    return tokens, peak_rss, reasons
+
+
 def gate(
     stage: str,
     pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
@@ -349,11 +598,36 @@ def gate(
     if not pairs:
         return {"stage": stage, "pass": False, "reason": "no pairs"}
 
+    tiers = {row.get("tier") for pair in pairs for row in pair}
+    if len(tiers) > 1:
+        raise ValueError(
+            f"gate() requires all paired rows to share a single tier, got {sorted(tiers, key=str)!r}"
+        )
+
     check_distinct_artifacts(pairs)
-    ref_solved = sum(1 for r, _ in pairs if r.get("solved"))
-    cand_solved = sum(1 for _, c in pairs if c.get("solved"))
-    ref_cost = sum(_trial_cost(r) for r, _ in pairs)
-    cand_cost = sum(_trial_cost(c) for _, c in pairs)
+    ref_rows = [r for r, _ in pairs]
+    cand_rows = [c for _, c in pairs]
+    ref_solved = sum(1 for r in ref_rows if r.get("solved"))
+    cand_solved = sum(1 for c in cand_rows if c.get("solved"))
+    ref_cost = sum(_trial_cost(r) for r in ref_rows)
+    cand_cost = sum(_trial_cost(c) for c in cand_rows)
+    wins = sum(1 for r, c in pairs if bool(c.get("solved")) and not bool(r.get("solved")))
+    losses = sum(1 for r, c in pairs if bool(r.get("solved")) and not bool(c.get("solved")))
+    ties_solved = sum(1 for r, c in pairs if bool(r.get("solved")) and bool(c.get("solved")))
+    ties_unsolved = sum(1 for r, c in pairs if not bool(r.get("solved")) and not bool(c.get("solved")))
+    ref_tokens, ref_rss, ref_reasons = _side_stats(ref_rows)
+    cand_tokens, cand_rss, cand_reasons = _side_stats(cand_rows)
+    diagnostics: dict[str, Any] = {
+        "win_loss": {
+            "wins": wins,
+            "losses": losses,
+            "ties_solved": ties_solved,
+            "ties_unsolved": ties_unsolved,
+        },
+        "tokens": {"ref": ref_tokens, "cand": cand_tokens},
+        "peak_rss_mb": {"ref": ref_rss, "cand": cand_rss},
+        "failure_reasons": {"ref": ref_reasons, "cand": cand_reasons},
+    }
 
     if ref_solved == 0 or cand_solved == 0:
         return {
@@ -362,13 +636,14 @@ def gate(
             "reason": "zero solved trials",
             "ref_solved": ref_solved,
             "cand_solved": cand_solved,
+            **diagnostics,
         }
 
     ref_cps = ref_cost / ref_solved
     cand_cps = cand_cost / cand_solved
     score_ok = cand_solved >= ref_solved
     cost_ok = cand_cps <= ref_cps
-    if stage == "C":
+    if stage == "C" and pairs[0][0].get('tier') == 'frontier':
         cost_ok = cand_cps < ref_cps
 
     verdict: dict[str, Any] = {
@@ -380,38 +655,376 @@ def gate(
         "cand_cost_per_solved": cand_cps,
         "pairs": len(pairs),
         "status": "pass" if (score_ok and cost_ok) else "fail",
+        **diagnostics,
     }
-    if regression_thresholds is not None:
-        score_thr = regression_thresholds.get("score_pp")
-        cost_thr = regression_thresholds.get("cost_per_solved_pct")
-        ci_95 = bootstrap_paired(pairs, seed=seed, resamples=resamples, ci_level=0.95)
-        verdict["bootstrap_95"] = ci_95
-        if stage.startswith("3-") and stage not in ("3-bundle", "3-final"):
-            verdict["bootstrap_9875"] = bootstrap_paired(
-                pairs, seed=seed, resamples=resamples, ci_level=0.9875
-            )
-        if score_thr is not None and ci_95["score_ci"][0] < -abs(float(score_thr)):
-            verdict["status"] = "inconclusive"
-            verdict["pass"] = False
-        if cost_thr is not None and (
-            ci_95["cost_ci"] is None or ci_95["cost_ci"][1] > abs(float(cost_thr)) * ref_cps
-        ):
-            verdict["status"] = "inconclusive"
-            verdict["pass"] = False
+    thresholds = regression_thresholds or {}
+    score_thr = thresholds.get('score_pp')
+    cost_thr = thresholds.get('cost_per_solved_pct')
+    if not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in (score_thr, cost_thr)):
+        return {**verdict, 'pass': False, 'status': 'inconclusive' if verdict['pass'] else 'fail',
+                'reason': 'missing or invalid regression thresholds'}
+    ci = verdict['bootstrap_95'] = bootstrap_paired(pairs, seed=seed, resamples=resamples)
+    if stage.startswith('3-') and stage not in ('3-bundle', '3-final'):
+        ci = verdict['bootstrap_9875'] = bootstrap_paired(
+            pairs, seed=seed, resamples=resamples, ci_level=0.9875
+        )
+    if verdict['pass'] and (ci['score_ci'][0] <= -score_thr / 100 or ci['cost_ci'] is None
+                            or ci['cost_ci'][1] >= ref_cps * cost_thr / 100):
+        verdict.update({'status': 'inconclusive', 'pass': False})
     return verdict
 
 
+def _verify_behavioral_flags(row: Mapping[str, Any], resolved: Mapping[str, Any], label: str) -> None:
+    if "raw_harness_profile" in row and row["raw_harness_profile"] != resolved["profile"]:
+        raise ValueError(
+            f"{label} raw_harness_profile mismatch: expected {resolved['profile']!r}, got {row['raw_harness_profile']!r}"
+        )
+    argv = row.get("behavior_argv")
+    if argv is None:
+        return
+    if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence) or not all(isinstance(x, str) for x in argv):
+        raise ValueError(f"{label} has invalid behavior_argv")
+    if resolved.get("no_mcp") and "--no-mcp" not in argv:
+        raise ValueError(f"{label} missing required '--no-mcp' flag")
+    extra = resolved.get("extra_argv") or []
+    for i in range(0, len(extra), 2):
+        flag = extra[i]
+        if i + 1 < len(extra):
+            val = extra[i + 1]
+            has_pair = any(
+                argv[j] == flag and j + 1 < len(argv) and argv[j + 1] == val
+                for j in range(len(argv))
+            ) or f"{flag}={val}" in argv
+            if not has_pair:
+                raise ValueError(f"{label} missing required behavioral flag {flag} {val}")
+        elif flag not in argv:
+            raise ValueError(f"{label} missing required behavioral flag {flag}")
+
+
 def _partition_rows_by_cohort(
-    rows: Sequence[Mapping[str, Any]],
-) -> dict[tuple[Any, Any, Any], list[dict[str, Any]]]:
-    groups: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
+    rows: Sequence[Mapping[str, Any]], stage: str, cohort: str, guided_tiers: bool,
+) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    variant = 'bundle' if stage == '3-final' else stage[2:] if stage.startswith('3-') else 'mehh'
     for row in rows:
-        key = (row.get("agent"), row.get("variant"), row.get("cohort", "default"))
+        if row.get('agent') != 'mehh' or row.get('variant') != variant or row.get('cohort', 'default') != cohort:
+            continue
+        tier = _require_non_empty(row, 'tier', stage)
+        if guided_tiers and tier == 'frontier' and stage == 'C':
+            continue
+        resolved = resolve_variant(stage, variant, tier, cohort=cohort)
+        verify_build_selector(resolved['build_variant'], row.get('build_variant'))
+        _verify_behavioral_flags(row, resolved, f"{stage}/{variant}/{tier}")
+        key = (cohort, tier, row['suite'], row['provider'], row['model'])
         groups.setdefault(key, []).append(dict(row))
     return groups
 
 
+def _partition_frontier_ablation(
+    rows: Sequence[Mapping[str, Any]], variant: str,
+) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get('agent') != 'mehh' or row.get('variant') != variant:
+            continue
+        if row.get('cohort', 'default') != 'default':
+            continue
+        tier = _require_non_empty(row, 'tier', 'C')
+        if tier != 'frontier':
+            raise ValueError(f"Variant {variant!r} is only allowed on frontier tier, got {tier!r}")
+        resolved = resolve_variant('C', variant, tier, cohort='default')
+        verify_build_selector(resolved['build_variant'], row.get('build_variant'))
+        _verify_behavioral_flags(row, resolved, f"C/{variant}/{tier}")
+        key = ('default', tier, row['suite'], row['provider'], row['model'])
+        groups.setdefault(key, []).append(dict(row))
+    return groups
+
+
+def _baseline_inputs(manifest, path):
+    if manifest.get('status') != 'READY' or manifest.get('blocked_reasons'):
+        raise ValueError('Manifest is not approved for execution')
+    if manifest['harbor_revision'] != harbor_agent.HARBOR_REVISION:
+        raise ValueError('Unsupported Harbor revision')
+    if manifest['holdout']['count'] != 10 or type(manifest['timeout_s']) is not int or manifest['timeout_s'] <= 0:
+        raise ValueError('Invalid holdout count or timeout')
+    for key in ('score_pp', 'cost_per_solved_pct'):
+        v = manifest['regression_thresholds'][key]
+        if type(v) not in (float, int) or not math.isfinite(v) or v <= 0:
+            raise ValueError('Unapproved regression thresholds')
+    for digest in (manifest['holdout']['digest'], manifest['sandbox_digest'], manifest['pricing_digest']):
+        if not re.fullmatch('sha256:[a-f0-9]{64}', digest):
+            raise ValueError('Missing pinned digest')
+    dev = manifest['dev']
+    dev_path = _resolve_contained_path(path.parent, dev['path'], 'dev manifest')
+    fixtures = [json.loads(line) for line in dev_path.read_text(encoding='utf-8').splitlines()]
+    if dev['count'] != 20 or dev['rounds'] != 3 or len(fixtures) != 20 or any(
+            sum(f['group'] == group for f in fixtures) != 5
+            for group in ('bugfix', 'retrieval', 'shell', 'multifile')):
+        raise ValueError('Expected 4 groups of 5 dev tasks with 3 rounds')
+    dev_digest = sha256_file(dev_path)
+    tasks = [
+        ('dev', f['task_id'],
+         _resolve_contained_path(dev_path.parent, f['path'], f"dev task {f['task_id']}"),
+         f['image_digest'], dev_digest, 3)
+        for f in fixtures
+    ]
+    for suite in ('terminal_bench', 'swe_bench_verified'):
+        cfg = manifest['official_suites'][suite]
+        ids = cfg['task_ids']
+        if len(ids) != 50 or cfg['count'] != 50 or type(cfg['rounds']) is not int or cfg['rounds'] < 2:
+            raise ValueError('Expected 50 pinned tasks and multiple rounds per official suite')
+        revision = _require_non_empty(cfg, 'dataset_revision', suite)
+        suite_dir = _resolve_contained_path(path.parent, cfg['path'], f'official suite {suite}')
+        for tid in ids:
+            if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', tid):
+                raise ValueError('Invalid task ID or image digest')
+            folder = _resolve_contained_path(suite_dir, tid, f'task {tid}')
+            tasks.append((suite, tid, folder, cfg['image_digests'][tid], revision, cfg['rounds']))
+    if len({(suite, tid) for suite, tid, *_ in tasks}) != len(tasks):
+        raise ValueError('Duplicate task ID')
+    for _, tid, folder, digest, _, _ in tasks:
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', tid) or not re.fullmatch('sha256:[a-f0-9]{64}', digest):
+            raise ValueError('Invalid task ID or image digest')
+        task_toml = folder / 'task.toml'
+        tests_dir = folder / 'tests'
+        test_sh = tests_dir / 'test.sh'
+        if _is_symlink_or_reparse(task_toml) or _is_symlink_or_reparse(tests_dir) or _is_symlink_or_reparse(test_sh):
+            raise ValueError(f'Symlink or reparse point not allowed in task {tid}')
+        config = tomllib.loads(task_toml.read_text(encoding='utf-8'))
+        if not config['environment']['docker_image'].endswith('@' + digest) or not test_sh.is_file():
+            raise ValueError(f'Unpinned image or missing verifier: {tid}')
+    return tasks
+
+
+def _baseline_matrix(manifest, path, suite_filter=None, variant=None, tier_filter=None):
+    tasks = _baseline_inputs(manifest, path)
+    manifest_hash = sha256_file(path)
+    for tier in ('frontier', 'standard', 'compact'):
+        if tier_filter and tier_filter != tier:
+            continue
+        model = manifest['models'].get(tier)
+        if not model and tier == 'compact':
+            continue
+        provider, name, reasoning = (_require_non_empty(model, k, tier) for k in ('provider', 'model', 'reasoning'))
+        for agent in ([variant] if variant else ['mehh', 'pi', 'freehand']):
+            resolved = resolve_variant('A', agent, tier)
+            artifact = manifest['artifacts'][agent]
+            binary = _resolve_contained_path(path.parent, artifact['path'], f'artifact {agent}')
+            if (sha256_file(binary) != artifact['binary_digest'] or not re.fullmatch('[0-9a-f]{40}', artifact['commit'])
+                    or not re.fullmatch('sha256:[a-f0-9]{64}', artifact['diff_digest'])):
+                raise ValueError(f'Invalid pinned artifact: {agent}')
+            if agent == 'mehh':
+                argv = build_mehh_argv('/tmp/bench-agent', profile='auto', provider=provider, model=name,
+                                       thinking=reasoning, summary_path='/tmp/bench-summary.json')[1:]
+            else:
+                # External adapters implement the same stdin/summary contract, without Mehh profile flags.
+                argv = build_external_argv(provider=provider, model=name,
+                                           thinking=reasoning, summary_path='/tmp/bench-summary.json')
+            for suite, tid, folder, image, revision, rounds in tasks:
+                if suite == 'dev' and agent != 'mehh':
+                    continue
+                if suite_filter and suite_filter != ('dev' if suite == 'dev' else 'harbor'):
+                    continue
+                for trial in range(1, rounds + 1):
+                    yield folder, dict(**resolved, variant=agent, tier=tier, suite=suite, task_id=tid,
+                        trial=trial, rounds=rounds, model=name, provider=provider, reasoning=reasoning,
+                        revision=revision, image_digest=image, sandbox_digest=manifest['sandbox_digest'],
+                        pricing_digest=manifest['pricing_digest'], timeout_s=manifest['timeout_s'],
+                        manifest_digest=manifest_hash, binary=str(binary), binary_digest=artifact['binary_digest'],
+                        behavior_argv=argv)
+
+
+def _raw_metrics(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError('Invalid raw trial object')
+    fields = ('schema_version', 'task_id', 'trial', 'model', 'provider', 'tier', 'build_variant',
+              'raw_harness_profile', 'effective_harness_profile', 'solved', 'exit_status',
+              'incomplete_calls', 'wall_ms', 'peak_rss_mb', 'turns', 'compactions',
+              'repetition_loop_events', 'semantic_loop_events')
+    data = {k: raw[k] for k in fields if k in raw}
+    data['usage'] = validate_usage_map(raw.get('usage'))
+    if 'incomplete_calls' not in data or type(data['incomplete_calls']) is not int or data['incomplete_calls'] < 0:
+        raise ValueError('Invalid trial counter: incomplete_calls')
+    for k in ('trial', 'exit_status', 'wall_ms', 'turns', 'compactions', 'repetition_loop_events'):
+        if k in data and (type(data[k]) is not int or data[k] < 0):
+            raise ValueError(f'Invalid trial counter: {k}')
+    if 'semantic_loop_events' in data and data['semantic_loop_events'] is not None:
+        if type(data['semantic_loop_events']) is not int or data['semantic_loop_events'] < 0:
+            raise ValueError('Invalid semantic_loop_events counter')
+    for k in ('tier', 'effective_harness_profile'):
+        if k in data and data[k] is not None and (not isinstance(data[k], str) or not data[k].strip()):
+            raise ValueError(f'Invalid {k}')
+    rss = data.get('peak_rss_mb')
+    if rss is not None and (type(rss) not in (float, int) or not math.isfinite(rss) or rss < 0):
+        raise ValueError('Invalid peak RSS')
+    return data
+
+
+_JOIN_REQUIRED_SIDECAR_KEYS = (
+    'schema_version',
+    'task_id',
+    'trial',
+    'model',
+    'provider',
+    'build_variant',
+    'raw_harness_profile',
+    'solved',
+    'usage',
+    'exit_status',
+    'wall_ms',
+    'peak_rss_mb',
+)
+
+
+def _join_trial(spec, raw, reward, timeout):
+    if type(timeout) is not bool:
+        raise ValueError('Invalid timeout flag')
+    if reward is not None and (type(reward) not in (int, float) or not math.isfinite(reward)):
+        raise ValueError('Invalid verifier reward')
+    score = harbor_agent.score_harbor_trial(sidecar=raw, reward=reward, verifier_ok=reward is not None, timed_out=timeout)
+    row = {k: v for k, v in spec.items() if k != 'binary'}
+    if raw is not None:
+        validate_sidecar(raw)
+        missing = [k for k in _JOIN_REQUIRED_SIDECAR_KEYS if k not in raw]
+        if missing:
+            raise ValueError(f'Sidecar missing required fields: {missing}')
+        if raw['schema_version'] != 1 or raw['solved'] is not None or raw['raw_harness_profile'] != spec['profile']:
+            raise ValueError('Invalid raw trial schema or profile')
+        for key in ('task_id', 'trial', 'model', 'provider', 'build_variant'):
+            if raw[key] != spec[key]:
+                raise ValueError(f'Sidecar mismatch: {key}')
+        if raw.get('tier') is not None and raw['tier'] != spec['tier']:
+            raise ValueError('Sidecar mismatch: tier')
+        validate_usage_map(raw['usage'])
+        row.update({k: raw[k] for k in ('schema_version', 'usage', 'exit_status', 'wall_ms', 'peak_rss_mb')})
+        for key in ('effective_harness_profile', 'semantic_loop_events'):
+            if key in raw:
+                row[key] = raw[key]
+    return {**row, **score}
+
+
+def _pilot_output_dir(args: argparse.Namespace) -> Path:
+    tier_seg = args.tier or "all"
+    seg = f"{args.stage}-{args.variant}-{tier_seg}-{args.task_id}-{args.trial}"
+    cur = REPO_ROOT
+    for part in ("target", "bench", "pilots", seg):
+        cur = cur / part
+        _assert_not_symlink_or_reparse(cur, "pilot output")
+    return cur
+
+
+async def _execute_a(args, manifest):
+    if args.stage != 'A' or args.suite == 'holdout' or args.cohort != 'default':
+        raise ValueError('Only Baseline-A dev and Harbor trials are enabled')
+    jobs = list(_baseline_matrix(manifest, args.manifest, args.suite, args.variant, args.tier))
+    pilot = args.task_id is not None
+    if pilot:
+        jobs = [(f, s) for f, s in jobs if s['task_id'] == args.task_id and s['trial'] == args.trial]
+        if len(jobs) != 1:
+            raise ValueError(f'Pilot selector must match exactly 1 trial, matched {len(jobs)}')
+        out = _pilot_output_dir(args)
+    else:
+        out = _safe_bench_dir('A')
+    if not jobs:
+        raise ValueError('No eligible trials')
+    out.mkdir(parents=True, exist_ok=True)
+    journal = out / 'raw.jsonl'
+    trials = out / 'trials.json'
+    _assert_not_symlink_or_reparse(journal, 'raw journal')
+    _assert_not_symlink_or_reparse(trials, 'trials')
+    with (out / 'running.lock').open('x') as lock:
+        try:
+            rows = json.loads(trials.read_text(encoding='utf-8')) if trials.exists() else []
+            if journal.exists() and len(journal.read_bytes().splitlines()) != len(rows):
+                raise ValueError('Interrupted run: reconcile raw evidence before retrying')
+            seen = {(r['agent'], r['tier'], *_pair_key(r)) for r in rows}
+            if any((s['agent'], s['tier'], *_pair_key(s)) in seen for _, s in jobs):
+                raise ValueError('Refusing to rerun existing trials')
+            if any(r['manifest_digest'] != jobs[0][1]['manifest_digest'] for r in rows):
+                raise ValueError('Manifest changed between runs')
+            with journal.open('a', encoding='utf-8') as stream:
+                for folder, spec in jobs:
+                    harbor_err: ValueError | None = None
+                    try:
+                        raw_orig, reward, timeout = await harbor_agent.run_trial(folder, spec)
+                    except HarborTrialError as err:
+                        harbor_err = err
+                        raw_orig, reward, timeout = err.raw, err.reward, err.timeout
+                    raw_err: ValueError | None = None
+                    try:
+                        raw_clean = _raw_metrics(raw_orig)
+                    except ValueError as err:
+                        raw_err = err
+                        raw_clean = _sanitize_raw_evidence(raw_orig)
+                    evidence = dict(
+                        raw=raw_clean,
+                        reward=_json_safe(reward),
+                        timeout=timeout if type(timeout) is bool else bool(timeout),
+                    )
+                    if harbor_err is not None:
+                        evidence['harbor_error'] = str(harbor_err)
+                    stream.write(json.dumps(evidence, allow_nan=False) + '\n')
+                    stream.flush()
+                    if harbor_err is not None:
+                        join_err: ValueError | None = harbor_err
+                        row = None
+                    elif raw_err is not None:
+                        join_err = raw_err
+                        row = None
+                    else:
+                        try:
+                            row = _join_trial(spec, raw_clean, reward, timeout)
+                            join_err = None
+                        except ValueError as err:
+                            join_err = err
+                            row = None
+                    if row is None:
+                        reward_ok = (
+                            reward is not None
+                            and type(reward) in (int, float)
+                            and math.isfinite(reward)
+                        )
+                        score = harbor_agent.score_harbor_trial(
+                            sidecar=raw_clean if isinstance(raw_clean, Mapping) else None,
+                            reward=reward if reward_ok else None,
+                            verifier_ok=reward_ok,
+                            timed_out=timeout if type(timeout) is bool else False,
+                        )
+                        score['missing_data'] = True
+                        score['validation_error'] = str(join_err)
+                        row = {k: v for k, v in spec.items() if k != 'binary'}
+                        if isinstance(raw_clean, Mapping):
+                            for key in (
+                                'schema_version',
+                                'usage',
+                                'exit_status',
+                                'wall_ms',
+                                'peak_rss_mb',
+                                'effective_harness_profile',
+                                'semantic_loop_events',
+                            ):
+                                if key in raw_clean:
+                                    row[key] = raw_clean[key]
+                        row = {**row, **score}
+                    rows.append(row)
+                    pending = out / 'trials.json.tmp'
+                    pending.write_text(json.dumps(rows, allow_nan=False), encoding='utf-8')
+                    pending.replace(trials)
+                    if row['missing_data']:
+                        break
+            return 2 if rows[-1]['missing_data'] else 0
+        finally:
+            lock.close()
+            (out / 'running.lock').unlink(missing_ok=True)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
+    if (args.task_id is None) != (args.trial is None):
+        raise ValueError('--task-id and --trial must be provided together')
+    if args.trial is not None and args.trial < 1:
+        raise ValueError('--trial must be >= 1')
     manifest = load_manifest(args.manifest)
     if args.tier:
         tiers = [args.tier]
@@ -421,6 +1034,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             tiers.append("compact")
     if args.suite == "holdout":
         check_holdout_access(args.stage, lambda: None)
+    if args.execute and (args.stage != "A" or args.suite == "holdout" or args.cohort != "default"):
+        raise ValueError("Only Baseline-A dev and Harbor trials are enabled")
 
     plan = []
     for tier in tiers:
@@ -432,54 +1047,224 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 raise
             plan.append({"tier": tier, "skipped": str(err)})
 
-    payload = {
+    payload: dict[str, Any] = {
         "mode": "execute" if args.execute else "dry-run",
         "stage": args.stage,
         "suite": args.suite,
         "manifest_status": manifest.get("status"),
         "variants": plan,
     }
+    if args.task_id is not None:
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.task_id):
+            raise ValueError('Invalid --task-id')
+        payload["pilot"] = {"task_id": args.task_id, "trial": args.trial}
+        if any("skipped" not in entry for entry in plan):
+            payload["output_dir"] = str(_pilot_output_dir(args))
+    if args.execute and manifest.get("status") == "BLOCKED":
+        sys.stderr.write(
+            f"BLOCKED: cannot execute stage {args.stage}: {manifest.get('blocked_reasons')}\n"
+        )
+        return 2
     print(json.dumps(payload, indent=2))
     if args.execute:
-        if manifest.get("status") == "BLOCKED":
-            sys.stderr.write(
-                f"BLOCKED: cannot execute stage {args.stage}: {manifest.get('blocked_reasons')}\n"
-            )
-            return 2
-        sys.stderr.write("BLOCKED: live Harbor/suite execution requires pinned environment setup\n")
-        return 2
+        return asyncio.run(_execute_a(args, manifest))
     return 0
+
+
+def perf_gate(
+    ref_payload: Mapping[str, Any],
+    cand_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluates Phase 1A offline microbench thresholds against Baseline-A.
+
+    At 200 turns: median wall <= 0.80x ref, total clones <= 0.50x ref,
+    total allocations <= 0.50x ref, and no per-source counter regression.
+    At 10 turns: no metric (wall or counter) may exceed ref.
+    """
+    validate_micro_scope_match(ref_payload["raw"], cand_payload["raw"])
+    ref_sum = ref_payload["summary"]
+    cand_sum = cand_payload["summary"]
+    reasons: list[str] = []
+
+    ref_200 = ref_sum["200"]
+    cand_200 = cand_sum["200"]
+    if float(cand_200["median_wall_ms"]) > 0.80 * float(ref_200["median_wall_ms"]):
+        reasons.append(
+            f"200-turn median_wall_ms {cand_200['median_wall_ms']} > 0.80x {ref_200['median_wall_ms']}"
+        )
+
+    def _totals(entry: Mapping[str, Any]) -> tuple[float, float]:
+        clones = sum(
+            float(entry[src]["cow_clones"]) + float(entry[src]["explicit_clones"])
+            for src in ("session", "loop")
+        )
+        allocs = sum(float(entry[src]["allocations"]) for src in ("session", "loop"))
+        return clones, allocs
+
+    ref_clones, ref_allocs = _totals(ref_200)
+    cand_clones, cand_allocs = _totals(cand_200)
+    if ref_clones == 0:
+        if cand_clones > 0:
+            reasons.append(f"200-turn clones regressed from 0 to {cand_clones}")
+    elif cand_clones > 0.50 * ref_clones:
+        reasons.append(f"200-turn clones {cand_clones} > 0.50x {ref_clones}")
+    if ref_allocs == 0:
+        if cand_allocs > 0:
+            reasons.append(f"200-turn allocations regressed from 0 to {cand_allocs}")
+    elif cand_allocs > 0.50 * ref_allocs:
+        reasons.append(f"200-turn allocations {cand_allocs} > 0.50x {ref_allocs}")
+
+    for key in ("cow_clones", "explicit_clones", "allocations"):
+        ref_v = float(ref_200["session"][key])
+        cand_v = float(cand_200["session"][key])
+        if ref_v == 0:
+            if cand_v > 0:
+                reasons.append(f"200-turn session.{key} regressed from 0 to {cand_v}")
+        elif cand_v > 0.50 * ref_v:
+            reasons.append(f"200-turn session.{key} {cand_v} > 0.50x {ref_v}")
+
+    for src in ("session", "loop"):
+        for key in ("cow_clones", "explicit_clones", "growths", "allocations"):
+            if float(cand_200[src][key]) > float(ref_200[src][key]):
+                reasons.append(
+                    f"200-turn {src}.{key} regressed: {cand_200[src][key]} > {ref_200[src][key]}"
+                )
+
+    ref_10 = ref_sum["10"]
+    cand_10 = cand_sum["10"]
+    if float(cand_10["median_wall_ms"]) > float(ref_10["median_wall_ms"]):
+        reasons.append(
+            f"10-turn median_wall_ms regressed: {cand_10['median_wall_ms']} > {ref_10['median_wall_ms']}"
+        )
+    for src in ("session", "loop"):
+        for key in ("cow_clones", "explicit_clones", "growths", "allocations"):
+            if float(cand_10[src][key]) > float(ref_10[src][key]):
+                reasons.append(
+                    f"10-turn {src}.{key} regressed: {cand_10[src][key]} > {ref_10[src][key]}"
+                )
+
+    return {
+        "pass": not reasons,
+        "reasons": reasons,
+        "wall_ratio_200": float(cand_200["median_wall_ms"]) / float(ref_200["median_wall_ms"])
+        if float(ref_200["median_wall_ms"]) > 0
+        else None,
+        "clones_ratio_200": (cand_clones / ref_clones) if ref_clones > 0 else None,
+        "allocations_ratio_200": (cand_allocs / ref_allocs) if ref_allocs > 0 else None,
+    }
+
+
+def _validate_suite_manifest(
+    pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    manifest: Mapping[str, Any],
+) -> None:
+    suite = pairs[0][0]['suite']
+    config = manifest.get('official_suites', {}).get(suite, manifest.get(suite, {}))
+    if 'rounds' in config and any(r['rounds'] != config['rounds'] for r, _ in pairs):
+        raise ValueError(f'Round count differs from manifest for {suite}')
+    tasks = {r['task_id'] for r, _ in pairs}
+    if 'count' in config and len(tasks) != config['count']:
+        raise ValueError(f'Task count differs from manifest for {suite}')
+    if 'task_ids' in config and tasks != set(config['task_ids']):
+        raise ValueError(f'Task IDs differ from manifest for {suite}')
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
     manifest = load_manifest(args.manifest)
-    ref_path = REPO_ROOT / "target" / "bench" / args.against / "trials.json"
-    cand_path = REPO_ROOT / "target" / "bench" / args.stage / "trials.json"
-    if not ref_path.is_file() or not cand_path.is_file():
-        sys.stderr.write(f"Missing trial files for compare: {ref_path} vs {cand_path}\n")
-        return 2
-    ref_rows = json.loads(ref_path.read_text(encoding="utf-8"))
-    cand_rows = json.loads(cand_path.read_text(encoding="utf-8"))
-    ref_groups = _partition_rows_by_cohort(ref_rows)
-    cand_groups = _partition_rows_by_cohort(cand_rows)
-    all_keys = sorted(set(ref_groups.keys()) | set(cand_groups.keys()))
-    if set(ref_groups.keys()) != set(cand_groups.keys()):
-        sys.stderr.write(f"Cohort mismatch in compare: {all_keys!r}\n")
-        return 2
-    verdicts = []
+    against_dir = _safe_bench_dir(args.against)
+    stage_dir = _safe_bench_dir(args.stage)
+    is_1a_vs_a = args.stage == "1A" and args.against == "A"
+    ref_path = against_dir / "trials.json"
+    cand_path = stage_dir / "trials.json"
     all_pass = True
-    for gkey in all_keys:
-        pairs = pair_trials(ref_groups[gkey], cand_groups[gkey])
-        v = gate(
-            args.stage,
-            pairs,
-            regression_thresholds=manifest.get("regression_thresholds"),
-            seed=int(manifest.get("seed", 0)),
-        )
-        v["cohort_key"] = list(gkey)
-        verdicts.append(v)
-        all_pass = all_pass and bool(v["pass"])
-    print(json.dumps({"stage": args.stage, "against": args.against, "pass": all_pass, "cohorts": verdicts}, indent=2))
+    perf_result: dict[str, Any] | None = None
+
+    if is_1a_vs_a:
+        ref_micro_path = against_dir / "micro.json"
+        cand_micro_path = stage_dir / "micro.json"
+        _assert_not_symlink_or_reparse(ref_micro_path, "micro")
+        _assert_not_symlink_or_reparse(cand_micro_path, "micro")
+        if not ref_micro_path.is_file() or not cand_micro_path.is_file():
+            sys.stderr.write(
+                f"Missing micro files for Stage 1A compare: {ref_micro_path} vs {cand_micro_path}\n"
+            )
+            return 2
+        ref_micro = json.loads(ref_micro_path.read_text(encoding="utf-8"))
+        cand_micro = json.loads(cand_micro_path.read_text(encoding="utf-8"))
+        perf_result = perf_gate(ref_micro, cand_micro)
+        all_pass = all_pass and bool(perf_result["pass"])
+
+    _assert_not_symlink_or_reparse(ref_path, "trials")
+    _assert_not_symlink_or_reparse(cand_path, "trials")
+    has_ref = ref_path.is_file()
+    has_cand = cand_path.is_file()
+    verdicts: list[dict[str, Any]] = []
+    frontier_ablation: list[dict[str, Any]] = []
+    if is_1a_vs_a:
+        # Stage A has no cohort='guided'; Phase 1A vs A compares offline microbench
+        # perf_gate regardless of whether Baseline-A default trials already exist.
+        # Standard/Guided trial pairing runs at Stage B vs 1A (`args.against == '1A'`).
+        pass
+    else:
+        if not has_ref or not has_cand:
+            sys.stderr.write(f"Missing trial files for compare: {ref_path} vs {cand_path}\n")
+            return 2
+        ref_rows = json.loads(ref_path.read_text(encoding="utf-8"))
+        cand_rows = json.loads(cand_path.read_text(encoding="utf-8"))
+        if not isinstance(ref_rows, list) or not all(isinstance(r, dict) for r in ref_rows):
+            raise ValueError(f"Reference trials must be a JSON list of objects: {ref_path}")
+        if not isinstance(cand_rows, list) or not all(isinstance(r, dict) for r in cand_rows):
+            raise ValueError(f"Candidate trials must be a JSON list of objects: {cand_path}")
+        cohort = 'guided' if args.against == '1A' else 'default'
+        guided_tiers = args.stage.startswith('3-')
+        ref_groups = _partition_rows_by_cohort(ref_rows, args.against, cohort, guided_tiers)
+        cand_groups = _partition_rows_by_cohort(cand_rows, args.stage, cohort, guided_tiers)
+        if args.stage == "C":
+            core4_groups = _partition_frontier_ablation(cand_rows, "minimal-core4")
+            bash_groups = _partition_frontier_ablation(cand_rows, "minimal-bash")
+            if core4_groups or bash_groups:
+                ablation_keys = sorted(set(core4_groups.keys()) | set(bash_groups.keys()))
+                if set(core4_groups.keys()) != set(bash_groups.keys()):
+                    sys.stderr.write(f"Frontier ablation mismatch in compare: {ablation_keys!r}\n")
+                    return 2
+                for gkey in ablation_keys:
+                    pairs = pair_trials(core4_groups[gkey], bash_groups[gkey])
+                    _validate_suite_manifest(pairs, manifest)
+                    av = gate(
+                        "C-ablation",
+                        pairs,
+                        regression_thresholds=manifest.get("regression_thresholds"),
+                        seed=int(manifest.get("seed", 0)),
+                    )
+                    av["cohort_key"] = list(gkey)
+                    av["comparison"] = "minimal-bash-vs-minimal-core4"
+                    frontier_ablation.append(av)
+        all_keys = sorted(set(ref_groups.keys()) | set(cand_groups.keys()))
+        if not all_keys:
+            sys.stderr.write('No eligible trial pairs for compare\n')
+            return 2
+        if set(ref_groups.keys()) != set(cand_groups.keys()):
+            sys.stderr.write(f"Cohort mismatch in compare: {all_keys!r}\n")
+            return 2
+        for gkey in all_keys:
+            pairs = pair_trials(ref_groups[gkey], cand_groups[gkey])
+            _validate_suite_manifest(pairs, manifest)
+            v = gate(
+                args.stage,
+                pairs,
+                regression_thresholds=manifest.get("regression_thresholds"),
+                seed=int(manifest.get("seed", 0)),
+            )
+            v["cohort_key"] = list(gkey)
+            verdicts.append(v)
+            all_pass = all_pass and bool(v["pass"])
+
+    payload: dict[str, Any] = {"stage": args.stage, "against": args.against, "pass": all_pass, "cohorts": verdicts}
+    if frontier_ablation:
+        payload["frontier_ablation"] = frontier_ablation
+    if perf_result is not None:
+        payload["perf_gate"] = perf_result
+    print(json.dumps(payload, indent=2))
     return 0 if all_pass else 1
 
 
@@ -490,12 +1275,53 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
             f"BLOCKED: cannot freeze baseline {args.stage}: {manifest.get('blocked_reasons')}\n"
         )
         return 2
-    out_path = BENCH_DIR / "baselines" / f"{args.stage}.json"
+    if args.stage != 'A':
+        raise ValueError('Only Baseline-A freeze is enabled')
+    out_path = BENCH_DIR / 'baselines/A.json'
+    _assert_not_symlink_or_reparse(out_path.parent, 'baseline')
+    _assert_not_symlink_or_reparse(out_path, 'baseline')
     if out_path.exists():
         sys.stderr.write(f"Refusing to overwrite existing baseline: {out_path}\n")
         return 2
-    sys.stderr.write(f"BLOCKED: missing verified dev + Harbor trial artifacts for {args.stage}\n")
-    return 2
+    out = _safe_bench_dir('A')
+    if (out / 'running.lock').exists():
+        raise ValueError('Trial execution still active')
+    for name in ('micro.json', 'trials.json', 'raw.jsonl'):
+        _assert_not_symlink_or_reparse(out / name, name)
+    micro = summarize_micro(json.loads((out / 'micro.json').read_text(encoding='utf-8'))['raw'])
+    rows = json.loads((out / 'trials.json').read_text(encoding='utf-8'))
+    evidence = (out / 'raw.jsonl').read_text(encoding='utf-8').splitlines()
+    expected = {(s['agent'], s['tier'], *_pair_key(s)): s for _, s in _baseline_matrix(manifest, args.manifest)}
+    groups = {}
+    for row, line in zip(rows, evidence, strict=True):
+        spec = expected.pop((row['agent'], row['tier'], *_pair_key(row)))
+        record = json.loads(line)
+        if record['raw'] != _raw_metrics(record['raw']) or row != _join_trial(spec, **record) or row['missing_data']:
+            raise ValueError('Invalid or modified trial evidence')
+        groups.setdefault((row['tier'], row['suite'], row['agent']), []).append(row)
+    if expected:
+        raise ValueError(f'Missing {len(expected)} required trials')
+    metrics = {}
+    pairs = 0
+    for (tier, suite, agent), group in groups.items():
+        if agent != 'mehh':
+            pairs += len(pair_trials(groups[tier, suite, 'mehh'], group))
+        solved = sum(r['solved'] for r in group)
+        if not solved:
+            raise ValueError('Undefined cost per solved trial')
+        walls = sorted(r['wall_ms'] for r in group)
+        metrics[f'{tier}/{suite}/{agent}'] = dict(trials=len(group), solved=solved,
+            score=solved / len(group), cost_per_solved=sum(_trial_cost(r) for r in group) / solved,
+            p50_ms=_quantile(walls, .5), p95_ms=_quantile(walls, .95))
+    baseline = dict(stage='A', manifest_digest=sha256_file(args.manifest), pairs=pairs,
+                    harbor_revision=manifest['harbor_revision'], metrics=metrics, micro=micro['summary'],
+                    artifacts={k: v['binary_digest'] for k, v in manifest['artifacts'].items()},
+                    evidence={name: sha256_file(out / name) for name in ('micro.json', 'trials.json', 'raw.jsonl')})
+    payload = json.dumps(baseline, allow_nan=False, indent=2) + '\n'
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open('x', encoding='utf-8') as stream:
+        stream.write(payload)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -508,6 +1334,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--variant", required=True)
     p_run.add_argument("--tier", choices=("frontier", "standard", "compact"))
     p_run.add_argument("--cohort", choices=("default", "guided"), default="default")
+    p_run.add_argument("--task-id")
+    p_run.add_argument("--trial", type=int)
     p_run.add_argument("--manifest", type=Path, default=BENCH_DIR / "manifest.json")
     p_run.add_argument("--execute", action="store_true")
 
@@ -521,13 +1349,11 @@ def main(argv: list[str] | None = None) -> int:
     p_frz.add_argument("--manifest", type=Path, default=BENCH_DIR / "manifest.json")
 
     args = parser.parse_args(argv)
-    if args.command == "run":
-        return _cmd_run(args)
-    if args.command == "compare":
-        return _cmd_compare(args)
-    if args.command == "freeze":
-        return _cmd_freeze(args)
-    return 2
+    try:
+        return {'run': _cmd_run, 'compare': _cmd_compare, 'freeze': _cmd_freeze}[args.command](args)
+    except (ValueError, KeyError, TypeError, OSError, ImportError) as err:
+        sys.stderr.write(f'Invalid {args.command}: {err}\n')
+        return 2
 
 
 if __name__ == "__main__":

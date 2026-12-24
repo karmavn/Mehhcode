@@ -977,6 +977,7 @@ async fn prepare_next_turn_normalizes_thinking_across_lead_and_worker_transition
     session.set_thinking_level_explicit(ThinkingLevel::Off);
     {
         let mut mgr = session.lead_worker.lock().unwrap();
+        mgr.reset_for_new_prompt();
         mgr.worker_model = Some(o3);
         mgr.worker_provider = Some(Arc::new(FauxProvider::new()));
         mgr.lead_turns = 1;
@@ -6969,6 +6970,7 @@ async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
         build_sm(),
         Settings {
             harness_profile: Some(crate::settings::HarnessProfile::Auto),
+            auto_compact: Some(true),
             ..Settings::default()
         },
         false,
@@ -8704,6 +8706,37 @@ async fn dc_summary_repetition_terminal_turn() {
 }
 
 #[tokio::test]
+async fn dc_gate_persistence() {
+    let dir = crate::TempTestDir::new("gate_persist");
+    let provider = Arc::new(mehh_ai::FauxProvider::new());
+    provider.add_response(mehh_ai::faux_assistant_message("done"));
+    provider.add_response(mehh_ai::faux_assistant_message("checked"));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(), mehh_ai::faux_model(), provider.clone(),
+        SessionManager::in_memory(dir.path()), Settings::default(), true,
+    );
+    let (user, history, mut config) = session.prepare_prompt("[harness:verify] real input");
+    config.finish_turn = Some(Arc::new(|turn, _| Box::pin(async move {
+        (turn.turn_index == 1).then(|| mehh_agent::types::FinishTurnDecision {
+            action: mehh_agent::types::TurnAction::Continue,
+            inject_message: Some(Message::User(mehh_ai::UserMessage {
+                content: UserContent::Text("[harness:verify] synthetic".into()),
+                timestamp: 1,
+            })),
+            inject_consumed: None,
+        })
+    })));
+    let output = mehh_agent::run_agent_loop(vec![user], history, config, None).await;
+    session.finish_prompt_async(&output).await.unwrap();
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(serde_json::to_string(&requests[1].context.messages).unwrap().contains("[harness:verify] synthetic"));
+    let saved = serde_json::to_string(&session.session().build_context_messages()).unwrap();
+    assert_eq!(saved.matches("[harness:verify] real input").count(), 1);
+    assert!(!saved.contains("[harness:verify] synthetic"));
+}
+
+#[tokio::test]
 async fn dc_context_steady_meter() {
     let dir = crate::TempTestDir::new("dc_ctx_steady");
     let mut model = mehh_ai::faux_model();
@@ -9109,10 +9142,10 @@ async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
     // 3. Untrusted read + bash -> Disabled (WorkspaceOnly blocks spill_dir)
     let mut untrusted = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
-        model,
-        faux,
+        model.clone(),
+        faux.clone(),
         SessionManager::in_memory(dir.path()),
-        settings,
+        settings.clone(),
         false,
     );
     untrusted.set_tools(read_and_bash.clone());
@@ -9121,11 +9154,44 @@ async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
         mehh_tools::SpillAccessHint::Disabled
     );
 
-    // 4. Deferred session_search -> DeferredSessionSearch
+    // 4a. Negative: the plain `set_tools` allowlist above is `read,bash`, so
+    // `session_search` must NOT enter the catalog even when handed to the MCP
+    // deferral API. The filter owns authority; deferral never widens it.
     let ss_tool = session.build_session_search_tool();
     session.enable_deferred_mcp_tools(vec![ss_tool.clone()]);
     assert_eq!(
         session.compute_spill_hint(),
+        mehh_tools::SpillAccessHint::DirectPathOnly
+    );
+    let in_catalog = session
+        .deferred_catalog()
+        .map(|c| !c.lookup_by_names(&["session_search".to_string()]).0.is_empty())
+        .unwrap_or(false);
+    assert!(!in_catalog, "allowlist must keep session_search out of the catalog");
+
+    // 4b. Positive: a Minimal/Frontier session where `session_search` is an
+    // allowed builtin defers it behind `call_deferred_tool`.
+    let mut minimal = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_frontier_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Minimal),
+            ..settings.clone()
+        },
+        true,
+    );
+    let minimal_search = minimal.build_session_search_tool();
+    let mut minimal_tools = minimal
+        .allowed_builtin_tools_pool()
+        .into_iter()
+        .filter(|t| t.name() != "session_search")
+        .collect::<Vec<_>>();
+    minimal_tools.push(minimal_search);
+    minimal.set_tools(minimal_tools);
+    assert_eq!(
+        minimal.compute_spill_hint(),
         mehh_tools::SpillAccessHint::DeferredSessionSearch
     );
 
@@ -9474,6 +9540,7 @@ async fn dc_verify_early_return_and_flush_pending() {
         None,
     )
     .await
+    .0
     .is_none());
     assert!(mehh_ai::lock_recover(&tracker).take_pending_for_turn(&m).0.is_empty());
 
@@ -9491,6 +9558,7 @@ async fn dc_verify_early_return_and_flush_pending() {
         Some(0),
     )
     .await
+    .0
     .is_none());
     assert!(mehh_ai::lock_recover(&tracker).take_pending_for_turn(&m).0.is_empty());
 
@@ -9508,6 +9576,7 @@ async fn dc_verify_early_return_and_flush_pending() {
         None,
     )
     .await
+    .0
     .is_none());
     assert!(mehh_ai::lock_recover(&tracker).take_pending_for_turn(&m).0.is_empty());
 }
@@ -10074,4 +10143,529 @@ async fn dc_exposure_resume_preserves_history_schemas_and_builtins() {
         )
         .await;
     assert!(forbidden_dispatch.is_err());
+}
+
+#[tokio::test]
+async fn dc_compaction_overflow_only() {
+    let dir = crate::TempTestDir::new("dc_comp_overflow_only");
+    let mut model = mehh_ai::faux_frontier_model();
+    model.context_window = 8_000;
+    let mut sm = SessionManager::in_memory(dir.path());
+    let _ = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("run build".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let mut call_ast = mehh_ai::faux_assistant_message("");
+    call_ast.content = vec![mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+        id: "c_big".to_string(),
+        name: "bash".to_string(),
+        arguments: serde_json::json!({ "command": "cat big.log" })
+            .as_object()
+            .unwrap()
+            .clone(),
+        arguments_error: None,
+        thought_signature: None,
+    })];
+    let _ = sm.append_message(Message::Assistant(call_ast)).unwrap();
+    let _ = sm
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "c_big".to_string(),
+            tool_name: "bash".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: "x".repeat(32 * 1024),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            timestamp: now_ms(),
+            duration_ms: None,
+            usage: None,
+        }))
+        .unwrap();
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Minimal),
+            auto_compact: None,
+            ..Settings::default()
+        },
+        true,
+    );
+    let kept_bytes_before: usize = session
+        .session()
+        .build_context_messages()
+        .iter()
+        .map(|m| serde_json::to_string(m).unwrap().len())
+        .sum();
+
+    let pre_pruned = session
+        .prune_oversized_old_tool_results_async()
+        .await
+        .unwrap();
+    assert!(!pre_pruned);
+    assert!(session.prepare_proactive_compaction().is_none());
+
+    let mut overflow_ast = mehh_ai::AssistantMessage::empty_for_model(&model);
+    overflow_ast.stop_reason = mehh_ai::StopReason::Error;
+    overflow_ast.error_message = Some("prompt is too long: 9000 tokens > 8000 maximum".to_string());
+    let overflow_detected = session.is_overflow_turn(&[Message::Assistant(overflow_ast)]);
+    assert!(overflow_detected);
+
+    assert!(session.truncate_kept_after_overflow(false).await.unwrap());
+    let kept_bytes_after: usize = session
+        .session()
+        .build_context_messages()
+        .iter()
+        .map(|m| serde_json::to_string(m).unwrap().len())
+        .sum();
+    assert!(kept_bytes_after < kept_bytes_before);
+}
+
+#[tokio::test]
+async fn dc_compaction_summary_budget() {
+    let dir = crate::TempTestDir::new("dc_comp_sum_budget");
+    let mut model = mehh_ai::faux_frontier_model();
+    model.context_window = 1_500;
+    model.max_tokens = 256;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    let _ = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("inspect utf8 log".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let _ = sm
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "c_utf8".to_string(),
+            tool_name: "bash".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: format!("OLD_HEAD_{}", "é".repeat(5_000)),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            timestamp: now_ms(),
+            duration_ms: None,
+            usage: None,
+        }))
+        .unwrap();
+    let _ = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("NEWEST_UTF8_TAIL_🎯".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+
+    let summary_provider = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("## Goal\nCompacted."),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        summary_provider.clone(),
+        sm,
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Minimal),
+            auto_compact: None,
+            ..Settings::default()
+        },
+        true,
+    );
+
+    let _ = session
+        .prune_oversized_old_tool_results_async()
+        .await
+        .unwrap();
+    let adaptive_edits_before_summary = session
+        .session()
+        .active_path_entries()
+        .iter()
+        .filter(|e| matches!(e.kind, crate::session::SessionEntryKind::ContextEdit { .. }))
+        .count();
+    assert_eq!(adaptive_edits_before_summary, 0);
+
+    let prep = crate::compaction::CompactionPreparation {
+        first_kept_entry_id: "kept_tail".to_string(),
+        messages_to_summarize: session.session().build_context_messages(),
+        tokens_before: 1_500,
+        previous_summary: Some("PREV_".repeat(800)),
+        read_files: Vec::new(),
+        modified_files: Vec::new(),
+    };
+    let summary_model_window = model.context_window as usize;
+    crate::compaction::compact_with_provider(
+        &prep,
+        &model,
+        summary_provider.as_ref(),
+        None,
+        Some(&"INSTR_".repeat(600)),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let reqs = summary_provider.recorded_requests();
+    assert_eq!(reqs.len(), 1);
+    let sys_chars = reqs[0]
+        .context
+        .system_prompt
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .count();
+    let user_text = match &reqs[0].context.messages[0] {
+        Message::User(u) => u.content.text(),
+        _ => panic!("expected user prompt"),
+    };
+    let summary_input_tokens = crate::compaction::estimate_chars_tokens(sys_chars)
+        + crate::compaction::estimate_chars_tokens(user_text.chars().count());
+    let reserved_output = reqs[0].options.max_tokens.expect("reserved max_tokens") as usize;
+    assert!(
+        reserved_output <= model.max_tokens as usize,
+        "reserved output {reserved_output} exceeded model.max_tokens {}",
+        model.max_tokens
+    );
+    assert!(
+        summary_input_tokens + reserved_output <= summary_model_window,
+        "summary budget exceeded: {summary_input_tokens} + {reserved_output} > {summary_model_window}"
+    );
+    let kept_newest_tail = user_text.contains("NEWEST_UTF8_TAIL_🎯");
+    assert!(kept_newest_tail, "newest UTF-8 tail must survive clamping");
+    assert!(!user_text.contains("OLD_HEAD_"));
+
+    // A summary window too small for even the fixed prompt overhead fails before calling provider.
+    let mut tiny_model = model;
+    tiny_model.context_window = 300;
+    tiny_model.max_tokens = 100;
+    let tiny_provider = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("## Goal\nShould not send."),
+    ]));
+    let err = crate::compaction::compact_with_provider(
+        &prep,
+        &tiny_model,
+        tiny_provider.as_ref(),
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("tiny window must fail before sending summarization request");
+    assert!(err.to_string().contains("budget"));
+    assert!(tiny_provider.recorded_requests().is_empty());
+}
+
+#[tokio::test]
+async fn dc_semantic_wired_overflow_retry_preserves_lead_worker_and_semantic() {
+    let dir = crate::TempTestDir::new("dc_sem_overflow_preserve");
+    let lead_model = mehh_ai::faux_standard_model();
+    let mut worker_model = mehh_ai::faux_standard_model();
+    worker_model.id = "worker-model".to_string();
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead_model.clone(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        true,
+    );
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker_model);
+        lw.worker_provider = Some(Arc::new(FauxProvider::new()));
+        lw.lead_turns = 0;
+        lw.current_turn_in_prompt = 3;
+        lw.lead_rescue_remaining = 2;
+        lw.escalation_count = 1;
+        lw.locked_to_lead = true;
+        lw.consecutive_tool_errors = 1;
+    }
+    {
+        let mut anti = mehh_ai::lock_recover(&session.semantic_anti_loop);
+        for _ in 0..5 {
+            anti.observe("bash", "error: boom", true, false);
+        }
+        assert!(anti.break_pending());
+    }
+    mehh_ai::lock_recover(&session.verification).l1_passed = Some(false);
+
+    // Overflow retry / continuation path must preserve both LeadWorker and SemanticAntiLoop state.
+    let (_user, _hist, _cfg) =
+        session.prepare_prompt_content_with_expand(UserContent::Text("retry".to_string()), false);
+    {
+        let lw = mehh_ai::lock_recover(&session.lead_worker);
+        assert_eq!(lw.current_turn_in_prompt, 3);
+        assert_eq!(lw.lead_rescue_remaining, 2);
+        assert_eq!(lw.escalation_count, 1);
+        assert!(lw.locked_to_lead);
+        assert_eq!(lw.consecutive_tool_errors, 1);
+        assert!(!lw.should_use_worker());
+    }
+    assert!(mehh_ai::lock_recover(&session.semantic_anti_loop).break_pending());
+    assert_eq!(
+        *mehh_ai::lock_recover(&session.turn_policy),
+        session.compute_turn_policy_for_role(&lead_model, false)
+    );
+
+    // Cancelled fresh external prompt must be a no-op on LeadWorker, SemanticAntiLoop, and verification.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    session.on_new_external_user_prompt(&cancelled).await;
+    {
+        let lw = mehh_ai::lock_recover(&session.lead_worker);
+        assert_eq!(lw.current_turn_in_prompt, 3);
+        assert_eq!(lw.lead_rescue_remaining, 2);
+        assert_eq!(lw.escalation_count, 1);
+        assert!(lw.locked_to_lead);
+        assert_eq!(lw.consecutive_tool_errors, 1);
+    }
+    assert!(mehh_ai::lock_recover(&session.semantic_anti_loop).break_pending());
+    assert_eq!(
+        mehh_ai::lock_recover(&session.verification).l1_passed,
+        Some(false)
+    );
+
+    // Uncancelled fresh external prompt resets LeadWorker, SemanticAntiLoop, and verification.
+    session
+        .on_new_external_user_prompt(&CancellationToken::new())
+        .await;
+    {
+        let lw = mehh_ai::lock_recover(&session.lead_worker);
+        assert_eq!(lw.current_turn_in_prompt, 0);
+        assert_eq!(lw.lead_rescue_remaining, 0);
+        assert_eq!(lw.escalation_count, 0);
+        assert!(!lw.locked_to_lead);
+        assert_eq!(lw.consecutive_tool_errors, 0);
+        assert!(lw.should_use_worker());
+    }
+    assert!(!mehh_ai::lock_recover(&session.semantic_anti_loop).break_pending());
+    assert_eq!(mehh_ai::lock_recover(&session.verification).l1_passed, None);
+}
+
+#[tokio::test]
+async fn dc_semantic_wired_lead_worker_rescue_once() {
+    let dir = crate::TempTestDir::new("dc_sem_rescue_once");
+    let lead_model = mehh_ai::faux_standard_model();
+    let mut worker_model = mehh_ai::faux_standard_model();
+    worker_model.id = "worker-model".to_string();
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead_model,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        true,
+    );
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker_model.clone());
+        lw.worker_provider = Some(Arc::new(FauxProvider::new()));
+        lw.lead_turns = 0;
+        lw.rescue_turns = 2;
+    }
+    {
+        let mut anti = mehh_ai::lock_recover(&session.semantic_anti_loop);
+        for _ in 0..5 {
+            anti.observe("bash", "error: same failure", true, false);
+        }
+        assert!(anti.break_pending());
+    }
+
+    let (_u, _h, cfg) = session.prepare_prompt("go");
+    let active_policy = *mehh_ai::lock_recover(&session.turn_policy);
+    let finish_hook = cfg.finish_turn.expect("finish_turn hook");
+    let next_hook = cfg.prepare_next_turn.expect("prepare_next_turn hook");
+    assert!(session.lead_worker.lock().unwrap().should_use_worker());
+
+    let mut worker_ast = mehh_ai::AssistantMessage::empty_for_model(&worker_model);
+    worker_ast.stop_reason = mehh_ai::StopReason::ToolUse;
+    worker_ast
+        .content
+        .push(mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+            text: "trying again".into(),
+            text_signature: None,
+        }));
+    let turn_ctx = mehh_agent::AgentTurnContext {
+        turn_index: 1,
+        messages: Arc::new(Vec::new()),
+        assistant_message: worker_ast,
+        tool_results: Vec::new(),
+    };
+
+    let decision = finish_hook(turn_ctx.clone(), CancellationToken::new()).await;
+    assert!(
+        !mehh_ai::lock_recover(&session.semantic_anti_loop).break_pending(),
+        "finish_turn must consume break_pending"
+    );
+    if crate::tool_inspection::semantic_nudge_enabled(active_policy.anti_loop) {
+        assert!(matches!(
+            decision,
+            Some(mehh_agent::types::FinishTurnDecision {
+                action: mehh_agent::types::TurnAction::Continue,
+                ..
+            })
+        ));
+        {
+            let lw = mehh_ai::lock_recover(&session.lead_worker);
+            assert!(lw.semantic_outcome_recorded(1));
+            assert_eq!(lw.escalation_count, 1);
+            assert_eq!(lw.lead_rescue_remaining, 2);
+            assert_eq!(lw.current_turn_in_prompt, 1);
+            assert!(!lw.should_use_worker(), "was_worker must be captured before rescue");
+        }
+        // prepare_next_turn must not double-record the turn already recorded by finish_turn.
+        let _ = next_hook(turn_ctx, CancellationToken::new()).await;
+        let lw = mehh_ai::lock_recover(&session.lead_worker);
+        assert_eq!(lw.escalation_count, 1);
+        assert_eq!(lw.lead_rescue_remaining, 2);
+        assert_eq!(lw.current_turn_in_prompt, 1);
+    } else {
+        // Without intervention enabled, finish_turn must not trigger rescue.
+        {
+            let lw = mehh_ai::lock_recover(&session.lead_worker);
+            assert!(!lw.semantic_outcome_recorded(1));
+            assert_eq!(lw.escalation_count, 0);
+            assert_eq!(lw.current_turn_in_prompt, 0);
+            assert!(lw.should_use_worker());
+        }
+        let _ = next_hook(turn_ctx, CancellationToken::new()).await;
+        let lw = mehh_ai::lock_recover(&session.lead_worker);
+        assert_eq!(lw.current_turn_in_prompt, 1);
+    }
+}
+
+#[tokio::test]
+async fn dc_gate_persistence_and_text_notice() {
+    let dir = crate::TempTestDir::new("dc_gate_persist_text");
+    let provider = Arc::new(mehh_ai::FauxProvider::new());
+    provider.add_response(mehh_ai::faux_assistant_message("done"));
+    provider.add_response(mehh_ai::faux_assistant_message("checked"));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_standard_model(),
+        provider.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        true,
+    );
+    // Seed dirty state before real external prompt prefixed [harness:verify].
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.current_turn_in_prompt = 4;
+        lw.escalation_count = 1;
+        lw.lead_rescue_remaining = 2;
+        lw.locked_to_lead = true;
+    }
+    mehh_ai::lock_recover(&session.semantic_anti_loop).observe("bash", "err", true, false);
+    mehh_ai::lock_recover(&session.verification).l1_passed = Some(false);
+
+    session
+        .on_new_external_user_prompt(&CancellationToken::new())
+        .await;
+    assert_eq!(mehh_ai::lock_recover(&session.lead_worker).current_turn_in_prompt, 0);
+    assert!(!mehh_ai::lock_recover(&session.lead_worker).locked_to_lead);
+    assert_eq!(mehh_ai::lock_recover(&session.verification).l1_passed, None);
+
+    let (user, history, mut config) = session.prepare_prompt("[harness:verify] real input");
+    let after_hook = config.after_tool_call.clone().expect("after_tool_call hook");
+    let active_policy = *mehh_ai::lock_recover(&session.turn_policy);
+    config.finish_turn = Some(Arc::new(|turn, _| {
+        Box::pin(async move {
+            (turn.turn_index == 1).then(|| mehh_agent::types::FinishTurnDecision {
+                action: mehh_agent::types::TurnAction::Continue,
+                inject_message: Some(Message::User(mehh_ai::UserMessage {
+                    content: UserContent::Text("[harness:verify] synthetic".into()),
+                    timestamp: 1,
+                })),
+                inject_consumed: None,
+            })
+        })
+    }));
+    let output = mehh_agent::run_agent_loop(vec![user], history, config, None).await;
+    session.finish_prompt_async(&output).await.unwrap();
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        serde_json::to_string(&requests[1].context.messages)
+            .unwrap()
+            .contains("[harness:verify] synthetic")
+    );
+    let saved = serde_json::to_string(&session.session().build_context_messages()).unwrap();
+    assert_eq!(saved.matches("[harness:verify] real input").count(), 1);
+    assert!(!saved.contains("[harness:verify] synthetic"));
+
+    // Verify wired after_tool_call emits typed harnessSemanticBreakNotice on 5th identical failure.
+    // TextModeStreamPrinter (private to modes.rs) consumes this exact details key in modes::tests.
+    let mut last_outcome = mehh_agent::types::AfterToolCallResult::default();
+    for idx in 0..5 {
+        let ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message("call"),
+            tool_call: mehh_ai::faux_tool_call(
+                &format!("tc_{idx}"),
+                "bash",
+                serde_json::json!({ "command": "cargo test" }),
+            ),
+            args: serde_json::Map::from_iter([(
+                "command".to_string(),
+                serde_json::json!("cargo test"),
+            )]),
+            result: mehh_agent::AgentToolResult {
+                content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                    text: "error[E0425]: cannot find value `x`".to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                structured_content: None,
+                usage: None,
+                is_error: Some(true),
+                terminate: None,
+            },
+            is_error: true,
+            duration_ms: Some(1),
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        last_outcome = after_hook(ctx, CancellationToken::new()).await;
+    }
+    assert!(
+        mehh_ai::lock_recover(&session.semantic_anti_loop).events() >= 2,
+        "after_tool_call must passively record warn and break milestones"
+    );
+    if crate::tool_inspection::semantic_nudge_enabled(active_policy.anti_loop) {
+        assert_eq!(last_outcome.terminate, Some(true));
+        let notice = last_outcome
+            .details
+            .as_ref()
+            .and_then(|d| d.get("harnessSemanticBreakNotice"))
+            .and_then(|v| v.as_str());
+        assert!(
+            notice.is_some_and(|s| s.contains("[harness:semantic]")),
+            "expected typed harnessSemanticBreakNotice metadata, got: {notice:?}"
+        );
+    } else {
+        assert_eq!(last_outcome.terminate, None);
+        assert!(
+            last_outcome
+                .details
+                .as_ref()
+                .and_then(|d| d.get("harnessSemanticBreakNotice"))
+                .is_none()
+        );
+    }
 }

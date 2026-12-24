@@ -37,20 +37,45 @@ impl ThinkingLevel {
     }
 }
 
+/// Looks up `level` in a `thinking_level_map` (exact lowercase key first, then
+/// deterministic case-insensitive fallback).
+///
+/// - `None`: no matching key exists in `map`.
+/// - `Some(None)`: key exists and is mapped to JSON `null` or blank/whitespace
+///   (explicit suppression — callers must NOT fall back to a default level).
+/// - `Some(Some(val))`: key exists with a trimmed non-empty string value.
+pub(crate) fn lookup_thinking_level_map(
+    map: &ThinkingLevelMap,
+    level: ThinkingLevel,
+) -> Option<Option<&str>> {
+    let key = level.as_str();
+    let entry = map.get(key).or_else(|| {
+        map.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .min_by_key(|(k, _)| k.as_str())
+            .map(|(_, v)| v)
+    })?;
+    match entry.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => Some(Some(val)),
+        None => Some(None),
+    }
+}
+
 /// Applies `model.thinking_level_map` overrides for a requested [`ThinkingLevel`].
 ///
-/// Returns `None` when the requested level is explicitly mapped to JSON `null`,
-/// `Some(mapped)` when mapped to another level string, or `Some(level)` unchanged
-/// when no override applies (or when the override is a provider-specific label).
+/// Returns `None` when the requested level is explicitly mapped to JSON `null` or
+/// blank/whitespace, `Some(mapped)` when mapped to another level string, or
+/// `Some(level)` unchanged when no override applies (or when the override is a
+/// provider-specific label).
 pub fn resolve_mapped_thinking_level(model: &Model, level: ThinkingLevel) -> Option<ThinkingLevel> {
     let Some(map) = model.thinking_level_map.as_ref() else {
         return Some(level);
     };
-    let Some(entry) = map.get(level.as_str()) else {
+    let Some(entry) = lookup_thinking_level_map(map, level) else {
         return Some(level);
     };
-    let raw = entry.as_deref()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let raw = entry?;
+    match raw.to_ascii_lowercase().as_str() {
         "off" | "none" | "disabled" => Some(ThinkingLevel::Off),
         "minimal" => Some(ThinkingLevel::Minimal),
         "low" => Some(ThinkingLevel::Low),
@@ -187,14 +212,40 @@ pub struct Usage {
     pub cost: UsageCost,
 }
 
+#[inline]
+pub(crate) fn sanitize_cost_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate >= 0.0 {
+        rate
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+pub(crate) fn finite_non_neg_or_zero(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
 impl Usage {
     pub fn calculate_cost(&mut self, cost: &ModelCost) {
-        self.cost.input = (cost.input / 1_000_000.0) * self.input as f64;
-        self.cost.output = (cost.output / 1_000_000.0) * self.output as f64;
-        self.cost.cache_read = (cost.cache_read / 1_000_000.0) * self.cache_read as f64;
-        self.cost.cache_write = (cost.cache_write / 1_000_000.0) * self.cache_write as f64;
-        self.cost.total =
-            self.cost.input + self.cost.output + self.cost.cache_read + self.cost.cache_write;
+        self.cost.input =
+            finite_non_neg_or_zero((sanitize_cost_rate(cost.input) / 1_000_000.0) * self.input as f64);
+        self.cost.output = finite_non_neg_or_zero(
+            (sanitize_cost_rate(cost.output) / 1_000_000.0) * self.output as f64,
+        );
+        self.cost.cache_read = finite_non_neg_or_zero(
+            (sanitize_cost_rate(cost.cache_read) / 1_000_000.0) * self.cache_read as f64,
+        );
+        self.cost.cache_write = finite_non_neg_or_zero(
+            (sanitize_cost_rate(cost.cache_write) / 1_000_000.0) * self.cache_write as f64,
+        );
+        self.cost.total = finite_non_neg_or_zero(
+            self.cost.input + self.cost.output + self.cost.cache_read + self.cost.cache_write,
+        );
         if self.total_tokens == 0 {
             self.total_tokens = self
                 .input
@@ -222,7 +273,10 @@ impl Usage {
 
 #[inline]
 fn add_finite_cost(dst: &mut f64, src: f64) {
-    if src.is_finite() {
+    if !dst.is_finite() || *dst < 0.0 {
+        *dst = 0.0;
+    }
+    if src.is_finite() && src >= 0.0 {
         let sum = *dst + src;
         if sum.is_finite() {
             *dst = sum;
@@ -578,7 +632,7 @@ pub enum CacheRetention {
 }
 
 /// Resolves the cache retention policy from an explicit option and an optional environment value.
-/// Explicit takes priority. When explicit is None, `"none"|"off"|"disabled"` resolves to
+/// Explicit takes priority. When explicit is None, `"none"|"off"|"disabled"|"false"|"0"|"no"` resolves to
 /// `CacheRetention::None`, `"long"|"1h"|"24h"|"extended"` resolves to `CacheRetention::Long`,
 /// and any other value (or None) resolves to `CacheRetention::Short`.
 pub fn resolve_cache_retention_from(
@@ -669,7 +723,10 @@ impl std::fmt::Debug for Model {
             .field("name", &self.name)
             .field("api", &self.api)
             .field("provider", &self.provider)
-            .field("base_url", &self.base_url)
+            .field(
+                "base_url",
+                &crate::http_safety::sanitize_url_for_error(&self.base_url),
+            )
             .field("reasoning", &self.reasoning)
             .field("input", &self.input)
             .field("cost", &self.cost)
@@ -1334,5 +1391,115 @@ mod tests {
                 total: 4.75,
             }
         );
+    }
+
+    #[test]
+    fn types_audit_fixes_cost_debug_and_thinking_level_map() {
+        // 1. calculate_cost sanitizes negative/NaN/Inf rates and overflowing sums
+        let mut usage = Usage {
+            input: 1,
+            output: 1,
+            cache_read: 0,
+            cache_write: 1,
+            total_tokens: 0,
+            cost: UsageCost::default(),
+        };
+        usage.calculate_cost(&ModelCost {
+            input: -5.0,
+            output: f64::INFINITY,
+            cache_read: f64::NAN,
+            cache_write: 5e307,
+        });
+        assert_eq!(usage.cost.input, 0.0);
+        assert_eq!(usage.cost.output, 0.0);
+        assert_eq!(usage.cost.cache_read, 0.0);
+        assert!(usage.cost.cache_write.is_finite());
+        assert!(usage.cost.total.is_finite());
+
+        let mut inf_sum = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            cache_write: 0,
+            total_tokens: 0,
+            cost: UsageCost::default(),
+        };
+        inf_sum.calculate_cost(&ModelCost {
+            input: 1e308,
+            output: 1e308,
+            cache_read: 0.0,
+            cache_write: 0.0,
+        });
+        assert_eq!(inf_sum.cost.total, 0.0);
+
+        let mut zero_inf = Usage {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            total_tokens: 0,
+            cost: UsageCost::default(),
+        };
+        zero_inf.calculate_cost(&ModelCost {
+            input: f64::INFINITY,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+        });
+        assert_eq!(zero_inf.cost.input, 0.0);
+        assert_eq!(zero_inf.cost.total, 0.0);
+
+        let mut bad_dst = Usage {
+            cost: UsageCost {
+                input: f64::NAN,
+                output: -1.0,
+                total: f64::INFINITY,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let neg_src = Usage {
+            cost: UsageCost {
+                input: 2.0,
+                output: -5.0,
+                total: 2.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        bad_dst.saturating_add_assign(&neg_src);
+        assert_eq!(bad_dst.cost.input, 2.0);
+        assert_eq!(bad_dst.cost.output, 0.0);
+        assert_eq!(bad_dst.cost.total, 2.0);
+
+        // 2. Model::Debug redacts base_url query secrets and userinfo
+        let m_dbg = Model {
+            id: "m".to_string(),
+            base_url: "https://user:secretpass@example.com/v1?api_key=TOPSECRET".to_string(),
+            ..Default::default()
+        };
+        let dbg_str = format!("{m_dbg:?}");
+        assert!(!dbg_str.contains("secretpass"), "{dbg_str}");
+        assert!(!dbg_str.contains("TOPSECRET"), "{dbg_str}");
+
+        // 3. resolve_mapped_thinking_level: case-insensitive, exact lowercase wins, blank => None
+        let m_exact = Model {
+            thinking_level_map: Some(HashMap::from([
+                ("OFF".to_string(), Some("high".to_string())),
+                ("off".to_string(), Some("low".to_string())),
+                ("High".to_string(), Some("medium".to_string())),
+                ("Low".to_string(), Some("   ".to_string())),
+            ])),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_mapped_thinking_level(&m_exact, ThinkingLevel::Off),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            resolve_mapped_thinking_level(&m_exact, ThinkingLevel::High),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(resolve_mapped_thinking_level(&m_exact, ThinkingLevel::Low), None);
     }
 }

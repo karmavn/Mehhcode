@@ -265,6 +265,26 @@ impl DeferredToolCatalog {
         *index_guard = new_index;
     }
 
+    /// Replaces a single registered deferred tool by name (if present) across
+    /// `deferred`, `active_tools`, and `index`. Returns true if replaced.
+    pub fn replace_tool(&self, updated: Arc<dyn AgentTool>) -> bool {
+        let name = updated.name().to_string();
+        let mut deferred_guard = mehh_ai::write_recover(&self.deferred);
+        let Some(slot) = deferred_guard.iter_mut().find(|t| t.name() == name) else {
+            return false;
+        };
+        *slot = Arc::clone(&updated);
+        let new_index = DeferredIndex::build(&deferred_guard);
+        let mut active_guard = mehh_ai::write_recover(&self.active_tools);
+        for active in active_guard.iter_mut() {
+            if active.name() == name {
+                *active = Arc::clone(&updated);
+            }
+        }
+        *mehh_ai::write_recover(&self.index) = new_index;
+        true
+    }
+
     /// Returns the shared handle wired into `AgentLoopConfig.dynamic_tools`.
     pub fn dynamic_tools_handle(&self) -> Arc<RwLock<Vec<Arc<dyn AgentTool>>>> {
         Arc::clone(&self.active_tools)

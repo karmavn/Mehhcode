@@ -1019,6 +1019,28 @@ pub(in crate::interactive) fn start_turn(
     blocks: Vec<UserContentBlock>,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) {
+    start_turn_inner(session, state, text, blocks, agent_tx, true);
+}
+
+/// Retries a turn after overflow compaction/truncation without resetting prompt verification state.
+pub(in crate::interactive) fn start_retry_turn(
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    text: &str,
+    blocks: Vec<UserContentBlock>,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) {
+    start_turn_inner(session, state, text, blocks, agent_tx, false);
+}
+
+fn start_turn_inner(
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    text: &str,
+    blocks: Vec<UserContentBlock>,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    is_new_external_prompt: bool,
+) {
     state.turn_start_idx = Some(state.items.len());
     state.last_turn_error = None;
     let mut content_blocks = blocks;
@@ -1035,8 +1057,18 @@ pub(in crate::interactive) fn start_turn(
             }),
         );
     }
+    let pre_cancel = mehh_ai::lock_recover(&session.active_cancel_slot())
+        .clone()
+        .unwrap_or_default();
+    let pending_prompt_snapshot = if is_new_external_prompt {
+        session.begin_new_external_user_prompt(&pre_cancel)
+    } else {
+        session.clear_semantic_recorded_turn_for_retry();
+        None
+    };
     let (user_msg, history, config) =
         session.prepare_prompt_content_with_expand(UserContent::Blocks(content_blocks), false);
+    let snapshot_cancel = config.cancel.clone();
 
     let tx_events = agent_tx.clone();
     let tx_done = agent_tx.clone();
@@ -1045,6 +1077,13 @@ pub(in crate::interactive) fn start_turn(
     });
 
     let handle = tokio::spawn(async move {
+        if let Some(pending) = pending_prompt_snapshot {
+            pending.finish(&snapshot_cancel).await;
+        }
+        if snapshot_cancel.is_cancelled() {
+            let _ = tx_done.send(AgentSignal::Finished(Vec::new()));
+            return;
+        }
         // A panic inside the agent loop must not wedge the UI: it is reported as a
         // failed turn so the loop can return to the prompt.
         let outcome = AssertUnwindSafe(run_agent_loop(
@@ -1078,6 +1117,7 @@ pub(super) fn start_continuation_turn(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) {
     state.last_turn_error = None;
+    session.clear_semantic_recorded_turn_for_retry();
     let (_unused, history, config) =
         session.prepare_prompt_content_with_expand(UserContent::Text(String::new()), false);
 

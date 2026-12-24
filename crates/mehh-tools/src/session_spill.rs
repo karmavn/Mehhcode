@@ -95,8 +95,7 @@ impl std::fmt::Debug for SessionSpillRegistry {
 }
 
 pub fn is_valid_session_id_hash(hash: &str) -> bool {
-    !hash.is_empty()
-        && hash.len() <= 64
+    hash.len() == 64
         && hash
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -270,7 +269,7 @@ fn verify_no_reparse_from_root(root: &Path, target: &Path) -> std::io::Result<()
         if !matches!(comp, Component::Normal(_)) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("Refusing non-normal path component in spill path: {}", target.display()),
+                "Refusing non-normal path component in spill path",
             ));
         }
         cur.push(comp.as_os_str());
@@ -282,7 +281,7 @@ fn verify_no_reparse_from_root(root: &Path, target: &Path) -> std::io::Result<()
         if (meta.file_attributes() & 0x400) != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("Refusing reparse point in spill path: {}", cur.display()),
+                "Refusing reparse point in spill path",
             ));
         }
     }
@@ -613,13 +612,21 @@ impl SessionSpillRegistry {
                 .is_ok_and(|age| age >= SHELL_SPILL_TTL)
             {
                 st.entries.remove(path);
-                let _ = std::fs::remove_file(path);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Shell spill file has expired",
-                ));
+                None
+            } else {
+                Some(entry.identity)
             }
-            entry.identity
+        };
+
+        // Verify directory chain outside the lock before any filesystem read or unlink.
+        let Some(expected_identity) = expected_identity else {
+            if self.verify_dir_chain(false).is_ok() {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Shell spill file has expired",
+            ));
         };
 
         self.verify_dir_chain(false)?;
@@ -957,5 +964,13 @@ mod tests {
             esc_reg.store(b"should fail on parent dir traversal").is_err(),
             "store must reject `..` traversal escaping profile root"
         );
+    }
+
+    #[test]
+    fn dc_spill_session_id_hash_requires_exact_64_lowercase_hex() {
+        assert!(is_valid_session_id_hash(&fake_hash('a')));
+        assert!(!is_valid_session_id_hash(""));
+        assert!(!is_valid_session_id_hash("deadbeef"));
+        assert!(!is_valid_session_id_hash(&"A".repeat(64)));
     }
 }

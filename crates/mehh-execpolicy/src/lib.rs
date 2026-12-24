@@ -456,6 +456,141 @@ pub fn executable_key(name: &str) -> String {
     executable_key_cow(name).into_owned()
 }
 
+/// Pipeline-safe classification of verification commands for completion gating.
+///
+/// This is deliberately separate from permission scoring: it answers "did this
+/// command actually prove the mutation works?" rather than "may it run?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationClass {
+    /// A recognized verification command whose exit status is the command's own
+    /// exit status (no unguarded pipeline, no `|| true`, no masking).
+    DirectVerification,
+    /// A recognized verification command running in a pipeline without
+    /// `set -o pipefail`, so its failure can be masked by the last stage.
+    PipedVerification,
+    /// Anything else, including unparseable input (fail closed).
+    NonVerification,
+}
+
+/// Accept a small literal grammar, not arbitrary shell programs. In particular,
+/// never infer the status of an earlier command from the last command's exit.
+pub fn classify_verification(command: &str, dialect: ShellDialect) -> VerificationClass {
+    use VerificationClass::*;
+    let command = command.trim_matches([' ', '\t']);
+    let guarded = command.strip_prefix("set -o pipefail;")
+        .or_else(|| command.strip_prefix("set -o pipefail &&"));
+    let body = guarded.unwrap_or(command);
+    if body.contains(['\n', '\r', '#', '$', '`', '\\', '\'', '"', '(', ')', '<'])
+        || body.contains("||") || body.chars().any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t'))
+    {
+        return NonVerification;
+    }
+    let mut piped = false;
+    let mut verified = false;
+    for (index, chain) in body.split("&&").enumerate() {
+        if index > 0 && dialect != ShellDialect::Posix {
+            return NonVerification;
+        }
+        for (stage, segment) in chain.split('|').enumerate() {
+            let mut words = segment.split_ascii_whitespace().peekable();
+            if dialect == ShellDialect::Posix {
+                while let Some(env_word) =
+                    words.next_if(|w| is_assignment_word(w) && !w.contains([';', '&', '>']))
+                {
+                    // Reject env vars that can inject non-verifying runner flags
+                    // (e.g. `PYTEST_ADDOPTS=--collect-only pytest`, `GOFLAGS=-n go test`).
+                    if let Some((var, _)) = env_word.split_once('=') {
+                        if matches!(var, "PYTEST_ADDOPTS" | "GOFLAGS")
+                            || var.eq_ignore_ascii_case("npm_config_dry_run")
+                            || var.eq_ignore_ascii_case("npm_config_if_present")
+                        {
+                            return NonVerification;
+                        }
+                    }
+                }
+            }
+            let mut args = Vec::new();
+            while let Some(word) = words.next() {
+                if word == "2>&1" { continue; }
+                if matches!(word, ">" | ">>" | "2>" | "2>>") {
+                    if words.next().is_none_or(|target| target.contains([';', '&', '>'])) {
+                        return NonVerification;
+                    }
+                    continue;
+                }
+                if word.contains([';', '&', '>']) { return NonVerification; }
+                args.push(word);
+            }
+            if args.is_empty() { return NonVerification; }
+            if stage > 0 {
+                piped = true;
+                continue;
+            }
+            let kind = match args.as_slice() {
+                ["cargo", "test", ..] => "cargo",
+                ["go", "test", ..] => "go",
+                ["npm", "test", ..] => "npm",
+                ["pytest", ..] | ["python" | "python3", "-m", "pytest", ..] => "pytest",
+                _ => return NonVerification,
+            };
+            if args.iter().any(|w| {
+                matches!(*w, "--help" | "-h" | "--version")
+                    || match kind {
+                        "go" => {
+                            matches!(
+                                *w,
+                                "-c" | "--c"
+                                    | "-n"
+                                    | "--n"
+                                    | "-list"
+                                    | "--list"
+                                    | "-compile"
+                                    | "--compile"
+                                    | "-exec"
+                                    | "--exec"
+                            ) || w.starts_with("-c=")
+                                || w.starts_with("--c=")
+                                || w.starts_with("-n=")
+                                || w.starts_with("--n=")
+                                || w.starts_with("-list=")
+                                || w.starts_with("--list=")
+                                || w.starts_with("-compile=")
+                                || w.starts_with("--compile=")
+                                || w.starts_with("-exec=")
+                                || w.starts_with("--exec=")
+                        }
+                        "pytest" => {
+                            matches!(
+                                *w,
+                                "--collect-only"
+                                    | "--co"
+                                    | "-V"
+                                    | "--fixtures"
+                                    | "--markers"
+                                    | "--setup-plan"
+                                    | "--setup-only"
+                                    | "-o"
+                                    | "--override-ini"
+                            ) || w.starts_with("--collect-only=")
+                                || (w.starts_with("-o") && w.len() > 2)
+                                || w.starts_with("--override-ini=")
+                        }
+                        "cargo" => matches!(*w, "--no-run" | "--list") || w.starts_with("--list="),
+                        "npm" => matches!(*w, "--dry-run" | "--if-present"),
+                        _ => true,
+                    }
+            }) {
+                return NonVerification;
+            }
+            verified = true;
+        }
+    }
+    if !verified { NonVerification }
+    else if piped && (guarded.is_none() || dialect != ShellDialect::Posix) { PipedVerification }
+    else if guarded.is_some() && dialect != ShellDialect::Posix { NonVerification }
+    else { DirectVerification }
+}
+
 fn token_eq_for_dialect(a: &str, b: &str, dialect: ShellDialect) -> bool {
     // On PowerShell/cmd every token is case-insensitive (`/K` vs `/k`). On POSIX
     // flags are case-sensitive too: `-x` and `-X` are different options.
@@ -2587,6 +2722,168 @@ mod tests {
         assert!(
             !check_prefix_for_dialect("Get-ChildItem", r"Get-ChildItem src,C:\Windows", ShellDialect::PowerShell).safe_parse,
             "PowerShell comma array must not safe-parse under AlwaysAllow"
+        );
+    }
+
+    #[test]
+    fn dc_gate_rejects_masked_or_unrelated_exit_status() {
+        use VerificationClass::*;
+        for cmd in ["cargo test; echo ok", "cargo test || echo ok", "cargo test\ntrue",
+            "npm run build", "cargo test --help", "cargo test --no-run", "pytest --collect-only",
+            "echo ok && cargo test || exit 0", "cargo test | tail; set -o pipefail",
+            "cargo test |", "cargo test &", "echo hi # && cargo test", "cargo test >"] {
+            assert_eq!(classify_verification(cmd, ShellDialect::Posix), NonVerification, "{cmd}");
+        }
+        assert_eq!(classify_verification("pytest", ShellDialect::Posix), DirectVerification);
+    }
+
+    #[test]
+    fn dc_gate_classify() {
+        use VerificationClass::{DirectVerification, NonVerification, PipedVerification};
+        assert_eq!(
+            classify_verification("RUST_LOG=debug cargo test 2>&1", ShellDialect::Posix),
+            DirectVerification
+        );
+        for non_ver in [
+            "go test -c ./...",
+            "go test -list . ./...",
+            "go test -list=.",
+            "go test -compile ./...",
+            "pytest --collect-only=tests",
+        ] {
+            assert_eq!(
+                classify_verification(non_ver, ShellDialect::Posix),
+                NonVerification,
+                "{non_ver}"
+            );
+        }
+        assert_eq!(
+            classify_verification("cargo test 2>&1", ShellDialect::Posix),
+            DirectVerification
+        );
+        assert_eq!(
+            classify_verification("cargo test 2>&1 | tail", ShellDialect::Posix),
+            PipedVerification
+        );
+        assert_eq!(
+            classify_verification("set -o pipefail; cargo test | tail", ShellDialect::Posix),
+            DirectVerification
+        );
+        assert_eq!(
+            classify_verification("pytest -c pytest.ini", ShellDialect::Posix),
+            DirectVerification
+        );
+        for non_ver in [
+            "PYTEST_ADDOPTS=--collect-only pytest",
+            "GOFLAGS=-n go test ./...",
+            "npm_config_dry_run=true npm test",
+            "NPM_CONFIG_IF_PRESENT=true npm test",
+            "pytest -o addopts=--collect-only",
+            "pytest -oaddopts=--collect-only",
+            "pytest --override-ini=addopts=--collect-only",
+            "python -m pytest -o addopts=--collect-only",
+            "go test -n ./...",
+            "go test -c=true ./...",
+            "go test -n=1 ./...",
+            "go test -compile=/tmp/t ./...",
+            "go test --list . ./...",
+            "go test -exec=true ./...",
+            "go test --exec=true ./...",
+            "pytest -V",
+            "pytest --fixtures",
+            "pytest --markers",
+            "pytest --setup-plan",
+            "pytest --setup-only",
+        ] {
+            assert_eq!(
+                classify_verification(non_ver, ShellDialect::Posix),
+                NonVerification,
+                "{non_ver}"
+            );
+        }
+        for dialect in [ShellDialect::Cmd, ShellDialect::PowerShell] {
+            assert_eq!(
+                classify_verification("set -o pipefail; cargo test | tail", dialect),
+                PipedVerification,
+                "{dialect:?}"
+            );
+            assert_eq!(
+                classify_verification("set -o pipefail; cargo test", dialect),
+                NonVerification,
+                "unpiped set -o pipefail on {dialect:?}"
+            );
+        }
+        assert_eq!(
+            classify_verification("set -o pipefail && cargo test 2>&1 | tail -20", ShellDialect::Posix),
+            DirectVerification
+        );
+        assert_eq!(
+            classify_verification("echo 'cargo test'", ShellDialect::Posix),
+            NonVerification
+        );
+        assert_eq!(
+            classify_verification("cargo test || true", ShellDialect::Posix),
+            NonVerification
+        );
+        assert_eq!(
+            classify_verification("set -o pipefail; cargo test | tail", ShellDialect::Cmd),
+            PipedVerification
+        );
+        assert_eq!(
+            classify_verification("make test", ShellDialect::Posix),
+            NonVerification
+        );
+        for cmd in [
+            "cargo test --lib",
+            "go test ./...",
+            "pytest -q",
+            "python -m pytest tests/",
+            "python3 -m pytest",
+            "npm test",
+            "cargo test --features x > /tmp/out.txt 2>&1",
+        ] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::Posix),
+                DirectVerification,
+                "{cmd}"
+            );
+        }
+        for cmd in ["go test ./... | cat", "pytest -q | tail -5", "npm test | tee log"] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::Posix),
+                PipedVerification,
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            classify_verification("cargo test; echo done | cat", ShellDialect::Posix),
+            NonVerification
+        );
+        for cmd in [
+            "echo $(cargo test)",
+            "cargo test `date`",
+            "cargo",
+            "",
+            "   ",
+            "# cargo test",
+        ] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::Posix),
+                NonVerification,
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(
+            classify_verification("cargo test && go test ./... | cat", ShellDialect::Posix),
+            PipedVerification
+        );
+        assert_eq!(
+            classify_verification("cargo test", ShellDialect::PowerShell),
+            DirectVerification
+        );
+        assert_eq!(
+            classify_verification("cargo test | Select-Object -Last 5", ShellDialect::PowerShell),
+            PipedVerification
         );
     }
 

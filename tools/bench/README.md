@@ -28,12 +28,43 @@ python tools/bench/run.py run --stage A --suite harbor --variant mehh
 
 Prints the locked variant matrix without building, running containers, or making network calls.
 
+## Baseline-A execution (offline-tested only)
+
+Use a trusted manifest and audited task directories. Harbor must be installed in the runner's Python environment from Git revision `36742e1723f8266add9a302756ebaa9bfff97a02` (VCS direct URL metadata), with Docker available. Build the Linux executable separately with `MEHH_BENCH_VARIANT` unset and `cargo build -p mehh-cli --bin mehh`. Keep each artifact immutable. Compute `sha256:<hex>` with `harbor_agent.sha256_file`.
+
+- Only after authorization, set `status` to `READY`, clear `blocked_reasons`, and pin `harbor_revision`, `timeout_s`, `sandbox_digest`, `pricing_digest`, sealed digest, and positive thresholds in percentage points and percent (1 means 1%).
+- Set each enabled model to `{provider, model, reasoning}`. Use `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` outside the manifest. Set `artifacts.{mehh,pi,freehand}` to `{path, binary_digest, commit, diff_digest}`. Paths are relative to the manifest unless absolute.
+- Pi and FreeHand require separately reviewed, self-contained Linux adapter executables, **not** the bare CLIs. Each must read stdin, accept `--provider`, `--model`, `--bench-summary`, `--thinking`, and emit schema v1 with null profile, exact per-call metering and the pinned prices. The runner cannot independently prove the adapter's accounting.
+- Each official suite needs `path` containing one Harbor task directory per ID, plus `image_digests` keyed by ID. Each dev JSONL row contains `task_id`, `group`, `path` relative to the JSONL, and `image_digest`. Each task must pin `environment.docker_image` by digest in `task.toml` and provide `tests/test.sh`.
+- After the microbench, use `run.py run --stage A --suite dev --variant mehh --execute`, then `--suite harbor` separately for `mehh`, `pi`, `freehand`. `run.py freeze --stage A` rechecks the matrix, raw metrics, joined rows and binaries before exclusively creating `baselines/A.json`. No other stage can execute or freeze yet.
+- Offline tests: `python -B -m unittest discover -s tools/bench -p "test*.py"`.
+
 ## Harbor Integration Contract
 
 - Pass credentials strictly via environment variables **outside** `manifest.json`.
 - Invocation argv (instruction sent over **stdin**, never interpolated into a shell):
   `mehh -p --mode json --harness-profile <profile> --provider <provider> --model <model> --bench-summary <trial-path> [--thinking <level>] [--no-mcp] [extra_argv...]`
 - Collect `<trial-path>` before destroying the task container.
-- Re-run a single task ID by invoking the Harbor adapter with `--task-id <id> --trial <n>` and recording binary SHA-256, source SHA, diff digest, and `build_variant`.
+- Use `--task-id <id> --trial <n>` for isolated pilot runs under `target/bench/pilots/...` before authorizing a full paid run. Duplicate trials and incomplete journals require manual reconciliation.
 - On Windows, sample `PeakWorkingSetSize` via `harbor_agent.windows_peak_rss_mb(pid)` before closing the process handle.
 - Never treat `exit_status == 0` as `solved == true`; `solved` comes solely from the external verifier reward. Any missing or non-zero `incomplete_calls` blocks compare/freeze.
+
+## Gemini 4 `models.json` Tier Entries (OpenAI-compatible)
+
+When configuring Gemini 4 via an OpenAI-compatible provider entry in `models.json`, set `tier` explicitly (tiers below are assigned by pricing class, **not** benchmark evidence):
+
+```json
+{
+  "providers": {
+    "gemini": {
+      "api": "openai-completions",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "models": [
+        { "id": "gemini-4-neon", "tier": "frontier", "contextWindow": 1000000, "maxTokens": 65536 },
+        { "id": "gemini-4-carbon", "tier": "frontier", "contextWindow": 1000000, "maxTokens": 65536 },
+        { "id": "gemini-4-hydrogen", "tier": "standard", "contextWindow": 1000000, "maxTokens": 65536 }
+      ]
+    }
+  }
+}
+```

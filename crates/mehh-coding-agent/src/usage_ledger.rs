@@ -47,6 +47,7 @@ pub struct SessionUsageLedger {
     turns: AtomicU64,
     compactions: AtomicU64,
     repetition_loop_events: AtomicU64,
+    semantic_loop_events: AtomicU64,
 }
 
 impl SessionUsageLedger {
@@ -106,6 +107,16 @@ impl SessionUsageLedger {
 
     pub fn repetition_loop_events(&self) -> u64 {
         self.repetition_loop_events.load(Ordering::Relaxed)
+    }
+
+    pub fn record_semantic_loop_events(&self, count: u64) {
+        if count > 0 {
+            self.semantic_loop_events.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn semantic_loop_events(&self) -> u64 {
+        self.semantic_loop_events.load(Ordering::Relaxed)
     }
 }
 

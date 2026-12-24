@@ -68,8 +68,10 @@ fn snapshot_session_counters() -> HistoryCopyStats {
         cow_clones,
         explicit_clones,
         growths,
-        // Match `mehh_agent::history_counters::snapshot().allocations()`.
-        allocations: cow_clones + explicit_clones + growths,
+        // Copying a slice into `history` via `extend_from_slice` does not
+        // allocate a second Vec; only COW clones and capacity growths allocate
+        // a backing buffer.
+        allocations: cow_clones + growths,
     }
 }
 
@@ -295,6 +297,8 @@ mod tests {
         reset_session_counters();
         super::super::prompt::extend_prompt_history(&mut history, std::slice::from_ref(&message));
         let stats = snapshot_session_counters();
+        // Copying a slice into empty capacity records one copy and one growth,
+        // which share the single backing allocation.
         assert_eq!((stats.explicit_clones, stats.growths, stats.allocations), (1, 1, 1));
         history.reserve(1);
         super::super::prompt::extend_prompt_history(&mut history, std::slice::from_ref(&message));

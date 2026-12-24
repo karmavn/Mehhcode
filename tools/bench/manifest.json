@@ -39,7 +39,7 @@
   "dev": {
     "count": 20,
     "rounds": 3,
-    "path": "tools/bench/dev.jsonl",
+    "path": "dev.jsonl",
     "groups": ["bugfix", "retrieval", "shell", "multifile"]
   },
   "holdout": {

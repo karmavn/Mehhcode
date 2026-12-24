@@ -972,14 +972,14 @@ pub(crate) async fn execute_shell_tool(
                 crate::session_spill::SpillAccessHint::Disabled => None,
                 crate::session_spill::SpillAccessHint::DirectPathOnly => {
                     if path_policy.validate(reg.session_dir()).is_ok() {
-                        Some((reg.as_ref(), hint))
+                        Some((reg, hint))
                     } else {
                         None
                     }
                 }
                 crate::session_spill::SpillAccessHint::EagerSessionSearch
                 | crate::session_spill::SpillAccessHint::DeferredSessionSearch => {
-                    Some((reg.as_ref(), hint))
+                    Some((reg, hint))
                 }
             }
         }
@@ -1826,7 +1826,7 @@ pub(crate) async fn run_shell_with_config_and_pool(
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
-    spill_registry: Option<&crate::session_spill::SessionSpillRegistry>,
+    spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 ) -> Result<ShellOutcome, String> {
     #[cfg(windows)]
     let spec = if matches!(
@@ -1916,7 +1916,7 @@ async fn run_command_spec_with_config(
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
-    spill_registry: Option<&crate::session_spill::SessionSpillRegistry>,
+    spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 ) -> Result<ShellOutcome, String> {
     let mut active_proxy: Option<mehh_sandbox::PooledProxyLease> = None;
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
@@ -2186,7 +2186,7 @@ async fn run_command_spec_with_config(
     pg_guard.disarm();
 
     Ok(build_subprocess_shell_outcome(
-        &captured,
+        captured,
         exit_status,
         action,
         timeout_ms,
@@ -2199,7 +2199,8 @@ async fn run_command_spec_with_config(
             on_update: on_update.as_ref(),
             spill_registry,
         },
-    ))
+    )
+    .await)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2237,7 +2238,7 @@ struct SubprocessOutcomeMeta<'a> {
     active_proxy: Option<mehh_sandbox::PooledProxyLease>,
     redact_updates: bool,
     on_update: Option<&'a AgentToolUpdateCallback>,
-    spill_registry: Option<&'a crate::session_spill::SessionSpillRegistry>,
+    spill_registry: Option<&'a std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 }
 
 async fn drive_subprocess_streaming<W>(
@@ -2335,8 +2336,8 @@ where
     })
 }
 
-fn build_subprocess_shell_outcome(
-    captured: &HeadTailCapture,
+async fn build_subprocess_shell_outcome(
+    captured: HeadTailCapture,
     exit_status: Option<std::process::ExitStatus>,
     action: SelectAction,
     timeout_ms: u64,
@@ -2345,12 +2346,20 @@ fn build_subprocess_shell_outcome(
     let raw_bytes = captured.raw_bytes();
     let (mut text, was_truncated) = captured.format_with_truncated();
     let (spilled_path, spilled_bytes) = if was_truncated {
-        if let (Some(reg), Some(redacted_spill)) = (meta.spill_registry, captured.build_redacted_spill()) {
-            let len = redacted_spill.len();
-            match reg.store(redacted_spill.as_bytes()) {
-                Ok(path) => (Some(path), len),
-                Err(_) => (None, 0),
-            }
+        if let Some(reg) = meta.spill_registry.cloned() {
+            tokio::task::spawn_blocking(move || {
+                if let Some(redacted_spill) = captured.build_redacted_spill() {
+                    let len = redacted_spill.len();
+                    match reg.store(redacted_spill.as_bytes()) {
+                        Ok(path) => (Some(path), len),
+                        Err(_) => (None, 0),
+                    }
+                } else {
+                    (None, 0)
+                }
+            })
+            .await
+            .unwrap_or((None, 0))
         } else {
             (None, 0)
         }
@@ -2377,7 +2386,7 @@ fn build_subprocess_shell_outcome(
 
     if action.interrupted() {
         if let Some(cb) = meta.on_update {
-            if !captured.is_empty() {
+            if raw_bytes != 0 {
                 cb(mehh_agent::AgentToolResult::text(text.clone()));
             }
         }
@@ -2447,7 +2456,7 @@ async fn run_shell_windows_sandboxed(
     on_update: Option<AgentToolUpdateCallback>,
     cfg: &mehh_sandbox::SandboxConfig,
     active_proxy: Option<mehh_sandbox::PooledProxyLease>,
-    spill_registry: Option<&crate::session_spill::SessionSpillRegistry>,
+    spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 ) -> Result<ShellOutcome, String> {
     use std::ffi::OsString;
     use std::io::Read;
@@ -2605,7 +2614,7 @@ async fn run_shell_windows_sandboxed(
     };
 
     Ok(build_subprocess_shell_outcome(
-        &captured,
+        captured,
         exit_status,
         action,
         timeout_ms,
@@ -2618,7 +2627,8 @@ async fn run_shell_windows_sandboxed(
             on_update: on_update.as_ref(),
             spill_registry,
         },
-    ))
+    )
+    .await)
 }
 
 #[cfg(test)]

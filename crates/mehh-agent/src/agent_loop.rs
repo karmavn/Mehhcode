@@ -208,10 +208,11 @@ fn drain_queue(queue: &Mutex<VecDeque<Message>>, mode: QueueMode) -> Vec<Message
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PendingSource {
     Steering,
     FollowUp,
+    HarnessGate(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>),
 }
 
 fn restore_pending_messages(
@@ -223,6 +224,7 @@ fn restore_pending_messages(
         let queue = match source {
             PendingSource::Steering => steering_queue,
             PendingSource::FollowUp => follow_up_queue,
+            PendingSource::HarnessGate(_) => continue,
         };
         mehh_ai::lock_recover(queue).push_front(msg);
     }
@@ -362,9 +364,31 @@ pub async fn run_agent_loop(
                 }
             }
 
+            // Input may have arrived during prepare_next_turn. A gate is never
+            // queued with user input, even in OneAtATime mode.
+            if matches!(pending_messages.first(), Some((PendingSource::HarnessGate(_), _))) {
+                let steering = drain_queue(&config.steering_queue, config.steering_mode);
+                pending_messages.extend(steering.into_iter().map(|m| (PendingSource::Steering, m)));
+                if pending_messages.len() == 1 {
+                    let follow = drain_queue(&config.follow_up_queue, config.follow_up_mode);
+                    pending_messages.extend(follow.into_iter().map(|m| (PendingSource::FollowUp, m)));
+                }
+                if pending_messages.len() > 1 {
+                    pending_messages.remove(0);
+                }
+            }
+            let mut pending_gate_consumed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> =
+                None;
             if !pending_messages.is_empty() {
                 let msgs_mut = make_mut_current(&mut current_messages);
-                for (_, msg) in pending_messages.drain(..) {
+                for (source, msg) in pending_messages.drain(..) {
+                    let is_gate = match source {
+                        PendingSource::HarnessGate(consumed) => {
+                            pending_gate_consumed = consumed;
+                            true
+                        }
+                        PendingSource::Steering | PendingSource::FollowUp => false,
+                    };
                     emit(AgentEvent::MessageStart {
                         message: msg.clone(),
                     });
@@ -372,7 +396,9 @@ pub async fn run_agent_loop(
                         message: msg.clone(),
                     });
                     push_msg(msgs_mut, msg.clone());
-                    push_msg(&mut new_messages, msg);
+                    if !is_gate {
+                        push_msg(&mut new_messages, msg);
+                    }
                 }
             }
 
@@ -445,6 +471,13 @@ pub async fn run_agent_loop(
                 if config.cancel.is_cancelled() {
                     break 'outer;
                 }
+            }
+
+            if config.cancel.is_cancelled() {
+                break 'outer;
+            }
+            if let Some(flag) = pending_gate_consumed.take() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
             }
 
             let (assistant_message, mut spec_pool) = stream_assistant_response(
@@ -633,11 +666,15 @@ pub async fn run_agent_loop(
             });
             turn_open = false;
 
+            let mut injection = None;
+            let mut inject_consumed = None;
             if let Some(decision) = finish_decision {
                 match decision.action {
                     crate::types::TurnAction::End => break 'outer,
                     crate::types::TurnAction::Continue => {
-                        has_more_tool_calls = true;
+                        injection = decision.inject_message;
+                        inject_consumed = decision.inject_consumed;
+                        has_more_tool_calls |= injection.is_none();
                     }
                 }
             }
@@ -662,6 +699,11 @@ pub async fn run_agent_loop(
                 .map(|m| (PendingSource::Steering, m))
                 .collect();
 
+            if let Some(msg) = injection {
+                if pending_messages.is_empty() && mehh_ai::lock_recover(&config.follow_up_queue).is_empty() {
+                    pending_messages.push((PendingSource::HarnessGate(inject_consumed), msg));
+                }
+            }
             if (has_more_tool_calls || !pending_messages.is_empty())
                 && !config.cancel.is_cancelled()
                 && !config.max_turns.is_some_and(|cap| turns_completed >= cap)
@@ -2256,6 +2298,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dc_gate_queue() {
+        for case in [
+            "gate",
+            "follow",
+            "late",
+            "steer",
+            "cancel",
+            "cancel_transform",
+            "cancel_prepare",
+            "cap",
+        ] {
+            let provider = Arc::new(FauxProvider::new());
+            provider.add_response(faux_assistant_message("done"));
+            provider.add_response(faux_assistant_message("checked"));
+            let mut config = AgentLoopConfig::new(faux_model(), provider);
+            let user = |timestamp| Message::User(UserMessage {
+                content: UserContent::Text("[harness:verify] identical".into()),
+                timestamp,
+            });
+            let follow = config.follow_up_queue.clone();
+            let steer = config.steering_queue.clone();
+            if case == "cap" { config.max_turns = Some(1); }
+            let gate_consumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gate_consumed_hook = gate_consumed.clone();
+            config.finish_turn = Some(Arc::new(move |turn, _| {
+                if case == "follow" && turn.turn_index == 1 {
+                    follow.lock().unwrap().push_back(user(2));
+                }
+                let flag = gate_consumed_hook.clone();
+                Box::pin(async move {
+                    (turn.turn_index == 1).then(|| crate::types::FinishTurnDecision {
+                        action: crate::types::TurnAction::Continue,
+                        inject_message: Some(user(1)),
+                        inject_consumed: Some(flag),
+                    })
+                })
+            }));
+            let late = config.follow_up_queue.clone();
+            config.prepare_next_turn = Some(Arc::new(move |_, cancel| {
+                match case {
+                    "late" => late.lock().unwrap().push_back(user(2)),
+                    "steer" => steer.lock().unwrap().push_back(user(2)),
+                    "cancel" => cancel.cancel(),
+                    _ => {}
+                }
+                Box::pin(async { None })
+            }));
+            config.transform_context = Some(Arc::new(move |msgs, cancel| {
+                if case == "cancel_transform"
+                    && matches!(msgs.last(), Some(Message::User(u)) if u.timestamp == 1)
+                {
+                    cancel.cancel();
+                }
+                Box::pin(async move { msgs })
+            }));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let capture = seen.clone();
+            config.prepare_request = Some(Arc::new(move |req, cancel| {
+                if let Some(Message::User(u)) = req.context.messages.last() {
+                    capture.lock().unwrap().push(u.timestamp);
+                    if case == "cancel_prepare" && u.timestamp == 1 {
+                        cancel.cancel();
+                    }
+                }
+                Box::pin(async { None })
+            }));
+            let gate_events = Arc::new(Mutex::new(Vec::new()));
+            let saw_turn_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gate_events_cb = gate_events.clone();
+            let saw_turn_end_cb = saw_turn_end.clone();
+            let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |ev| {
+                if saw_turn_end_cb.load(std::sync::atomic::Ordering::Acquire) {
+                    let mut buf = gate_events_cb.lock().unwrap();
+                    if buf.len() < 3 {
+                        let label = match ev {
+                            AgentEvent::TurnStart => "TurnStart",
+                            AgentEvent::MessageStart { .. } => "MessageStart",
+                            AgentEvent::MessageEnd { .. } => "MessageEnd",
+                            AgentEvent::TurnEnd { .. } => "TurnEnd",
+                            _ => "Other",
+                        };
+                        buf.push(label);
+                    }
+                } else if matches!(ev, AgentEvent::TurnEnd { .. }) {
+                    saw_turn_end_cb.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+            let out = run_agent_loop(vec![user(0)], vec![], config.clone(), Some(on_event)).await;
+            let expected = match case {
+                "gate" | "cancel_prepare" => vec![0, 1],
+                "cancel" | "cancel_transform" | "cap" => vec![0],
+                _ => vec![0, 2],
+            };
+            assert_eq!(*seen.lock().unwrap(), expected, "{case}");
+            assert_eq!(gate_consumed.load(std::sync::atomic::Ordering::Acquire), case == "gate", "{case}");
+            if case == "gate" {
+                assert_eq!(
+                    *gate_events.lock().unwrap(),
+                    vec!["TurnStart", "MessageStart", "MessageEnd"],
+                    "gate turn event sequence"
+                );
+            }
+            let expected_assistant_turns = if matches!(
+                case,
+                "cancel" | "cancel_transform" | "cancel_prepare" | "cap"
+            ) {
+                1
+            } else {
+                2
+            };
+            assert_eq!(
+                out.iter()
+                    .filter(|m| matches!(m, Message::Assistant(_)))
+                    .count(),
+                expected_assistant_turns,
+                "{case}"
+            );
+            assert!(!out.contains(&user(1)));
+            assert_eq!(out.contains(&user(2)), expected.contains(&2));
+            assert!(config.follow_up_queue.lock().unwrap().is_empty());
+            assert!(config.steering_queue.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn turn_lifecycle_hooks_control_request_context_and_finish_decision() {
         let provider = Arc::new(FauxProvider::new());
         provider.add_response(faux_assistant_message("turn 1 response"));
@@ -2283,10 +2450,14 @@ mod tests {
                 if count == 0 {
                     Some(crate::types::FinishTurnDecision {
                         action: crate::types::TurnAction::Continue,
+                        inject_message: None,
+                        inject_consumed: None,
                     })
                 } else {
                     Some(crate::types::FinishTurnDecision {
                         action: crate::types::TurnAction::End,
+                        inject_message: None,
+                        inject_consumed: None,
                     })
                 }
             })

@@ -37,7 +37,7 @@ type TerminalCallback = Box<dyn FnOnce(&AssistantMessage, bool) + Send + 'static
 
 pub(crate) fn redact_stream_error(secrets: &[String], msg: &str) -> String {
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    crate::retry::redact_error_body_with_limit(msg, &refs, 4096)
+    crate::retry::redact_error_body_with_limit(msg, &refs, crate::retry::MAX_ERROR_BODY_CHARS)
 }
 
 pub(crate) fn mark_stream_status(
@@ -88,8 +88,38 @@ impl AssistantEventSender {
         true
     }
 
-    pub(crate) fn blocking_send(&self, event: AssistantMessageEvent) -> bool {
-        self.sender.blocking_send(event).is_ok()
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await;
+    }
+
+    /// Drains queued events via `try_send` first, only racing `cancel.cancelled()` when full
+    /// so an already-cancelled token still delivers `Error(Aborted)` on a non-full channel.
+    pub(crate) async fn send_drain_cancellable(
+        &self,
+        events: &mut Vec<AssistantMessageEvent>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        for event in events.drain(..) {
+            match self.sender.try_send(event) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(ev)) => {
+                    if cancel.is_cancelled() {
+                        return false;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return false,
+                        res = self.sender.send(ev) => {
+                            if res.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -107,7 +137,13 @@ impl AssistantEventStream {
         mut self,
         f: impl FnOnce(&AssistantMessage, bool) + Send + 'static,
     ) -> Self {
-        self.on_terminal = Some(Box::new(f));
+        self.on_terminal = Some(match self.on_terminal.take() {
+            Some(prev) => Box::new(move |msg, complete| {
+                prev(msg, complete);
+                f(msg, complete);
+            }),
+            None => Box::new(f),
+        });
         self
     }
 
@@ -554,5 +590,24 @@ mod tests {
         assert_eq!(msg6.usage.input, 10);
         assert_eq!(msg6.usage.cache_read, 4);
         assert_eq!(msg6.usage.output, 6);
+
+        // Chained .on_terminal callbacks must both fire once on the first terminal event.
+        let (s7, r7) = create_event_stream();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h1 = std::sync::Arc::clone(&hits);
+        let h2 = std::sync::Arc::clone(&hits);
+        let mut r7 = r7
+            .on_terminal(move |_, _| {
+                h1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .on_terminal(move |_, _| {
+                h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        s7.push(AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: AssistantMessage::empty_for_model(&model),
+        });
+        let _ = r7.collect_final_message().await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

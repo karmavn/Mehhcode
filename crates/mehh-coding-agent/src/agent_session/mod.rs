@@ -834,6 +834,10 @@ pub struct AgentSession {
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pub(crate) pending_warnings: Vec<String>,
     finish_verify_warnings: Arc<std::sync::Mutex<Vec<String>>>,
+    verification: Arc<Mutex<crate::verification_state::VerificationState>>,
+    /// Sliding-window semantic failure tracker (Task 16). Observed passively for
+    /// both profiles; intervenes only under Guided `SemanticNudge`.
+    semantic_anti_loop: Arc<Mutex<crate::tool_inspection::SemanticAntiLoop>>,
     /// Optional provider-boundary usage ledger shared across parent, compaction, auxiliary, and subagents.
     usage_ledger: Arc<RwLock<Option<Arc<crate::usage_ledger::SessionUsageLedger>>>>,
 }
@@ -1313,6 +1317,10 @@ impl AgentSession {
             session_date: crate::system_prompt::current_utc_date(),
             pending_warnings: Vec::new(),
             finish_verify_warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
+            verification: Arc::default(),
+            semantic_anti_loop: Arc::new(Mutex::new(
+                crate::tool_inspection::SemanticAntiLoop::new(8, 3, 5),
+            )),
             usage_ledger,
         };
 
@@ -1434,23 +1442,48 @@ impl AgentSession {
         self.sync_spill_hint();
 
         let opts = self.tool_runtime_options();
-        let has_bash = self.tools.iter().any(|t| t.name() == "bash");
-        let has_ps = self.tools.iter().any(|t| t.name() == "powershell");
         let mut names = Vec::new();
-        if has_bash {
-            names.push("bash".to_string());
-        }
-        if has_ps {
-            names.push("powershell".to_string());
+        for tool in self
+            .eager_builtin_source
+            .iter()
+            .chain(self.deferred_builtin_tools.iter())
+            .chain(self.tools.iter())
+        {
+            let name = tool.name();
+            if mehh_execpolicy::is_shell_tool(name) && !names.iter().any(|n: &String| n == name) {
+                names.push(name.to_string());
+            }
         }
         if !names.is_empty() {
-            if let Ok(fresh) =
-                mehh_tools::select_coding_tools_with_options(self.cwd.clone(), Some(&names), &[], opts)
-            {
-                for tool in &mut self.tools {
+            let fresh = mehh_tools::select_coding_tools_with_options(
+                self.cwd.clone(),
+                Some(&names),
+                &[],
+                opts,
+            )
+            .unwrap_or_default();
+            let replace_or_drop = |list: &mut Vec<Arc<dyn AgentTool>>| {
+                list.retain_mut(|tool| {
+                    if !mehh_execpolicy::is_shell_tool(tool.name()) {
+                        return true;
+                    }
                     if let Some(replacement) = fresh.iter().find(|f| f.name() == tool.name()) {
                         *tool = Arc::clone(replacement);
+                        true
+                    } else {
+                        false
                     }
+                });
+            };
+            replace_or_drop(&mut self.eager_builtin_source);
+            replace_or_drop(&mut self.deferred_builtin_tools);
+            replace_or_drop(&mut self.tools);
+            if let Some(ref catalog) = self.deferred_catalog {
+                for replacement in &fresh {
+                    catalog.replace_tool(Arc::clone(replacement));
+                }
+                if fresh.len() < names.len() {
+                    self.rebuild_tool_exposure_inner(false);
                 }
             }
         }
@@ -1901,6 +1934,7 @@ impl AgentSession {
             );
         }
         self.refresh_turn_policy_for_active_model();
+        self.refresh_subagent_tool();
     }
 
     pub fn no_approve(&self) -> bool {
@@ -2157,6 +2191,14 @@ impl AgentSession {
         std::mem::take(&mut self.pending_warnings)
     }
 
+    pub(crate) fn take_finish_verify_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *mehh_ai::lock_recover(&self.finish_verify_warnings))
+    }
+
+    pub(crate) fn clear_semantic_recorded_turn_for_retry(&self) {
+        mehh_ai::lock_recover(&self.lead_worker).semantic_recorded_turn = None;
+    }
+
     pub fn context_savings_snapshot(&self) -> ContextSavingsStats {
         *mehh_ai::lock_recover(&self.context_savings)
     }
@@ -2198,6 +2240,10 @@ impl AgentSession {
     pub fn on_session_switched(&mut self) {
         self.pending_warnings.clear();
         mehh_ai::lock_recover(&self.finish_verify_warnings).clear();
+        self.verification = Arc::default();
+        self.semantic_anti_loop = Arc::new(Mutex::new(
+            crate::tool_inspection::SemanticAntiLoop::new(8, 3, 5),
+        ));
         self.session_sandbox_overrides = SessionSandboxOverrides::default();
         self.session_allowed_domains.clear();
         self.session_denied_domains.clear();
@@ -2673,7 +2719,7 @@ impl AgentSession {
     pub fn finish_bootstrap_system_prompt(&mut self) {
         let was_deferred = std::mem::replace(&mut self.system_prompt_deferred, false);
         let built_subagent = if std::mem::take(&mut self.deferred_default_subagent) {
-            let subagent = self.build_subagent_tool(self.allowed_builtin_tools_pool());
+            let subagent = self.build_subagent_tool(self.allowed_tools_for_subagent());
             let insert_pos = self
                 .eager_builtin_source
                 .iter()
@@ -3369,6 +3415,8 @@ impl AgentSession {
             mgr.lead_provider = self.provider.clone();
         }
         self.clear_subagent_api_key_cache();
+        self.refresh_turn_policy_for_active_model();
+        self.refresh_subagent_tool();
     }
 
     /// Returns a reference to the active session manager.
@@ -3469,7 +3517,7 @@ impl AgentSession {
         } else if !api.is_empty() {
             match api.as_str() {
                 "anthropic-messages" => Arc::new(AnthropicProvider::new(default_http_client())),
-                "openai-responses" => Arc::new(OpenAiResponsesProvider::new()),
+                "openai-responses" => Arc::new(OpenAiResponsesProvider::new(default_http_client())),
                 "openai-completions" => Arc::new(OpenAiCompletionsProvider::new(default_http_client())),
                 _ => Self::default_provider_by_provider_name(&provider),
             }
@@ -3485,7 +3533,7 @@ impl AgentSession {
             provider,
             "openai" | "openai-responses" | "openai-codex" | "openai-chatgpt"
         ) {
-            Arc::new(OpenAiResponsesProvider::new())
+            Arc::new(OpenAiResponsesProvider::new(default_http_client()))
         } else {
             Arc::new(OpenAiCompletionsProvider::new(default_http_client()))
         }

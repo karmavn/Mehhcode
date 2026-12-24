@@ -31,7 +31,7 @@ use super::cache::{CacheMetadata, CachePolicy, PageCache, ServedPage, ServedPage
 /// Decoded body bytes read from one page at most.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Hard upper bound for the configured decoded body limit (32 MiB).
-pub const MAX_BODY_BYTES_MAX: usize = 32 * 1024 * 1024;
+const MAX_BODY_BYTES_MAX: usize = 32 * 1024 * 1024;
 
 /// Format a byte count the way readers and settings mention it.
 pub(crate) fn body_limit_label(bytes: usize) -> String {
@@ -284,6 +284,7 @@ impl Resolve for AllowedResolver {
 
 /// Build the direct-only client shared by untrusted page and media reads.
 /// Configured engine endpoints never grant exceptions to this client.
+#[cfg(test)]
 pub(crate) fn public_client(
     outgoing: &crate::settings::Outgoing,
     overrides: &[(String, SocketAddr)],
@@ -291,6 +292,7 @@ pub(crate) fn public_client(
     public_client_with_resolver(outgoing, overrides, Arc::new(SystemResolver))
 }
 
+#[cfg(test)]
 fn public_client_with_resolver(
     outgoing: &crate::settings::Outgoing,
     overrides: &[(String, SocketAddr)],
@@ -355,6 +357,7 @@ fn public_client_with_redirects(
     ))
 }
 
+#[cfg(test)]
 fn blocking_client_with_resolver(
     user_agent: &str,
     resolver: Arc<dyn Resolve>,

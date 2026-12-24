@@ -900,7 +900,7 @@ fn execute_search_spill(
         };
         let bytes = reg
             .read_owned(&candidate, cwd)
-            .map_err(|e| format!("Refusing shell spill file '{trimmed}': {e}"))?;
+            .map_err(|e| format!("Refusing shell spill file: {e}"))?;
         let label = candidate
             .file_name()
             .and_then(|s| s.to_str())

@@ -134,12 +134,55 @@ pub fn build_system_prompt(
     build_system_prompt_inner(cwd, custom_prompt, append_prompt, tool_names, true, &[])
 }
 
+const DEFAULT_PREAMBLE_PREFIX: &str = "You are a coding assistant running inside mehh, a coding agent harness.";
 const DEFAULT_PREAMBLE_BASIC: &str = "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, and modify code.";
 const DEFAULT_PREAMBLE_WEB: &str = "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, modify code, and look up live information on the web using your enabled web tools.";
 
 pub(crate) fn is_default_preamble(preamble: &str) -> bool {
     let trimmed = preamble.trim();
-    trimmed == DEFAULT_PREAMBLE_BASIC || trimmed == DEFAULT_PREAMBLE_WEB
+    trimmed == DEFAULT_PREAMBLE_PREFIX
+        || trimmed == DEFAULT_PREAMBLE_BASIC
+        || trimmed == DEFAULT_PREAMBLE_WEB
+        || trimmed
+            .strip_prefix(DEFAULT_PREAMBLE_PREFIX)
+            .is_some_and(|rest| {
+                rest.starts_with(" Help users ") && rest.ends_with('.') && !rest.contains('\n')
+            })
+}
+
+fn default_preamble_for_tools(tool_names: &[&str]) -> String {
+    let has_read = tool_names
+        .iter()
+        .any(|t| matches!(*t, "read" | "grep" | "find" | "ls" | "analyze"));
+    let has_shell = tool_names.iter().any(|t| mehh_execpolicy::is_shell_tool(t));
+    let has_edit = tool_names
+        .iter()
+        .any(|t| matches!(*t, "edit" | "write" | "apply_patch"));
+    let has_web = tool_names
+        .iter()
+        .any(|t| matches!(*t, "web_search" | "web_fetch" | "web_research"));
+    let mut caps = Vec::new();
+    if has_read {
+        caps.push("inspect files");
+    }
+    if has_shell {
+        caps.push("run commands");
+    }
+    if has_edit {
+        caps.push("modify code");
+    }
+    if has_web {
+        caps.push("look up live information on the web using your enabled web tools");
+    }
+    match caps.as_slice() {
+        [] => DEFAULT_PREAMBLE_PREFIX.to_string(),
+        [only] => format!("{DEFAULT_PREAMBLE_PREFIX} Help users {only}."),
+        [a, b] => format!("{DEFAULT_PREAMBLE_PREFIX} Help users {a} and {b}."),
+        [rest @ .., last] => format!(
+            "{DEFAULT_PREAMBLE_PREFIX} Help users {}, and {last}.",
+            rest.join(", ")
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -161,10 +204,7 @@ fn build_system_prompt_with_context_slice(
 
     let preamble = match custom_prompt {
         Some(cp) if !cp.trim().is_empty() => cp.to_string(),
-        _ if has_web_search || has_web_fetch || has_web_research => {
-            DEFAULT_PREAMBLE_WEB.to_string()
-        }
-        _ => DEFAULT_PREAMBLE_BASIC.to_string(),
+        _ => default_preamble_for_tools(tool_names),
     };
     sections.push(preamble);
 
@@ -173,7 +213,10 @@ fn build_system_prompt_with_context_slice(
         for tool in tool_names {
             tools_sec.push_str(&format!("- {tool}\n"));
         }
-        tools_sec.push_str("\nAdditional tools may be available.\n</tools>");
+        if tool_names.contains(&"tool_search") {
+            tools_sec.push_str("\nAdditional tools may be available.\n");
+        }
+        tools_sec.push_str("</tools>");
         sections.push(tools_sec);
     }
 
@@ -230,26 +273,38 @@ fn build_system_prompt_with_context_slice(
     }
     match harness_profile {
         crate::settings::HarnessProfile::Minimal => {
+            let has_read = tool_names.contains(&"read");
+            let has_write_or_edit = tool_names
+                .iter()
+                .any(|t| matches!(*t, "edit" | "write" | "apply_patch"));
             for tool in tool_names {
                 match *tool {
                     "read" => rules.push("Use read to inspect file contents before editing them"),
                     "edit" => rules.push("Use edit for targeted changes to existing files"),
                     "write" => rules.push("Use write to create new files or replace full contents"),
-                    "bash" => rules.push(
-                        "Use bash to run shell commands; pass a generous timeout up to 600s for long builds or tests",
-                    ),
-                    "powershell" => rules.push(
-                        "Use powershell to run shell commands; pass a generous timeout up to 600s for long builds or tests",
-                    ),
+                    "bash" => rules.push("Use bash to run shell commands"),
+                    "powershell" => rules.push("Use powershell to run shell commands"),
                     "grep" => rules.push("Use grep to search file contents for patterns"),
                     "find" => rules.push("Use find to locate files by name or path pattern"),
                     "ls" => rules.push("Use ls to list directory contents"),
                     _ => {}
                 }
             }
-            rules.push("Keep edits small and focused; report file paths and command results concisely");
-            rules.push("Read relevant files before changing them and keep shell output brief in replies");
-            rules.push("Prefer short paths in messages and avoid dumping long logs into the conversation");
+            if has_write_or_edit {
+                rules.push(
+                    "Keep edits small and focused; report file paths and command results concisely",
+                );
+            }
+            if has_read && has_write_or_edit {
+                rules.push(
+                    "Read relevant files before changing them and keep shell output brief in replies",
+                );
+            } else if has_bash || has_ps {
+                rules.push("Keep shell output brief in replies");
+            }
+            rules.push(
+                "Prefer short paths in messages and avoid dumping long logs into the conversation",
+            );
         }
         crate::settings::HarnessProfile::Auto => {
             if tool_names.contains(&"apply_patch") {
@@ -508,7 +563,9 @@ mod tests {
         assert!(research_only.contains("Do not claim you lack internet access"));
         assert!(!research_only.contains("web_search"));
         assert!(!research_only.contains("web_fetch"));
-        assert!(research_only.starts_with(DEFAULT_PREAMBLE_WEB));
+        assert!(research_only.contains("look up live information on the web"));
+        assert!(!research_only.contains("inspect files"));
+        assert!(!research_only.contains("modify code"));
 
         let sr = build_system_prompt(Path::new("."), None, None, &["web_search", "web_research"]);
         assert!(sr.contains("web_search"));
@@ -808,7 +865,31 @@ mod tests {
             "2026-01-01",
             crate::settings::HarnessProfile::Minimal,
         );
-        assert!(!bash_only.contains("grep"), "{bash_only}");
-        assert!(!bash_only.contains("read"), "{bash_only}");
+        assert!(!bash_only.to_lowercase().contains("grep"), "{bash_only}");
+        assert!(!bash_only.to_lowercase().contains("read"), "{bash_only}");
+        assert!(!bash_only.to_lowercase().contains("edit"), "{bash_only}");
+        assert!(
+            !bash_only.contains("Additional tools may be available."),
+            "{bash_only}"
+        );
+        assert!(!bash_only.contains("inspect files"), "{bash_only}");
+        assert!(!bash_only.contains("modify code"), "{bash_only}");
+        let with_search = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["bash", "tool_search"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Minimal,
+        );
+        assert!(
+            with_search.contains("Additional tools may be available."),
+            "{with_search}"
+        );
+        assert!(is_default_preamble(
+            bash_only.lines().next().unwrap_or_default()
+        ));
     }
 }

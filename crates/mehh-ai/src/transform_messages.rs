@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, ImageContent, Message, Model, TextContent,
     ToolResultContentBlock, ToolResultMessage, UserContent, UserContentBlock, UserMessage, now_ms,
@@ -65,17 +65,25 @@ impl ImageBlock for ToolResultContentBlock {
 fn replace_images_with_placeholder<T: ImageBlock>(content: &[T], placeholder: &str) -> Vec<T> {
     let mut result = Vec::new();
     let mut previous_was_placeholder = false;
+    let mut previous_emitted_from_image = false;
 
     for block in content {
         if block.is_image() {
             if !previous_was_placeholder {
                 result.push(T::from_text(placeholder.to_string()));
+                previous_emitted_from_image = true;
             }
             previous_was_placeholder = true;
             continue;
         }
 
+        if previous_emitted_from_image && block.as_text() == Some(placeholder) {
+            previous_emitted_from_image = false;
+            previous_was_placeholder = true;
+            continue;
+        }
         result.push(block.clone());
+        previous_emitted_from_image = false;
         previous_was_placeholder = block.as_text() == Some(placeholder);
     }
 
@@ -112,39 +120,27 @@ pub fn split_error_tool_result_images(msg: &ToolResultMessage) -> Option<SplitEr
     })
 }
 
-/// Cow helper splitting images out of error `ToolResult` messages when any exist.
-pub fn split_error_tool_result_images_cow<'a>(
-    messages: std::borrow::Cow<'a, [Message]>,
-) -> std::borrow::Cow<'a, [Message]> {
-    let any_error_images = messages.iter().any(|m| {
-        matches!(
-            m,
-            Message::ToolResult(tr)
-                if tr.is_error
-                    && tr
-                        .content
-                        .iter()
-                        .any(|b| matches!(b, ToolResultContentBlock::Image(_)))
-        )
-    });
-    if !any_error_images {
-        return messages;
-    }
-    let mut owned = messages.into_owned();
-    for msg in &mut owned {
-        if let Message::ToolResult(ref mut tr) = msg {
-            if tr.is_error
-                && tr
-                    .content
-                    .iter()
-                    .any(|b| matches!(b, ToolResultContentBlock::Image(_)))
-            {
-                tr.content =
-                    replace_images_with_placeholder(&tr.content, ERROR_TOOL_IMAGE_PLACEHOLDER);
-            }
+/// Disambiguates a normalized tool call ID against `used` by replacing the tail of the
+/// pre-`|` prefix with `_<n>`, keeping total length within `base.len()` when possible and
+/// preserving `|fc_...` boundaries.
+fn disambiguate_tool_call_id(base: &str, used: &HashSet<String>) -> String {
+    let (prefix, tail) = match base.find('|') {
+        Some(pos) => (&base[..pos], &base[pos..]),
+        None => (base, ""),
+    };
+    for n in 2u32.. {
+        let suffix = format!("_{n}");
+        let candidate = if prefix.len() >= suffix.len() {
+            let keep = crate::floor_char_boundary(prefix, prefix.len() - suffix.len());
+            format!("{}{suffix}{tail}", &prefix[..keep])
+        } else {
+            format!("{prefix}{suffix}{tail}")
+        };
+        if !used.contains(&candidate) {
+            return candidate;
         }
     }
-    std::borrow::Cow::Owned(owned)
+    unreachable!("u32 counter exhausted before finding unused tool call ID")
 }
 
 /// Fast deterministic hash matching TypeScript `shortHash` in `packages/ai/src/utils/hash.ts`.
@@ -212,7 +208,7 @@ fn needs_transform(messages: &[Message], model: &Model) -> bool {
     for msg in messages {
         match msg {
             Message::System(_) => {
-                if !pending_tool_calls.is_empty() {
+                if pending_tool_calls.iter().any(|(_, _, matched)| !*matched) {
                     return true;
                 }
             }
@@ -375,12 +371,43 @@ where
                 if assistant_msg.stop_reason.is_terminal_failure() {
                     continue;
                 }
-                tool_call_id_map.clear();
                 let is_same_model = assistant_msg
                     .provider
                     .eq_ignore_ascii_case(&model.provider)
                     && assistant_msg.api.eq_ignore_ascii_case(&model.api)
                     && assistant_msg.model == model.id;
+
+                let mut turn_id_map: HashMap<String, String> = HashMap::new();
+                if !is_same_model {
+                    if let Some(ref mut normalize) = normalize_tool_call_id {
+                        let mut initial: Vec<(String, String)> = Vec::new();
+                        let mut seen_raw: HashSet<String> = HashSet::new();
+                        let mut used_ids: HashSet<String> = HashSet::new();
+                        for block in &assistant_msg.content {
+                            if let AssistantContentBlock::ToolCall(tc) = block {
+                                if seen_raw.insert(tc.id.clone()) {
+                                    let norm = normalize(&tc.id, model, assistant_msg);
+                                    if norm == tc.id {
+                                        used_ids.insert(norm.clone());
+                                    }
+                                    initial.push((tc.id.clone(), norm));
+                                }
+                            }
+                        }
+                        for (raw_id, norm_id) in initial {
+                            let final_id = if norm_id == raw_id || used_ids.insert(norm_id.clone()) {
+                                norm_id
+                            } else {
+                                let unique = disambiguate_tool_call_id(&norm_id, &used_ids);
+                                used_ids.insert(unique.clone());
+                                unique
+                            };
+                            if final_id != raw_id {
+                                turn_id_map.insert(raw_id, final_id);
+                            }
+                        }
+                    }
+                }
 
                 let mut transformed_content = Vec::with_capacity(assistant_msg.content.len());
                 for block in &assistant_msg.content {
@@ -413,14 +440,8 @@ where
                                 if tool_call.thought_signature.is_some() {
                                     tool_call.thought_signature = None;
                                 }
-                                if let Some(ref mut normalize) = normalize_tool_call_id {
-                                    let normalized_id =
-                                        normalize(&tool_call.id, model, assistant_msg);
-                                    if normalized_id != tool_call.id {
-                                        tool_call_id_map
-                                            .insert(tool_call.id.clone(), normalized_id.clone());
-                                        tool_call.id = normalized_id;
-                                    }
+                                if let Some(mapped) = turn_id_map.get(&tool_call.id) {
+                                    tool_call.id = mapped.clone();
                                 }
                             }
                             transformed_content.push(AssistantContentBlock::ToolCall(tool_call));
@@ -431,6 +452,7 @@ where
                 if transformed_content.is_empty() {
                     continue;
                 }
+                tool_call_id_map = turn_id_map;
                 let mut assistant_out = assistant_msg.metadata_clone();
                 assistant_out.content = transformed_content;
                 transformed.push(Message::Assistant(assistant_out));
@@ -475,10 +497,6 @@ where
                     &mut held_system_messages,
                 );
 
-                if assistant_msg.stop_reason.is_terminal_failure() {
-                    continue;
-                }
-
                 for block in &assistant_msg.content {
                     if let AssistantContentBlock::ToolCall(tc) = block {
                         pending_tool_calls.push((tc.id.clone(), tc.name.clone(), false));
@@ -505,7 +523,7 @@ where
                 result.push(Message::ToolResult(tr));
             }
             Message::System(_) => {
-                if !pending_tool_calls.is_empty() {
+                if pending_tool_calls.iter().any(|(_, _, matched)| !*matched) {
                     held_system_messages.push(msg);
                 } else {
                     result.push(msg);
@@ -1683,5 +1701,172 @@ mod tests {
             )
             .as_slice()
         );
+    }
+
+    #[test]
+    fn transform_messages_audit_fixes_id_map_collision_borrow_and_placeholder() {
+        let src_model = make_test_model("claude-sonnet-4.6", "anthropic", "anthropic-messages", true);
+        let dst_model = make_test_model("gpt-5", "openai", "openai-responses", true);
+
+        // 1. Cross-model ToolCall -> stripped empty Assistant -> ToolResult keeps tool_call_id_map
+        let tc = |id: &str| {
+            AssistantContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::Map::new(),
+                arguments_error: None,
+                thought_signature: None,
+            })
+        };
+        let tr = |id: &str, text: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.to_string(),
+                tool_name: "read".to_string(),
+                content: vec![ToolResultContentBlock::Text(TextContent {
+                    text: text.to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                timestamp: 2,
+                duration_ms: None,
+                usage: None,
+            })
+        };
+        let stripped_between = vec![
+            Message::Assistant(make_assistant_message(
+                &src_model,
+                vec![tc("call:1")],
+                StopReason::ToolUse,
+            )),
+            Message::Assistant(make_assistant_message(
+                &src_model,
+                vec![AssistantContentBlock::Thinking(ThinkingContent {
+                    thinking: "cross-model only thinking".to_string(),
+                    thinking_signature: Some("sig".to_string()),
+                    redacted: None,
+                })],
+                StopReason::Stop,
+            )),
+            tr("call:1", "ok"),
+        ];
+        let out_stripped = transform_messages(
+            &stripped_between,
+            &dst_model,
+            Some(|id: &str, _: &Model, _: &AssistantMessage| id.replace(':', "_")),
+        );
+        let out_tc_id = match &out_stripped[0] {
+            Message::Assistant(a) => match &a.content[0] {
+                AssistantContentBlock::ToolCall(t) => t.id.clone(),
+                _ => panic!("expected tool call"),
+            },
+            _ => panic!("expected assistant"),
+        };
+        let out_tr_id = match &out_stripped[1] {
+            Message::ToolResult(r) => r.tool_call_id.clone(),
+            _ => panic!("expected tool result"),
+        };
+        assert_eq!(out_tc_id, "call_1");
+        assert_eq!(out_tr_id, "call_1");
+
+        // 2. Intra-turn distinct raw ID collision ("call:1", "call/1", literal "call_1_2")
+        let colliding = vec![
+            Message::Assistant(make_assistant_message(
+                &src_model,
+                vec![tc("call:1"), tc("call/1"), tc("call_1_2")],
+                StopReason::ToolUse,
+            )),
+            tr("call:1", "r1"),
+            tr("call/1", "r2"),
+            tr("call_1_2", "r3"),
+        ];
+        let out_col = transform_messages(
+            &colliding,
+            &dst_model,
+            Some(|id: &str, _: &Model, _: &AssistantMessage| {
+                id.replace([':', '/'], "_")
+            }),
+        );
+        let ids: Vec<String> = match &out_col[0] {
+            Message::Assistant(a) => a
+                .content
+                .iter()
+                .map(|b| match b {
+                    AssistantContentBlock::ToolCall(t) => t.id.clone(),
+                    _ => panic!("expected tool call"),
+                })
+                .collect(),
+            _ => panic!("expected assistant"),
+        };
+        let unique: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 3, "distinct raw IDs must not collide: {ids:?}");
+        let tr_ids: Vec<&str> = out_col[1..]
+            .iter()
+            .map(|m| match m {
+                Message::ToolResult(r) => r.tool_call_id.as_str(),
+                _ => panic!("expected tool result"),
+            })
+            .collect();
+        assert_eq!(
+            tr_ids,
+            ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            "tool results must match disambiguated call IDs"
+        );
+        assert!(ids.contains(&"call_1_2".to_string()), "{ids:?}");
+
+        // 3. transform_messages_cow borrows when System follows a matched tool turn
+        let matched_sys = vec![
+            Message::Assistant(make_assistant_message(
+                &src_model,
+                vec![tc("c1")],
+                StopReason::ToolUse,
+            )),
+            tr("c1", "done"),
+            Message::System(SystemMessage {
+                content: "sys".to_string(),
+                timestamp: 3,
+            }),
+        ];
+        let cow_sys = transform_messages_cow(
+            &matched_sys,
+            &src_model,
+            None::<fn(&str, &Model, &AssistantMessage) -> String>,
+        );
+        assert!(
+            matches!(cow_sys, std::borrow::Cow::Borrowed(_)),
+            "System after matched tool turn must borrow"
+        );
+
+        // 4. [Image, Text(placeholder)] collapses to a single placeholder
+        let no_vision = make_test_model("text-only", "openai", "openai-completions", false);
+        let img_then_ph = vec![Message::User(UserMessage {
+            content: UserContent::Blocks(vec![
+                UserContentBlock::Image(ImageContent {
+                    data: "AA==".to_string(),
+                    mime_type: "image/png".to_string(),
+                }),
+                UserContentBlock::Text(TextContent {
+                    text: NON_VISION_USER_IMAGE_PLACEHOLDER.to_string(),
+                    text_signature: None,
+                }),
+            ]),
+            timestamp: 4,
+        })];
+        let collapsed = transform_messages(
+            &img_then_ph,
+            &no_vision,
+            None::<fn(&str, &Model, &AssistantMessage) -> String>,
+        );
+        match &collapsed[0] {
+            Message::User(u) => match &u.content {
+                UserContent::Blocks(blocks) => assert_eq!(
+                    blocks.len(),
+                    1,
+                    "[Image, Text(placeholder)] must collapse: {blocks:?}"
+                ),
+                _ => panic!("expected blocks"),
+            },
+            _ => panic!("expected user"),
+        }
     }
 }

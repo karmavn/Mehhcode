@@ -1143,12 +1143,22 @@ async fn check_level1_batch(
     cancel: &CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
-) -> Vec<String> {
+) -> (Vec<String>, Option<bool>) {
     if cancel.is_cancelled() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let skip_all_cargo = cargo_meta_touched || paths.iter().any(|p| is_skipped_cargo_meta_file(p));
     let mut diagnostics = Vec::new();
+    let mut saw_check = false;
+    let mut all_passed = true;
+    let mut record_outcome = |outcome: &ToolchainCheckOutcome| {
+        if !matches!(outcome, ToolchainCheckOutcome::Skipped | ToolchainCheckOutcome::NotFound) {
+            saw_check = true;
+            if !matches!(outcome, ToolchainCheckOutcome::Passed) {
+                all_passed = false;
+            }
+        }
+    };
     let mut checked_cargo_pkgs: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut checked_py: Vec<PathBuf> = Vec::new();
     let mut checked_ts: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1156,7 +1166,7 @@ async fn check_level1_batch(
 
     for path in paths {
         if cancel.is_cancelled() {
-            return diagnostics;
+            return (diagnostics, None);
         }
         let Some(canon_path) = canonical_path_within_cwd(path, cwd).await else {
             continue;
@@ -1224,6 +1234,16 @@ async fn check_level1_batch(
 
     let batch_deadline = child_remaining_ms
         .map(|rem| tokio::time::Instant::now() + std::time::Duration::from_millis(rem));
+    let budget_exhausted = || {
+        batch_deadline.is_some_and(|dl| dl <= tokio::time::Instant::now())
+    };
+    let mut noted_deadline = false;
+    let mut note_deadline = |diagnostics: &mut Vec<String>| {
+        if !noted_deadline {
+            noted_deadline = true;
+            diagnostics.push("unverified: child verification deadline exhausted".to_string());
+        }
+    };
     let next_timeout = |configured_ms: u64| -> u64 {
         let rem = batch_deadline
             .map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64);
@@ -1234,7 +1254,15 @@ async fn check_level1_batch(
         if cancel.is_cancelled() {
             break;
         }
+        if budget_exhausted() {
+            note_deadline(&mut diagnostics);
+            break;
+        }
         let rust_timeout = next_timeout(rt.verify_timeouts.rust_ms());
+        if rust_timeout == 0 {
+            note_deadline(&mut diagnostics);
+            break;
+        }
         let mut args = vec!["check".to_string()];
         if let Some(ref pkg) = pkg_name {
             args.push("-p".to_string());
@@ -1255,6 +1283,7 @@ async fn check_level1_batch(
             proxy_pool,
         )
         .await;
+        record_outcome(&outcome);
         if let Some(note) = format_toolchain_outcome("cargo check", &outcome) {
             diagnostics.push(note);
         }
@@ -1268,6 +1297,10 @@ async fn check_level1_batch(
         if cancel.is_cancelled() {
             break;
         }
+        if budget_exhausted() {
+            note_deadline(&mut diagnostics);
+            break;
+        }
         let file_str = py_path.to_string_lossy().into_owned();
         let args = vec![
             "-I".to_string(),
@@ -1278,6 +1311,10 @@ async fn check_level1_batch(
         ];
         let mut outcome = if !python_denied {
             let py_timeout = next_timeout(rt.verify_timeouts.python_ms());
+            if py_timeout == 0 {
+                note_deadline(&mut diagnostics);
+                break;
+            }
             run_sandboxed_toolchain_check(
                 "python",
                 &args,
@@ -1293,6 +1330,10 @@ async fn check_level1_batch(
         };
         if matches!(outcome, ToolchainCheckOutcome::NotFound) && !python3_denied {
             let py_timeout = next_timeout(rt.verify_timeouts.python_ms());
+            if py_timeout == 0 {
+                note_deadline(&mut diagnostics);
+                break;
+            }
             outcome = run_sandboxed_toolchain_check(
                 "python3",
                 &args,
@@ -1304,6 +1345,7 @@ async fn check_level1_batch(
             )
             .await;
         }
+        record_outcome(&outcome);
         if let Some(note) = format_toolchain_outcome("python ast check", &outcome) {
             diagnostics.push(note);
         }
@@ -1313,7 +1355,15 @@ async fn check_level1_batch(
         if cancel.is_cancelled() {
             break;
         }
+        if budget_exhausted() {
+            note_deadline(&mut diagnostics);
+            break;
+        }
         let ts_timeout = next_timeout(rt.verify_timeouts.ts_ms());
+        if ts_timeout == 0 {
+            note_deadline(&mut diagnostics);
+            break;
+        }
         let args = vec![
             tsc_script.to_string_lossy().into_owned(),
             "--noEmit".to_string(),
@@ -1330,6 +1380,7 @@ async fn check_level1_batch(
             proxy_pool,
         )
         .await;
+        record_outcome(&outcome);
         if let Some(note) = format_toolchain_outcome("tsc --noEmit", &outcome) {
             diagnostics.push(note);
         }
@@ -1339,10 +1390,27 @@ async fn check_level1_batch(
         if cancel.is_cancelled() {
             break;
         }
+        if budget_exhausted() {
+            note_deadline(&mut diagnostics);
+            break;
+        }
         let go_timeout = next_timeout(rt.verify_timeouts.go_ms());
+        if go_timeout == 0 {
+            note_deadline(&mut diagnostics);
+            break;
+        }
         let temp_gocache =
             std::env::temp_dir().join(format!("mehh-gocache-{}", uuid::Uuid::now_v7()));
-        let _ = tokio::fs::create_dir_all(&temp_gocache).await;
+        if let Err(err) = tokio::fs::create_dir_all(&temp_gocache).await {
+            let outcome = ToolchainCheckOutcome::InfrastructureError(format!(
+                "failed creating temp GOCACHE: {err}"
+            ));
+            record_outcome(&outcome);
+            if let Some(note) = format_toolchain_outcome("go vet", &outcome) {
+                diagnostics.push(note);
+            }
+            continue;
+        }
         let args = vec!["vet".to_string(), pkg_arg];
         let extra_env = vec![
             ("GOPROXY".to_string(), "off".to_string()),
@@ -1366,12 +1434,20 @@ async fn check_level1_batch(
         )
         .await;
         let _ = tokio::fs::remove_dir_all(&temp_gocache).await;
+        record_outcome(&outcome);
         if let Some(note) = format_toolchain_outcome("go vet", &outcome) {
             diagnostics.push(note);
         }
     }
 
-    diagnostics
+    let l1_passed = if saw_check && !all_passed {
+        Some(false)
+    } else if saw_check && !cancel.is_cancelled() && !noted_deadline {
+        Some(true)
+    } else {
+        None
+    };
+    (diagnostics, l1_passed)
 }
 
 /// Flushes any pending succeeded mutations for `assistant` at `finish_turn` when an
@@ -1388,11 +1464,11 @@ pub(crate) async fn flush_pending_level1(
     cancel: &CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
-) -> Option<String> {
+) -> (Option<String>, Option<bool>) {
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).take_pending_for_turn(assistant);
     if batch_paths.is_empty() {
-        return None;
+        return (None, None);
     }
     if cancel.is_cancelled()
         || !level1_enabled(rt)
@@ -1400,14 +1476,16 @@ pub(crate) async fn flush_pending_level1(
         || rt.no_approve
         || child_remaining_ms == Some(0)
     {
-        return None;
+        return (None, None);
     }
-    let insp = inspector?;
+    let Some(insp) = inspector else {
+        return (None, None);
+    };
     let mode = insp.current_permission_mode();
     let sb_cfg = sandbox_config
         .map(|sb| mehh_ai::read_recover(sb).clone())
         .unwrap_or_default();
-    let l1_notes = check_level1_batch(
+    let (l1_notes, l1_passed) = check_level1_batch(
         &batch_paths,
         cargo_meta_touched,
         cwd,
@@ -1421,13 +1499,13 @@ pub(crate) async fn flush_pending_level1(
         child_remaining_ms,
     )
     .await;
-    (!l1_notes.is_empty()).then(|| l1_notes.join("\n"))
+    ((!l1_notes.is_empty()).then(|| l1_notes.join("\n")), l1_passed)
 }
 
 /// Runs Level 0 syntax checks on the current file-mutation tool call and (when gated)
 /// Level 1 sandboxed toolchain checks on the completed batch.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn verify_modified_files(
+pub(crate) async fn verify_modified_files_with_outcome(
     after_ctx: &AfterToolCallContext,
     cwd: &Path,
     rt: AutoVerifyRuntime,
@@ -1438,23 +1516,23 @@ pub(crate) async fn verify_modified_files(
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     catalog: Option<&crate::tool_search::DeferredToolCatalog>,
     child_remaining_ms: Option<u64>,
-) -> Option<String> {
+) -> (Option<String>, Option<bool>) {
     if !matches!(
         after_ctx.tool_call.name.as_str(),
         "write" | "edit" | "apply_patch"
     ) {
-        return None;
+        return (None, None);
     }
 
     let is_last = is_last_file_mutation_in_batch(after_ctx, catalog);
     if after_ctx.is_error {
         if !is_last {
-            return None;
+            return (None, None);
         }
         let (batch_paths, cargo_meta_touched) =
             mehh_ai::lock_recover(turn_modified).take_batch_on_last_error(after_ctx);
         if batch_paths.is_empty() {
-            return None;
+            return (None, None);
         }
         let mut notes = Vec::new();
         if let Some(insp) = inspector {
@@ -1468,7 +1546,7 @@ pub(crate) async fn verify_modified_files(
                 && !rt.no_approve
                 && child_remaining_ms != Some(0)
             {
-                let l1_notes = check_level1_batch(
+                let (l1_notes, l1_passed) = check_level1_batch(
                     &batch_paths,
                     cargo_meta_touched,
                     cwd,
@@ -1483,20 +1561,20 @@ pub(crate) async fn verify_modified_files(
                 )
                 .await;
                 notes.extend(l1_notes);
+                return (
+                    (!notes.is_empty()).then(|| notes.join("\n")),
+                    l1_passed,
+                );
             }
         }
-        return if notes.is_empty() {
-            None
-        } else {
-            Some(notes.join("\n"))
-        };
+        return ((!notes.is_empty()).then(|| notes.join("\n")), None);
     }
 
     let current_paths = extract_current_paths(after_ctx, cwd);
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).record_succeeded(after_ctx, &current_paths, is_last);
     if current_paths.is_empty() && (!is_last || batch_paths.is_empty()) {
-        return None;
+        return (None, None);
     }
 
     let mut notes = Vec::new();
@@ -1506,6 +1584,7 @@ pub(crate) async fn verify_modified_files(
         }
     }
 
+    let mut l1_passed = None;
     if !batch_paths.is_empty() {
         if let Some(insp) = inspector {
             let mode = insp.current_permission_mode();
@@ -1519,7 +1598,7 @@ pub(crate) async fn verify_modified_files(
                 && !rt.no_approve
                 && child_remaining_ms != Some(0)
             {
-                let l1_notes = check_level1_batch(
+                let (l1_notes, passed) = check_level1_batch(
                     &batch_paths,
                     cargo_meta_touched,
                     cwd,
@@ -1533,16 +1612,43 @@ pub(crate) async fn verify_modified_files(
                     child_remaining_ms,
                 )
                 .await;
+                l1_passed = passed;
                 notes.extend(l1_notes);
             }
         }
     }
 
-    if notes.is_empty() {
-        None
-    } else {
-        Some(notes.join("\n"))
-    }
+    ((!notes.is_empty()).then(|| notes.join("\n")), l1_passed)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_modified_files(
+    after_ctx: &AfterToolCallContext,
+    cwd: &Path,
+    rt: AutoVerifyRuntime,
+    sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+    inspector: Option<&ToolInspectionManager>,
+    turn_modified: &std::sync::Mutex<TurnModifiedFiles>,
+    cancel: CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    catalog: Option<&crate::tool_search::DeferredToolCatalog>,
+    child_remaining_ms: Option<u64>,
+) -> Option<String> {
+    verify_modified_files_with_outcome(
+        after_ctx,
+        cwd,
+        rt,
+        sandbox_config,
+        inspector,
+        turn_modified,
+        cancel,
+        proxy_pool,
+        catalog,
+        child_remaining_ms,
+    )
+    .await
+    .0
 }
 
 /// Appends `[auto-verify]` diagnostics onto a tool result content block list before redaction/audit.
@@ -1574,6 +1680,69 @@ mod tests {
     use mehh_agent::types::AgentContext;
     use mehh_ai::ToolCall;
     use std::sync::Arc;
+
+    #[test]
+    fn dc_gate_dirty() {
+        use crate::verification_state::VerificationState;
+        let mut state = VerificationState::default();
+        let mut turn = mehh_agent::types::AgentTurnContext {
+            turn_index: 1,
+            messages: Arc::new(vec![]),
+            assistant_message: mehh_ai::faux_assistant_message("done"),
+            tool_results: vec![],
+        };
+        for path in ["README.md", "fixtures/sample.json", "docs/example.rs"] {
+            state.observe(&make_after_ctx(vec![("1", "write", path)], 0, false));
+            assert!(state.finish(&turn, 1).is_none());
+        }
+        let edit = make_after_ctx(vec![("1", "edit", "src/lib.rs")], 0, false);
+        state.observe(&edit);
+        let mut shell = make_after_ctx(vec![("2", "bash", "")], 0, false);
+        shell.args.insert("command".into(), "cargo test | tail".into());
+        state.observe(&shell);
+        shell.args.insert("command".into(), "cargo test".into());
+        shell.is_error = true;
+        state.observe(&shell);
+        turn.assistant_message.stop_reason = mehh_ai::StopReason::Error;
+        assert!(state.finish(&turn, 1).is_none());
+        turn.assistant_message.stop_reason = mehh_ai::StopReason::Stop;
+        // L1 passing records typed outcome without clearing dirty; a newer edit clears stale L1 status.
+        state.record_l1_outcome(Some(true));
+        assert_eq!(state.l1_passed, Some(true));
+        state.observe(&edit);
+        assert_eq!(state.l1_passed, None);
+        state.record_l1_outcome(Some(true));
+        assert_eq!(state.l1_passed, Some(true));
+        let first = state.finish(&turn, 1).unwrap();
+        assert!(first.inject_message.is_some());
+        // If the gate was dropped before provider delivery, nudged is NOT committed.
+        let retry = state.finish(&turn, 1).unwrap();
+        retry
+            .inject_consumed
+            .as_ref()
+            .unwrap()
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(state.finish(&turn, 1).is_none());
+        let mut state = VerificationState::default();
+        state.observe(&edit);
+        shell.is_error = false;
+        state.observe(&shell);
+        assert!(state.finish(&turn, 1).is_none());
+        state.observe(&make_after_ctx(vec![("3", "write", "package.json")], 0, false));
+        assert!(state.finish(&turn, 1).is_some());
+
+        // Bash-only git snapshot delta ignores pre-existing dirty files and flags new changes.
+        let mut snap_state = VerificationState::default();
+        let mut base = std::collections::BTreeMap::new();
+        base.insert("src/old.rs".to_string(), Some((10, 100)));
+        snap_state.set_git_baseline(Some(base.clone()));
+        snap_state.apply_git_snapshot_delta(base.clone(), false);
+        assert!(snap_state.finish(&turn, 1).is_none());
+        let mut modified = base;
+        modified.insert("src/old.rs".to_string(), Some((12, 200)));
+        snap_state.apply_git_snapshot_delta(modified, false);
+        assert!(snap_state.finish(&turn, 1).is_some());
+    }
 
     fn make_after_ctx(
         calls: Vec<(&str, &str, &str)>,
@@ -1932,7 +2101,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
         // Pre-cancelled token skips Level 1 immediately even on valid batch
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        let l1_cancelled = check_level1_batch(
+        let (l1_cancelled, cancelled_passed) = check_level1_batch(
             &[ws.join("src/lib.rs")],
             false,
             &ws,
@@ -1947,6 +2116,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
         )
         .await;
         assert!(l1_cancelled.is_empty());
+        assert_eq!(cancelled_passed, None);
     }
 
     #[tokio::test]
@@ -1987,7 +2157,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
             crate::permissions::PermissionStore::default(),
         );
 
-        let ok_diag = check_level1_batch(
+        let (ok_diag, ok_passed) = check_level1_batch(
             &[ok_py],
             false,
             dir.path(),
@@ -2002,8 +2172,9 @@ fn foo<'a>(x: &'a str) -> &'static str {
         )
         .await;
         assert!(ok_diag.is_empty(), "valid python must pass: {ok_diag:?}");
+        assert_eq!(ok_passed, Some(true));
 
-        let bad_diag = check_level1_batch(
+        let (bad_diag, bad_passed) = check_level1_batch(
             &[bad_py],
             false,
             dir.path(),
@@ -2018,6 +2189,7 @@ fn foo<'a>(x: &'a str) -> &'static str {
         )
         .await;
         assert_eq!(bad_diag.len(), 1, "{bad_diag:?}");
+        assert_eq!(bad_passed, Some(false));
         assert!(
             bad_diag[0].contains("python ast check failed") && bad_diag[0].contains("SyntaxError"),
             "must report python SyntaxError rather than missing '--': {:?}",

@@ -3,6 +3,7 @@
 //! Never writes to stdout; creates the target file exclusively without
 //! overwriting existing files or following symlinks.
 
+#[cfg(not(windows))]
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
@@ -43,7 +44,8 @@ pub(crate) fn build_summary(
 ) -> Value {
     let task_id = std::env::var("MEHH_BENCH_TASK_ID")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "local".to_string());
     let trial = std::env::var("MEHH_BENCH_TRIAL")
         .ok()
@@ -86,7 +88,7 @@ pub(crate) fn build_summary(
         "usage": usage_map,
         "compactions": ledger.compactions(),
         "repetition_loop_events": ledger.repetition_loop_events(),
-        "semantic_loop_events": Value::Null,
+        "semantic_loop_events": ledger.semantic_loop_events(),
         "wall_ms": started_at.elapsed().as_millis() as u64,
         "peak_rss_mb": linux_peak_rss_mb(),
         "incomplete_calls": ledger.incomplete_calls(),
@@ -117,13 +119,17 @@ pub(crate) fn write_summary(path: &Path, value: &Value) -> std::io::Result<()> {
             if ancestor.as_os_str().is_empty() {
                 continue;
             }
-            if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
-                if is_symlink_or_reparse(&meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "refusing to write benchmark summary through symlink/reparse parent",
-                    ));
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "refusing to write benchmark summary through symlink/reparse parent",
+                        ));
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -133,15 +139,20 @@ pub(crate) fn write_summary(path: &Path, value: &Value) -> std::io::Result<()> {
             "refusing to overwrite existing benchmark summary path",
         ));
     }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(mehh_tools::o_nofollow_flag());
-    }
-    let mut file = opts.open(path)?;
+    #[cfg(windows)]
+    let mut file = mehh_tools::create_restricted_file(path)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(mehh_tools::o_nofollow_flag());
+        }
+        opts.open(path)?
+    };
     let mut bytes = serde_json::to_vec(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     bytes.push(b'\n');

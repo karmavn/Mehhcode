@@ -83,14 +83,14 @@ fn provider_matrix() -> Vec<ProviderCase> {
             api: "openai-completions",
             provider_name: "openai",
             model_id: "gpt-4.1",
-            instance: Box::new(OpenAiCompletionsProvider::new(client)),
+            instance: Box::new(OpenAiCompletionsProvider::new(client.clone())),
         },
         ProviderCase {
             label: "openai-responses",
             api: "openai-responses",
             provider_name: "openai",
             model_id: "gpt-4.1",
-            instance: Box::new(OpenAiResponsesProvider::new()),
+            instance: Box::new(OpenAiResponsesProvider::new(client)),
         },
     ]
 }
@@ -284,5 +284,177 @@ async fn all_real_providers_reject_cloud_metadata_ssrf_urls() {
                 &["metadata", "blocked", "link-local", "private", "host", "ip"],
             );
         }
+    }
+}
+
+async fn spawn_sse_mock_server(body: &'static str) -> (String, tokio::sync::oneshot::Receiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = socket.read(&mut buf).await.unwrap_or(0);
+        let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    });
+    (format!("http://{addr}/v1"), rx)
+}
+
+#[tokio::test]
+async fn all_real_providers_redact_api_key_in_rejected_url_path() {
+    let _lock = env_lock().lock().await;
+    let _env = ProviderEnvGuard::isolate();
+
+    let api_key = "sk-contract-secret-987654";
+    let bad_url = format!("http://169.254.169.254/{api_key}/v1");
+    let options = StreamOptions {
+        api_key: Some(api_key.to_string()),
+        ..Default::default()
+    };
+
+    for case in &provider_matrix() {
+        let model = model_for_case(case, &bad_url);
+        let mut stream = case.instance.stream(
+            &model,
+            &Context::default(),
+            &options,
+            CancellationToken::new(),
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(5), stream.collect_final_message())
+            .await
+            .expect("provider must fail quickly on rejected URL")
+            .expect("provider must emit terminal Error");
+        assert_eq!(msg.stop_reason, StopReason::Error, "provider `{}`", case.label);
+        let err = msg.error_message.unwrap_or_default();
+        assert!(
+            !err.contains(api_key),
+            "provider `{}` leaked api_key from URL path: {err}",
+            case.label
+        );
+    }
+}
+
+#[tokio::test]
+async fn all_real_providers_protect_transport_headers_and_fail_on_premature_eof() {
+    let _lock = env_lock().lock().await;
+    let _env = ProviderEnvGuard::isolate();
+
+    let options = StreamOptions {
+        api_key: Some("dummy-test-key".to_string()),
+        headers: Some(std::collections::HashMap::from([
+            ("accept".to_string(), "text/plain".to_string()),
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("anthropic-version".to_string(), "1999-01-01".to_string()),
+        ])),
+        ..Default::default()
+    };
+
+    for case in &provider_matrix() {
+        let (base_url, rx) = spawn_sse_mock_server("data: {\"partial\":true}\n\n").await;
+        let mut model = model_for_case(case, &base_url);
+        model.headers = Some(std::collections::HashMap::from([
+            ("authorization".to_string(), "Bearer model-override".to_string()),
+            ("x-api-key".to_string(), "model-override".to_string()),
+        ]));
+        let mut stream = case.instance.stream(
+            &model,
+            &Context::default(),
+            &options,
+            CancellationToken::new(),
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(5), stream.collect_final_message())
+            .await
+            .expect("provider must fail quickly on premature EOF")
+            .expect("provider must emit terminal Error");
+        assert_eq!(msg.stop_reason, StopReason::Error, "provider `{}`", case.label);
+        assert!(
+            msg.error_message
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("prematurely"),
+            "provider `{}` premature EOF error: {:?}",
+            case.label,
+            msg.error_message
+        );
+        let raw_req = rx.await.unwrap().to_ascii_lowercase();
+        assert!(
+            raw_req.contains("accept: text/event-stream"),
+            "provider `{}` allowed overriding Accept: {raw_req}",
+            case.label
+        );
+        assert!(
+            raw_req.contains("content-type: application/json"),
+            "provider `{}` allowed overriding Content-Type: {raw_req}",
+            case.label
+        );
+        assert!(
+            !raw_req.contains("model-override"),
+            "provider `{}` allowed model.headers to override auth: {raw_req}",
+            case.label
+        );
+        if case.label == "anthropic" {
+            assert!(
+                raw_req.contains("anthropic-version: 2023-06-01"),
+                "anthropic allowed overriding anthropic-version: {raw_req}"
+            );
+            assert!(
+                raw_req.contains("x-api-key: dummy-test-key"),
+                "anthropic lost active x-api-key: {raw_req}"
+            );
+        } else {
+            assert!(
+                raw_req.contains("authorization: bearer dummy-test-key"),
+                "provider `{}` lost active authorization: {raw_req}",
+                case.label
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_real_providers_preserve_plain_text_sse_error_event() {
+    let _lock = env_lock().lock().await;
+    let _env = ProviderEnvGuard::isolate();
+
+    let options = StreamOptions {
+        api_key: Some("dummy-test-key".to_string()),
+        ..Default::default()
+    };
+
+    for case in &provider_matrix() {
+        let (base_url, _rx) = spawn_sse_mock_server("event: error\ndata: 502 Bad Gateway\n\n").await;
+        let mut model = model_for_case(case, &base_url);
+        model.headers = Some(std::collections::HashMap::from([
+            ("authorization".to_string(), "Bearer model-override".to_string()),
+            ("x-api-key".to_string(), "model-override".to_string()),
+        ]));
+        let mut stream = case.instance.stream(
+            &model,
+            &Context::default(),
+            &options,
+            CancellationToken::new(),
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(5), stream.collect_final_message())
+            .await
+            .expect("provider must emit plain-text SSE error promptly")
+            .expect("provider must emit terminal Error");
+        assert_eq!(msg.stop_reason, StopReason::Error, "provider `{}`", case.label);
+        let err = msg.error_message.unwrap_or_default();
+        assert!(
+            err.contains("502 Bad Gateway"),
+            "provider `{}` lost plain-text event: error message: {err}",
+            case.label
+        );
     }
 }

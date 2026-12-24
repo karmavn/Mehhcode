@@ -121,6 +121,12 @@ pub struct SubagentTool {
     pub audit_log: Option<Arc<crate::audit::SecurityAuditLog>>,
     /// Post-edit auto-verification settings inherited from parent session.
     pub auto_verify: Option<crate::post_edit_check::AutoVerifyRuntime>,
+    /// Pre-merge global L1 authority inherited from parent session (raw user opt-in + per-role ceilings).
+    pub l1_authority: Option<crate::harness_policy::GlobalL1Authority>,
+    /// Merged `auto_verify` setting (so project `Some(false)` tightening propagates to children).
+    pub merged_auto_verify: Option<bool>,
+    /// Whether this subagent runs with the parent's worker role ceiling instead of lead ceiling.
+    pub is_worker_role: bool,
     /// Shared sandbox proxy pool inherited from parent session for post-edit checks.
     pub proxy_pool: Option<Arc<mehh_sandbox::ProxyPool>>,
     /// Optional shared provider-boundary usage ledger inherited from parent session.
@@ -129,6 +135,8 @@ pub struct SubagentTool {
     pub harness_profile: Option<crate::settings::HarnessProfile>,
     /// Optional deferred catalog handle used solely to unwrap and audit `call_deferred_tool` in hooks.
     pub deferred_catalog: Option<Arc<crate::tool_search::DeferredToolCatalog>>,
+    /// Whether the parent workspace is trusted (gates git status snapshotting in coding children).
+    pub trusted: bool,
 }
 
 impl SubagentTool {
@@ -164,10 +172,14 @@ impl SubagentTool {
             sandbox_config: None,
             audit_log: None,
             auto_verify: None,
+            l1_authority: None,
+            merged_auto_verify: None,
+            is_worker_role: false,
             proxy_pool: None,
             usage_ledger: None,
             harness_profile: None,
             deferred_catalog: None,
+            trusted: false,
         }
     }
 
@@ -252,6 +264,20 @@ impl SubagentTool {
         self
     }
 
+    /// Attaches the parent session's pre-merge global L1 authority and role context so
+    /// child turns never lose raw `auto_verify: Option<bool>` or per-role Frontier ceilings.
+    pub fn with_l1_authority(
+        mut self,
+        auth: Option<crate::harness_policy::GlobalL1Authority>,
+        merged_auto_verify: Option<bool>,
+        is_worker_role: bool,
+    ) -> Self {
+        self.l1_authority = auth;
+        self.merged_auto_verify = merged_auto_verify;
+        self.is_worker_role = is_worker_role;
+        self
+    }
+
     /// Attaches the parent session's sandbox proxy pool for post-edit verification.
     pub fn with_proxy_pool(mut self, pool: Arc<mehh_sandbox::ProxyPool>) -> Self {
         self.proxy_pool = Some(pool);
@@ -282,6 +308,12 @@ impl SubagentTool {
         catalog: Option<Arc<crate::tool_search::DeferredToolCatalog>>,
     ) -> Self {
         self.deferred_catalog = catalog;
+        self
+    }
+
+    /// Propagates whether the parent workspace is trusted (fail-closed default: `false`).
+    pub fn with_trusted(mut self, trusted: bool) -> Self {
+        self.trusted = trusted;
         self
     }
 
@@ -326,10 +358,14 @@ impl SubagentTool {
             sandbox_config: self.sandbox_config.clone(),
             audit_log: self.audit_log.clone(),
             auto_verify: self.auto_verify,
+            l1_authority: self.l1_authority,
+            merged_auto_verify: self.merged_auto_verify,
+            is_worker_role: self.is_worker_role,
             proxy_pool: self.proxy_pool.clone(),
             usage_ledger: self.usage_ledger.clone(),
             harness_profile: self.harness_profile,
             deferred_catalog: self.deferred_catalog.clone(),
+            trusted: self.trusted,
         }
     }
 

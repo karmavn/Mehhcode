@@ -1,17 +1,20 @@
 //! Shared SSE HTTP stream driver for LLM providers.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::retry::{
-    drain_stream_for_keepalive, redact_error_body_with_limit, retry_failure_event,
+    collect_header_secrets, drain_stream_for_keepalive, retry_failure_event,
     send_with_retry_with_secrets, RetryPolicy, DEFAULT_STREAM_CHUNK_TIMEOUT,
 };
 use crate::sse::{SseEvent, SseParser};
-use crate::stream::AssistantEventSender;
-use crate::types::{AssistantMessageEvent, Model};
+use crate::stream::{
+    create_event_stream, redact_stream_error, AssistantEventSender, AssistantEventStream,
+};
+use crate::types::{AssistantMessage, AssistantMessageEvent, Model, StopReason, StreamOptions};
 
 /// Driver interface bridging provider-specific SSE stream state machines to the shared HTTP driver.
 pub(crate) trait SseStreamStateDriver: Send {
@@ -47,6 +50,143 @@ impl StreamChunkError for reqwest::Error {
     }
 }
 
+/// Collects credential-bearing values (API key + URL secrets + auth-like custom headers) for error redaction.
+pub(crate) fn collect_request_secrets(
+    raw_url: &str,
+    api_key: Option<&str>,
+    model_headers: Option<&HashMap<String, String>>,
+    option_headers: Option<&HashMap<String, String>>,
+) -> Vec<String> {
+    let mut secrets: Vec<String> = api_key.map(str::to_string).into_iter().collect();
+    crate::http_safety::collect_url_secrets(raw_url, &mut secrets);
+    collect_header_secrets(&mut secrets, model_headers);
+    collect_header_secrets(&mut secrets, option_headers);
+    secrets
+}
+
+/// Redacts `msg` against `secrets` and emits a terminal `AssistantMessageEvent::Error`.
+pub(crate) async fn emit_stream_error(
+    sender: &AssistantEventSender,
+    model: &Model,
+    msg: &str,
+    secrets: &[String],
+) {
+    let mut err_msg = AssistantMessage::empty_for_model(model);
+    err_msg.stop_reason = StopReason::Error;
+    err_msg.error_message = Some(redact_stream_error(secrets, msg));
+    let _ = sender
+        .send(AssistantMessageEvent::Error {
+            reason: StopReason::Error,
+            error: err_msg,
+        })
+        .await;
+}
+
+/// Records usage presence and synchronously pushes buffered events to `sender`.
+pub(crate) fn flush_events(
+    sender: &AssistantEventSender,
+    saw_input_usage: bool,
+    saw_output_usage: bool,
+    events: Vec<AssistantMessageEvent>,
+) {
+    sender.record_usage_presence(saw_input_usage, saw_output_usage);
+    for ev in events {
+        sender.push(ev);
+    }
+}
+
+/// Extracts a JSON integer field as `usize` without falling back to index `0` or truncating.
+pub(crate) fn parse_sse_index(json: &serde_json::Value, key: &str) -> Option<usize> {
+    json.get(key)
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+/// Extracts a tool call's JSON arguments string and whether it arrived as a JSON object/array.
+pub(crate) fn extract_json_arguments(val: Option<&serde_json::Value>) -> Option<(String, bool)> {
+    match val {
+        Some(serde_json::Value::String(s)) => Some((s.clone(), false)),
+        Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+            serde_json::to_string(v).ok().map(|s| (s, true))
+        }
+        _ => None,
+    }
+}
+
+/// Spawns a provider SSE stream task that collects secrets up front, validates the URL,
+/// builds headers, and drives the SSE byte stream with consistent redacted error reporting.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_sse_provider_stream<D, H, S>(
+    client: reqwest::Client,
+    model: Model,
+    options: StreamOptions,
+    api_key: Option<String>,
+    raw_url: String,
+    body_res: Result<Vec<u8>, String>,
+    build_headers: H,
+    make_state: S,
+    cancel: CancellationToken,
+) -> AssistantEventStream
+where
+    D: SseStreamStateDriver + 'static,
+    H: FnOnce(
+            &Model,
+            &StreamOptions,
+            Option<&str>,
+            &mut reqwest::header::HeaderMap,
+        ) -> Result<(), String>
+        + Send
+        + 'static,
+    S: FnOnce(&Model, Vec<String>) -> D + Send + 'static,
+{
+    let (sender, stream) = create_event_stream();
+    tokio::spawn(async move {
+        let secrets_owned = collect_request_secrets(
+            &raw_url,
+            api_key.as_deref(),
+            model.headers.as_ref(),
+            options.headers.as_ref(),
+        );
+        let body_bytes = match body_res {
+            Ok(b) => bytes::Bytes::from(b),
+            Err(msg) => {
+                emit_stream_error(&sender, &model, &msg, &secrets_owned).await;
+                return;
+            }
+        };
+        let url = match crate::http_safety::validate_provider_url(&raw_url) {
+            Ok(parsed) => parsed.to_string(),
+            Err(err) => {
+                emit_stream_error(&sender, &model, &err.to_string(), &secrets_owned).await;
+                return;
+            }
+        };
+        let mut header_map = reqwest::header::HeaderMap::new();
+        header_map.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        header_map.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("text/event-stream"),
+        );
+        if let Err(msg) = build_headers(&model, &options, api_key.as_deref(), &mut header_map) {
+            emit_stream_error(&sender, &model, &msg, &secrets_owned).await;
+            return;
+        }
+        let mut state = make_state(&model, secrets_owned.clone());
+        let req = SseStreamRequest {
+            url,
+            headers: header_map,
+            body: body_bytes,
+            secret_values: &secrets_owned,
+            model: &model,
+        };
+        run_sse_http_stream(&client, req, &mut state, sender, cancel).await;
+    });
+    stream
+}
+
 /// Executes an HTTP SSE POST request with retries and drives the resulting byte stream.
 pub(crate) async fn run_sse_http_stream<D: SseStreamStateDriver>(
     client: &reqwest::Client,
@@ -56,34 +196,30 @@ pub(crate) async fn run_sse_http_stream<D: SseStreamStateDriver>(
     cancel: CancellationToken,
 ) {
     let secret_refs: Vec<&str> = req.secret_values.iter().map(String::as_str).collect();
-    let resp = match send_with_retry_with_secrets(
-        || {
-            client
-                .post(&req.url)
-                .headers(req.headers.clone())
-                .body(req.body.clone())
+    let policy = RetryPolicy::default();
+    let resp = tokio::select! {
+        biased;
+        _ = sender.closed() => return,
+        res = send_with_retry_with_secrets(
+            || {
+                client
+                    .post(&req.url)
+                    .headers(req.headers.clone())
+                    .body(req.body.clone())
+            },
+            &policy,
+            &cancel,
+            &secret_refs,
+        ) => match res {
+            Ok(r) => r,
+            Err(failure) => {
+                sender.send(retry_failure_event(failure, req.model)).await;
+                return;
+            }
         },
-        &RetryPolicy::default(),
-        &cancel,
-        &secret_refs,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(failure) => {
-            sender.send(retry_failure_event(failure, req.model)).await;
-            return;
-        }
     };
 
-    drive_sse_byte_stream(
-        resp.bytes_stream(),
-        state,
-        sender,
-        &cancel,
-        req.secret_values,
-    )
-    .await;
+    drive_sse_byte_stream(resp.bytes_stream(), state, sender, &cancel).await;
 }
 
 /// Drives an SSE byte stream through `SseParser` and `SseStreamStateDriver` until completion or failure.
@@ -92,7 +228,6 @@ pub(crate) async fn drive_sse_byte_stream<S, B, E, D>(
     state: &mut D,
     sender: AssistantEventSender,
     cancel: &CancellationToken,
-    secret_values: &[String],
 ) where
     S: Stream<Item = Result<B, E>> + Unpin,
     B: AsRef<[u8]>,
@@ -104,7 +239,6 @@ pub(crate) async fn drive_sse_byte_stream<S, B, E, D>(
         state,
         sender,
         cancel,
-        secret_values,
         DEFAULT_STREAM_CHUNK_TIMEOUT,
     )
     .await;
@@ -114,12 +248,13 @@ async fn finish_cleared_and_send<D: SseStreamStateDriver>(
     state: &mut D,
     batch: &mut Vec<AssistantMessageEvent>,
     sender: &AssistantEventSender,
+    cancel: &CancellationToken,
 ) {
     batch.clear();
     state.finish_into(batch);
     let (has_in, has_out) = state.usage_presence();
     sender.record_usage_presence(has_in, has_out);
-    sender.send_drain(batch).await;
+    sender.send_drain_cancellable(batch, cancel).await;
 }
 
 async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
@@ -127,7 +262,6 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
     state: &mut D,
     sender: AssistantEventSender,
     cancel: &CancellationToken,
-    secret_values: &[String],
     chunk_timeout: Duration,
 ) where
     S: Stream<Item = Result<B, E>> + Unpin,
@@ -144,7 +278,10 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
             biased;
             _ = cancel.cancelled() => {
                 state.mark_aborted("Request was cancelled");
-                finish_cleared_and_send(state, &mut batch, &sender).await;
+                finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
+                return;
+            }
+            _ = sender.closed() => {
                 return;
             }
             chunk_opt = tokio::time::timeout(chunk_timeout, byte_stream.next()) => {
@@ -156,7 +293,7 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
                             state.mark_error(
                                 "SSE event exceeded maximum buffer size (16 MiB)".to_string(),
                             );
-                            finish_cleared_and_send(state, &mut batch, &sender).await;
+                            finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
                             return;
                         }
                         batch.clear();
@@ -166,7 +303,7 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
                         let done = state.is_done();
                         let (has_in, has_out) = state.usage_presence();
                         sender.record_usage_presence(has_in, has_out);
-                        if !sender.send_drain(&mut batch).await {
+                        if !sender.send_drain_cancellable(&mut batch, cancel).await {
                             return;
                         }
                         if done {
@@ -177,14 +314,8 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
                         }
                     }
                     Ok(Some(Err(e))) => {
-                        let secret_refs: Vec<&str> =
-                            secret_values.iter().map(String::as_str).collect();
-                        state.mark_error(redact_error_body_with_limit(
-                            &e.into_error_message(),
-                            &secret_refs,
-                            4096,
-                        ));
-                        finish_cleared_and_send(state, &mut batch, &sender).await;
+                        state.mark_error(e.into_error_message());
+                        finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
                         return;
                     }
                     Err(_) => {
@@ -192,7 +323,7 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
                             "Stream read timed out after {} seconds",
                             chunk_timeout.as_secs()
                         ));
-                        finish_cleared_and_send(state, &mut batch, &sender).await;
+                        finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
                         return;
                     }
                     Ok(None) => break,
@@ -203,7 +334,7 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
 
     if sse_parser.has_overflowed() {
         state.mark_error("SSE event exceeded maximum buffer size (16 MiB)".to_string());
-        finish_cleared_and_send(state, &mut batch, &sender).await;
+        finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
         return;
     }
 
@@ -225,7 +356,7 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
     state.finish_into(&mut batch);
     let (has_in, has_out) = state.usage_presence();
     sender.record_usage_presence(has_in, has_out);
-    sender.send_drain(&mut batch).await;
+    sender.send_drain_cancellable(&mut batch, cancel).await;
 }
 
 #[cfg(test)]
@@ -403,7 +534,7 @@ mod tests {
         let (sender, mut stream) = create_event_stream();
         let cancel = CancellationToken::new();
 
-        drive_sse_byte_stream(byte_stream, &mut driver, sender, &cancel, &[]).await;
+        drive_sse_byte_stream(byte_stream, &mut driver, sender, &cancel).await;
 
         assert!(driver.is_done());
         assert!(driver.received_terminal());
@@ -439,7 +570,6 @@ mod tests {
             &mut driver,
             sender,
             &cancel,
-            &[],
         )
         .await;
 
@@ -462,7 +592,6 @@ mod tests {
             &mut truncated_driver,
             sender2,
             &cancel,
-            &[],
         )
         .await;
 
@@ -491,7 +620,6 @@ mod tests {
             &mut driver,
             sender,
             &cancel,
-            &[],
         )
         .await;
 
@@ -518,7 +646,6 @@ mod tests {
             &mut driver,
             sender,
             &cancel,
-            &[],
         )
         .await;
 
@@ -550,7 +677,6 @@ mod tests {
             &mut driver,
             sender,
             &cancel,
-            &secrets,
         )
         .await;
 
@@ -568,7 +694,7 @@ mod tests {
         let cancel2 = CancellationToken::new();
         let handle = tokio::spawn(async move {
             let mut d = MockDriver::new(Vec::new());
-            drive_sse_byte_stream(byte_stream, &mut d, sender2, &cancel2, &[]).await;
+            drive_sse_byte_stream(byte_stream, &mut d, sender2, &cancel2).await;
         });
 
         let events = tokio::time::timeout(Duration::from_millis(150), async {
@@ -603,7 +729,6 @@ mod tests {
             &mut driver,
             sender,
             &cancel,
-            &[],
             Duration::from_millis(20),
         )
         .await;
@@ -615,5 +740,51 @@ mod tests {
         );
         let err_msg = stream.collect_final_message().await.unwrap();
         assert_eq!(err_msg.stop_reason, StopReason::Error);
+    }
+
+    #[tokio::test]
+    async fn sse_driver_aborts_on_dropped_receiver_and_preempts_full_channel_on_cancel() {
+        // Dropped receiver exits idle read promptly without waiting for chunk timeout.
+        let byte_stream = futures::stream::pending::<Result<Bytes, String>>();
+        let (sender, stream) = create_event_stream();
+        drop(stream);
+        let cancel = CancellationToken::new();
+        let mut driver = MockDriver::new(Vec::new());
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            drive_sse_byte_stream_with_timeout(
+                byte_stream,
+                &mut driver,
+                sender,
+                &cancel,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("dropped receiver must abort idle SSE read immediately");
+
+        // Cancel preempts blocked send_drain on a full channel.
+        let (sender2, _stream2) = crate::stream::create_event_stream_with_capacity(1);
+        let cancel2 = CancellationToken::new();
+        let dummy = AssistantMessage::empty_for_model(&Model::default());
+        assert!(sender2.push(AssistantMessageEvent::Start {
+            partial: dummy.clone(),
+        }));
+        let mut batch = vec![AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: dummy,
+        }];
+        let cancel_bg = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_bg.cancel();
+        });
+        let sent = tokio::time::timeout(
+            Duration::from_millis(200),
+            sender2.send_drain_cancellable(&mut batch, &cancel2),
+        )
+        .await
+        .expect("cancel must preempt blocked send_drain");
+        assert!(!sent);
     }
 }

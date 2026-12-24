@@ -27,6 +27,40 @@ impl ContextAccountant {
         *self = Self::default();
     }
 
+    /// Updates cached estimates when `prepare_request` replaces an already-synced
+    /// message (typically the trailing message after attaching meter/MOIM blocks).
+    pub(crate) fn record_replacement(
+        &mut self,
+        idx: usize,
+        old_msg: &Message,
+        new_msg: &Message,
+        overhead: usize,
+    ) {
+        if idx >= self.synced_len {
+            return;
+        }
+        if self.anchor.is_some_and(|(a_idx, _)| a_idx == idx) {
+            self.invalidate();
+            return;
+        }
+        let old_est = estimate_message_tokens(old_msg);
+        let new_est = estimate_message_tokens(new_msg);
+        self.unanchored_msg_tokens = self
+            .unanchored_msg_tokens
+            .saturating_sub(old_est)
+            .saturating_add(new_est);
+        if self.anchor.is_some_and(|(a_idx, _)| idx > a_idx) {
+            self.tail_tokens_after_anchor = self
+                .tail_tokens_after_anchor
+                .saturating_sub(old_est)
+                .saturating_add(new_est);
+        }
+        self.context_tokens = match self.anchor {
+            Some((_, base)) => base.saturating_add(self.tail_tokens_after_anchor),
+            None => self.unanchored_msg_tokens.saturating_add(overhead),
+        };
+    }
+
     pub(crate) fn sync(&mut self, messages: &[Message], overhead: usize) {
         if messages.len() < self.synced_len {
             self.invalidate();
@@ -67,5 +101,72 @@ impl ContextAccountant {
             Some((_, base)) => base.saturating_add(self.tail_tokens_after_anchor),
             None => self.unanchored_msg_tokens.saturating_add(overhead),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compaction::effective_context_tokens;
+    use mehh_ai::{
+        AssistantContentBlock, AssistantMessage, StopReason, TextContent, ToolResultContentBlock,
+        ToolResultMessage, Usage, UserContent, UserMessage,
+    };
+
+    #[test]
+    fn dc_accountant_record_replacement_matches_effective_tokens() {
+        let overhead = 500;
+        let user = Message::User(UserMessage {
+            content: UserContent::Text("hello".into()),
+            timestamp: 1,
+        });
+        let mut assistant = AssistantMessage {
+            content: vec![AssistantContentBlock::Text(TextContent {
+                text: "checking".into(),
+                text_signature: None,
+            })],
+            api: "openai".into(),
+            provider: "openai".into(),
+            model: "test".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: 2,
+            response_id: None,
+        };
+        assistant.usage.input = 1000;
+        let tr_orig = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "tc1".into(),
+            tool_name: "read".into(),
+            content: vec![ToolResultContentBlock::Text(TextContent {
+                text: "ok".into(),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            timestamp: 3,
+            duration_ms: None,
+            usage: None,
+        });
+        let mut tr_replaced = tr_orig.clone();
+        if let Message::ToolResult(ref mut tr) = tr_replaced {
+            tr.content.push(ToolResultContentBlock::Text(TextContent {
+                text: "[meter: turn 1/10 | ctx 1%]\n".repeat(40),
+                text_signature: None,
+            }));
+        }
+
+        let mut msgs = vec![user, Message::Assistant(assistant), tr_orig.clone()];
+        let mut acct = ContextAccountant::default();
+        acct.sync(&msgs, overhead);
+        assert_eq!(acct.context_tokens, effective_context_tokens(&msgs, overhead));
+
+        acct.record_replacement(2, &tr_orig, &tr_replaced, overhead);
+        msgs[2] = tr_replaced;
+        assert_eq!(acct.context_tokens, effective_context_tokens(&msgs, overhead));
+
+        // Next sync on unchanged length must preserve parity.
+        acct.sync(&msgs, overhead);
+        assert_eq!(acct.context_tokens, effective_context_tokens(&msgs, overhead));
     }
 }

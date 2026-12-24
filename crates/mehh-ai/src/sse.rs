@@ -70,9 +70,34 @@ impl SseParser {
         self.raw_buffer.clear();
         self.raw_buffer.shrink_to(RAW_BUFFER_INITIAL_CAP);
         self.current_event = None;
-        self.current_data.clear();
+        self.current_data = String::new();
         self.has_data = false;
         self.pending_cr = false;
+    }
+
+    fn effective_buffered_bytes_for_candidate(&self, prefix: &[u8], suffix: &[u8]) -> usize {
+        let is_event_field = if prefix.is_empty() {
+            suffix.starts_with(b"event:") || suffix == b"event"
+        } else if prefix.len() >= 6 {
+            prefix.starts_with(b"event:")
+        } else {
+            let mut probe = [0u8; 6];
+            let p_len = prefix.len();
+            probe[..p_len].copy_from_slice(prefix);
+            let copy_len = suffix.len().min(6 - p_len);
+            probe[p_len..p_len + copy_len].copy_from_slice(&suffix[..copy_len]);
+            let total = p_len + copy_len;
+            if total == 6 {
+                &probe == b"event:"
+            } else {
+                total == 5 && &probe[..5] == b"event"
+            }
+        };
+        if is_event_field {
+            self.current_data.len()
+        } else {
+            self.buffered_bytes()
+        }
     }
 
     /// Returns true if buffered SSE data exceeded `max_buffer_bytes`.
@@ -127,14 +152,13 @@ impl SseParser {
             if self.raw_buffer.is_empty() {
                 if raw_segment
                     .len()
-                    .saturating_add(self.buffered_bytes())
+                    .saturating_add(self.effective_buffered_bytes_for_candidate(&[], raw_segment))
                     > self.max_buffer_bytes
                 {
                     self.reset_on_overflow();
                     return;
                 }
-                let line_slice = raw_segment.strip_suffix(b"\r").unwrap_or(raw_segment);
-                let line = String::from_utf8_lossy(line_slice);
+                let line = String::from_utf8_lossy(raw_segment);
                 let line = self.strip_initial_bom(line.as_ref());
                 self.process_line(line, out);
             } else {
@@ -142,7 +166,9 @@ impl SseParser {
                     .raw_buffer
                     .len()
                     .saturating_add(raw_segment.len())
-                    .saturating_add(self.buffered_bytes())
+                    .saturating_add(
+                        self.effective_buffered_bytes_for_candidate(&self.raw_buffer, raw_segment),
+                    )
                     > self.max_buffer_bytes
                 {
                     self.reset_on_overflow();
@@ -150,9 +176,6 @@ impl SseParser {
                 }
                 let mut line_buf = std::mem::take(&mut self.raw_buffer);
                 line_buf.extend_from_slice(raw_segment);
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
-                }
                 {
                     let line = String::from_utf8_lossy(&line_buf);
                     let line = self.strip_initial_bom(line.as_ref());
@@ -179,7 +202,7 @@ impl SseParser {
                 .raw_buffer
                 .len()
                 .saturating_add(tail.len())
-                .saturating_add(self.buffered_bytes())
+                .saturating_add(self.effective_buffered_bytes_for_candidate(&self.raw_buffer, tail))
                 > self.max_buffer_bytes
             {
                 self.reset_on_overflow();
@@ -207,10 +230,7 @@ impl SseParser {
             return;
         }
         if !self.raw_buffer.is_empty() {
-            let mut line_bytes = std::mem::take(&mut self.raw_buffer);
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
+            let line_bytes = std::mem::take(&mut self.raw_buffer);
             let line = match String::from_utf8(line_bytes) {
                 Ok(s) => std::borrow::Cow::Owned(s),
                 Err(e) => {
@@ -315,7 +335,7 @@ impl SseParser {
             self.append_data_line("");
         } else if let Some(rest) = line.strip_prefix("event:") {
             let val = rest.strip_prefix(' ').unwrap_or(rest);
-            let next_total = self.buffered_bytes().saturating_add(val.len());
+            let next_total = self.current_data.len().saturating_add(val.len());
             if next_total > self.max_buffer_bytes {
                 self.reset_on_overflow();
                 return;
@@ -631,5 +651,33 @@ mod tests {
             "overflow reset must shrink raw_buffer back to <= {RAW_BUFFER_INITIAL_CAP}, got {}",
             parser.raw_buffer.capacity()
         );
+    }
+
+    #[test]
+    fn event_replacement_near_limit_and_current_data_shrink() {
+        // Two consecutive event: lines each > max_buffer_bytes/2 must replace rather than overflow.
+        let mut p = SseParser::with_max_buffer_bytes(40);
+        let mut ev = Vec::new();
+        p.feed_bytes_into(b"event: ", &mut ev);
+        p.feed_bytes_into(&vec![b'a'; 20], &mut ev);
+        p.feed_bytes_into(b"\n", &mut ev);
+        p.feed_bytes_into(b"event: ", &mut ev);
+        p.feed_bytes_into(&vec![b'b'; 20], &mut ev);
+        p.feed_bytes_into(b"\ndata: ok\n\n", &mut ev);
+        assert!(!p.has_overflowed());
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].event.as_deref(), Some("bbbbbbbbbbbbbbbbbbbb"));
+
+        // Overflow must release current_data backing allocation.
+        let mut p2 = SseParser::with_max_buffer_bytes(100 * 1024);
+        let mut ev2 = Vec::new();
+        let mut big = b"data: ".to_vec();
+        big.extend(std::iter::repeat_n(b'x', 80 * 1024));
+        big.push(b'\n');
+        p2.feed_bytes_into(&big, &mut ev2);
+        assert!(p2.current_data.capacity() >= 80 * 1024);
+        p2.feed_bytes_into(&vec![b'y'; 30 * 1024], &mut ev2);
+        assert!(p2.has_overflowed());
+        assert_eq!(p2.current_data.capacity(), 0);
     }
 }

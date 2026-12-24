@@ -2225,10 +2225,40 @@ fn all_llm_providers_enforce_security_session_wiring_and_contract_tests() {
         providers.iter().map(|(r, t, _)| (r, t)).collect::<Vec<_>>()
     );
 
+    let sse_driver_src = fs::read_to_string(root.join("crates/mehh-ai/src/sse_driver.rs"))
+        .expect("crates/mehh-ai/src/sse_driver.rs must exist");
+    let sse_driver_code = extract_production_views(&sse_driver_src).code_only;
+    let stream_src = fs::read_to_string(root.join("crates/mehh-ai/src/stream.rs"))
+        .expect("crates/mehh-ai/src/stream.rs must exist");
+    let stream_code = extract_production_views(&stream_src).code_only;
+    let sse_driver_validates_url = sse_driver_code.contains("fn spawn_sse_provider_stream")
+        && sse_driver_code.contains("validate_provider_url(")
+        && sse_driver_code.contains("collect_request_secrets(")
+        && sse_driver_code.contains("emit_stream_error(")
+        && sse_driver_code.contains("redact_stream_error(")
+        && stream_code.contains("MAX_ERROR_BODY_CHARS");
+
     let mut violations = Vec::new();
     for (rel, ty, code) in providers {
-        if !code.contains("validate_provider_url(") {
+        let validates_url = code.contains("validate_provider_url(")
+            || (sse_driver_validates_url && code.contains("spawn_sse_provider_stream("));
+        if !validates_url {
             violations.push(format!("{rel} ({ty}): missing `validate_provider_url(` check"));
+        }
+        if code.contains("unwrap_or(0) as usize") {
+            violations.push(format!(
+                "{rel} ({ty}): must use `parse_sse_index` instead of `.unwrap_or(0) as usize`"
+            ));
+        }
+        if code.contains("insert_custom_headers(") {
+            violations.push(format!(
+                "{rel} ({ty}): must use `insert_custom_headers_protected` for SSE streaming"
+            ));
+        }
+        if code.contains("redact_error_body_with_limit(") && code.contains(", 4096)") {
+            violations.push(format!(
+                "{rel} ({ty}): must use `MAX_ERROR_BODY_CHARS` instead of literal `4096`"
+            ));
         }
         if !contains_ident_token(by_model_body, &ty) {
             violations.push(format!("{rel} ({ty}): missing from default_provider_for_model dispatch"));
@@ -2240,10 +2270,53 @@ fn all_llm_providers_enforce_security_session_wiring_and_contract_tests() {
             violations.push(format!("{rel} ({ty}): missing from crates/mehh-ai/tests/provider_contracts.rs"));
         }
     }
+    if sse_driver_code.contains("redact_error_body_with_limit(") && sse_driver_code.contains(", 4096)") {
+        violations.push(
+            "crates/mehh-ai/src/sse_driver.rs: must use `MAX_ERROR_BODY_CHARS` instead of literal `4096`"
+                .to_string(),
+        );
+    }
     assert!(
         violations.is_empty(),
         "LlmProvider invariant violations:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn mehh_ai_has_no_duplicate_test_names_across_modules() {
+    let root = workspace_root();
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut dupes = Vec::new();
+    for (rel, abs) in collect_crate_rs_files(&root) {
+        if !rel.starts_with("crates/mehh-ai/src/") {
+            continue;
+        }
+        let src = fs::read_to_string(&abs).expect("readable mehh-ai source");
+        let lines: Vec<&str> = src.lines().collect();
+        for i in 0..lines.len() {
+            let trimmed = lines[i].trim();
+            if trimmed == "#[test]" || trimmed == "#[tokio::test]" {
+                for next in lines.iter().skip(i + 1).take(4) {
+                    let nt = next.trim();
+                    if let Some(rest) = nt.strip_prefix("async fn ").or_else(|| nt.strip_prefix("fn ")) {
+                        if let Some(name) = rest.split('(').next().map(str::trim) {
+                            if let Some(prev) = seen.insert(name.to_string(), rel.clone()) {
+                                if prev != rel {
+                                    dupes.push(format!("{name}: {prev} and {rel}"));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        dupes.is_empty(),
+        "Duplicate test names across mehh-ai modules:\n{}",
+        dupes.join("\n")
     );
 }
 
@@ -2611,6 +2684,32 @@ fn all_workspace_agent_tools_declare_explicit_read_only_and_mcp_strip_stays_in_s
         !clear_body.contains("deferred_builtin_tools"),
         "clear_deferred_mcp_tools must never mutate deferred_builtin_tools"
     );
+
+    // apply_mcp_tools must filter visible_mcp through both parent and subagent filters
+    // before extending subagent_child_tools, and all filter sites must share allowed_by_tool_filter.
+    let apply_body = extract_fn_body(&session_tools_views.code_only, "fn apply_mcp_tools(")
+        .expect("apply_mcp_tools must exist in agent_session/tools.rs");
+    assert!(
+        apply_body.contains("allowed_by_tool_filter(parent_filter")
+            && apply_body.contains("allowed_by_tool_filter(sub_filter"),
+        "apply_mcp_tools must filter visible_mcp against both tool_reload_filter and subagent_reload_filter"
+    );
+    assert!(
+        !session_tools_views.code_only.contains("mcp_allowed_by_filter"),
+        "mcp_allowed_by_filter duplicate must stay removed in favor of allowed_by_tool_filter"
+    );
+    assert!(
+        session_tools_views.code_only.matches("allowed_by_tool_filter(").count() >= 6,
+        "allowed_by_tool_filter must be defined once and used across apply_mcp_tools (x2), rebuild_tool_exposure_inner, and allowed_tools_for_subagent"
+    );
+
+    // Rebuilding child shell tools without spill_registry must fail closed (never keep parent tool on Err).
+    let build_body = extract_fn_body(&session_tools_views.code_only, "fn build_subagent_tool(")
+        .expect("build_subagent_tool must exist in agent_session/tools.rs");
+    assert!(
+        build_body.contains("retain_mut(") && build_body.contains("is_shell_tool("),
+        "build_subagent_tool must drop shell tools that fail to rebuild without parent spill_registry"
+    );
 }
 
 #[test]
@@ -2962,6 +3061,63 @@ fn subagent_tool_fields_are_forwarded_and_constructed_from_single_source() {
         missing_builders.is_empty(),
         "SubagentTool builder(s) missing in AgentSession::build_subagent_tool: {missing_builders:?}"
     );
+
+    // Subagent L1 authority & deferred batch key invariants.
+    let runner_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/subagent/runner.rs"))
+            .expect("subagent/runner.rs readable");
+    let runner_code = extract_production_views(&runner_src).code_only;
+    let resolve_body = extract_fn_body(&runner_code, "fn resolve_child_turn_policy(")
+        .expect("SubagentTool::resolve_child_turn_policy must exist");
+    assert!(
+        resolve_body.contains("resolve_turn_policy_for_role(")
+            && resolve_body.contains("l1_ceiling(")
+            && resolve_body.contains("model.tier"),
+        "resolve_child_turn_policy must preserve pre-merge GlobalL1Authority and clamp on child model.tier"
+    );
+    assert!(
+        runner_code.matches("resolve_child_turn_policy(").count() >= 2,
+        "both child startup and prepare_next_turn hook must share resolve_child_turn_policy"
+    );
+    assert!(
+        runner_code.contains("TurnModifiedFiles::with_catalog(")
+            && !runner_code.contains("TurnModifiedFiles::default()"),
+        "subagent/runner.rs must construct TurnModifiedFiles::with_catalog(self.deferred_catalog.clone())"
+    );
+    let hooks_body = extract_fn_body(&runner_code, "fn wire_child_hooks(")
+        .expect("SubagentTool::wire_child_hooks must exist");
+    assert!(
+        hooks_body.contains("|| coding"),
+        "coding subagents must attach completion gate hooks independently of auto_verify"
+    );
+    let apply_target_body = extract_fn_body(&runner_code, "fn apply_lead_worker_target(")
+        .expect("SubagentTool::apply_lead_worker_target must exist");
+    assert!(
+        apply_target_body.contains("resolve_child_turn_policy("),
+        "apply_lead_worker_target (rescue path) must refresh turn_policy via resolve_child_turn_policy"
+    );
+    let build_cfg_body = extract_fn_body(&runner_code, "fn build_child_loop_config(")
+        .expect("SubagentTool::build_child_loop_config must exist");
+    assert!(
+        build_cfg_body.contains("should_use_worker("),
+        "build_child_loop_config must compute is_worker_role dynamically from lead_worker.should_use_worker()"
+    );
+    let prep_hook_body = extract_fn_body(&runner_code, "fn build_prepare_next_turn_hook(")
+        .expect("SubagentTool::build_prepare_next_turn_hook must exist");
+    assert!(
+        prep_hook_body.contains("should_use_worker("),
+        "build_prepare_next_turn_hook must pass dynamic m.should_use_worker() instead of a frozen flag"
+    );
+    let session_mod_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/agent_session/mod.rs"))
+            .expect("agent_session/mod.rs readable");
+    let session_mod_code = extract_production_views(&session_mod_src).code_only;
+    let set_av_body = extract_fn_body(&session_mod_code, "pub fn set_auto_verify_explicit(")
+        .expect("set_auto_verify_explicit must exist");
+    assert!(
+        set_av_body.contains("self.refresh_subagent_tool()"),
+        "set_auto_verify_explicit must refresh the attached SubagentTool"
+    );
 }
 
 #[test]
@@ -3210,4 +3366,276 @@ fn schema_enums_have_production_producers_and_no_dead_variants() {
         "Schema enum production producer audit failed:\n{}",
         missing.join("\n")
     );
+}
+
+#[test]
+fn dual_core_security_and_wiring_invariants() {
+    let root = workspace_root();
+
+    // 1. ReadLimits::acquire_owned must acquire host -> web_total -> global (no cross-host HOL blocking).
+    let sched_src = fs::read_to_string(root.join("crates/mehh-agent/src/scheduling.rs"))
+        .expect("scheduling.rs readable");
+    let sched_code = extract_production_views(&sched_src).code_only;
+    let acq_body = extract_fn_body(&sched_code, "pub async fn acquire_owned(")
+        .expect("ReadLimits::acquire_owned must exist");
+    let web_arm_start = acq_body
+        .find("ConcurrencyBucket::Web(")
+        .expect("Web arm in acquire_owned");
+    let web_arm = &acq_body[web_arm_start..];
+    let host_pos = web_arm
+        .find("acquire_or_cancel(host_sem")
+        .expect("host_sem acquire in Web arm");
+    let web_total_pos = web_arm
+        .find("acquire_or_cancel(Arc::clone(&self.web_total)")
+        .expect("web_total acquire in Web arm");
+    let global_pos = web_arm
+        .find("acquire_or_cancel(Arc::clone(&self.global)")
+        .expect("global acquire in Web arm");
+    assert!(
+        host_pos < web_total_pos && web_total_pos < global_pos,
+        "ReadLimits::acquire_owned must acquire host -> web_total -> global"
+    );
+
+    // 2. bench_summary::write_summary must use create_restricted_file on Windows and o_nofollow_flag on Unix.
+    let summary_src = fs::read_to_string(root.join("crates/mehh-cli/src/bench_summary.rs"))
+        .expect("bench_summary.rs readable");
+    let summary_code = extract_production_views(&summary_src).code_only;
+    let write_body = extract_fn_body(&summary_code, "fn write_summary(")
+        .expect("bench_summary::write_summary must exist");
+    assert!(
+        write_body.contains("mehh_tools::create_restricted_file("),
+        "write_summary must use create_restricted_file on Windows to prevent reparse TOCTOU / default DACL"
+    );
+    assert!(
+        write_body.contains("mehh_tools::o_nofollow_flag("),
+        "write_summary must use o_nofollow_flag on Unix"
+    );
+
+    // 3. verification_state.rs: git --no-optional-locks, R/C checks both status bytes keeping destination path,
+    //    component check rejects Drive/Root/ParentDir, and dirtying clears stale l1_passed.
+    let vs_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/verification_state.rs"))
+            .expect("verification_state.rs readable");
+    let vs_views = extract_production_views(&vs_src);
+    assert!(
+        vs_views.comment_free.contains("--no-optional-locks")
+            && vs_views.comment_free.contains("core.fsmonitor=false"),
+        "verification_state must pass --no-optional-locks and -c core.fsmonitor=false to git"
+    );
+    assert!(
+        vs_views.code_only.contains("status[0]") && vs_views.code_only.contains("status[1]"),
+        "porcelain-z rename/copy parsing must inspect both status[0] and status[1]"
+    );
+    assert!(
+        vs_views.code_only.contains("self.l1_passed = None"),
+        "verification_state must clear stale l1_passed when new edits occur"
+    );
+    assert!(
+        vs_views.code_only.contains("Component::Normal")
+            && vs_views.code_only.contains("Component::CurDir"),
+        "file_stat_within_cwd must restrict components to Normal | CurDir"
+    );
+    let obs_body = extract_fn_body(&vs_views.code_only, "pub(crate) async fn observe_after_tool_call(")
+        .expect("observe_after_tool_call must exist in verification_state.rs");
+    let vs_snap_idx = obs_body
+        .find("snapshot_dirty_code_files(")
+        .expect("snapshot_dirty_code_files call in observe_after_tool_call");
+    let vs_snap_args = &obs_body[vs_snap_idx..];
+    let vs_snap_end = vs_snap_args
+        .find(')')
+        .expect("closing paren for snapshot_dirty_code_files");
+    assert!(
+        vs_snap_args[..vs_snap_end].contains("trusted")
+            && !vs_snap_args[..vs_snap_end]
+                .split(',')
+                .nth(1)
+                .is_some_and(|a| a.trim() == "true"),
+        "observe_after_tool_call must forward trusted, not literal true"
+    );
+    assert!(
+        obs_body.contains("!cancel.is_cancelled()")
+            && obs_body.contains("st.dirty = true")
+            && obs_body.contains("st.git_baseline = None"),
+        "observe_after_tool_call must fail closed when snapshot fails without cancellation"
+    );
+
+    // 4. agent_session/prompt.rs and subagent/runner.rs must call shared observe_after_tool_call
+    //    with after_trusted, gate git snapshot behind enabled(), and bail on cancellation.
+    let prompt_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/agent_session/prompt.rs"))
+            .expect("prompt.rs readable");
+    let prompt_code = extract_production_views(&prompt_src).code_only;
+    let snap_call_body = extract_fn_body(&prompt_code, "fn prepare_prompt_content_with_expand(")
+        .expect("prepare_prompt_content_with_expand must exist in prompt.rs");
+    assert!(
+        !snap_call_body.contains("lw.reset_for_new_prompt("),
+        "prepare_prompt_content_with_expand must not reset lead_worker on overflow/retry turns"
+    );
+    let obs_call_idx = snap_call_body
+        .find("observe_after_tool_call(")
+        .expect("observe_after_tool_call call in prepare_prompt_content_with_expand");
+    let obs_call_args = &snap_call_body[obs_call_idx..];
+    let obs_call_end = obs_call_args
+        .find(')')
+        .expect("closing paren for observe_after_tool_call");
+    assert!(
+        obs_call_args[..obs_call_end].contains("after_trusted")
+            && !obs_call_args[..obs_call_end]
+                .split(',')
+                .nth(3)
+                .is_some_and(|a| a.trim() == "true"),
+        "observe_after_tool_call in prompt.rs must receive after_trusted, not literal true"
+    );
+    let begin_ext_body = extract_fn_body(&prompt_code, "fn begin_new_external_user_prompt(")
+        .expect("begin_new_external_user_prompt must exist in prompt.rs");
+    assert!(
+        begin_ext_body.contains("verification_state::enabled(")
+            && begin_ext_body.contains("cancel.is_cancelled()"),
+        "begin_new_external_user_prompt must gate git snapshot behind enabled() and respect cancellation"
+    );
+    let prompt_ext_body = extract_fn_body(&prompt_code, "fn on_new_external_user_prompt(")
+        .expect("on_new_external_user_prompt must exist in prompt.rs");
+    assert!(
+        prompt_ext_body.contains("self.begin_new_external_user_prompt(cancel)")
+            && prompt_ext_body.contains("pending.finish(cancel).await"),
+        "on_new_external_user_prompt must delegate to begin_new_external_user_prompt and finish"
+    );
+    let prompt_expand_body = extract_fn_body(&prompt_code, "pub async fn prompt_content_with_expand(")
+        .expect("prompt_content_with_expand must exist in prompt.rs");
+    let ext_idx = prompt_expand_body
+        .find("self.on_new_external_user_prompt(&pre_cancel).await;")
+        .expect("on_new_external_user_prompt call in prompt_content_with_expand");
+    let after_ext_stmt = prompt_expand_body[ext_idx..].split('\n').skip(1).take(3).collect::<Vec<_>>().join(" ");
+    assert!(
+        after_ext_stmt.contains("pre_cancel.is_cancelled()"),
+        "prompt_content_with_expand must bail if pre_cancel fired during on_new_external_user_prompt"
+    );
+    let runner_check_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/subagent/runner.rs"))
+            .expect("subagent/runner.rs readable");
+    let runner_check_code = extract_production_views(&runner_check_src).code_only;
+    let runner_obs_idx = runner_check_code
+        .find("observe_after_tool_call(")
+        .expect("observe_after_tool_call call in subagent/runner.rs");
+    let runner_obs_args = &runner_check_code[runner_obs_idx..];
+    let runner_obs_end = runner_obs_args
+        .find(')')
+        .expect("closing paren for observe_after_tool_call in runner.rs");
+    assert!(
+        runner_obs_args[..runner_obs_end].contains("after_trusted")
+            && !runner_obs_args[..runner_obs_end]
+                .split(',')
+                .nth(3)
+                .is_some_and(|a| a.trim() == "true"),
+        "observe_after_tool_call in subagent/runner.rs must receive after_trusted, not literal true"
+    );
+    let tasks_src = fs::read_to_string(
+        root.join("crates/mehh-coding-agent/src/interactive/events/tasks.rs"),
+    )
+    .expect("interactive/events/tasks.rs readable");
+    let tasks_code = extract_production_views(&tasks_src).code_only;
+    assert!(
+        tasks_code.contains("begin_new_external_user_prompt(")
+            && !tasks_code.contains("snapshot_for_new_prompt("),
+        "TUI tasks.rs must reuse begin_new_external_user_prompt instead of duplicating snapshot logic"
+    );
+
+    // 5. classify_verification must exclude go test -c / -list / -compile / = forms in its rejection block.
+    let ep_src = fs::read_to_string(root.join("crates/mehh-execpolicy/src/lib.rs"))
+        .expect("mehh-execpolicy/src/lib.rs readable");
+    let ep_views = extract_production_views(&ep_src);
+    let cv_span = extract_fn_span(&ep_views.code_only, "fn classify_verification(")
+        .expect("classify_verification must exist");
+    let cv_cf = &ep_views.comment_free[cv_span.0..cv_span.1];
+    let rej_start = cv_cf
+        .find("args.iter().any(")
+        .expect("classify_verification flag rejection block");
+    let rej_block = &cv_cf[rej_start..];
+    for flag in ["\"-c\"", "\"-list\"", "\"-compile\"", "\"-list=\"", "\"--list=\"", "\"--collect-only=\""] {
+        assert!(
+            rej_block.contains(flag),
+            "classify_verification rejection block must explicitly exclude {flag}"
+        );
+    }
+
+    // 6. Task 16 semantic anti-loop must be gated behind MEHH_BENCH_VARIANT ("loop" | "bundle")
+    //    via one shared helper called by both parent and child (no inline duplication).
+    let ti_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/tool_inspection.rs"))
+        .expect("tool_inspection.rs readable");
+    let ti_views = extract_production_views(&ti_src);
+    let sn_span = extract_fn_span(&ti_views.code_only, "pub fn semantic_nudge_enabled(")
+        .expect("semantic_nudge_enabled helper must exist in tool_inspection.rs");
+    let sn_cf = &ti_views.comment_free[sn_span.0..sn_span.1];
+    assert!(
+        sn_cf.contains("option_env!(\"MEHH_BENCH_VARIANT\")")
+            && sn_cf.contains("\"loop\"")
+            && sn_cf.contains("\"bundle\""),
+        "semantic_nudge_enabled must gate intervention behind MEHH_BENCH_VARIANT (loop | bundle)"
+    );
+    let apply_body = extract_fn_body(&ti_views.code_only, "pub fn apply_semantic_anti_loop(")
+        .expect("apply_semantic_anti_loop helper must exist in tool_inspection.rs");
+    assert!(
+        apply_body.contains("semantic_nudge_enabled("),
+        "apply_semantic_anti_loop must enforce semantic_nudge_enabled"
+    );
+    let runner_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/subagent/runner.rs"))
+        .expect("subagent/runner.rs readable");
+    let runner_code = extract_production_views(&runner_src).code_only;
+    for (label, code) in [
+        ("agent_session/prompt.rs", &prompt_code),
+        ("subagent/runner.rs", &runner_code),
+    ] {
+        assert!(
+            code.contains("apply_semantic_anti_loop("),
+            "{label} must call the shared apply_semantic_anti_loop helper"
+        );
+        assert!(
+            !code.contains("AntiLoopPolicy::SemanticNudge"),
+            "{label} must not duplicate inline SemanticNudge intervention logic"
+        );
+        assert!(
+            code.contains("semantic_nudge_enabled("),
+            "{label} must gate record_semantic_break_outcome behind semantic_nudge_enabled"
+        );
+    }
+}
+
+#[test]
+fn verify_timeouts_wired_end_to_end() {
+    let root = workspace_root();
+    let settings_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/settings.rs"))
+        .expect("settings.rs readable");
+    let settings_code = extract_production_views(&settings_src).code_only;
+    assert!(
+        settings_code.contains("merge_verify_timeouts(")
+            && settings_code.contains("enforce_verify_timeouts_guard("),
+        "settings.rs must both merge and guard verify_timeouts per field"
+    );
+
+    let mod_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/agent_session/mod.rs"))
+        .expect("agent_session/mod.rs readable");
+    let mod_code = extract_production_views(&mod_src).code_only;
+    assert!(
+        mod_code.contains("verify_timeouts: self.settings.verify_timeouts"),
+        "agent_session/mod.rs must forward self.settings.verify_timeouts into AutoVerifyRuntime"
+    );
+
+    let prompt_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/agent_session/prompt.rs"))
+            .expect("agent_session/prompt.rs readable");
+    let prompt_code = extract_production_views(&prompt_src).code_only;
+    assert!(
+        prompt_code.contains("self.settings.verify_timeouts"),
+        "agent_session/prompt.rs must forward self.settings.verify_timeouts into AutoVerifyRuntime"
+    );
+
+    let pec_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/post_edit_check.rs"))
+        .expect("post_edit_check.rs readable");
+    let pec_code = extract_production_views(&pec_src).code_only;
+    for getter in ["rust_ms()", "python_ms()", "ts_ms()", "go_ms()"] {
+        assert!(
+            pec_code.contains(&format!("rt.verify_timeouts.{getter}")),
+            "post_edit_check.rs must consume rt.verify_timeouts.{getter}"
+        );
+    }
 }

@@ -2330,6 +2330,663 @@ impl ToolInspector for RepetitionInspector {
     }
 }
 
+/// Action returned by the sliding-window semantic anti-loop tracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticAction {
+    None,
+    Warn,
+    Break,
+}
+
+/// Returns true when a bare file extension is a common source/config extension
+/// eligible for bare `file.ext:line[:col]` normalization.
+fn is_known_source_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+            | "go" | "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx"
+            | "java" | "kt" | "kts" | "scala" | "rb" | "php" | "swift" | "cs"
+            | "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd"
+            | "toml" | "yaml" | "yml" | "json" | "jsonc" | "xml" | "html" | "css" | "scss"
+            | "sql" | "md" | "txt" | "cfg" | "ini" | "vue" | "svelte" | "zig" | "lua" | "ex" | "exs"
+    )
+}
+
+/// Scans an optional `:line[:col]` suffix starting at `pos`, returning the byte
+/// index right after the suffix when it ends at a non-alphanumeric boundary.
+fn scan_line_col_suffix(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos >= bytes.len() || bytes[pos] != b':' {
+        return None;
+    }
+    let mut j = pos + 1;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == pos + 1 {
+        return None;
+    }
+    let mut end = j;
+    if end < bytes.len() && bytes[end] == b':' {
+        let mut m = end + 1;
+        while m < bytes.len() && bytes[m].is_ascii_digit() {
+            m += 1;
+        }
+        if m > end + 1 {
+            end = m;
+        }
+    }
+    if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        return None;
+    }
+    Some(end)
+}
+
+/// Returns true when `cmd` is a single unmasked shell command segment (quote-aware):
+/// no pipelines/chaining/masking operators (`|`, `||`, `;`, `&&`, standalone `&`),
+/// newlines, command substitutions (`$(`), or backticks outside single quotes, and
+/// no unclosed quotes. Stderr/stdout redirects (`2>&1`, `>&2`, `&>`) are allowed.
+fn is_single_unmasked_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double && b == b'\\' && i + 1 < bytes.len() {
+            if matches!(bytes[i + 1], b'\\' | b'"' | b'$' | b'`') {
+                i += 2;
+                continue;
+            }
+        }
+        match b {
+            b'\'' if !in_double => in_single = true,
+            b'"' => in_double = !in_double,
+            b'\n' | b'\r' | b'`' => return false,
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => return false,
+            b'|' | b';' if !in_double => return false,
+            b'&' if !in_double => {
+                let prev_gt = i > 0 && bytes[i - 1] == b'>';
+                let next_gt = i + 1 < bytes.len() && bytes[i + 1] == b'>';
+                if !prev_gt && !next_gt {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    !in_single && !in_double
+}
+
+/// Normalizes a failure output for signature comparison: strips ANSI codes
+/// (CSI, OSC, charset), hex addresses, path tokens and explicit file/line
+/// `:line[:col]` positions, durations, collapses whitespace, and lowercases.
+/// Standalone numeric pairs like `status:404`, `exit:1`, `localhost:5432` are
+/// preserved. Only the first 8 KiB (UTF-8 safe) are considered; raw output is
+/// never retained.
+fn normalize_failure_signature(output: &str) -> String {
+    let cap = 8 * 1024;
+    let mut text = if output.len() > cap {
+        let mut end = cap;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        &output[..end]
+    } else {
+        output
+    };
+    let owned;
+    // Strip ANSI escape sequences (CSI, OSC, and charset designations).
+    if text.contains('\u{1b}') {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                match chars.next() {
+                    Some('[') => {
+                        for nc in chars.by_ref() {
+                            if ('@'..='~').contains(&nc) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        while let Some(nc) = chars.next() {
+                            if nc == '\u{07}' {
+                                break;
+                            }
+                            if nc == '\u{1b}' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some('(' | ')' | '*' | '+') => {
+                        let _ = chars.next();
+                    }
+                    Some(_) | None => {}
+                }
+            } else {
+                cleaned.push(c);
+            }
+        }
+        owned = cleaned;
+        text = &owned;
+    }
+    // Collapse path-like tokens (including Windows drive prefixes like `C:\...`
+    // and bare known-extension filenames with `:line[:col]`) to `<path>`, and
+    // strip `:line[:col]` only after those tokens or standalone `line`.
+    let is_path_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/' | b'\\' | b'~');
+    let mut path_cleaned = String::with_capacity(text.len());
+    {
+        let bytes = text.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            let is_win_drive = bytes.len() - idx >= 3
+                && bytes[idx].is_ascii_alphabetic()
+                && bytes[idx + 1] == b':'
+                && matches!(bytes[idx + 2], b'\\' | b'/')
+                && (idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric());
+            if is_win_drive || is_path_char(bytes[idx]) {
+                let start = idx;
+                if is_win_drive {
+                    idx += 2;
+                }
+                while idx < bytes.len() && is_path_char(bytes[idx]) {
+                    idx += 1;
+                }
+                let token = &text[start..idx];
+                let has_sep = token.contains('/') || token.contains('\\');
+                let is_url_authority =
+                    start > 0 && bytes[start - 1] == b':' && token.starts_with("//");
+                let looks_like_path = !is_url_authority
+                    && has_sep
+                    && token.rsplit_once('.').is_some_and(|(stem, ext)| {
+                        !ext.is_empty()
+                            && ext.len() <= 8
+                            && ext.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                            && stem.chars().any(|c| c.is_ascii_alphabetic())
+                    });
+                if looks_like_path {
+                    path_cleaned.push_str("<path>");
+                    if let Some(end) = scan_line_col_suffix(bytes, idx) {
+                        idx = end;
+                    }
+                    continue;
+                }
+                let is_bare_source_file = !has_sep
+                    && token.rsplit_once('.').is_some_and(|(stem, ext)| {
+                        !stem.is_empty()
+                            && stem.chars().any(|c| c.is_ascii_alphabetic())
+                            && is_known_source_ext(ext)
+                    });
+                if is_bare_source_file {
+                    if let Some(end) = scan_line_col_suffix(bytes, idx) {
+                        path_cleaned.push_str("<path>");
+                        idx = end;
+                        continue;
+                    }
+                }
+                path_cleaned.push_str(token);
+                if token.eq_ignore_ascii_case("line") {
+                    if let Some(end) = scan_line_col_suffix(bytes, idx) {
+                        idx = end;
+                    }
+                }
+            } else if let Some(c) = text[idx..].chars().next() {
+                path_cleaned.push(c);
+                idx += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    let text_owned = path_cleaned;
+    let text: &str = &text_owned;
+    let mut normalized = String::with_capacity(text.len());
+    let mut last_was_space = true;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Hex address 0x...
+        if b == b'0' && i + 2 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j > i + 2 {
+                if !last_was_space {
+                    normalized.push(' ');
+                }
+                normalized.push_str("0x#");
+                last_was_space = false;
+                i = j;
+                continue;
+            }
+        }
+        // :line:col or :line only immediately following a `<path>` placeholder.
+        if b == b':' && normalized.ends_with("<path>") {
+            if let Some(end) = scan_line_col_suffix(bytes, i) {
+                i = end;
+                continue;
+            }
+        }
+        // Duration like 12.3s / 45ms / 2m (bounded on both sides, known units only).
+        if b.is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut digits_end = j;
+            if j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                digits_end = k;
+            }
+            let rem = &bytes[digits_end..];
+            let unit_len = if rem.len() >= 2
+                && (rem[..2].eq_ignore_ascii_case(b"ms")
+                    || rem[..2].eq_ignore_ascii_case(b"us")
+                    || rem[..2].eq_ignore_ascii_case(b"ns"))
+            {
+                2
+            } else if rem
+                .first()
+                .is_some_and(|u| matches!(u.to_ascii_lowercase(), b's' | b'm' | b'h'))
+            {
+                1
+            } else {
+                0
+            };
+            let end = digits_end + unit_len;
+            if unit_len > 0 && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric()) {
+                i = end;
+                continue;
+            }
+        }
+        let Some(c) = text[i..].chars().next() else { break };
+        if c.is_whitespace() {
+            if !last_was_space {
+                normalized.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            for lc in c.to_lowercase() {
+                normalized.push(lc);
+            }
+            last_was_space = false;
+        }
+        i += c.len_utf8();
+    }
+    normalized.trim().to_string()
+}
+
+/// Sliding-window tracker for semantically identical tool failures.
+/// Keeps only normalized signatures of the last `window` failures (never raw output).
+#[derive(Debug, Clone)]
+pub struct SemanticAntiLoop {
+    window: usize,
+    warn_at: usize,
+    deny_at: usize,
+    recent: std::collections::VecDeque<String>,
+    events: u64,
+    break_pending: bool,
+}
+
+impl SemanticAntiLoop {
+    pub fn new(window: usize, warn_at: usize, deny_at: usize) -> Self {
+        Self {
+            window: window.max(1),
+            warn_at: warn_at.max(1),
+            deny_at: deny_at.max(warn_at.max(1)),
+            recent: std::collections::VecDeque::new(),
+            events: 0,
+            break_pending: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.recent.clear();
+        self.break_pending = false;
+    }
+
+    pub fn events(&self) -> u64 {
+        self.events
+    }
+
+    /// Whether a semantic break was reached and not yet consumed by the turn-end plumbing.
+    pub fn break_pending(&self) -> bool {
+        self.break_pending
+    }
+
+    /// Consumes the pending-break flag exactly once (take-once semantics).
+    pub fn take_break_pending(&mut self) -> bool {
+        let pending = self.break_pending;
+        self.break_pending = false;
+        pending
+    }
+
+    /// Observes one tool outcome. `family` is the tool name; `direct_pass` marks a
+    /// successful DirectVerification run which resets the window.
+    pub fn observe(&mut self, family: &str, output: &str, failed: bool, direct_pass: bool) -> SemanticAction {
+        if direct_pass {
+            self.reset();
+            return SemanticAction::None;
+        }
+        if !failed {
+            // Reset only the passing family's history; unrelated read/search passes stay no-ops.
+            if !self.recent.is_empty() {
+                self.recent.retain(|entry| {
+                    !(entry.starts_with(family) && entry[family.len()..].starts_with("::"))
+                });
+            }
+            return SemanticAction::None;
+        }
+        let sig = format!("{}::{}", family, normalize_failure_signature(output));
+        self.recent.push_back(sig.clone());
+        while self.recent.len() > self.window {
+            self.recent.pop_front();
+        }
+        let count = self.recent.iter().filter(|s| **s == sig).count();
+        if count >= self.deny_at {
+            if count == self.deny_at {
+                self.events = self.events.saturating_add(1);
+            }
+            self.break_pending = true;
+            SemanticAction::Break
+        } else if count == self.warn_at {
+            self.events = self.events.saturating_add(1);
+            SemanticAction::Warn
+        } else {
+            SemanticAction::None
+        }
+    }
+}
+
+/// Whether Task 16 `SemanticNudge` intervention is active in this build & turn policy.
+/// Mirrors Task 15's `verification_state::enabled` so isolated Phase 3 A/B runs
+/// never leak semantic warnings, terminations, or lead-worker rescue into other builds.
+pub fn semantic_nudge_enabled(policy: crate::harness_policy::AntiLoopPolicy) -> bool {
+    matches!(option_env!("MEHH_BENCH_VARIANT"), Some("loop" | "bundle"))
+        && matches!(policy, crate::harness_policy::AntiLoopPolicy::SemanticNudge { .. })
+}
+
+/// Derives the anti-loop failure family: shell commands use `executable [subcommand]`
+/// (plus `-m <module>` for python) so unrelated commands do not collapse into `"bash"`.
+pub fn semantic_tool_family(ctx: &mehh_agent::types::AfterToolCallContext) -> String {
+    if mehh_execpolicy::is_shell_tool(&ctx.tool_call.name) {
+        if let Some(cmd) = ctx.args.get("command").and_then(|c| c.as_str()) {
+            let first_seg = cmd.split(&[';', '|', '&'][..]).next().unwrap_or(cmd);
+            let words: Vec<&str> = first_seg
+                .split_ascii_whitespace()
+                .skip_while(|w| w.contains('=') && !w.starts_with('-'))
+                .collect();
+            if let Some(first) = words.first() {
+                let exec = mehh_execpolicy::executable_key(first);
+                if !exec.is_empty() {
+                    if words.get(1) == Some(&"-m") {
+                        if let Some(module) = words.get(2).copied().filter(|w| !w.starts_with('-')) {
+                            return format!("{exec} -m {module}");
+                        }
+                    }
+                    if matches!(
+                        exec.as_str(),
+                        "cargo" | "git" | "npm" | "go" | "docker" | "yarn" | "pnpm" | "pip" | "pip3" | "uv"
+                    ) {
+                        let takes_value = |flag: &str| match exec.as_str() {
+                            "git" => matches!(
+                                flag,
+                                "-C" | "-c"
+                                    | "--git-dir"
+                                    | "--work-tree"
+                                    | "--namespace"
+                                    | "--super-prefix"
+                                    | "--config-env"
+                            ),
+                            "cargo" => matches!(
+                                flag,
+                                "--manifest-path"
+                                    | "--target-dir"
+                                    | "--color"
+                                    | "--config"
+                                    | "-Z"
+                                    | "-C"
+                            ),
+                            "npm" | "yarn" | "pnpm" => matches!(
+                                flag,
+                                "--prefix"
+                                    | "-C"
+                                    | "--cwd"
+                                    | "--dir"
+                                    | "--workspace"
+                                    | "-w"
+                                    | "--filter"
+                                    | "-F"
+                                    | "--loglevel"
+                                    | "--registry"
+                                    | "--config"
+                            ),
+                            "docker" => matches!(
+                                flag,
+                                "-H" | "--host"
+                                    | "-c"
+                                    | "--context"
+                                    | "--config"
+                                    | "-l"
+                                    | "--log-level"
+                                    | "--tlscacert"
+                                    | "--tlscert"
+                                    | "--tlskey"
+                            ),
+                            "go" => flag == "-C",
+                            "pip" | "pip3" | "uv" => matches!(
+                                flag,
+                                "--python"
+                                    | "--project"
+                                    | "--directory"
+                                    | "--config-file"
+                                    | "--cache-dir"
+                                    | "--index-url"
+                                    | "--extra-index-url"
+                                    | "-i"
+                                    | "--find-links"
+                                    | "-f"
+                                    | "--color"
+                            ),
+                            _ => false,
+                        };
+                        let mut i = 1;
+                        while i < words.len() {
+                            let w = words[i];
+                            if exec == "cargo" && w.starts_with('+') {
+                                i += 1;
+                                continue;
+                            }
+                            if w == "--" {
+                                break;
+                            }
+                            if w.starts_with('-') {
+                                if !w.contains('=') && takes_value(w) {
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                                continue;
+                            }
+                            return format!("{exec} {w}");
+                        }
+                    }
+                    return exec;
+                }
+            }
+        }
+    }
+    ctx.tool_call.name.clone()
+}
+
+/// Shared parent/child hook for Task 16 semantic anti-loop tracking.
+/// Always observes passively and records `semantic_loop_events` milestones;
+/// intervenes (notice, `terminate = Some(true)`, leaving `break_pending` set
+/// for `finish_turn`) only when `semantic_nudge_enabled(policy)` is true.
+pub fn apply_semantic_anti_loop(
+    ctx: &mehh_agent::types::AfterToolCallContext,
+    outcome: &mut mehh_agent::types::AfterToolCallResult,
+    semantic: &std::sync::Mutex<SemanticAntiLoop>,
+    ledger: Option<&crate::usage_ledger::SessionUsageLedger>,
+    policy: crate::harness_policy::AntiLoopPolicy,
+) {
+    apply_semantic_anti_loop_inner(
+        ctx,
+        outcome,
+        semantic,
+        ledger,
+        semantic_nudge_enabled(policy),
+    );
+}
+
+fn apply_semantic_anti_loop_inner(
+    ctx: &mehh_agent::types::AfterToolCallContext,
+    outcome: &mut mehh_agent::types::AfterToolCallResult,
+    semantic: &std::sync::Mutex<SemanticAntiLoop>,
+    ledger: Option<&crate::usage_ledger::SessionUsageLedger>,
+    intervene: bool,
+) {
+    let failed = ctx.is_error || ctx.result.is_error == Some(true);
+    let is_shell = mehh_execpolicy::is_shell_tool(&ctx.tool_call.name);
+    let cmd_opt = ctx.args.get("command").and_then(|c| c.as_str());
+    let verification_class = if is_shell && !failed {
+        cmd_opt.map(|cmd| {
+            mehh_execpolicy::classify_verification(
+                cmd,
+                mehh_execpolicy::ShellDialect::for_tool(&ctx.tool_call.name),
+            )
+        })
+    } else {
+        None
+    };
+    let family = semantic_tool_family(ctx);
+    let direct_pass =
+        verification_class == Some(mehh_execpolicy::VerificationClass::DirectVerification);
+    if is_shell && !failed && !direct_pass {
+        let is_ver_family = matches!(
+            family.as_str(),
+            "cargo test"
+                | "go test"
+                | "npm test"
+                | "pytest"
+                | "python -m pytest"
+                | "python3 -m pytest"
+        );
+        let allow_family_reset = !is_ver_family
+            && cmd_opt.is_some_and(|cmd| {
+                verification_class != Some(mehh_execpolicy::VerificationClass::PipedVerification)
+                    && is_single_unmasked_shell_command(cmd)
+                    && !cmd.split_ascii_whitespace().any(|w| {
+                        matches!(w, "--help" | "-h" | "--version" | "--dry-run" | "--list")
+                            || w.starts_with("--list=")
+                    })
+            });
+        if !allow_family_reset {
+            return;
+        }
+    }
+    let mut text = String::new();
+    if failed {
+        const CAP: usize = 8 * 1024;
+        for block in &ctx.result.content {
+            if let mehh_ai::ToolResultContentBlock::Text(t) = block {
+                if !text.is_empty() {
+                    if text.len() >= CAP {
+                        break;
+                    }
+                    text.push('\n');
+                }
+                let remaining = CAP.saturating_sub(text.len());
+                if t.text.len() <= remaining {
+                    text.push_str(&t.text);
+                } else {
+                    let mut end = remaining;
+                    while end > 0 && !t.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.push_str(&t.text[..end]);
+                    break;
+                }
+            }
+        }
+    }
+    let (action, events_delta) = {
+        let mut anti = mehh_ai::lock_recover(semantic);
+        let before = anti.events();
+        let action = anti.observe(&family, &text, failed, direct_pass);
+        if !intervene {
+            // Drain pending break so finish_turn never triggers LeadWorker rescue
+            // when Task 16 intervention is disabled for this build/profile.
+            anti.take_break_pending();
+        }
+        (action, anti.events() - before)
+    };
+    if events_delta > 0 {
+        if let Some(ledger) = ledger {
+            ledger.record_semantic_loop_events(events_delta);
+        }
+    }
+    if !intervene {
+        return;
+    }
+    let notice = match action {
+        SemanticAction::Warn => {
+            "[harness:semantic] The same failure signature has recurred 3 times. Change strategy instead of repeating the same edit or command."
+        }
+        SemanticAction::Break => {
+            const BREAK_NOTICE: &str = "[harness:semantic] Repeated identical failure (5x). Stopping this turn to avoid an unbounded loop; change strategy or report what remains blocked.";
+            outcome.terminate = Some(true);
+            let details = outcome.details.get_or_insert_with(|| {
+                ctx.result
+                    .details
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({}))
+            });
+            if !details.is_object() {
+                let original = std::mem::replace(details, serde_json::json!({}));
+                if let Some(obj) = details.as_object_mut() {
+                    obj.insert("originalDetails".to_string(), original);
+                }
+            }
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert(
+                    "harnessSemanticBreakNotice".to_string(),
+                    serde_json::Value::String(BREAK_NOTICE.to_string()),
+                );
+            }
+            BREAK_NOTICE
+        }
+        SemanticAction::None => return,
+    };
+    // Preserve all existing content blocks (including images) when appending the notice.
+    let blocks = outcome
+        .content
+        .get_or_insert_with(|| ctx.result.content.clone());
+    blocks.push(mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+        text: notice.to_string(),
+        text_signature: None,
+    }));
+}
+
 const MAX_PERSISTED_RULE_LOG: usize = 256;
 
 #[derive(Debug, Default)]
@@ -7229,5 +7886,480 @@ mod tests {
             "interactive handler must be called before granting"
         );
         assert!(!res_interactive_grant.block, "granted interactive approval must allow");
+    }
+
+    fn err_output(text: &str) -> String {
+        text.to_string()
+    }
+
+    #[test]
+    fn dc_semantic_window_warns_on_alternating_and_breaks_on_same() {
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        let a1 = err_output("error[E0308]: mismatched types\n  --> src/foo.rs:10:5\nnote: expected `i32`, found `&str`");
+        let a2 = err_output("error[E0308]: mismatched types\n  --> src/bar.rs:99:12\nnote: expected `i32`, found `&str`");
+        let b1 = err_output("error[E0425]: cannot find value `x` in this scope\n  --> src/baz.rs:3:9");
+        let actions: Vec<SemanticAction> = [
+            anti.observe("edit", &a1, true, false),
+            anti.observe("edit", &b1, true, false),
+            anti.observe("edit", &a2, true, false),
+            anti.observe("edit", &b1, true, false),
+            anti.observe("edit", &a1, true, false),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(actions[4], SemanticAction::Warn, "A,B,A,B,A must warn at 3rd same-signature failure");
+        assert_eq!(anti.events(), 1, "one warn milestone must be counted");
+
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        let same: Vec<SemanticAction> = (0..5)
+            .map(|_| anti.observe("bash", "error[E0308]: mismatched types", true, false))
+            .collect();
+        assert_eq!(same[4], SemanticAction::Break);
+        assert_eq!(anti.events(), 2, "warn + break milestones must both be counted");
+
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        let mut last = SemanticAction::None;
+        for i in 0..8 {
+            last = anti.observe("bash", &format!("error[UNIQUE{i}]: distinct failure"), true, false);
+        }
+        let expired = anti.observe("bash", &err_output("error[E0308]: mismatched types"), true, false);
+        assert_eq!(last, SemanticAction::None);
+        assert_eq!(expired, SemanticAction::None, "signature older than the 8-failure window must not accumulate");
+    }
+
+    #[test]
+    fn dc_semantic_reset_clears_on_external_prompt_and_direct_pass_not_on_read() {
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        let err = "error[E0308]: mismatched types";
+        for _ in 0..2 {
+            assert_eq!(anti.observe("bash", err, true, false), SemanticAction::None);
+        }
+        assert_eq!(anti.observe("read", "file contents line one\nline two", false, false), SemanticAction::None);
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::Warn, "successful read must not reset the window");
+
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        for _ in 0..2 {
+            anti.observe("bash", err, true, false);
+        }
+        anti.reset();
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::None, "reset must clear history (count back to 1)");
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::None);
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::Warn, "after reset, warn needs 3 fresh failures");
+
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        for _ in 0..2 {
+            anti.observe("bash", "cargo test", true, false);
+        }
+        assert_eq!(anti.observe("bash", "cargo test", false, true), SemanticAction::None);
+        assert_eq!(anti.observe("bash", "cargo test", true, false), SemanticAction::None, "direct verification pass must reset");
+        assert_eq!(anti.observe("bash", "cargo test", true, false), SemanticAction::None);
+        assert_eq!(anti.observe("bash", "cargo test", true, false), SemanticAction::Warn);
+
+        // Passing rerun of the same failing family resets that family's history.
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        assert_eq!(anti.observe("cargo build", err, true, false), SemanticAction::None);
+        assert_eq!(anti.observe("cargo build", err, true, false), SemanticAction::None);
+        assert_eq!(anti.observe("cargo build", "Finished", false, false), SemanticAction::None);
+        assert_eq!(anti.observe("cargo build", err, true, false), SemanticAction::None, "family pass must clear prior failures for that family");
+    }
+
+    #[test]
+    fn dc_semantic_gate_interaction_nudge_does_not_reset_real_prompt_does() {
+        let mut anti = SemanticAntiLoop::new(8, 3, 5);
+        let err = "error[E0308]: mismatched types";
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::None);
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::None);
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::Warn, "harness nudge must not reset the window");
+        anti.reset();
+        assert_eq!(anti.observe("bash", err, true, false), SemanticAction::None, "real external prompt resets to count 1");
+    }
+
+    #[test]
+    fn dc_semantic_rescue_records_outcome_once_per_turn() {
+        let mut mgr = crate::lead_worker::LeadWorkerManager::new_for_test("lead-model", "worker-model", 0);
+        assert!(mgr.record_semantic_break_outcome(1, mehh_ai::StopReason::ToolUse));
+        assert!(mgr.semantic_outcome_recorded(1));
+        assert_eq!(mgr.escalation_count, 1, "semantic break must escalate exactly once");
+        assert!(!mgr.should_use_worker(), "worker turn rescued back to lead");
+        assert!(!mgr.record_semantic_break_outcome(1, mehh_ai::StopReason::ToolUse));
+        assert_eq!(mgr.escalation_count, 1, "second recording for same turn must not double-escalate");
+    }
+
+    #[test]
+    fn dc_semantic_normalize_preserves_error_codes_and_strips_durations_and_paths() {
+        let s = normalize_failure_signature(
+            "\x1b[31m123error\x1b[0m 401unauth foo1bar test_v2a addr 0x1234 ok took 12.3s (45ms, 2m) in src/foo.rs:10:5",
+        );
+        assert!(s.contains("123error"), "must not corrupt 123error: {s}");
+        assert!(s.contains("401unauth"), "must not corrupt 401unauth: {s}");
+        assert!(s.contains("foo1bar"), "must not corrupt foo1bar: {s}");
+        assert!(s.contains("test_v2a"), "must not corrupt test_v2a: {s}");
+        assert!(s.contains("0x# ok"), "must preserve space after hex placeholder: {s}");
+        assert!(!s.contains("12.3s") && !s.contains("45ms"), "must strip real durations: {s}");
+        assert!(s.contains("<path>"), "must collapse file path: {s}");
+        // Non-ASCII punctuation outside path tokens must not panic or mis-advance.
+        let unicode = normalize_failure_signature("lỗi tại src/a.rs:3:4 — 401unauth");
+        assert!(unicode.contains("401unauth") && unicode.contains("<path>"), "{unicode}");
+
+        // Preserve distinct numeric codes/ports after colons.
+        assert_ne!(
+            normalize_failure_signature("HTTP status:404"),
+            normalize_failure_signature("HTTP status:500")
+        );
+        assert_ne!(
+            normalize_failure_signature("exit:1"),
+            normalize_failure_signature("exit:2")
+        );
+        assert_ne!(
+            normalize_failure_signature("localhost:5432"),
+            normalize_failure_signature("localhost:6379")
+        );
+
+        // Windows drive-letter paths and POSIX paths normalize consistently,
+        // and bare source filenames with :line[:col] normalize consistently.
+        assert_eq!(
+            normalize_failure_signature(r"error at C:\Users\dev\src\main.rs:12:4"),
+            normalize_failure_signature("error at /home/u/src/main.rs:99:1")
+        );
+        assert_eq!(
+            normalize_failure_signature("error at C:\\Users\\dev\\src\\main.rs:12:4"),
+            "error at <path>"
+        );
+        assert_eq!(
+            normalize_failure_signature("foo.rs:10:5"),
+            normalize_failure_signature("foo.rs:20:3")
+        );
+        assert_eq!(normalize_failure_signature("foo.rs:10:5"), "<path>");
+
+        // Strip OSC sequences and charset designation escapes.
+        let osc = normalize_failure_signature("\x1b]0;title\x07\x1b(Berror[E0308]: bad\x1b]8;;https://ex.com\x1b\\link\x1b]8;;\x1b\\");
+        assert_eq!(osc, "error[e0308]: badlink");
+    }
+
+    #[test]
+    fn dc_semantic_tool_family_uses_shell_exec_and_subcommand() {
+        let make_ctx = |name: &str, cmd: Option<&str>| {
+            let args = cmd
+                .map(|c| serde_json::json!({ "command": c }).as_object().unwrap().clone())
+                .unwrap_or_default();
+            mehh_agent::types::AfterToolCallContext {
+                assistant_message: mehh_ai::faux_assistant_message(""),
+                tool_call: mehh_ai::ToolCall {
+                    id: "tc".into(),
+                    name: name.into(),
+                    arguments: args.clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                },
+                args,
+                result: mehh_agent::types::AgentToolResult {
+                    content: vec![],
+                    details: None,
+                    structured_content: None,
+                    terminate: None,
+                    is_error: Some(true),
+                    usage: None,
+                },
+                is_error: true,
+                duration_ms: Some(1),
+                context: mehh_agent::AgentContext {
+                    messages: std::sync::Arc::new(Vec::new()),
+                    tools: None,
+                },
+            }
+        };
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("RUST_LOG=debug cargo test --lib"))),
+            "cargo test"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("python3 -m pytest tests/"))),
+            "python3 -m pytest"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("git status && echo ok"))),
+            "git status"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("cargo +nightly test --lib"))),
+            "cargo test"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("pytest tests/a.py"))),
+            "pytest"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("git -C repo status"))),
+            "git status"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("cargo --manifest-path x/Cargo.toml test"))),
+            "cargo test"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("git --no-pager -c color.ui=never diff"))),
+            "git diff"
+        );
+        assert_eq!(
+            semantic_tool_family(&make_ctx("bash", Some("cargo +nightly --manifest-path x/Cargo.toml test"))),
+            "cargo test"
+        );
+        assert_eq!(semantic_tool_family(&make_ctx("read", None)), "read");
+    }
+
+    #[test]
+    fn dc_semantic_apply_preserves_non_text_blocks_and_respects_intervene_gate() {
+        let make_ctx = || {
+            let args = serde_json::json!({ "command": "cargo test" })
+                .as_object()
+                .unwrap()
+                .clone();
+            mehh_agent::types::AfterToolCallContext {
+                assistant_message: mehh_ai::faux_assistant_message(""),
+                tool_call: mehh_ai::ToolCall {
+                    id: "tc".into(),
+                    name: "bash".into(),
+                    arguments: args.clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                },
+                args,
+                result: mehh_agent::types::AgentToolResult {
+                    content: vec![
+                        mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                            text: "error[E0308]: mismatched types".into(),
+                            text_signature: None,
+                        }),
+                        mehh_ai::ToolResultContentBlock::Image(mehh_ai::ImageContent {
+                            data: "AAAA".into(),
+                            mime_type: "image/png".into(),
+                        }),
+                    ],
+                    details: None,
+                    structured_content: None,
+                    terminate: None,
+                    is_error: Some(true),
+                    usage: None,
+                },
+                is_error: true,
+                duration_ms: Some(1),
+                context: mehh_agent::AgentContext {
+                    messages: std::sync::Arc::new(Vec::new()),
+                    tools: None,
+                },
+            }
+        };
+        let ctx = make_ctx();
+
+        // Passive mode (intervene = false): counts events, never appends/terminates/leaves break_pending.
+        let anti = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        let mut outcome = mehh_agent::types::AfterToolCallResult::default();
+        for _ in 0..5 {
+            apply_semantic_anti_loop_inner(&ctx, &mut outcome, &anti, None, false);
+        }
+        assert_eq!(anti.lock().unwrap().events(), 2);
+        assert!(!anti.lock().unwrap().break_pending());
+        assert!(outcome.content.is_none());
+        assert!(outcome.terminate.is_none());
+
+        // Active mode (intervene = true): appends notice while preserving existing text + image blocks.
+        let anti = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        let mut outcome = mehh_agent::types::AfterToolCallResult::default();
+        for _ in 0..3 {
+            apply_semantic_anti_loop_inner(&ctx, &mut outcome, &anti, None, true);
+        }
+        let blocks = outcome.content.as_ref().expect("warn notice appended");
+        assert_eq!(blocks.len(), 3, "text + image + semantic notice must all be preserved");
+        assert!(matches!(blocks[1], mehh_ai::ToolResultContentBlock::Image(_)));
+        assert!(matches!(
+            &blocks[2],
+            mehh_ai::ToolResultContentBlock::Text(t) if t.text.starts_with("[harness:semantic] ")
+        ));
+        assert!(outcome.terminate.is_none());
+        assert!(
+            outcome
+                .details
+                .as_ref()
+                .and_then(|d| d.get("harnessSemanticBreakNotice"))
+                .is_none(),
+            "Warn must not set typed break notice metadata"
+        );
+        for _ in 0..2 {
+            apply_semantic_anti_loop_inner(&ctx, &mut outcome, &anti, None, true);
+        }
+        assert_eq!(outcome.terminate, Some(true));
+        assert!(
+            outcome
+                .details
+                .as_ref()
+                .and_then(|d| d.get("harnessSemanticBreakNotice"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("[harness:semantic] ")),
+            "Break must set typed harnessSemanticBreakNotice metadata"
+        );
+        assert!(anti.lock().unwrap().break_pending());
+    }
+
+    #[test]
+    fn dc_semantic_masked_shell_exit_zero_does_not_clear_failure_family() {
+        let make_shell_ctx = |cmd: &str, is_error: bool| {
+            let args = serde_json::json!({ "command": cmd })
+                .as_object()
+                .unwrap()
+                .clone();
+            mehh_agent::types::AfterToolCallContext {
+                assistant_message: mehh_ai::faux_assistant_message(""),
+                tool_call: mehh_ai::ToolCall {
+                    id: "tc".into(),
+                    name: "bash".into(),
+                    arguments: args.clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                },
+                args,
+                result: mehh_agent::types::AgentToolResult {
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                        text: if is_error {
+                            "error[E0308]: mismatched types".into()
+                        } else {
+                            "ok".into()
+                        },
+                        text_signature: None,
+                    })],
+                    details: None,
+                    structured_content: None,
+                    terminate: None,
+                    is_error: Some(is_error),
+                    usage: None,
+                },
+                is_error,
+                duration_ms: Some(1),
+                context: mehh_agent::AgentContext {
+                    messages: std::sync::Arc::new(Vec::new()),
+                    tools: None,
+                },
+            }
+        };
+
+        let anti = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        let mut outcome = mehh_agent::types::AfterToolCallResult::default();
+        // Two failures for "cargo test"
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test", true), &mut outcome, &anti, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test", true), &mut outcome, &anti, None, true);
+        // Masked exit-0 runs must NOT clear the "cargo test" family.
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test 2>&1 | tail", false), &mut outcome, &anti, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test || true", false), &mut outcome, &anti, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test; true", false), &mut outcome, &anti, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test && echo ok", false), &mut outcome, &anti, None, true);
+        // Non-verifying single shell commands must NOT clear verification failure families.
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test --no-run", false), &mut outcome, &anti, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test --help", false), &mut outcome, &anti, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test --list", false), &mut outcome, &anti, None, true);
+        // 3rd failure must still trigger Warn.
+        let mut warn_outcome = mehh_agent::types::AfterToolCallResult::default();
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test", true), &mut warn_outcome, &anti, None, true);
+        assert!(
+            warn_outcome.content.is_some(),
+            "masked or non-verifying shell exit 0 must not clear prior cargo test failures"
+        );
+        // Other verification families must also ignore NonVerification probes.
+        let anti_py = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        apply_semantic_anti_loop_inner(&make_shell_ctx("pytest", true), &mut outcome, &anti_py, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("pytest", true), &mut outcome, &anti_py, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("pytest --collect-only", false), &mut outcome, &anti_py, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("PYTEST_ADDOPTS=--collect-only pytest", false), &mut outcome, &anti_py, None, true);
+        let mut py_warn = mehh_agent::types::AfterToolCallResult::default();
+        apply_semantic_anti_loop_inner(&make_shell_ctx("pytest", true), &mut py_warn, &anti_py, None, true);
+        assert!(py_warn.content.is_some(), "pytest non-verification probe must not reset window");
+
+        let anti_go = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        apply_semantic_anti_loop_inner(&make_shell_ctx("go test ./...", true), &mut outcome, &anti_go, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("go test ./...", true), &mut outcome, &anti_go, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("go test -c ./...", false), &mut outcome, &anti_go, None, true);
+        let mut go_warn = mehh_agent::types::AfterToolCallResult::default();
+        apply_semantic_anti_loop_inner(&make_shell_ctx("go test ./...", true), &mut go_warn, &anti_go, None, true);
+        assert!(go_warn.content.is_some(), "go test -c must not reset window");
+
+        let anti_npm = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        apply_semantic_anti_loop_inner(&make_shell_ctx("npm test", true), &mut outcome, &anti_npm, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("npm test", true), &mut outcome, &anti_npm, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("npm test --dry-run", false), &mut outcome, &anti_npm, None, true);
+        let mut npm_warn = mehh_agent::types::AfterToolCallResult::default();
+        apply_semantic_anti_loop_inner(&make_shell_ctx("npm test", true), &mut npm_warn, &anti_npm, None, true);
+        assert!(npm_warn.content.is_some(), "npm test --dry-run must not reset window");
+
+        let anti_build = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo build", true), &mut outcome, &anti_build, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo build", true), &mut outcome, &anti_build, None, true);
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo build --help", false), &mut outcome, &anti_build, None, true);
+        let mut build_warn = mehh_agent::types::AfterToolCallResult::default();
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo build", true), &mut build_warn, &anti_build, None, true);
+        assert!(build_warn.content.is_some(), "cargo build --help must not reset window");
+        // Direct verification pass DOES clear the window.
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test", false), &mut outcome, &anti, None, true);
+        let mut fresh_outcome = mehh_agent::types::AfterToolCallResult::default();
+        apply_semantic_anti_loop_inner(&make_shell_ctx("cargo test", true), &mut fresh_outcome, &anti, None, true);
+        assert!(fresh_outcome.content.is_none(), "direct pass must reset failure count");
+
+        // Quoted shell metacharacters are still a single unmasked command.
+        assert!(is_single_unmasked_shell_command("echo \"a | b; c && d\""));
+        assert!(is_single_unmasked_shell_command("echo 'a || $(b) `c`'"));
+        assert!(is_single_unmasked_shell_command("cargo build 2>&1"));
+        assert!(!is_single_unmasked_shell_command("cargo test | tail"));
+        assert!(!is_single_unmasked_shell_command("cargo test || true"));
+        assert!(!is_single_unmasked_shell_command("cargo test\ntrue"));
+        assert!(!is_single_unmasked_shell_command("echo \"$(true)\""));
+        assert!(!is_single_unmasked_shell_command("cargo test &"));
+    }
+
+    #[test]
+    fn dc_semantic_break_preserves_non_object_details_with_notice() {
+        let args = serde_json::json!({ "command": "cargo test" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::ToolCall {
+                id: "tc".into(),
+                name: "bash".into(),
+                arguments: args.clone(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args,
+            result: mehh_agent::types::AgentToolResult {
+                content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                    text: "error[E0308]: mismatched types".into(),
+                    text_signature: None,
+                })],
+                details: Some(serde_json::json!(["raw", "array"])),
+                structured_content: None,
+                terminate: None,
+                is_error: Some(true),
+                usage: None,
+            },
+            is_error: true,
+            duration_ms: Some(1),
+            context: mehh_agent::AgentContext {
+                messages: std::sync::Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let anti = std::sync::Mutex::new(SemanticAntiLoop::new(8, 3, 5));
+        let mut outcome = mehh_agent::types::AfterToolCallResult::default();
+        for _ in 0..5 {
+            apply_semantic_anti_loop_inner(&ctx, &mut outcome, &anti, None, true);
+        }
+        assert_eq!(outcome.terminate, Some(true));
+        let details = outcome.details.expect("break must attach details object");
+        assert_eq!(details.get("originalDetails"), Some(&serde_json::json!(["raw", "array"])));
+        assert!(
+            details
+                .get("harnessSemanticBreakNotice")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("[harness:semantic] ")),
+            "non-object details must still carry harnessSemanticBreakNotice: {details}"
+        );
     }
 }

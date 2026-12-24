@@ -29,6 +29,9 @@ pub struct LeadWorkerManager {
     pub consecutive_tool_errors: u8,
     /// Lead turns granted per rescue window.
     pub rescue_turns: usize,
+    /// Turn index whose semantic-break outcome was already recorded by
+    /// `finish_turn`. `prepare_next_turn` must not record the same turn again.
+    pub semantic_recorded_turn: Option<usize>,
     pub lead_provider: Arc<dyn LlmProvider>,
     pub worker_provider: Option<Arc<dyn LlmProvider>>,
     pub lead_api_key: Option<String>,
@@ -54,6 +57,7 @@ impl LeadWorkerManager {
             sticky: false,
             consecutive_tool_errors: 0,
             rescue_turns: DEFAULT_LEAD_RESCUE_TURNS,
+            semantic_recorded_turn: None,
             lead_provider,
             worker_provider,
             lead_api_key: None,
@@ -155,6 +159,26 @@ impl LeadWorkerManager {
         }
     }
 
+    /// Records a semantic-break outcome at most once per turn index.
+    /// Returns true when this call recorded (first caller wins).
+    pub fn record_semantic_break_outcome(
+        &mut self,
+        turn_index: usize,
+        stop_reason: StopReason,
+    ) -> bool {
+        if self.semantic_recorded_turn == Some(turn_index) {
+            return false;
+        }
+        self.semantic_recorded_turn = Some(turn_index);
+        self.record_turn_outcome(stop_reason, true);
+        true
+    }
+
+    /// Whether `finish_turn` already recorded an outcome for `turn_index`.
+    pub fn semantic_outcome_recorded(&self, turn_index: usize) -> bool {
+        self.semantic_recorded_turn == Some(turn_index)
+    }
+
     pub fn record_turn_outcome(&mut self, stop_reason: StopReason, is_repetition_break: bool) {
         let was_worker_turn = self.should_use_worker();
         if was_worker_turn
@@ -204,6 +228,7 @@ impl LeadWorkerManager {
         self.escalation_count = 0;
         self.locked_to_lead = false;
         self.consecutive_tool_errors = 0;
+        self.semantic_recorded_turn = None;
     }
 }
 

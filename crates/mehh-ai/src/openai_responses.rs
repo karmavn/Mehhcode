@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
-use crate::http_safety::insert_custom_headers;
-use crate::retry::redact_error_body_with_limit;
+use crate::http_safety::non_empty_trimmed;
 use crate::retry::default_http_client;
 use crate::sse::SseEvent;
-use crate::sse_driver::{run_sse_http_stream, SseStreamRequest, SseStreamStateDriver};
-use crate::stream::{create_event_stream, AssistantEventSender, AssistantEventStream, LlmProvider};
+use crate::sse_driver::{
+    extract_json_arguments, flush_events, parse_sse_index, spawn_sse_provider_stream,
+    SseStreamStateDriver,
+};
+use crate::stream::{AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::streaming_json::ToolCallArgumentsStream;
 use crate::types::*;
 
@@ -17,17 +19,15 @@ pub struct OpenAiResponsesProvider {
 }
 
 impl OpenAiResponsesProvider {
-    /// Creates a new OpenAI Responses provider with default HTTP client.
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a new OpenAI Responses provider with the given HTTP client.
+    pub fn new(client: reqwest::Client) -> Self {
+        Self { client }
     }
 }
 
 impl Default for OpenAiResponsesProvider {
     fn default() -> Self {
-        Self {
-            client: default_http_client(),
-        }
+        Self::new(default_http_client())
     }
 }
 
@@ -36,8 +36,13 @@ fn openai_responses_url(base_url: &str) -> String {
         base_url,
         crate::openai::DEFAULT_OPENAI_BASE_URL,
     );
+    let host = reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| crate::http_safety::normalized_url_host(&u));
     let extra: &[&str] = if path.ends_with("/responses") {
         &[]
+    } else if path.is_empty() && host.as_deref() == Some("api.openai.com") {
+        &["v1", "responses"]
     } else {
         &["responses"]
     };
@@ -66,116 +71,29 @@ impl LlmProvider for OpenAiResponsesProvider {
         options: &StreamOptions,
         cancel: tokio_util::sync::CancellationToken,
     ) -> AssistantEventStream {
-        let (sender, stream) = create_event_stream();
-        let client = self.client.clone();
         let model = model.clone();
         let options = options.clone();
+        let api_key = non_empty_trimmed(options.api_key.as_deref());
+        let raw_url = openai_responses_url(&model.base_url);
         let body_res =
             serde_json::to_vec(&build_openai_responses_request_ref(&model, context, &options))
                 .map_err(|e| format!("Failed to serialize request body: {e}"));
 
-        tokio::spawn(async move {
-            let body_bytes = match body_res {
-                Ok(b) => bytes::Bytes::from(b),
-                Err(msg) => {
-                    let mut err_msg = AssistantMessage::empty_for_model(&model);
-                    err_msg.stop_reason = StopReason::Error;
-                    err_msg.error_message = Some(msg);
-                    let _ = sender
-                        .send(AssistantMessageEvent::Error {
-                            reason: StopReason::Error,
-                            error: err_msg,
-                        })
-                        .await;
-                    return;
-                }
-            };
-            let raw_url = openai_responses_url(&model.base_url);
-            let url = match crate::http_safety::validate_provider_url(&raw_url) {
-                Ok(parsed) => parsed.to_string(),
-                Err(e) => {
-                    let mut err_msg = AssistantMessage::empty_for_model(&model);
-                    err_msg.stop_reason = StopReason::Error;
-                    err_msg.error_message = Some(e.to_string());
-                    let _ = sender
-                        .send(AssistantMessageEvent::Error {
-                            reason: StopReason::Error,
-                            error: err_msg,
-                        })
-                        .await;
-                    return;
-                }
-            };
-
-            let api_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
-            let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
-            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
-            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
-            let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-
-            let mut header_map = reqwest::header::HeaderMap::new();
-            header_map.insert(
-                reqwest::header::CONTENT_TYPE,
-                reqwest::header::HeaderValue::from_static("application/json"),
-            );
-            header_map.insert(
-                reqwest::header::ACCEPT,
-                reqwest::header::HeaderValue::from_static("text/event-stream"),
-            );
-            crate::openai::insert_affinity_headers(&mut header_map, &model, &options);
-            if let Some(ref key) = api_key {
-                match reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
-                    Ok(val) => {
-                        header_map.insert(reqwest::header::AUTHORIZATION, val);
-                    }
-                    Err(e) => {
-                        let mut err_msg = AssistantMessage::empty_for_model(&model);
-                        err_msg.stop_reason = StopReason::Error;
-                        err_msg.error_message = Some(redact_error_body_with_limit(
-                            &format!("Invalid authorization header: {e}"),
-                            &secret_refs,
-                            4096,
-                        ));
-                        let _ = sender
-                            .send(AssistantMessageEvent::Error {
-                                reason: StopReason::Error,
-                                error: err_msg,
-                            })
-                            .await;
-                        return;
-                    }
-                }
-            }
-            if let Err(e) = insert_custom_headers(&mut header_map, model.headers.as_ref())
-                .and_then(|_| insert_custom_headers(&mut header_map, options.headers.as_ref()))
-            {
-                let mut err_msg = AssistantMessage::empty_for_model(&model);
-                err_msg.stop_reason = StopReason::Error;
-                err_msg.error_message =
-                    Some(redact_error_body_with_limit(&e, &secret_refs, 4096));
-                let _ = sender
-                    .send(AssistantMessageEvent::Error {
-                        reason: StopReason::Error,
-                        error: err_msg,
-                    })
-                    .await;
-                return;
-            }
-
-            let mut state = OpenAiResponsesStreamState::new(&model);
-            state.set_secrets(secrets_owned.clone());
-
-            let req = SseStreamRequest {
-                url,
-                headers: header_map,
-                body: body_bytes,
-                secret_values: &secrets_owned,
-                model: &model,
-            };
-            run_sse_http_stream(&client, req, &mut state, sender, cancel).await;
-        });
-
-        stream
+        spawn_sse_provider_stream(
+            self.client.clone(),
+            model,
+            options,
+            api_key,
+            raw_url,
+            body_res,
+            crate::openai::insert_openai_headers,
+            |model, secrets| {
+                let mut state = OpenAiResponsesStreamState::new(model);
+                state.set_secrets(secrets);
+                state
+            },
+            cancel,
+        )
     }
 }
 
@@ -299,7 +217,7 @@ pub(crate) fn build_openai_responses_request_ref(
                             "role": "user",
                             "content": [{
                                 "type": "input_text",
-                                "text": sanitized,
+                                "text": format!("[System]\n{sanitized}"),
                             }],
                         }));
                     }
@@ -309,27 +227,29 @@ pub(crate) fn build_openai_responses_request_ref(
                 has_seen_non_system = true;
                 let content: Vec<serde_json::Value> = match &u.content {
                     UserContent::Text(text) => {
-                        vec![serde_json::json!({
-                            "type": "input_text",
-                            "text": sanitize_surrogates_cow(text),
-                        })]
+                        if text.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![serde_json::json!({
+                                "type": "input_text",
+                                "text": sanitize_surrogates_cow(text),
+                            })]
+                        }
                     }
                     UserContent::Blocks(blocks) => blocks
                         .iter()
-                        .map(|b| match b {
-                            UserContentBlock::Text(tc) => {
+                        .filter_map(|b| match b {
+                            UserContentBlock::Text(tc) => (!tc.text.is_empty()).then(|| {
                                 serde_json::json!({
                                     "type": "input_text",
                                     "text": sanitize_surrogates_cow(&tc.text),
                                 })
-                            }
-                            UserContentBlock::Image(img) => {
-                                serde_json::json!({
-                                    "type": "input_image",
-                                    "detail": "auto",
-                                    "image_url": format!("data:{};base64,{}", img.mime_type, img.data),
-                                })
-                            }
+                            }),
+                            UserContentBlock::Image(img) => Some(serde_json::json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": format!("data:{};base64,{}", img.mime_type, img.data),
+                            })),
                         })
                         .collect(),
                 };
@@ -482,15 +402,7 @@ pub(crate) fn build_openai_responses_request_ref(
     }
 
     let mut req_map = serde_json::Map::new();
-    let base_host = reqwest::Url::parse(model.base_url.trim())
-        .ok()
-        .and_then(|u| crate::http_safety::normalized_url_host(&u));
-    let is_codex_oauth = (model.provider.trim().eq_ignore_ascii_case("openai-chatgpt")
-        || model.provider.trim().eq_ignore_ascii_case("openai-codex"))
-        && matches!(
-            base_host.as_deref(),
-            Some("chatgpt.com") | Some("www.chatgpt.com")
-        );
+    let is_codex_oauth = crate::openai::is_chatgpt_oauth_host(&model.provider, &model.base_url);
 
     req_map.insert("model".to_string(), serde_json::json!(model.id));
     req_map.insert("stream".to_string(), serde_json::json!(true));
@@ -565,65 +477,36 @@ pub(crate) fn build_openai_responses_request_ref(
 
     let bare_id_lower = model.id.trim().to_ascii_lowercase();
     let bare_id_lower = bare_id_lower.rsplit('/').next().unwrap_or(&bare_id_lower);
-    let is_reasoning = model.reasoning || crate::model_discovery::is_openai_o_series(bare_id_lower);
+    let is_reasoning = crate::openai::is_openai_reasoning_model(model, bare_id_lower);
+    let resolved_effort = is_reasoning
+        .then_some(options.reasoning)
+        .flatten()
+        .and_then(|level| crate::openai::openai_reasoning_effort_value(model, level));
+    let effort_is_none = resolved_effort
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case("none"));
 
-    let supports_temperature = model
-        .compat
-        .as_ref()
-        .and_then(|c| c.supports_temperature)
-        .unwrap_or(!is_reasoning);
-    if supports_temperature {
+    if crate::openai::openai_supports_temperature(model, is_reasoning, effort_is_none) {
         if let Some(temp) = options.temperature {
             req_map.insert("temperature".to_string(), serde_json::json!(temp));
         }
     }
     if is_reasoning {
-        let wants_summary =
-            is_codex_oauth || options.thinking_display == Some(AnthropicThinkingDisplay::Summarized);
-        if options.reasoning == Some(ThinkingLevel::Off) {
-            if let Some(effort) =
-                crate::openai::openai_reasoning_effort_value(model, ThinkingLevel::Off)
-            {
-                let mut off_obj = serde_json::Map::new();
-                off_obj.insert("effort".to_string(), serde_json::json!(effort));
-                if wants_summary && !effort.eq_ignore_ascii_case("none") {
-                    off_obj.insert("summary".to_string(), serde_json::json!("auto"));
-                }
-                req_map.insert(
-                    "reasoning".to_string(),
-                    serde_json::Value::Object(off_obj),
-                );
-                if !effort.eq_ignore_ascii_case("none") {
-                    req_map.insert(
-                        "include".to_string(),
-                        serde_json::json!(["reasoning.encrypted_content"]),
-                    );
-                }
-            } else {
-                // Locked reasoning model ignores Off; keep encrypted_content for stateless replay.
-                if wants_summary {
-                    req_map.insert(
-                        "reasoning".to_string(),
-                        serde_json::json!({ "summary": "auto" }),
-                    );
-                }
-                req_map.insert(
-                    "include".to_string(),
-                    serde_json::json!(["reasoning.encrypted_content"]),
-                );
-            }
-        } else {
-            let mut is_none_effort = false;
+        let suppressed_by_map = options.reasoning.is_some_and(|level| {
+            model
+                .thinking_level_map
+                .as_ref()
+                .and_then(|m| crate::types::lookup_thinking_level_map(m, level))
+                == Some(None)
+        });
+        if !suppressed_by_map {
+            let wants_summary = is_codex_oauth
+                || options.thinking_display == Some(AnthropicThinkingDisplay::Summarized);
             let mut reasoning_obj = serde_json::Map::new();
-            if let Some(level) = options.reasoning {
-                if let Some(effort) = crate::openai::openai_reasoning_effort_value(model, level) {
-                    reasoning_obj.insert("effort".to_string(), serde_json::json!(effort));
-                    if effort.eq_ignore_ascii_case("none") {
-                        is_none_effort = true;
-                    }
-                }
+            if let Some(effort) = resolved_effort.as_deref() {
+                reasoning_obj.insert("effort".to_string(), serde_json::json!(effort));
             }
-            if !is_none_effort && wants_summary {
+            if !effort_is_none && wants_summary {
                 reasoning_obj.insert("summary".to_string(), serde_json::json!("auto"));
             }
             if !reasoning_obj.is_empty() {
@@ -632,7 +515,7 @@ pub(crate) fn build_openai_responses_request_ref(
                     serde_json::Value::Object(reasoning_obj),
                 );
             }
-            if !is_none_effort {
+            if !effort_is_none {
                 req_map.insert(
                     "include".to_string(),
                     serde_json::json!(["reasoning.encrypted_content"]),
@@ -654,7 +537,6 @@ pub(crate) fn build_openai_responses_request_ref(
 enum OutputSlot {
     Thinking {
         content_index: usize,
-        id: String,
         last_summary_index: Option<u64>,
     },
     Text {
@@ -672,10 +554,11 @@ pub struct OpenAiResponsesStreamState {
     model: Model,
     output: AssistantMessage,
     started: bool,
-    pub done: bool,
-    pub received_terminal: bool,
+    done: bool,
+    received_terminal: bool,
     slots: HashMap<usize, OutputSlot>,
     secrets: Vec<String>,
+    refusal_buffer: String,
     saw_input_usage: bool,
     saw_output_usage: bool,
     raw_input_tokens: Option<u64>,
@@ -696,6 +579,7 @@ impl OpenAiResponsesStreamState {
             received_terminal: false,
             slots: HashMap::new(),
             secrets: Vec::new(),
+            refusal_buffer: String::new(),
             saw_input_usage: false,
             saw_output_usage: false,
             raw_input_tokens: None,
@@ -732,31 +616,53 @@ impl OpenAiResponsesStreamState {
         );
     }
 
+    fn ensure_started(&mut self, events: &mut Vec<AssistantMessageEvent>) {
+        if !self.started {
+            self.started = true;
+            events.push(AssistantMessageEvent::Start {
+                partial: self.output.clone(),
+            });
+        }
+    }
+
     fn update_usage(&mut self, usage: &serde_json::Value) {
+        let mut input_changed = false;
+        let mut output_changed = false;
         if let Some(raw_input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
             self.saw_input_usage = true;
+            input_changed = self.raw_input_tokens.is_some_and(|prev| prev != raw_input);
             self.raw_input_tokens = Some(raw_input);
         }
         if let Some(raw_output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
             self.saw_output_usage = true;
+            output_changed = self.raw_output_tokens.is_some_and(|prev| prev != raw_output);
             self.raw_output_tokens = Some(raw_output);
         }
         if let Some(raw_total) = usage.get("total_tokens").and_then(|v| v.as_u64()) {
             self.raw_total_tokens = Some(raw_total);
+        } else if input_changed || output_changed {
+            self.raw_total_tokens = None;
         }
-        if let Some(raw_cached) = usage
-            .get("input_tokens_details")
+        let raw_details = usage.get("input_tokens_details");
+        let details = raw_details.filter(|d| d.is_object());
+        let clear_details = input_changed || raw_details.is_some();
+        if let Some(raw_cached) = details
             .and_then(|d| d.get("cached_tokens"))
             .and_then(|v| v.as_u64())
         {
             self.raw_cached_tokens = Some(raw_cached);
+        } else if clear_details {
+            // A revised input_tokens total or details object that omits cached_tokens
+            // must not keep subtracting a stale cached count from an earlier chunk.
+            self.raw_cached_tokens = None;
         }
-        if let Some(raw_cw) = usage
-            .get("input_tokens_details")
+        if let Some(raw_cw) = details
             .and_then(|d| d.get("cache_write_tokens"))
             .and_then(|v| v.as_u64())
         {
             self.raw_cache_write_tokens = Some(raw_cw);
+        } else if clear_details {
+            self.raw_cache_write_tokens = None;
         }
 
         let input = self.raw_input_tokens.unwrap_or(0);
@@ -779,24 +685,30 @@ impl OpenAiResponsesStreamState {
     pub fn process_chunk(&mut self, data: &str, sender: &AssistantEventSender) {
         let mut batch = Vec::new();
         self.process_chunk_into(data, &mut batch);
-        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
-        for ev in batch {
-            sender.push(ev);
-        }
+        flush_events(sender, self.saw_input_usage, self.saw_output_usage, batch);
     }
 
-    /// Processes a raw SSE data payload string, appending produced events to `events`.
-    pub fn process_chunk_into(&mut self, data: &str, events: &mut Vec<AssistantMessageEvent>) {
+    fn process_sse_event_inner(
+        &mut self,
+        event_name: Option<&str>,
+        data: &str,
+        events: &mut Vec<AssistantMessageEvent>,
+    ) {
         if self.done {
             return;
         }
         let trimmed = data.trim();
         if trimmed.is_empty() {
+            if event_name == Some("error") {
+                self.received_terminal = true;
+                self.mark_error("OpenAI Responses error");
+                self.finish_into_inner(events);
+            }
             return;
         }
         if trimmed == "[DONE]" {
             self.received_terminal = true;
-            self.finish_into(events);
+            self.finish_into_inner(events);
             return;
         }
 
@@ -804,33 +716,41 @@ impl OpenAiResponsesStreamState {
             Ok(v) => v,
             Err(e) => {
                 self.received_terminal = true;
-                self.mark_error(format!("Malformed OpenAI Responses SSE JSON payload: {e}"));
-                self.finish_into(events);
+                let msg = if event_name == Some("error") {
+                    trimmed.to_string()
+                } else {
+                    format!("Malformed OpenAI Responses SSE JSON payload: {e}")
+                };
+                self.mark_error(msg);
+                self.finish_into_inner(events);
                 return;
             }
         };
 
-        let ev_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let json_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let ev_type = if !json_type.is_empty() {
+            json_type
+        } else {
+            event_name.filter(|s| !s.is_empty()).unwrap_or("")
+        };
         if let Some(err_val) = json.get("error").filter(|v| !v.is_null()) {
             if ev_type != "response.failed" && ev_type != "error" {
                 self.received_terminal = true;
                 let err_msg = err_val
                     .get("message")
                     .and_then(|m| m.as_str())
-                    .or_else(|| err_val.as_str())
-                    .or_else(|| json.get("message").and_then(|m| m.as_str()))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| err_val.as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        json.get("message")
+                            .and_then(|m| m.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("OpenAI Responses error");
                 self.mark_error(err_msg);
                 self.finish_into(events);
                 return;
             }
-        }
-
-        if !self.started {
-            self.started = true;
-            events.push(AssistantMessageEvent::Start {
-                partial: self.output.clone(),
-            });
         }
 
         match ev_type {
@@ -843,13 +763,22 @@ impl OpenAiResponsesStreamState {
                         self.update_usage(usage);
                     }
                 }
+                self.ensure_started(events);
             }
             "response.output_item.added" => {
-                let output_index = json
-                    .get("output_index")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize)
-                    .unwrap_or_else(|| self.slots.keys().max().map_or(0, |m| m + 1));
+                self.ensure_started(events);
+                let output_index = parse_sse_index(&json, "output_index").unwrap_or_else(|| {
+                    self.slots
+                        .keys()
+                        .max()
+                        .copied()
+                        .and_then(|m| m.checked_add(1))
+                        .unwrap_or_else(|| {
+                            (0..=usize::MAX)
+                                .find(|k| !self.slots.contains_key(k))
+                                .unwrap_or(0)
+                        })
+                });
                 if let Some(item) = json.get("item") {
                     let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let item_id = item
@@ -878,7 +807,6 @@ impl OpenAiResponsesStreamState {
                                 output_index,
                                 OutputSlot::Thinking {
                                     content_index,
-                                    id: item_id,
                                     last_summary_index: None,
                                 },
                             );
@@ -951,10 +879,9 @@ impl OpenAiResponsesStreamState {
                 }
             }
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
-                let output_index = json
-                    .get("output_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let Some(output_index) = parse_sse_index(&json, "output_index") else {
+                    return;
+                };
                 let summary_index = (ev_type == "response.reasoning_summary_text.delta")
                     .then(|| json.get("summary_index").and_then(|v| v.as_u64()))
                     .flatten();
@@ -1000,12 +927,31 @@ impl OpenAiResponsesStreamState {
                 }
             }
             "response.output_text.delta" | "response.refusal.delta" => {
-                let output_index = json
-                    .get("output_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                self.ensure_started(events);
+                let Some(output_index) = parse_sse_index(&json, "output_index") else {
+                    return;
+                };
+                let is_refusal = ev_type == "response.refusal.delta";
                 let delta = json.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                 if !delta.is_empty() {
+                    if is_refusal {
+                        if !self.output.stop_reason.is_terminal_failure() {
+                            self.output.stop_reason = StopReason::Refusal;
+                        }
+                        let remaining = crate::retry::MAX_ERROR_BODY_BYTES
+                            .saturating_sub(self.refusal_buffer.len());
+                        if remaining > 0 {
+                            if delta.len() <= remaining {
+                                self.refusal_buffer.push_str(delta);
+                            } else {
+                                let mut end = remaining;
+                                while !delta.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                self.refusal_buffer.push_str(&delta[..end]);
+                            }
+                        }
+                    }
                     if let Some(OutputSlot::Text { content_index, .. }) =
                         self.slots.get(&output_index)
                     {
@@ -1024,10 +970,10 @@ impl OpenAiResponsesStreamState {
                 }
             }
             "response.function_call_arguments.delta" => {
-                let output_index = json
-                    .get("output_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                self.ensure_started(events);
+                let Some(output_index) = parse_sse_index(&json, "output_index") else {
+                    return;
+                };
                 let delta = json.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                 if !delta.is_empty() {
                     if let Some(OutputSlot::ToolCall {
@@ -1047,47 +993,38 @@ impl OpenAiResponsesStreamState {
                 }
             }
             "response.function_call_arguments.done" => {
-                let output_index = json
-                    .get("output_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
-                let done_args_str: Option<String> = match json.get("arguments") {
-                    Some(serde_json::Value::String(s)) => Some(s.clone()),
-                    Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
-                        serde_json::to_string(v).ok()
-                    }
-                    _ => None,
+                self.ensure_started(events);
+                let Some(output_index) = parse_sse_index(&json, "output_index") else {
+                    return;
                 };
+                let done_args_str = extract_json_arguments(json.get("arguments")).map(|(s, _)| s);
                 if let Some(args_str) = done_args_str.as_deref() {
                     if let Some(OutputSlot::ToolCall { content_index, stream }) =
                         self.slots.get_mut(&output_index)
                     {
-                        let delta = if args_str.starts_with(stream.text()) {
-                            let d = &args_str[stream.text().len()..];
-                            if !d.is_empty() {
-                                Some(d.to_string())
+                        if !stream.has_overflowed() {
+                            let delta = if args_str.starts_with(stream.text()) {
+                                let d = &args_str[stream.text().len()..];
+                                (!d.is_empty()).then(|| d.to_string())
                             } else {
                                 None
+                            };
+                            stream.replace(args_str);
+                            if let Some(d) = delta {
+                                events.push(AssistantMessageEvent::ToolCallDelta {
+                                    content_index: *content_index,
+                                    delta: d,
+                                    partial: self.output.metadata_clone(),
+                                });
                             }
-                        } else {
-                            None
-                        };
-                        stream.replace(args_str);
-                        if let Some(d) = delta {
-                            events.push(AssistantMessageEvent::ToolCallDelta {
-                                content_index: *content_index,
-                                delta: d,
-                                partial: self.output.metadata_clone(),
-                            });
                         }
                     }
                 }
             }
             "response.output_item.done" => {
-                let output_index = json
-                    .get("output_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let Some(output_index) = parse_sse_index(&json, "output_index") else {
+                    return;
+                };
                 let item = json.get("item");
                 if let Some(slot) = self.slots.remove(&output_index) {
                     self.close_slot(slot, item, events);
@@ -1102,6 +1039,7 @@ impl OpenAiResponsesStreamState {
                         self.update_usage(usage);
                     }
                 }
+                self.ensure_started(events);
             }
             "response.completed" => {
                 self.received_terminal = true;
@@ -1113,6 +1051,7 @@ impl OpenAiResponsesStreamState {
                         self.update_usage(usage);
                     }
                 }
+                self.ensure_started(events);
                 if !self.output.stop_reason.is_terminal_failure() {
                     if self
                         .output
@@ -1178,9 +1117,14 @@ impl OpenAiResponsesStreamState {
                     .and_then(|e| {
                         e.get("message")
                             .and_then(|m| m.as_str())
-                            .or_else(|| e.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| e.as_str().filter(|s| !s.is_empty()))
                     })
-                    .or_else(|| json.get("message").and_then(|m| m.as_str()))
+                    .or_else(|| {
+                        json.get("message")
+                            .and_then(|m| m.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("OpenAI Responses error");
                 self.mark_error(err_msg);
                 self.finish_into(events);
@@ -1193,10 +1137,7 @@ impl OpenAiResponsesStreamState {
     pub fn finish(&mut self, sender: &AssistantEventSender) -> AssistantMessage {
         let mut batch = Vec::new();
         let out = self.finish_into(&mut batch);
-        sender.record_usage_presence(self.saw_input_usage, self.saw_output_usage);
-        for ev in batch {
-            sender.push(ev);
-        }
+        flush_events(sender, self.saw_input_usage, self.saw_output_usage, batch);
         out
     }
 
@@ -1209,7 +1150,6 @@ impl OpenAiResponsesStreamState {
         match slot {
             OutputSlot::Thinking {
                 content_index,
-                id,
                 ..
             } => {
                 if let Some(item_obj) = item {
@@ -1235,8 +1175,9 @@ impl OpenAiResponsesStreamState {
                             .and_then(|v| v.as_str())
                             .is_some_and(|s| !s.is_empty());
                         if has_encrypted {
-                            tc.thinking_signature =
-                                Some(serde_json::to_string(item_obj).unwrap_or(id));
+                            if let Ok(serialized) = serde_json::to_string(item_obj) {
+                                tc.thinking_signature = Some(serialized);
+                            }
                         }
                     }
                 }
@@ -1254,31 +1195,37 @@ impl OpenAiResponsesStreamState {
                 });
             }
             OutputSlot::Text { content_index, id } => {
+                let mut refusal_to_mark: Option<String> = None;
                 if let Some(item_obj) = item {
                     if let Some(AssistantContentBlock::Text(tc)) =
                         self.output.content.get_mut(content_index)
                     {
-                        if tc.text.is_empty() {
-                            if let Some(content_arr) =
-                                item_obj.get("content").and_then(|c| c.as_array())
-                            {
-                                let t_text = content_arr
-                                    .iter()
-                                    .filter_map(|p| {
-                                        p.get("text")
-                                            .and_then(|v| v.as_str())
-                                            .filter(|s| !s.is_empty())
-                                            .or_else(|| {
-                                                p.get("refusal")
-                                                    .and_then(|v| v.as_str())
-                                                    .filter(|s| !s.is_empty())
-                                            })
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("");
-                                if !t_text.is_empty() {
-                                    tc.text = t_text;
+                        if let Some(content_arr) =
+                            item_obj.get("content").and_then(|c| c.as_array())
+                        {
+                            let mut refusal_parts = Vec::new();
+                            let mut text_parts = Vec::new();
+                            for p in content_arr {
+                                if let Some(t) = p
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    text_parts.push(t);
+                                } else if let Some(r) = p
+                                    .get("refusal")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    refusal_parts.push(r);
+                                    text_parts.push(r);
                                 }
+                            }
+                            if tc.text.is_empty() && !text_parts.is_empty() {
+                                tc.text = text_parts.join("");
+                            }
+                            if !refusal_parts.is_empty() {
+                                refusal_to_mark = Some(refusal_parts.join(""));
                             }
                         }
                         let effective_sig = if !id.is_empty() {
@@ -1293,6 +1240,16 @@ impl OpenAiResponsesStreamState {
                         if let Some(sig) = effective_sig {
                             tc.text_signature = Some(sig);
                         }
+                    }
+                }
+                if let Some(refusal_text) = refusal_to_mark {
+                    if !self.output.stop_reason.is_terminal_failure() {
+                        crate::stream::mark_stream_status(
+                            &mut self.output,
+                            &self.secrets,
+                            StopReason::Refusal,
+                            &refusal_text,
+                        );
                     }
                 }
                 let content = if let Some(AssistantContentBlock::Text(tc)) =
@@ -1313,16 +1270,12 @@ impl OpenAiResponsesStreamState {
                 mut stream,
             } => {
                 if let Some(item_obj) = item {
-                    match item_obj.get("arguments") {
-                        Some(serde_json::Value::String(args_str)) if !args_str.is_empty() => {
-                            stream.replace(args_str);
+                    if let Some((args_str, is_obj)) =
+                        extract_json_arguments(item_obj.get("arguments"))
+                    {
+                        if (is_obj || !args_str.is_empty()) && !stream.has_overflowed() {
+                            stream.replace(&args_str);
                         }
-                        Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
-                            if let Ok(serialized) = serde_json::to_string(v) {
-                                stream.replace(&serialized);
-                            }
-                        }
-                        _ => {}
                     }
                 }
                 let (args, err) = stream.finish();
@@ -1382,8 +1335,25 @@ impl OpenAiResponsesStreamState {
         }
     }
 
-    /// Closes any remaining active blocks and appends the terminal completion event to `events`.
-    pub fn finish_into(&mut self, events: &mut Vec<AssistantMessageEvent>) -> AssistantMessage {
+    /// Processes a raw SSE data payload string, appending produced events to `events`.
+    pub fn process_chunk_into(&mut self, data: &str, events: &mut Vec<AssistantMessageEvent>) {
+        self.process_sse_event_inner(None, data, events);
+    }
+
+    fn finish_into_inner(&mut self, events: &mut Vec<AssistantMessageEvent>) {
+        if !self.refusal_buffer.is_empty() {
+            let raw = std::mem::take(&mut self.refusal_buffer);
+            if !self.output.stop_reason.is_terminal_failure()
+                || self.output.stop_reason == StopReason::Refusal
+            {
+                crate::stream::mark_stream_status(
+                    &mut self.output,
+                    &self.secrets,
+                    StopReason::Refusal,
+                    &raw,
+                );
+            }
+        }
         let mut indices: Vec<usize> = self.slots.keys().copied().collect();
         indices.sort_unstable();
 
@@ -1417,14 +1387,18 @@ impl OpenAiResponsesStreamState {
                 });
             }
         }
+    }
 
+    /// Closes any remaining active blocks and appends the terminal completion event to `events`.
+    pub fn finish_into(&mut self, events: &mut Vec<AssistantMessageEvent>) -> AssistantMessage {
+        self.finish_into_inner(events);
         self.output.clone()
     }
 }
 
 impl SseStreamStateDriver for OpenAiResponsesStreamState {
     fn process_sse_event(&mut self, ev: &SseEvent, out: &mut Vec<AssistantMessageEvent>) {
-        self.process_chunk_into(&ev.data, out);
+        self.process_sse_event_inner(ev.event.as_deref(), &ev.data, out);
     }
 
     fn mark_error(&mut self, msg: String) {
@@ -1436,7 +1410,7 @@ impl SseStreamStateDriver for OpenAiResponsesStreamState {
     }
 
     fn finish_into(&mut self, out: &mut Vec<AssistantMessageEvent>) {
-        let _ = OpenAiResponsesStreamState::finish_into(self, out);
+        self.finish_into_inner(out);
     }
 
     fn usage_presence(&self) -> (bool, bool) {
@@ -1473,6 +1447,7 @@ fn process_openai_responses_sse_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::create_event_stream;
 
     fn test_responses_model() -> Model {
         Model {
@@ -2056,7 +2031,7 @@ mod tests {
             })],
             tools: None,
         };
-        let provider = OpenAiResponsesProvider::new();
+        let provider = OpenAiResponsesProvider::default();
         let stream = provider.stream(
             &model,
             &context,
@@ -2305,7 +2280,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_block_tool_call_delta_preserves_prior_blocks() {
+    fn responses_multi_block_tool_call_delta_preserves_prior_blocks() {
         let model = test_responses_model();
         let mut state = OpenAiResponsesStreamState::new(&model);
         let mut events = Vec::new();
@@ -2445,7 +2420,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_chat_and_responses_gate_cache_params_by_host_provider_and_model() {
+    fn openai_responses_gates_cache_params_by_host_provider_and_model() {
         let gpt41 = crate::catalog::resolve_model("openai-responses", Some("gpt-4.1"))
             .expect("openai-responses/gpt-4.1");
         let long_opts = StreamOptions {
@@ -2540,7 +2515,7 @@ mod tests {
         );
         assert_eq!(input.len(), 2);
         assert_eq!(input[1]["role"], "user");
-        assert_eq!(input[1]["content"][0]["text"], "Mid-turn compaction or reminder");
+        assert_eq!(input[1]["content"][0]["text"], "[System]\nMid-turn compaction or reminder");
     }
 
     #[test]
@@ -2591,7 +2566,7 @@ mod tests {
         let input = req["input"].as_array().expect("input array");
         assert_eq!(input.len(), 3);
         assert_eq!(input[2]["role"], "user");
-        assert_eq!(input[2]["content"][0]["text"], "Mid-turn notice");
+        assert_eq!(input[2]["content"][0]["text"], "[System]\nMid-turn notice");
     }
 
     #[test]
@@ -2988,5 +2963,309 @@ mod tests {
             build_openai_responses_request_ref(&model, ContextRef::from(&ctx), &opts),
             build_openai_responses_request(&model, &ctx, &opts)
         );
+    }
+
+    #[test]
+    fn dc_responses_revised_input_clears_stale_cached_tokens() {
+        let model = Model {
+            id: "gpt-4.1".to_string(),
+            name: "GPT-4.1".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        };
+        let mut st = OpenAiResponsesStreamState::new(&model);
+        st.update_usage(&serde_json::json!({
+            "input_tokens": 14,
+            "total_tokens": 14,
+            "input_tokens_details": { "cached_tokens": 4, "cache_write_tokens": 2 }
+        }));
+        assert_eq!(st.output.usage.input, 8);
+        assert_eq!(st.output.usage.cache_read, 4);
+        assert_eq!(st.output.usage.cache_write, 2);
+        assert_eq!(st.output.usage.total_tokens, 14);
+
+        st.update_usage(&serde_json::json!({
+            "input_tokens": 20,
+            "output_tokens": 5
+        }));
+        assert_eq!(st.output.usage.input, 20);
+        assert_eq!(st.output.usage.cache_read, 0);
+        assert_eq!(st.output.usage.cache_write, 0);
+        assert_eq!(st.output.usage.output, 5);
+        assert_eq!(st.output.usage.total_tokens, 25);
+
+        // Same-total revised details object must clear omitted sub-fields.
+        st.update_usage(&serde_json::json!({
+            "input_tokens": 20,
+            "input_tokens_details": { "cached_tokens": 6, "cache_write_tokens": 3 }
+        }));
+        assert_eq!(st.output.usage.input, 11);
+        assert_eq!(st.output.usage.cache_read, 6);
+        assert_eq!(st.output.usage.cache_write, 3);
+
+        st.update_usage(&serde_json::json!({
+            "input_tokens": 20,
+            "input_tokens_details": { "cached_tokens": 2 }
+        }));
+        assert_eq!(st.output.usage.input, 18);
+        assert_eq!(st.output.usage.cache_read, 2);
+        assert_eq!(st.output.usage.cache_write, 0);
+
+        st.update_usage(&serde_json::json!({
+            "input_tokens": 20,
+            "input_tokens_details": { "cached_tokens": 5 }
+        }));
+        assert_eq!(st.output.usage.cache_read, 5);
+        st.update_usage(&serde_json::json!({
+            "input_tokens": 20,
+            "input_tokens_details": null
+        }));
+        assert_eq!(st.output.usage.cache_read, 0);
+        assert_eq!(st.output.usage.input, 20);
+    }
+
+    #[test]
+    fn responses_tool_args_overflow_survives_shorter_done_events() {
+        let model = Model {
+            id: "gpt-4.1".to_string(),
+            name: "GPT-4.1".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        };
+        let mut st = OpenAiResponsesStreamState::new(&model);
+        let mut ev = Vec::new();
+        st.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "type": "function_call", "call_id": "call_1", "name": "write" }
+            })
+            .to_string(),
+            &mut ev,
+        );
+        let chunk = serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "delta": "a".repeat(1024 * 1024)
+        })
+        .to_string();
+        for _ in 0..17 {
+            st.process_chunk_into(&chunk, &mut ev);
+        }
+        st.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 0,
+                "arguments": "{}"
+            })
+            .to_string(),
+            &mut ev,
+        );
+        st.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": { "type": "function_call", "call_id": "call_1", "name": "write", "arguments": "{}" }
+            })
+            .to_string(),
+            &mut ev,
+        );
+        let msg = st.finish_into(&mut ev);
+        assert_eq!(msg.stop_reason, StopReason::ToolUse);
+        match msg.content.first() {
+            Some(AssistantContentBlock::ToolCall(tc)) => {
+                assert!(tc.arguments.is_empty());
+                assert!(
+                    tc.arguments_error
+                        .as_deref()
+                        .is_some_and(|m| m.contains("exceeded maximum size")),
+                    "expected overflow error on tc.arguments_error, got {:?}",
+                    tc.arguments_error
+                );
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn responses_wave3_fixes_url_refusal_off_null_start_order_and_event_error() {
+        // 1. Bare official host URL adds /v1 before /responses.
+        assert_eq!(
+            openai_responses_url("https://api.openai.com"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            openai_responses_url("https://api.openai.com?foo=bar"),
+            "https://api.openai.com/v1/responses?foo=bar"
+        );
+
+        // 2. thinking_level_map["off"] = null suppresses reasoning and include.
+        let mut model = test_responses_model();
+        model.reasoning = true;
+        model.thinking_level_map = Some(HashMap::from([("off".to_string(), None)]));
+        let req_off = build_openai_responses_request(
+            &model,
+            &Context::default(),
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Off),
+                thinking_display: Some(AnthropicThinkingDisplay::Summarized),
+                ..Default::default()
+            },
+        );
+        assert!(req_off.get("reasoning").is_none(), "{req_off}");
+        assert!(req_off.get("include").is_none(), "{req_off}");
+
+        // 3. Start event carries response_id from response.created.
+        let mut st = OpenAiResponsesStreamState::new(&model);
+        let mut ev = Vec::new();
+        st.process_chunk_into(
+            r#"{"type":"response.created","response":{"id":"resp_42"}}"#,
+            &mut ev,
+        );
+        match ev.first() {
+            Some(AssistantMessageEvent::Start { partial }) => {
+                assert_eq!(partial.response_id.as_deref(), Some("resp_42"));
+            }
+            other => panic!("expected Start with response_id, got {other:?}"),
+        }
+
+        // 4. First-event response.failed does not emit Start before Error; empty error.message falls back.
+        let mut st_err = OpenAiResponsesStreamState::new(&model);
+        let mut ev_err = Vec::new();
+        st_err.process_chunk_into(
+            r#"{"type":"response.failed","error":{"message":""},"message":"upstream down"}"#,
+            &mut ev_err,
+        );
+        assert!(
+            !ev_err
+                .iter()
+                .any(|e| matches!(e, AssistantMessageEvent::Start { .. })),
+            "must not emit Start before first-event Error"
+        );
+        assert_eq!(st_err.output.stop_reason, StopReason::Error);
+        assert_eq!(st_err.output.error_message.as_deref(), Some("upstream down"));
+
+        // 5. SSE event: error with JSON lacking type/error still terminates with error.
+        let mut st_hdr = OpenAiResponsesStreamState::new(&model);
+        let mut ev_hdr = Vec::new();
+        st_hdr.process_sse_event(
+            &SseEvent {
+                event: Some("error".to_string()),
+                data: r#"{"message":"proxy timeout"}"#.to_string(),
+            },
+            &mut ev_hdr,
+        );
+        assert_eq!(st_hdr.output.stop_reason, StopReason::Error);
+        assert_eq!(st_hdr.output.error_message.as_deref(), Some("proxy timeout"));
+
+        // 6. response.refusal.delta sets StopReason::Refusal and redacts secrets.
+        let mut st_ref = OpenAiResponsesStreamState::new(&model);
+        st_ref.set_secrets(vec!["SECRET_KEY_123".to_string()]);
+        let mut ev_ref = Vec::new();
+        st_ref.process_chunk_into(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m1"}}"#,
+            &mut ev_ref,
+        );
+        st_ref.process_chunk_into(
+            r#"{"type":"response.refusal.delta","output_index":0,"delta":"blocked SECRET_KEY_123"}"#,
+            &mut ev_ref,
+        );
+        st_ref.process_chunk_into(r#"{"type":"response.completed"}"#, &mut ev_ref);
+        let msg_ref = st_ref.finish_into(&mut ev_ref);
+        assert_eq!(msg_ref.stop_reason, StopReason::Refusal);
+        let err_txt = msg_ref.error_message.unwrap_or_default();
+        assert!(!err_txt.contains("SECRET_KEY_123"), "{err_txt}");
+
+        // 7. output_item.done refusal content sets StopReason::Refusal even without refusal delta.
+        let mut st_ref2 = OpenAiResponsesStreamState::new(&model);
+        let mut ev_ref2 = Vec::new();
+        st_ref2.process_chunk_into(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m2"}}"#,
+            &mut ev_ref2,
+        );
+        st_ref2.process_chunk_into(
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m2","content":[{"refusal":"No thanks"}]}}"#,
+            &mut ev_ref2,
+        );
+        st_ref2.process_chunk_into(r#"{"type":"response.completed"}"#, &mut ev_ref2);
+        let msg_ref2 = st_ref2.finish_into(&mut ev_ref2);
+        assert_eq!(msg_ref2.stop_reason, StopReason::Refusal);
+        assert_eq!(msg_ref2.error_message.as_deref(), Some("No thanks"));
+
+        // 8. Fatal non-Refusal error keeps error_message; empty event: error uses default;
+        //    usize::MAX output_index followed by omitted index does not panic or collide.
+        let mut st_abort = OpenAiResponsesStreamState::new(&model);
+        let mut ev_abort = Vec::new();
+        st_abort.process_chunk_into(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m3"}}"#,
+            &mut ev_abort,
+        );
+        st_abort.process_chunk_into(
+            r#"{"type":"response.refusal.delta","output_index":0,"delta":"partial refusal"}"#,
+            &mut ev_abort,
+        );
+        st_abort.mark_aborted("Request was cancelled");
+        let msg_abort = st_abort.finish_into(&mut ev_abort);
+        assert_eq!(msg_abort.stop_reason, StopReason::Aborted);
+        assert_eq!(msg_abort.error_message.as_deref(), Some("Request was cancelled"));
+
+        let mut st_empty_err = OpenAiResponsesStreamState::new(&model);
+        let mut ev_empty_err = Vec::new();
+        st_empty_err.process_sse_event(
+            &SseEvent {
+                event: Some("error".to_string()),
+                data: String::new(),
+            },
+            &mut ev_empty_err,
+        );
+        let msg_empty_err = st_empty_err.finish_into(&mut ev_empty_err);
+        assert_eq!(msg_empty_err.stop_reason, StopReason::Error);
+        assert_eq!(
+            msg_empty_err.error_message.as_deref(),
+            Some("OpenAI Responses error")
+        );
+
+        let mut st_max_idx = OpenAiResponsesStreamState::new(&model);
+        let mut ev_max_idx = Vec::new();
+        st_max_idx.process_chunk_into(
+            &format!(
+                r#"{{"type":"response.output_item.added","output_index":{},"item":{{"type":"message","id":"m_max"}}}}"#,
+                u64::MAX
+            ),
+            &mut ev_max_idx,
+        );
+        st_max_idx.process_chunk_into(
+            r#"{"type":"response.output_item.added","item":{"type":"message","id":"m_next"}}"#,
+            &mut ev_max_idx,
+        );
+        let msg_max = st_max_idx.finish_into(&mut ev_max_idx);
+        assert_eq!(msg_max.content.len(), 2);
+    }
+
+    #[test]
+    fn responses_thinking_level_map_non_off_null_and_blank_suppress_reasoning() {
+        let mut model = test_responses_model();
+        model.reasoning = true;
+        model.thinking_level_map = Some(HashMap::from([
+            ("High".to_string(), None),
+            ("Medium".to_string(), Some("   ".to_string())),
+        ]));
+        for level in [ThinkingLevel::High, ThinkingLevel::Medium] {
+            let req = build_openai_responses_request(
+                &model,
+                &Context::default(),
+                &StreamOptions {
+                    reasoning: Some(level),
+                    thinking_display: Some(AnthropicThinkingDisplay::Summarized),
+                    ..Default::default()
+                },
+            );
+            assert!(req.get("reasoning").is_none(), "level={level:?} req={req}");
+            assert!(req.get("include").is_none(), "level={level:?} req={req}");
+        }
     }
 }

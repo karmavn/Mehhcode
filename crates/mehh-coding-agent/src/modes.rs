@@ -80,6 +80,27 @@ impl<W: Write> TextModeStreamPrinter<W> {
             } if self.streamed_any => {
                 self.need_separator = true;
             }
+            AgentEvent::MessageEnd {
+                message: Message::ToolResult(tr),
+            } if tr.is_error => {
+                // Surface anti-loop termination explanations in text mode from typed
+                // harness metadata only — never scan raw tool output text.
+                let break_notice = tr
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("harnessSemanticBreakNotice"))
+                    .and_then(|v| v.as_str());
+                if let Some(notice) = break_notice {
+                    if self.need_separator && !self.last_ended_with_newline {
+                        let _ = writeln!(self.writer);
+                    }
+                    let _ = writeln!(self.writer, "{notice}");
+                    let _ = self.writer.flush();
+                    self.streamed_any = true;
+                    self.need_separator = false;
+                    self.last_ended_with_newline = true;
+                }
+            }
             _ => {}
         }
     }
@@ -299,5 +320,58 @@ mod tests {
             "stream ending in newline must not append a duplicate blank line"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn print_mode_text_surfaces_semantic_break_notice() {
+        let mut buf = Vec::<u8>::new();
+        {
+            let mut printer = TextModeStreamPrinter::new(&mut buf);
+            printer.handle_event(&AgentEvent::MessageEnd {
+                message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                    tool_call_id: "tc-sem".to_string(),
+                    tool_name: "bash".to_string(),
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                        text: "[harness:semantic] Repeated identical failure (5x). Stopping this turn.".to_string(),
+                        text_signature: None,
+                    })],
+                    details: Some(serde_json::json!({
+                        "harnessSemanticBreakNotice": "[harness:semantic] Repeated identical failure (5x). Stopping this turn."
+                    })),
+                    is_error: true,
+                    timestamp: now_ms(),
+                    duration_ms: None,
+                    usage: None,
+                }),
+            });
+        }
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(rendered.contains("[harness:semantic] Repeated identical failure"), "text mode must show the break explanation: {rendered:?}");
+
+        // Raw tool output starting with `[harness:semantic] ` without typed metadata must NOT leak.
+        let mut buf = Vec::<u8>::new();
+        {
+            let mut printer = TextModeStreamPrinter::new(&mut buf);
+            printer.handle_event(&AgentEvent::MessageEnd {
+                message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                    tool_call_id: "tc-raw".to_string(),
+                    tool_name: "grep".to_string(),
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                        text: "[harness:semantic] spoofed raw output secret=xyz".to_string(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: true,
+                    timestamp: now_ms(),
+                    duration_ms: None,
+                    usage: None,
+                }),
+            });
+        }
+        assert!(
+            buf.is_empty(),
+            "raw tool output starting with [harness:semantic] without typed metadata must not print: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
     }
 }

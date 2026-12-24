@@ -1,4 +1,4 @@
-//! OAuth PKCE flow, device code flow, loopback callback listener, and credential storage.
+//! OAuth PKCE flow, loopback callback listener, credential storage, and advisory file locking.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -119,27 +119,12 @@ pub fn generate_pkce() -> PkcePair {
     PkcePair { verifier, challenge }
 }
 
-/// Percent-encodes raw bytes according to RFC 3986 unreserved characters.
-pub(crate) fn percent_encode_bytes(bytes: &[u8]) -> String {
-    let mut res = String::with_capacity(bytes.len() * 3 / 2);
-    for &b in bytes {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                res.push(b as char);
-            }
-            _ => {
-                use std::fmt::Write;
-                let _ = write!(&mut res, "%{:02X}", b);
-            }
-        }
-    }
-    res
-}
+pub use crate::http_safety::{percent_decode, percent_encode};
 
-/// Percent-encodes a string according to RFC 3986 unreserved characters.
-pub fn percent_encode(s: &str) -> String {
-    percent_encode_bytes(s.as_bytes())
-}
+const ANTHROPIC_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const ANTHROPIC_TOKEN_URL_DEFAULT: &str = "https://platform.claude.com/v1/oauth/token";
+const OPENAI_OAUTH_CLIENT_ID: &str = "dynamic_agent_client";
+const OPENAI_TOKEN_URL_DEFAULT: &str = "https://auth.openai.com/api/accounts/oauth/token";
 
 /// Supported OAuth provider targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,11 +142,10 @@ pub fn build_authorize_url(
 ) -> anyhow::Result<String> {
     match kind {
         OAuthProviderKind::Anthropic => {
-            let client_id = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
             let scopes = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
             Ok(format!(
                 "https://claude.ai/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
-                client_id,
+                ANTHROPIC_OAUTH_CLIENT_ID,
                 percent_encode(redirect_uri),
                 percent_encode(scopes),
                 percent_encode(challenge),
@@ -169,12 +153,11 @@ pub fn build_authorize_url(
             ))
         }
         OAuthProviderKind::OpenAiChatGpt => {
-            let client_id = "dynamic_agent_client";
             let scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
             let audience = "https://api.openai.com/v1";
             Ok(format!(
                 "https://auth.openai.com/api/accounts/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}&audience={}",
-                client_id,
+                OPENAI_OAUTH_CLIENT_ID,
                 percent_encode(redirect_uri),
                 percent_encode(scopes),
                 percent_encode(challenge),
@@ -190,10 +173,7 @@ const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// block the real callback behind it.
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum characters of a provider error body kept in an OAuth error message.
-const MAX_OAUTH_ERROR_BODY_CHARS: usize = 512;
-
-/// Maximum bytes read for an OAuth token/device JSON response body.
+/// Maximum bytes read for an OAuth token JSON response body.
 const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Converts a provider relative TTL (seconds) into an absolute expiry (ms),
@@ -204,7 +184,7 @@ fn expiry_from_ttl_secs(ttl_secs: i64) -> i64 {
 
 /// Removes credentials from a provider error body and caps its length.
 pub(crate) fn redact_error_body(body: &str, secrets: &[&str]) -> String {
-    crate::retry::redact_error_body_with_limit(body, secrets, MAX_OAUTH_ERROR_BODY_CHARS)
+    crate::retry::redact_error_body_compact(body, secrets)
 }
 
 /// DANGER: `MEHH_OAUTH_ALLOW_INSECURE_REFRESH=1` (or `true`) permits plain http
@@ -311,8 +291,13 @@ fn build_refresh_client(
 async fn send_oauth_request(
     req: reqwest::RequestBuilder,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<reqwest::Response> {
-    let resp = tokio::time::timeout(OAUTH_HTTP_TIMEOUT, req.send())
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("OAuth HTTP request timed out after 30s");
+    }
+    let resp = tokio::time::timeout(remaining, req.send())
         .await
         .map_err(|_| anyhow::anyhow!("OAuth HTTP request timed out after 30s"))?
         .map_err(|e| {
@@ -324,53 +309,64 @@ async fn send_oauth_request(
     if resp.status().is_success() {
         return Ok(resp);
     }
-    // Keep the provider's explanation, but never echo credentials back to logs.
-    // Read only byte-capped here: redact_error_body performs the single final
-    // truncation after redaction, so the secret's closing quote must still exist.
     let status = resp.status();
-    let body = crate::retry::read_error_body_bytes_capped(resp).await;
+    let read_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_secs(10));
+    let raw = crate::retry::read_body_bytes_bounded(
+        resp,
+        crate::retry::MAX_ERROR_BODY_BYTES,
+        read_budget,
+        crate::retry::BodyOverflowMode::Truncate,
+        secrets,
+    )
+    .await
+    .unwrap_or_default();
+    let body = String::from_utf8_lossy(&raw);
     anyhow::bail!("OAuth HTTP {status}: {}", redact_error_body(&body, secrets))
 }
 
 async fn read_bounded_oauth_json<T: serde::de::DeserializeOwned>(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<T> {
-    let deadline = tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT;
-    let initial_cap = resp
-        .content_length()
-        .map(|l| (l as usize).min(MAX_OAUTH_RESPONSE_BYTES))
-        .unwrap_or(0);
-    let mut buf = Vec::with_capacity(initial_cap);
-    loop {
-        let chunk_opt = tokio::time::timeout_at(deadline, resp.chunk())
-            .await
-            .map_err(|_| anyhow::anyhow!("Timed out reading OAuth JSON response body"))?
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed reading OAuth response body: {}",
-                    redact_error_body(&e.without_url().to_string(), secrets)
-                )
-            })?;
-        let Some(chunk) = chunk_opt else {
-            break;
-        };
-        if chunk.is_empty() {
-            continue;
-        }
-        let remaining = MAX_OAUTH_RESPONSE_BYTES.saturating_sub(buf.len());
-        if chunk.len() > remaining {
-            anyhow::bail!(
-                "OAuth response body exceeded {} byte limit",
-                MAX_OAUTH_RESPONSE_BYTES
-            );
-        }
-        buf.extend_from_slice(&chunk);
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("Timed out reading OAuth JSON response body");
     }
+    let buf = crate::retry::read_body_bytes_bounded(
+        resp,
+        MAX_OAUTH_RESPONSE_BYTES,
+        remaining,
+        crate::retry::BodyOverflowMode::Error,
+        secrets,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("OAuth response error: {e}"))?;
     serde_json::from_slice(&buf).map_err(|e| {
         let snippet = redact_error_body(&String::from_utf8_lossy(&buf), secrets);
         anyhow::anyhow!("Failed to parse OAuth JSON response: {e} ({snippet})")
     })
+}
+
+fn parse_oauth_scopes(json: &serde_json::Value) -> Option<Vec<String>> {
+    json.get("scope")
+        .and_then(|v| v.as_str())
+        .map(|raw| {
+            raw.split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+}
+
+fn env_token_url(var_name: &str, default_url: &str) -> String {
+    std::env::var(var_name)
+        .ok()
+        .and_then(|v| crate::http_safety::non_empty_trimmed(Some(&v)))
+        .unwrap_or_else(|| default_url.to_string())
 }
 
 fn html_escape(s: &str) -> String {
@@ -388,7 +384,8 @@ fn require_non_empty_json_str(
 ) -> anyhow::Result<String> {
     json.get(key)
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .ok_or_else(|| anyhow::anyhow!("Missing or empty {key} in {context}"))
 }
@@ -422,114 +419,89 @@ fn sanitize_callback_error_text(raw: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    crate::retry::redact_error_body_with_limit(cleaned.trim(), &[], 512)
-}
-
-/// Percent-decodes an `application/x-www-form-urlencoded` string (`+` maps to ASCII space),
-/// leaving malformed `%` escapes untouched.
-pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| -> Option<u8> {
-                match b {
-                    b'0'..=b'9' => Some(b - b'0'),
-                    b'a'..=b'f' => Some(b - b'a' + 10),
-                    b'A'..=b'F' => Some(b - b'A' + 10),
-                    _ => None,
-                }
-            };
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(hi << 4 | lo);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    redact_error_body(cleaned.trim(), &[])
 }
 
 /// Exchanges an authorization code, PKCE verifier, and optional CSRF `state` for OAuth tokens.
+///
+/// # Security
+/// Validates the resolved token URL with [`validate_token_url`] and constructs an internal
+/// DNS-pinned client with redirects disabled (matching [`refresh_oauth_credential`]).
+/// `_client` is retained for backwards compatibility with existing callers.
 pub async fn exchange_code_for_tokens_with_state(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     kind: OAuthProviderKind,
     code: &str,
     verifier: &str,
     redirect_uri: &str,
     state: Option<&str>,
 ) -> anyhow::Result<StoredCredential> {
-    match kind {
-        OAuthProviderKind::Anthropic => {
-            let token_url = "https://platform.claude.com/v1/oauth/token";
-            let mut payload = serde_json::json!({
-                "grant_type": "authorization_code",
-                "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-                "code": code,
-                "code_verifier": verifier,
-                "redirect_uri": redirect_uri,
-            });
-            if let Some(st) = state.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(map) = payload.as_object_mut() {
-                    map.insert("state".to_string(), serde_json::json!(st));
-                }
+    let code = code.trim();
+    let (token_url, default_client_id, is_json) = match kind {
+        OAuthProviderKind::Anthropic => (
+            env_token_url("ANTHROPIC_TOKEN_URL", ANTHROPIC_TOKEN_URL_DEFAULT),
+            ANTHROPIC_OAUTH_CLIENT_ID,
+            true,
+        ),
+        OAuthProviderKind::OpenAiChatGpt => (
+            env_token_url("OPENAI_TOKEN_URL", OPENAI_TOKEN_URL_DEFAULT),
+            OPENAI_OAUTH_CLIENT_ID,
+            false,
+        ),
+    };
+    let ValidatedTokenUrl { url, pinned, policy } = validate_token_url(&token_url).await?;
+    let client = build_refresh_client(
+        pinned
+            .as_ref()
+            .map(|(host, addrs)| (host.as_str(), addrs.as_slice())),
+        policy,
+    )?;
+    let deadline = tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT;
+    let req = if is_json {
+        let mut payload = serde_json::json!({
+            "grant_type": "authorization_code",
+            "client_id": default_client_id,
+            "code": code,
+            "code_verifier": verifier,
+            "redirect_uri": redirect_uri,
+        });
+        if let Some(st) = crate::http_safety::non_empty_trimmed(state) {
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("state".to_string(), serde_json::json!(st));
             }
-
-            let res = send_oauth_request(client.post(token_url).json(&payload), &[verifier, code]).await?;
-
-            let json: serde_json::Value = read_bounded_oauth_json(res, &[verifier, code]).await?;
-            let access = require_non_empty_json_str(&json, "access_token", "token response")?;
-            let refresh = require_non_empty_json_str(&json, "refresh_token", "token response")?;
-            let expires_in = parse_expires_in_secs(&json["expires_in"]);
-
-            Ok(StoredCredential::OAuth {
-                access,
-                refresh,
-                expires: expiry_from_ttl_secs(expires_in),
-                client_id: Some("9d1c250a-e61b-44d9-88ed-5944d1962f5e".to_string()),
-                scopes: None,
-                available_model_ids: None,
-            })
         }
-        OAuthProviderKind::OpenAiChatGpt => {
-            let token_url = "https://auth.openai.com/api/accounts/oauth/token";
-            let mut params = HashMap::new();
-            params.insert("grant_type", "authorization_code");
-            params.insert("client_id", "dynamic_agent_client");
-            params.insert("code", code);
-            params.insert("code_verifier", verifier);
-            params.insert("redirect_uri", redirect_uri);
+        client.post(url).json(&payload)
+    } else {
+        let mut params = HashMap::new();
+        params.insert("grant_type", "authorization_code");
+        params.insert("client_id", default_client_id);
+        params.insert("code", code);
+        params.insert("code_verifier", verifier);
+        params.insert("redirect_uri", redirect_uri);
+        client.post(url).form(&params)
+    };
+    let res = send_oauth_request(req, &[verifier, code], deadline).await?;
 
-            let res = send_oauth_request(client.post(token_url).form(&params), &[verifier, code]).await?;
+    let json: serde_json::Value = read_bounded_oauth_json(res, &[verifier, code], deadline).await?;
+    let access = require_non_empty_json_str(&json, "access_token", "token response")?;
+    let refresh = require_non_empty_json_str(&json, "refresh_token", "token response")?;
+    let expires_in = parse_expires_in_secs(&json["expires_in"]);
+    let scopes = parse_oauth_scopes(&json);
+    let client_id = if kind == OAuthProviderKind::OpenAiChatGpt {
+        crate::http_safety::non_empty_trimmed(json["client_id"].as_str())
+            .or_else(|| Some(default_client_id.to_string()))
+    } else {
+        Some(default_client_id.to_string())
+    };
 
-            let json: serde_json::Value = read_bounded_oauth_json(res, &[verifier, code]).await?;
-            let access = require_non_empty_json_str(&json, "access_token", "token response")?;
-            let refresh = require_non_empty_json_str(&json, "refresh_token", "token response")?;
-            let expires_in = parse_expires_in_secs(&json["expires_in"]);
-            let client_id = json["client_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| Some("dynamic_agent_client".to_string()));
-
-            Ok(StoredCredential::OAuth {
-                access,
-                refresh,
-                expires: expiry_from_ttl_secs(expires_in),
-                client_id,
-                scopes: None,
-                available_model_ids: None,
-            })
-        }
-    }
+    Ok(StoredCredential::OAuth {
+        access,
+        refresh,
+        expires: expiry_from_ttl_secs(expires_in),
+        client_id,
+        scopes,
+        available_model_ids: None,
+    })
 }
 
 /// Refreshes an expired OAuth credential using its refresh token.
@@ -548,95 +520,84 @@ pub async fn refresh_oauth_credential(
         _ => anyhow::bail!("Provided credential is not OAuth"),
     };
 
-    match kind {
-        OAuthProviderKind::Anthropic => {
-            let token_url = std::env::var("ANTHROPIC_TOKEN_URL")
-                .unwrap_or_else(|_| "https://platform.claude.com/v1/oauth/token".to_string());
-            let ValidatedTokenUrl { url, pinned, policy } = validate_token_url(&token_url).await?;
-            let client = build_refresh_client(
-                pinned
-                    .as_ref()
-                    .map(|(host, addrs)| (host.as_str(), addrs.as_slice())),
-                policy,
-            )?;
-            let client_id = client_id_opt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("9d1c250a-e61b-44d9-88ed-5944d1962f5e")
-                .to_string();
-            let payload = serde_json::json!({
-                "grant_type": "refresh_token",
-                "client_id": client_id.as_str(),
-                "refresh_token": &refresh_token,
-            });
+    let (token_url, default_client_id, is_json) = match kind {
+        OAuthProviderKind::Anthropic => (
+            env_token_url("ANTHROPIC_TOKEN_URL", ANTHROPIC_TOKEN_URL_DEFAULT),
+            ANTHROPIC_OAUTH_CLIENT_ID,
+            true,
+        ),
+        OAuthProviderKind::OpenAiChatGpt => (
+            env_token_url("OPENAI_TOKEN_URL", OPENAI_TOKEN_URL_DEFAULT),
+            OPENAI_OAUTH_CLIENT_ID,
+            false,
+        ),
+    };
+    let ValidatedTokenUrl { url, pinned, policy } = validate_token_url(&token_url).await?;
+    let client = build_refresh_client(
+        pinned
+            .as_ref()
+            .map(|(host, addrs)| (host.as_str(), addrs.as_slice())),
+        policy,
+    )?;
+    let client_id = crate::http_safety::non_empty_trimmed(client_id_opt.as_deref())
+        .unwrap_or_else(|| default_client_id.to_string());
+    let deadline = tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT;
+    let req = if is_json {
+        let payload = serde_json::json!({
+            "grant_type": "refresh_token",
+            "client_id": client_id.as_str(),
+            "refresh_token": &refresh_token,
+        });
+        client.post(url).json(&payload)
+    } else {
+        let mut params = HashMap::new();
+        params.insert("grant_type", "refresh_token");
+        params.insert("client_id", client_id.as_str());
+        params.insert("refresh_token", &refresh_token);
+        client.post(url).form(&params)
+    };
 
-            let res = send_oauth_request(client.post(url).json(&payload), &[refresh_token.as_str()]).await?;
+    let res = send_oauth_request(req, &[refresh_token.as_str()], deadline).await?;
+    let json: serde_json::Value =
+        read_bounded_oauth_json(res, &[refresh_token.as_str()], deadline).await?;
+    let access = require_non_empty_json_str(&json, "access_token", "refresh response")?;
+    let new_refresh = crate::http_safety::non_empty_trimmed(json["refresh_token"].as_str())
+        .unwrap_or(refresh_token);
+    let expires_in = parse_expires_in_secs(&json["expires_in"]);
+    let resolved_scopes = parse_oauth_scopes(&json).or(scopes);
 
-            let json: serde_json::Value = read_bounded_oauth_json(res, &[refresh_token.as_str()]).await?;
-            let access = require_non_empty_json_str(&json, "access_token", "refresh response")?;
-            let new_refresh = json["refresh_token"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or(refresh_token);
-            let expires_in = parse_expires_in_secs(&json["expires_in"]);
-
-            Ok(StoredCredential::OAuth {
-                access,
-                refresh: new_refresh,
-                expires: expiry_from_ttl_secs(expires_in),
-                client_id: Some(client_id),
-                scopes,
-                available_model_ids: models,
-            })
-        }
-        OAuthProviderKind::OpenAiChatGpt => {
-            let token_url = std::env::var("OPENAI_TOKEN_URL")
-                .unwrap_or_else(|_| "https://auth.openai.com/api/accounts/oauth/token".to_string());
-            let ValidatedTokenUrl { url, pinned, policy } = validate_token_url(&token_url).await?;
-            let client = build_refresh_client(
-                pinned
-                    .as_ref()
-                    .map(|(host, addrs)| (host.as_str(), addrs.as_slice())),
-                policy,
-            )?;
-            let normalized_client_id = client_id_opt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("dynamic_agent_client")
-                .to_string();
-            let mut params = HashMap::new();
-            params.insert("grant_type", "refresh_token");
-            params.insert("client_id", normalized_client_id.as_str());
-            params.insert("refresh_token", &refresh_token);
-
-            let res = send_oauth_request(client.post(url).form(&params), &[refresh_token.as_str()]).await?;
-
-            let json: serde_json::Value = read_bounded_oauth_json(res, &[refresh_token.as_str()]).await?;
-            let access = require_non_empty_json_str(&json, "access_token", "refresh response")?;
-            let new_refresh = json["refresh_token"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or(refresh_token);
-            let expires_in = parse_expires_in_secs(&json["expires_in"]);
-
-            Ok(StoredCredential::OAuth {
-                access,
-                refresh: new_refresh,
-                expires: expiry_from_ttl_secs(expires_in),
-                client_id: Some(normalized_client_id),
-                scopes,
-                available_model_ids: models,
-            })
-        }
-    }
+    Ok(StoredCredential::OAuth {
+        access,
+        refresh: new_refresh,
+        expires: expiry_from_ttl_secs(expires_in),
+        client_id: Some(client_id),
+        scopes: resolved_scopes,
+        available_model_ids: models,
+    })
 }
 
 /// Listens on the provided loopback listener for an OAuth redirect callback with code and state.
 ///
+async fn send_loopback_response(
+    socket: &mut tokio::net::TcpStream,
+    status_line: &str,
+    html_body: Option<&str>,
+) {
+    let response = if let Some(html) = html_body {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        )
+    } else {
+        format!(
+            "HTTP/1.1 {status_line}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.flush().await;
+    let _ = socket.shutdown().await;
+}
+
 /// The caller owns the listener so it can be bound (and its port known) before
 /// the browser is launched; ownership is transferred here for the wait.
 pub async fn wait_for_loopback_callback(
@@ -644,6 +605,9 @@ pub async fn wait_for_loopback_callback(
     expected_state: &str,
     timeout: Duration,
 ) -> anyhow::Result<String> {
+    if expected_state.trim().is_empty() {
+        anyhow::bail!("OAuth expected_state must not be empty");
+    }
     let port = listener.local_addr().ok().map(|a| a.port());
     tokio::time::timeout(timeout, async {
         // Browsers open preconnect sockets and request /favicon.ico. Process sockets
@@ -697,11 +661,7 @@ pub async fn wait_for_loopback_callback(
                                 break;
                             }
                             if request_buf.len().saturating_add(n) > MAX_CALLBACK_REQUEST_BYTES {
-                                let _ = socket
-                                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                    .await;
-                                let _ = socket.flush().await;
-                                let _ = socket.shutdown().await;
+                                send_loopback_response(&mut socket, "400 Bad Request", None).await;
                                 break;
                             }
                             request_buf.extend_from_slice(&chunk[..n]);
@@ -720,14 +680,14 @@ pub async fn wait_for_loopback_callback(
                         let method = req_parts.next().unwrap_or("");
                         let path = req_parts.next().unwrap_or("");
                         if method != "GET" {
-                            let _ = socket
-                                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .await;
-                            let _ = socket.flush().await;
-                            let _ = socket.shutdown().await;
+                            send_loopback_response(&mut socket, "405 Method Not Allowed", None).await;
                             return None;
                         }
-                        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+                        let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+                        if path_only != "/callback" && path_only != "/" {
+                            send_loopback_response(&mut socket, "404 Not Found", None).await;
+                            return None;
+                        }
 
                         let mut code_opt = None;
                         let mut state_opt = None;
@@ -751,20 +711,12 @@ pub async fn wait_for_loopback_callback(
                         }
 
                         if code_opt.is_none() && state_opt.is_none() && error_opt.is_none() {
-                            let _ = socket
-                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .await;
-                            let _ = socket.flush().await;
-                            let _ = socket.shutdown().await;
+                            send_loopback_response(&mut socket, "404 Not Found", None).await;
                             return None;
                         }
 
                         if state_opt.as_deref() != Some(expected_state.as_str()) {
-                            let _ = socket
-                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .await;
-                            let _ = socket.flush().await;
-                            let _ = socket.shutdown().await;
+                            send_loopback_response(&mut socket, "400 Bad Request", None).await;
                             return None;
                         }
 
@@ -778,38 +730,20 @@ pub async fn wait_for_loopback_callback(
                                 "<!DOCTYPE html><html><body><h1>Authentication Failed</h1><p>{}</p></body></html>",
                                 html_escape(&safe_error)
                             );
-                            let response = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                html.len(),
-                                html
-                            );
-                            let _ = socket.write_all(response.as_bytes()).await;
-                            let _ = socket.flush().await;
-                            let _ = socket.shutdown().await;
+                            send_loopback_response(&mut socket, "200 OK", Some(&html)).await;
                             return Some(Err(match safe_desc {
                                 Some(desc) => anyhow::anyhow!("OAuth provider error: {safe_error} - {desc}"),
                                 None => anyhow::anyhow!("OAuth provider error: {safe_error}"),
                             }));
                         }
 
-                        let Some(code) = code_opt.filter(|c| !c.trim().is_empty()) else {
-                            let _ = socket
-                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .await;
-                            let _ = socket.flush().await;
-                            let _ = socket.shutdown().await;
+                        let Some(code) = crate::http_safety::non_empty_trimmed(code_opt.as_deref()) else {
+                            send_loopback_response(&mut socket, "400 Bad Request", None).await;
                             return Some(Err(anyhow::anyhow!("Missing code in callback URL")));
                         };
 
                         let html = "<!DOCTYPE html><html><body><h1>Authentication Successful</h1><p>You can close this tab and return to the application.</p></body></html>";
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html.len(),
-                            html
-                        );
-                        let _ = socket.write_all(response.as_bytes()).await;
-                        let _ = socket.flush().await;
-                        let _ = socket.shutdown().await;
+                        send_loopback_response(&mut socket, "200 OK", Some(html)).await;
 
                         Some(Ok(code))
                     });
@@ -882,39 +816,47 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let mut lexical = std::path::PathBuf::new();
-    for comp in anchored.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                lexical.pop();
-            }
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-    let mut cur = lexical.as_path();
+    let mut cur = anchored.as_path();
     let mut tail = Vec::new();
     let base = loop {
         if let Ok(c) = std::fs::canonicalize(cur) {
             break c;
         }
-        match cur.file_name() {
-            Some(name) => tail.push(name.to_os_string()),
-            None => break cur.to_path_buf(),
+        match cur.components().next_back() {
+            Some(std::path::Component::Normal(name)) => tail.push(name.to_os_string()),
+            Some(std::path::Component::ParentDir) => {
+                tail.push(std::ffi::OsString::from(".."));
+            }
+            Some(std::path::Component::CurDir) => {}
+            _ => break cur.to_path_buf(),
         }
         match cur.parent() {
             Some(parent) => cur = parent,
             None => break cur.to_path_buf(),
         }
     };
-    let mut resolved = base;
+    let mut resolved = std::path::PathBuf::new();
+    let mut joined = base;
     for part in tail.into_iter().rev() {
-        resolved.push(part);
+        joined.push(part);
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    #[cfg(windows)]
     {
         let stripped = strip_win_verbatim_path(&resolved);
         std::path::PathBuf::from(stripped.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::path::PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -922,31 +864,13 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-/// Strips Windows verbatim `\\?\` / `\\?\UNC\` prefixes without changing case.
-pub fn strip_win_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        let raw = path.to_string_lossy();
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
-            std::path::PathBuf::from(format!(r"\\{}", &raw[8..]))
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            std::path::PathBuf::from(rest)
-        } else {
-            path.to_path_buf()
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
-    }
-}
+pub use crate::unicode::strip_win_verbatim_path;
 
 /// RAII file lock guard holding an open file OS lock and an in-process Tokio mutex guard.
 #[derive(Debug)]
 pub struct FileLockGuard {
     file: Option<std::fs::File>,
-    _in_process: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _in_process: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl Drop for FileLockGuard {
@@ -1065,7 +989,11 @@ pub async fn acquire_file_lock_with_timeout(
             match file.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    std::thread::sleep(Duration::from_millis(15));
+                    let rem = os_deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(timeout_error());
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(15)));
                 }
                 Err(std::fs::TryLockError::Error(e)) => {
                     return Err(e).with_context(|| {
@@ -1076,7 +1004,7 @@ pub async fn acquire_file_lock_with_timeout(
         }
         Ok(FileLockGuard {
             file: Some(file),
-            _in_process: Some(in_process_guard),
+            _in_process: in_process_guard,
         })
     })
     .await
@@ -1101,7 +1029,7 @@ impl InMemoryCredentialStore {
     }
 
     async fn lock_for_provider(&self, provider_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        let lock_key = provider_id.to_ascii_lowercase();
+        let lock_key = provider_id.trim().to_ascii_lowercase();
         let mut locks = self.provider_locks.lock().await;
         locks.retain(|_, weak| weak.strong_count() > 0);
         if let Some(existing) = locks.get(&lock_key).and_then(|w| w.upgrade()) {
@@ -1134,10 +1062,11 @@ impl InMemoryCredentialStore {
 #[async_trait::async_trait]
 impl CredentialStore for InMemoryCredentialStore {
     async fn read(&self, provider_id: &str) -> anyhow::Result<Option<StoredCredential>> {
+        let pid = provider_id.trim();
         let map = self.credentials.read().await;
-        let cred = map.get(provider_id).or_else(|| {
+        let cred = map.get(pid).or_else(|| {
             map.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(provider_id))
+                .find(|(k, _)| k.eq_ignore_ascii_case(pid))
                 .map(|(_, v)| v)
         });
         Ok(cred.cloned())
@@ -1158,20 +1087,20 @@ impl CredentialStore for InMemoryCredentialStore {
         provider_id: &str,
         modify_fn: CredentialModifyFn,
     ) -> anyhow::Result<Option<StoredCredential>> {
-        let provider_lock = self.lock_for_provider(provider_id).await;
-
+        let pid = provider_id.trim();
+        let provider_lock = self.lock_for_provider(pid).await;
         let _guard = provider_lock.lock().await;
 
-        let current = self.read(provider_id).await?;
+        let current = self.read(pid).await?;
         let next = modify_fn(current.clone()).await?;
 
         if let Some(ref new_cred) = next {
             let mut map = self.credentials.write().await;
             let existing_key = map
                 .keys()
-                .find(|k| k.eq_ignore_ascii_case(provider_id))
+                .find(|k| k.eq_ignore_ascii_case(pid))
                 .cloned();
-            let key = existing_key.unwrap_or_else(|| provider_id.to_string());
+            let key = existing_key.unwrap_or_else(|| pid.to_string());
             map.insert(key, new_cred.clone());
             Ok(Some(new_cred.clone()))
         } else {
@@ -1180,18 +1109,12 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 
     async fn delete(&self, provider_id: &str) -> anyhow::Result<()> {
-        let provider_lock = self.lock_for_provider(provider_id).await;
-
+        let pid = provider_id.trim();
+        let provider_lock = self.lock_for_provider(pid).await;
         let _guard = provider_lock.lock().await;
         let mut map = self.credentials.write().await;
-        let existing_key = map
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(provider_id))
-            .cloned();
-        if let Some(key) = existing_key {
+        if let Some(key) = map.keys().find(|k| k.eq_ignore_ascii_case(pid)).cloned() {
             map.remove(&key);
-        } else {
-            map.remove(provider_id);
         }
         Ok(())
     }
@@ -1347,31 +1270,7 @@ mod tests {
         }
     }
 
-    struct EnvVarGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    // Env vars are process-global; serialize the tests that mutate them.
-    static ENV_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+    use crate::test_env::{EnvVarGuard, ENV_MUTEX};
 
     #[tokio::test]
     async fn refresh_rejects_private_token_url() {
@@ -1835,7 +1734,11 @@ mod tests {
             }
         });
 
-        let err = send_oauth_request(reqwest::Client::new().post(format!("http://{addr}/token")), &[])
+        let err = send_oauth_request(
+            reqwest::Client::new().post(format!("http://{addr}/token")),
+            &[],
+            tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT,
+        )
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -1890,6 +1793,7 @@ mod tests {
         let err = send_oauth_request(
             reqwest::Client::new().post(format!("http://{addr}/token")),
             &[secret],
+            tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT,
         )
         .await
         .unwrap_err();
@@ -1937,7 +1841,11 @@ mod tests {
             }
         });
 
-        let err = send_oauth_request(reqwest::Client::new().post(format!("http://{addr}/token")), &[])
+        let err = send_oauth_request(
+            reqwest::Client::new().post(format!("http://{addr}/token")),
+            &[],
+            tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT,
+        )
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -2147,10 +2055,20 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let err = send_oauth_request(client.get(format!("http://{addr}/first")), &[])
+        let err = send_oauth_request(
+            client.get(format!("http://{addr}/first")),
+            &[],
+            tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT,
+        )
             .await
             .unwrap();
-        let j1: serde_json::Value = read_bounded_oauth_json(err, &[]).await.unwrap();
+        let j1: serde_json::Value = read_bounded_oauth_json(
+            err,
+            &[],
+            tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT,
+        )
+        .await
+        .unwrap();
         assert!(require_non_empty_json_str(&j1, "access_token", "test").is_err());
 
         let _env_lock = ENV_MUTEX.lock().await;
@@ -2183,5 +2101,117 @@ mod tests {
             }
             other => panic!("expected OAuth cred, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn oauth_wave2_fixes_decode_escape_state_headers_store_and_blank_env() {
+        // 1. percent_decode & html_escape edge cases.
+        assert_eq!(percent_decode("a+b%20c%2F%ZZ%2"), "a b c/%ZZ%2");
+        assert_eq!(html_escape("<script>\"'&"), "&lt;script&gt;&quot;&#39;&amp;");
+
+        // 2. wait_for_loopback_callback rejects empty expected_state.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(wait_for_loopback_callback(listener, "   ", Duration::from_millis(50))
+            .await
+            .is_err());
+
+        // 3. wait_for_loopback_callback rejects POST (405), unknown path (404), and trims code with security headers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(wait_for_loopback_callback(
+            listener,
+            "csrf-state-1",
+            Duration::from_secs(2),
+        ));
+        let send_raw = |raw: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).to_string()
+        };
+        let r405 = send_raw("POST /callback?code=x&state=csrf-state-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(r405.starts_with("HTTP/1.1 405"));
+        let r404 = send_raw("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(r404.starts_with("HTTP/1.1 404"));
+        let r200 = send_raw("GET /callback?code=%20trimmed_code%20&state=csrf-state-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(r200.starts_with("HTTP/1.1 200"));
+        assert!(r200.contains("Cache-Control: no-store"));
+        assert!(r200.contains("Referrer-Policy: no-referrer"));
+        assert!(r200.contains("X-Content-Type-Options: nosniff"));
+        assert_eq!(handle.await.unwrap().unwrap(), "trimmed_code");
+
+        // 4. InMemoryCredentialStore trims provider_id and deletes case-insensitively.
+        let store = InMemoryCredentialStore::new();
+        let cred = StoredCredential::ApiKey {
+            key: Some("sk-secret-123".to_string()),
+            env: None,
+        };
+        assert!(format!("{cred:?}").contains("[REDACTED]"));
+        store
+            .modify("  OpenAI ", Box::new(move |_| Box::pin(async move { Ok(Some(cred)) })))
+            .await
+            .unwrap();
+        assert!(store.read("openai").await.unwrap().is_some());
+        store.delete("OPENAI").await.unwrap();
+        assert!(store.read("openai").await.unwrap().is_none());
+
+        // 5. Blank ANTHROPIC_TOKEN_URL falls back to default URL rather than failing with parse error.
+        let _lock = ENV_MUTEX.lock().await;
+        let _g = EnvVarGuard::set("ANTHROPIC_TOKEN_URL", "   ");
+        assert_eq!(
+            env_token_url("ANTHROPIC_TOKEN_URL", ANTHROPIC_TOKEN_URL_DEFAULT),
+            ANTHROPIC_TOKEN_URL_DEFAULT
+        );
+
+        // 6. exchange_code_for_tokens_with_state rejects invalid scheme and metadata URLs via validate_token_url.
+        let client = reqwest::Client::new();
+        for bad_url in [
+            "ftp://example.com/token",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let _bad = EnvVarGuard::set("ANTHROPIC_TOKEN_URL", bad_url);
+            assert!(
+                exchange_code_for_tokens_with_state(
+                    &client,
+                    OAuthProviderKind::Anthropic,
+                    "code-1",
+                    "verifier-1",
+                    "http://127.0.0.1:8080/callback",
+                    None,
+                )
+                .await
+                .is_err(),
+                "must reject {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_lock_path_collapses_nonexistent_parent_dir_past_existing_base() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mehh-oauth-lock-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let direct = real_dir.join("other.lock");
+        let via_parent = real_dir.join("nonexistent_sub").join("..").join("other.lock");
+        assert_eq!(normalize_lock_path(&via_parent), normalize_lock_path(&direct));
+
+        let link_dir = dir.join("link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_dir, &link_dir).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&real_dir, &link_dir).is_ok();
+        if linked {
+            let via_link = link_dir.join("nonexistent_sub").join("..").join("other.lock");
+            assert_eq!(normalize_lock_path(&via_link), normalize_lock_path(&direct));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

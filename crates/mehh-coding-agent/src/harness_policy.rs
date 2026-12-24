@@ -321,22 +321,41 @@ pub fn resolve_global_l1_authority(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Keep provider/model pairing coherent: when CLI sets --provider without --model,
-    // do not silently pair it with an unrelated global default_model from another provider.
-    let (main_provider, main_model) = match (cli_provider, cli_model) {
-        (Some(cp), Some(cm)) => (Some(cp), Some(cm)),
-        (Some(cp), None) => (Some(cp), None),
-        (None, Some(cm)) => (global_provider, Some(cm)),
-        (None, None) => (global_provider, global_model),
+    // Keep provider/model pairing coherent:
+    // - When CLI sets --provider matching global_provider (case-insensitive) without --model,
+    //   retain global default_model so its Frontier tier is not lost.
+    // - When CLI sets --provider to a different provider without --model, do not pair it with
+    //   an unrelated global default_model.
+    // - When CLI sets --model without --provider, fall back to bare model-id lookup if pairing
+    //   with global_provider yields no tier (e.g. cross-provider `--model claude-opus-5-5`).
+    let main_tier = match (cli_provider, cli_model) {
+        (Some(cp), Some(cm)) => resolve_tier_from_spec(registry, Some(cp), Some(cm)),
+        (Some(cp), None) => {
+            let matching_model = global_provider
+                .filter(|gp| gp.eq_ignore_ascii_case(cp))
+                .and(global_model);
+            match matching_model {
+                Some(gm) => resolve_tier_from_spec(registry, Some(cp), Some(gm)),
+                None => None,
+            }
+        }
+        (None, Some(cm)) => resolve_tier_from_spec(registry, global_provider, Some(cm))
+            .or_else(|| resolve_tier_from_spec(registry, None, Some(cm))),
+        (None, None) => resolve_tier_from_spec(registry, global_provider, global_model),
     };
-    let main_tier = resolve_tier_from_spec(registry, main_provider, main_model);
 
     let worker_spec = cli
         .worker_model
         .as_deref()
-        .or(meta.global.worker_model.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            meta.global
+                .worker_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
     let worker_tier = worker_spec.map(|spec| resolve_tier_from_spec(registry, None, Some(spec)));
 
     let combined = l1_ceiling(global_profile, global_auto_verify, main_tier, worker_tier);
@@ -488,7 +507,7 @@ mod tests {
 
         let (merged, meta) =
             SettingsManager::load_with_meta(&global_path, &project_path, true).unwrap();
-        assert_eq!(merged.auto_verify, Some(false));
+        assert_eq!(merged.auto_verify, None);
         let reg = ModelRegistry::default();
         let auth = resolve_global_l1_authority(&meta, &CliSessionOverrides::default(), Some(&reg));
         assert_eq!(auth.combined, L1SubprocessCeiling::DeniedByAutoFrontierCeiling);
@@ -578,6 +597,60 @@ mod tests {
                 L1SubprocessCeiling::Allowed,
                 Some(L1SubprocessCeiling::DeniedByAutoFrontierCeiling)
             )
+        );
+
+        // Matching CLI --provider (case-insensitive) without --model keeps global defaultModel tier.
+        let auth_same_prov = resolve_global_l1_authority(
+            &meta_inv,
+            &CliSessionOverrides {
+                provider: Some("ANTHROPIC".to_string()),
+                ..Default::default()
+            },
+            Some(&reg),
+        );
+        assert_eq!(auth_same_prov.main_tier, Some(ModelTier::Standard));
+
+        // Mismatched CLI --provider without --model must not pair with unrelated global defaultModel.
+        let auth_other_prov = resolve_global_l1_authority(
+            &meta_inv,
+            &CliSessionOverrides {
+                provider: Some("openai".to_string()),
+                ..Default::default()
+            },
+            Some(&reg),
+        );
+        assert_eq!(auth_other_prov.main_tier, None);
+
+        // Specifically verify against anthropic (whose catalog default is Standard) so the test
+        // does not pass by catalog ordering accident.
+        let mut meta_openai_global = meta_inv.clone();
+        meta_openai_global.global.default_provider = Some("openai".to_string());
+        meta_openai_global.global.default_model = Some("gpt-6-astra".to_string());
+        let auth_anthropic_only = resolve_global_l1_authority(
+            &meta_openai_global,
+            &CliSessionOverrides {
+                provider: Some("anthropic".to_string()),
+                ..Default::default()
+            },
+            Some(&reg),
+        );
+        assert_eq!(auth_anthropic_only.main_tier, None);
+
+        // Cross-provider CLI --model without --provider falls back to bare model lookup.
+        let mut meta_openai = meta_inv.clone();
+        meta_openai.global.default_provider = Some("openai".to_string());
+        let auth_cross_model = resolve_global_l1_authority(
+            &meta_openai,
+            &CliSessionOverrides {
+                model: Some("claude-opus-5-5".to_string()),
+                ..Default::default()
+            },
+            Some(&reg),
+        );
+        assert_eq!(auth_cross_model.main_tier, Some(ModelTier::Frontier));
+        assert_eq!(
+            auth_cross_model.main_ceiling,
+            L1SubprocessCeiling::DeniedByAutoFrontierCeiling
         );
     }
 }
