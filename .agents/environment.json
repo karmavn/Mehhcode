@@ -1,0 +1,3 @@
+{
+  "install": "if ! command -v bwrap >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then if [ \"$(id -u)\" -eq 0 ]; then apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y bubblewrap; else sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y bubblewrap; fi; fi && cargo fetch --locked"
+}
