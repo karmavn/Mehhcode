@@ -662,7 +662,7 @@ impl ResultContainer {
         // 同じ原発表の転載（ベンダー公告 → 記事 → ミラー）が別ドメインで重複する。
         // これを 1 件に統合しないと「独立した根拠の数」を数え誤る（D47）。
         // 統合は保守的: タイトルの正規化一致、数字列の完全一致、Dice >= 0.95 のすべてを満たす場合のみ。
-        distill_transfers(&mut self.main, query_terms);
+        distill_transfers(&mut self.main);
 
         // Merging adds engines, so provenance is only known from here on.
         for result in &mut self.main {
@@ -856,7 +856,7 @@ fn title_numbers(title: &str) -> Vec<String> {
 ///  3. 異なるホスト間（同一ホストの別ページは転載ではない）
 ///
 /// 統合時はスコアの高い方を代表とし、engines / positions / merged_sources を寄せる。
-fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
+fn distill_transfers(results: &mut Vec<SearchResult>) {
     if results.len() < 2 {
         return;
     }
@@ -1988,7 +1988,7 @@ mod tests {
                 "bing_web",
             ),
         ];
-        distill_transfers(&mut results, &["php".to_string()]);
+        distill_transfers(&mut results);
         assert_eq!(results.len(), 1, "転載を統合する");
         assert_eq!(results[0].url, "https://jvn.jp/a");
         assert_eq!(results[0].merged_sources.len(), 1, "統合元を記録する");
@@ -2017,7 +2017,7 @@ mod tests {
             if original_first {
                 results.reverse();
             }
-            distill_transfers(&mut results, &[]);
+            distill_transfers(&mut results);
 
             let mut expected = original.clone();
             expected.engines.push(mirror.engine.clone());
@@ -2042,7 +2042,7 @@ mod tests {
         for (index, result) in results.iter_mut().enumerate() {
             result.score = (index + 1) as f64;
         }
-        distill_transfers(&mut results, &[]);
+        distill_transfers(&mut results);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].url, "https://c.example/release");
         results[0].merged_sources.sort();
@@ -2062,7 +2062,7 @@ mod tests {
             sr("PHP 8.0.33 の更新", "https://a.example/1", "jvn_vu"),
             sr("PHP 8.0.31 の更新", "https://b.example/2", "bing_web"),
         ];
-        distill_transfers(&mut results, &["php".to_string()]);
+        distill_transfers(&mut results);
         assert_eq!(results.len(), 2, "版番号が違えば統合しない");
     }
 
@@ -2072,7 +2072,7 @@ mod tests {
             sr("Apache の脆弱性", "https://a.example/1", "jvn_vu"),
             sr("nginx の設定ミス", "https://b.example/2", "bing_web"),
         ];
-        distill_transfers(&mut results, &[]);
+        distill_transfers(&mut results);
         assert_eq!(results.len(), 2);
     }
 
@@ -2093,7 +2093,7 @@ mod tests {
                 r
             },
         ];
-        distill_transfers(&mut results, &["php".to_string()]);
+        distill_transfers(&mut results);
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].url, "https://mirror.example/b",
@@ -2121,7 +2121,7 @@ mod tests {
                 "e2",
             ),
         ];
-        distill_transfers(&mut results, &["php".to_string()]);
+        distill_transfers(&mut results);
         assert_eq!(results.len(), 2, "同一発行者の別ページは統合しない");
     }
 
