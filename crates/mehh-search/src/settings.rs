@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::locales;
 
+pub(crate) mod extra;
+
 /// Default seconds the server drains in-flight requests after a stop signal.
 fn default_shutdown_grace() -> u64 {
     10
@@ -1046,40 +1048,23 @@ impl EngineConfig {
     }
 
     pub fn opt_str(&self, key: &str) -> Option<&str> {
-        self.extra.get(key).and_then(|value| value.as_str())
+        extra::opt_str(&self.extra, key)
     }
 
     pub fn opt_bool(&self, key: &str) -> Option<bool> {
-        self.extra.get(key).and_then(|value| value.as_bool())
+        extra::opt_bool(&self.extra, key)
     }
 
     pub fn opt_i64(&self, key: &str) -> Option<i64> {
-        self.extra.get(key).and_then(|value| value.as_integer())
+        extra::opt_i64(&self.extra, key)
     }
 
     pub fn opt_f64(&self, key: &str) -> Option<f64> {
-        self.extra
-            .get(key)
-            .and_then(|value| value.as_float())
-            .or_else(|| {
-                self.extra
-                    .get(key)
-                    .and_then(|value| value.as_integer())
-                    .map(|v| v as f64)
-            })
+        extra::opt_f64(&self.extra, key)
     }
 
     pub fn opt_str_list(&self, key: &str) -> Vec<String> {
-        self.extra
-            .get(key)
-            .and_then(|value| value.as_array())
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
+        extra::opt_str_list(&self.extra, key)
     }
 }
 
@@ -3165,5 +3150,64 @@ engines:
         clone.shortcut = settings.engines[0].shortcut.clone();
         settings.engines.push(clone);
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn cleanup_extra_parity() {
+        let mut cfg = EngineConfig::new("t", "fake", "t", &["general"]);
+        cfg.extra
+            .insert("s".to_string(), toml::Value::String("hello".to_string()));
+        cfg.extra.insert("b".to_string(), toml::Value::Boolean(true));
+        cfg.extra.insert("n".to_string(), toml::Value::Integer(7));
+        cfg.extra.insert("f".to_string(), toml::Value::Float(2.5));
+        cfg.extra.insert(
+            "list".to_string(),
+            toml::Value::Array(vec![
+                toml::Value::String("first".to_string()),
+                toml::Value::Integer(42),
+                toml::Value::Boolean(false),
+                toml::Value::String("second".to_string()),
+            ]),
+        );
+
+        let meta = crate::engine::EngineMeta::from_config(
+            &cfg,
+            crate::engine::EngineDefaults {
+                categories: &["general"],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(cfg.opt_str("missing"), None);
+        assert_eq!(meta.opt_str("missing"), None);
+        assert_eq!(cfg.opt_str("s"), Some("hello"));
+        assert_eq!(meta.opt_str("s"), Some("hello"));
+        assert_eq!(cfg.opt_str("n"), None);
+        assert_eq!(meta.opt_str("n"), None);
+
+        assert_eq!(cfg.opt_bool("b"), Some(true));
+        assert_eq!(meta.opt_bool("b"), Some(true));
+        assert_eq!(cfg.opt_bool("s"), None);
+        assert_eq!(meta.opt_bool("s"), None);
+
+        assert_eq!(cfg.opt_i64("n"), Some(7));
+        assert_eq!(meta.opt_i64("n"), Some(7));
+        assert_eq!(cfg.opt_i64("f"), None);
+        assert_eq!(meta.opt_i64("f"), None);
+
+        assert_eq!(cfg.opt_f64("n"), Some(7.0));
+        assert_eq!(meta.opt_f64("n"), Some(7.0));
+        assert_eq!(cfg.opt_f64("f"), Some(2.5));
+        assert_eq!(meta.opt_f64("f"), Some(2.5));
+        assert_eq!(cfg.opt_f64("s"), None);
+        assert_eq!(meta.opt_f64("s"), None);
+
+        let expected = vec!["first".to_string(), "second".to_string()];
+        assert_eq!(cfg.opt_str_list("list"), expected);
+        assert_eq!(meta.opt_str_list("list"), expected);
+        assert_eq!(cfg.opt_str_list("n"), Vec::<String>::new());
+        assert_eq!(meta.opt_str_list("n"), Vec::<String>::new());
+        assert_eq!(cfg.opt_str_list("missing"), Vec::<String>::new());
+        assert_eq!(meta.opt_str_list("missing"), Vec::<String>::new());
     }
 }
