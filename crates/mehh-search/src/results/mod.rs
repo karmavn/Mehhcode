@@ -938,63 +938,76 @@ fn distill_transfers(results: &mut Vec<SearchResult>) {
 /// stable comparison and their character 4-gram Dice coefficient must be at
 /// least 0.9.
 fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
+    merge_near_duplicates_with(results, body_grams);
+}
+
+enum GramState {
+    Pending,
+    TooShort,
+    Ready(BTreeSet<String>),
+}
+
+fn merge_near_duplicates_with(
+    results: &mut Vec<SearchResult>,
+    mut make_grams: impl FnMut(&str) -> Option<BTreeSet<String>>,
+) {
     if results.len() < 2 {
         return;
     }
-    // (host, 正規化タイトル) → keep 内の位置。統合候補は同じバケツの中に
-    // しかいないので、全ペア比較ではなくバケツ内比較に留める。本文の
-    // 4-gram 集合は組み立てが重いため、同じバケツで初めて必要になった
-    // 結果に対してだけ遅延構築する。
+    // (host, normalized title) -> indices in `keep`. Only compute 4-grams when
+    // a bucket already has a representative, and cache short snippets so they
+    // are never recomputed or merged.
     let mut buckets: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut grams: Vec<Option<BTreeSet<String>>> = Vec::new();
+    let mut grams: Vec<GramState> = Vec::with_capacity(results.len());
     let mut keep: Vec<SearchResult> = Vec::with_capacity(results.len());
     'outer: for mut candidate in results.drain(..) {
         let candidate_host = content_host(&candidate.url);
         let candidate_title = normalize_title_for_dedup(&candidate.title);
         if candidate_host.is_empty() || candidate_title.is_empty() {
             keep.push(candidate);
-            grams.push(None);
+            grams.push(GramState::TooShort);
             continue 'outer;
         }
-        let Some(candidate_grams) = body_grams(&candidate.content) else {
+        let key = (candidate_host, candidate_title);
+        let Some(indices) = buckets.get(&key) else {
+            let index = keep.len();
             keep.push(candidate);
-            grams.push(None);
+            grams.push(GramState::Pending);
+            buckets.insert(key, vec![index]);
             continue 'outer;
         };
-        let key = (candidate_host, candidate_title);
-        if let Some(indices) = buckets.get(&key) {
-            for &index in indices {
-                let existing = &mut keep[index];
-                if grams[index].is_none() {
-                    grams[index] = body_grams(&existing.content);
-                }
-                let Some(existing_grams) = &grams[index] else {
-                    continue;
+        let Some(candidate_grams) = make_grams(&candidate.content) else {
+            keep.push(candidate);
+            grams.push(GramState::TooShort);
+            continue 'outer;
+        };
+        for &index in indices {
+            let existing = &mut keep[index];
+            if matches!(grams[index], GramState::Pending) {
+                grams[index] = match make_grams(&existing.content) {
+                    Some(g) => GramState::Ready(g),
+                    None => GramState::TooShort,
                 };
-                let overlap = existing_grams.intersection(&candidate_grams).count();
-                let dice =
-                    2.0 * overlap as f64 / (existing_grams.len() + candidate_grams.len()) as f64;
-                if dice < 0.9 {
-                    continue;
-                }
-                // Keep the stronger result as the representative and record where
-                // the absorbed copy came from, the same way distillation does.
-                // Swapping the whole struct keeps the winner's metadata; a
-                // field-wise swap would leave the loser's dates and thumbnails.
-                if candidate.score > existing.score {
-                    std::mem::swap(existing, &mut candidate);
-                    // 代表が candidate の本文を引き継いだので、4-gram も
-                    // そちらに合わせる（統合条件上 host と正規化タイトルは
-                    // 一致済みで、バケツの所属は変わらない）。
-                    grams[index] = Some(candidate_grams.clone());
-                }
-                absorb_sources(existing, &mut candidate);
-                continue 'outer;
             }
+            let GramState::Ready(ref existing_grams) = grams[index] else {
+                continue;
+            };
+            let overlap = existing_grams.intersection(&candidate_grams).count();
+            let dice =
+                2.0 * overlap as f64 / (existing_grams.len() + candidate_grams.len()) as f64;
+            if dice < 0.9 {
+                continue;
+            }
+            if candidate.score > existing.score {
+                std::mem::swap(existing, &mut candidate);
+                grams[index] = GramState::Ready(candidate_grams);
+            }
+            absorb_sources(existing, &mut candidate);
+            continue 'outer;
         }
         let index = keep.len();
         keep.push(candidate);
-        grams.push(Some(candidate_grams));
+        grams.push(GramState::Ready(candidate_grams));
         buckets.entry(key).or_default().push(index);
     }
     *results = keep;
@@ -2611,5 +2624,83 @@ mod tests {
                 "Inherited B | https://legacy-b.example",
             ]
         );
+    }
+
+    #[test]
+    fn cleanup_grams_singletons() {
+        let mut results: Vec<SearchResult> = (0..100usize)
+            .map(|i| {
+                let mut r = SearchResult::new(
+                    format!("https://host-{i}.example.test/page"),
+                    format!("Unique title {i}"),
+                );
+                r.content = format!(
+                    "Singleton snippet number {i:03} with plenty of normalized alphanumeric characters for four gram calculation."
+                );
+                r
+            })
+            .collect();
+        let mut calls = 0usize;
+        merge_near_duplicates_with(&mut results, |content| {
+            calls += 1;
+            body_grams(content)
+        });
+        assert_eq!(results.len(), 100);
+        assert_eq!(calls, 0, "singleton buckets must not compute 4-grams");
+    }
+
+    #[test]
+    fn cleanup_grams_swap() {
+        // 1. 79 vs 80 normalized characters boundary.
+        let s79 = "a".repeat(79);
+        let s80 = "a".repeat(80);
+        assert!(body_grams(&s79).is_none());
+        assert!(body_grams(&s80).is_some());
+
+        // 2. Short snippets never merge even on same (mobile) host and title.
+        let mut short_a = SearchResult::new("https://m.example.test/p1", "Same");
+        short_a.content = s79.clone();
+        let mut short_b = SearchResult::new("https://example.test/p2", "Same");
+        short_b.content = s79;
+        let mut shorts = vec![short_a, short_b];
+        merge_near_duplicates(&mut shorts);
+        assert_eq!(shorts.len(), 2);
+
+        // 3. Mobile host matches apex, exact Dice 0.9 merges, tie does not swap,
+        //    and three consecutive duplicates after swap retain the strongest winner.
+        // Build two 10-gram sets sharing 9 grams: overlap=9, len=10+10, Dice = 18/20 = 0.9.
+        let make_exact = |url: &str, title: &str, content: &str, score: f64, engine: &str| {
+            let mut r = SearchResult::new(url, title);
+            r.content = content.to_string();
+            r.score = score;
+            r.engines.push(engine.to_string());
+            r.positions.push(1);
+            r
+        };
+        let mut calls = 0usize;
+        // Inject deterministic 10-gram sets directly to test exact Dice = 0.9 boundary.
+        let set_a: BTreeSet<String> = (0..10).map(|i| format!("g{i:03}")).collect();
+        let set_b: BTreeSet<String> = (0..9)
+            .map(|i| format!("g{i:03}"))
+            .chain(std::iter::once("g999".to_string()))
+            .collect();
+        let mut items = vec![
+            make_exact("https://m.example.test/1", "Guide", "A", 1.0, "e1"),
+            make_exact("https://example.test/2", "Guide", "A", 1.0, "e2"), // tie -> keep #1
+            make_exact("https://www.example.test/3", "Guide", "B", 5.0, "e3"), // Dice 0.9, wins -> swap!
+            make_exact("https://amp.example.test/4", "Guide", "B", 4.0, "e4"), // matches swapped B
+        ];
+        merge_near_duplicates_with(&mut items, |content| {
+            calls += 1;
+            match content {
+                "A" => Some(set_a.clone()),
+                "B" => Some(set_b.clone()),
+                _ => body_grams(content),
+            }
+        });
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, "https://www.example.test/3");
+        assert_eq!(items[0].engines, vec!["e3", "e1", "e2", "e4"]);
+        assert_eq!(calls, 4);
     }
 }
