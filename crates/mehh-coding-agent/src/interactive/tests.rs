@@ -13752,3 +13752,83 @@ fn cleanup_measure_frame_render() {
         report(&format!("{count}_hot_100x30"), hot_samples, rows);
     }
 }
+
+#[test]
+fn cleanup_paste_warm_redraw() {
+    let dir = crate::TempTestDir::new("cleanup_paste_warm");
+    let target = dir.path().join("note.txt");
+    std::fs::write(&target, "hello").unwrap();
+
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Warmed completion + no-op paste must request a redraw when frame changes.
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+    let mut editor = Editor::new().with_prefix("> ");
+    editor.set_text("/mo");
+    let before = render_interactive_frame(&state, &editor, &session, 80, 24);
+    state.file_completion_warmed = true;
+    let outcome = super::events::process_paste_after_drain(
+        "",
+        &session,
+        &mut state,
+        &mut editor,
+        &tx,
+        false,
+    );
+    assert!(!state.file_completion_warmed);
+    let after = render_interactive_frame(&state, &editor, &session, 80, 24);
+    assert_ne!(before, after, "warmed autocomplete should change rendered frame");
+    assert_eq!(
+        outcome,
+        super::events::PasteDispatch::Redraw,
+        "paste after warmed autocomplete must trigger redraw even without editing text"
+    );
+
+    // 2. Selector open must not invoke autocomplete on warmed completion.
+    let mut sel_state = InteractiveState::new(Vec::new(), &session.settings);
+    sel_state.open_modal(Selector {
+        kind: SelectorKind::Model,
+        list: SelectList::new(vec![SelectItem::new("a", "A")], 5),
+        settings_list: None,
+    });
+    sel_state.file_completion_warmed = true;
+    let mut sel_editor = Editor::new().with_prefix("> ");
+    sel_editor.set_text("/mo");
+    let sel_outcome = super::events::process_paste_after_drain(
+        "",
+        &session,
+        &mut sel_state,
+        &mut sel_editor,
+        &tx,
+        false,
+    );
+    assert!(!sel_state.file_completion_warmed);
+    assert!(sel_editor.autocomplete.is_none());
+    assert_eq!(sel_outcome, super::events::PasteDispatch::Noop);
+
+    // 3. Pending unrendered approval must not invoke autocomplete and must render guard.
+    let mut app_state = InteractiveState::new(Vec::new(), &session.settings);
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    app_state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".to_string(),
+        args: serde_json::Map::new(),
+        reason: "check".to_string(),
+        preview: None,
+        reply_tx,
+    });
+    app_state.file_completion_warmed = true;
+    let mut app_editor = Editor::new().with_prefix("> ");
+    app_editor.set_text("/mo");
+    let app_outcome = super::events::process_paste_after_drain(
+        "",
+        &session,
+        &mut app_state,
+        &mut app_editor,
+        &tx,
+        false,
+    );
+    assert!(!app_state.file_completion_warmed);
+    assert!(app_editor.autocomplete.is_none());
+    assert_eq!(app_outcome, super::events::PasteDispatch::RenderApprovalGuard);
+}

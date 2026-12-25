@@ -363,6 +363,42 @@ pub(super) fn sync_autocomplete_on_editor_none_with_tx(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::interactive) enum PasteDispatch {
+    Noop,
+    Redraw,
+    RenderApprovalGuard,
+}
+
+pub(in crate::interactive) fn process_paste_after_drain(
+    pasted: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    prior_dirty: bool,
+) -> PasteDispatch {
+    let mut warmed_ac = false;
+    if std::mem::take(&mut state.file_completion_warmed)
+        && state.selector.is_none()
+        && !state.has_tool_approval()
+    {
+        update_autocomplete_for_state(editor, session, state, Some(agent_tx));
+        warmed_ac = true;
+    }
+    if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+        return PasteDispatch::RenderApprovalGuard;
+    }
+    if handle_interactive_paste_with_tx(pasted, session, state, editor, Some(agent_tx))
+        || prior_dirty
+        || warmed_ac
+    {
+        PasteDispatch::Redraw
+    } else {
+        PasteDispatch::Noop
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::interactive) enum NonBuiltinSlashAction {
     PassThrough,
@@ -1357,46 +1393,36 @@ async fn run_interactive_mode_inner(
                         )
                         .await;
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
-                        if std::mem::take(&mut state.file_completion_warmed)
-                            && state.selector.is_none()
-                            && !state.has_tool_approval()
-                        {
-                            update_autocomplete_for_state(
-                                &mut editor,
-                                session,
-                                &mut state,
-                                Some(&agent_tx),
-                            );
-                        }
-                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
-                            render_and_mark_approval(
-                                &mut state,
-                                &mut editor,
-                                &mut last_editor_theme_gen,
-                                session,
-                                &mut terminal,
-                                &mut renderer,
-                            );
-                            continue 'outer;
-                        }
-                        if handle_interactive_paste_with_tx(
+                        match process_paste_after_drain(
                             &pasted,
                             session,
                             &mut state,
                             &mut editor,
-                            Some(&agent_tx),
-                        ) || drained_any
-                            || restored_draft
-                            || reconnected
-                        {
-                            render_and_mark_approval(
-                                &mut state,
-                                &mut editor,
-                                &mut last_editor_theme_gen,
-                                session,
-                                &mut terminal,
-                                &mut renderer,
-                            );
+                            &agent_tx,
+                            drained_any || restored_draft || reconnected,
+                        ) {
+                            PasteDispatch::RenderApprovalGuard => {
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+                            PasteDispatch::Redraw => {
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                            }
+                            PasteDispatch::Noop => {}
                         }
                     }
                     Event::Key(key_event) => {
