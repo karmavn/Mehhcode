@@ -2,8 +2,8 @@
 //!
 //! The embedded Mehhsearch fork ships without a real local index: handles are
 //! always `None` (`open_index_at` in `aggregator` returns `Ok(None)`), so the
-//! index search paths never run. The `Hit`/`Page` types and
-//! `MAX_SEARCH_WINDOW` remain because `aggregator` references them.
+//! index search paths never run. The `Hit`/`Page` types remain for the
+//! crate's public API shape.
 // trimmed for Mehhcode embedded use
 
 use std::ops::Range;
@@ -34,8 +34,6 @@ pub struct Hit {
     /// BM25 alone.
     pub semantic: Option<f32>,
 }
-
-pub(crate) const MAX_SEARCH_WINDOW: usize = 10_000;
 
 /// A local index handle that never opens: opening always fails, and the
 /// aggregator treats every index path as "not built".

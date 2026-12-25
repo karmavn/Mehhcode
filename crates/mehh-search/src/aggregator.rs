@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::cache::Cache;
 use crate::engine::state::{CircuitAdmission, CircuitState, EngineSnapshot, EngineStates};
 use crate::engine::{EngineHandle, EngineItem, EngineRegistry, FailureKind};
-use crate::localindex::{Hit, LocalIndex};
+use crate::localindex::LocalIndex;
+#[cfg(test)]
+use crate::localindex::Hit;
 use crate::metrics::Metrics;
 use crate::network::Network;
 use crate::plugins::{PluginContext, PluginManager, UserInfo};
@@ -314,88 +316,10 @@ const ROUTED_WEIGHT: f64 = 2.0;
 /// Longest wait for the Wikidata official-site lookup.
 const OFFICIAL_SITE_BUDGET: Duration = Duration::from_millis(1500);
 
-/// Extra time for a local index on a cold disk cache.
-const INDEX_GRACE: Duration = Duration::from_millis(400);
-const LOCAL_PAGE_SIZE: usize = 20;
-static INDEX_SEARCH_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
-
-struct IndexFailure {
-    kind: FailureKind,
-    message: String,
-}
-
-/// Query a local index off the async workers and give up at the deadline.
-async fn bounded_index_search(
-    index: &Arc<LocalIndex>,
-    text: String,
-    loose: bool,
-    include_domains: Vec<String>,
-    exclude_domains: Vec<String>,
-    window: std::ops::Range<usize>,
-    deadline: Instant,
-) -> Result<Vec<Hit>, IndexFailure> {
-    let index = Arc::clone(index);
-    let expires = tokio::time::Instant::from_std(deadline + INDEX_GRACE);
-    let permit =
-        match tokio::time::timeout_at(expires, Arc::clone(&INDEX_SEARCH_SLOTS).acquire_owned())
-            .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(error)) => {
-                return Err(IndexFailure {
-                    kind: FailureKind::Other,
-                    message: error.to_string(),
-                });
-            }
-            Err(_) => {
-                return Err(IndexFailure {
-                    kind: FailureKind::Timeout,
-                    message: "local search timed out waiting for capacity".to_string(),
-                });
-            }
-        };
-    if tokio::time::Instant::now() >= expires {
-        return Err(IndexFailure {
-            kind: FailureKind::Timeout,
-            message: "local search timed out waiting for capacity".to_string(),
-        });
-    }
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let std::ops::Range { start, end } = window;
-        let end = if end <= crate::localindex::MAX_SEARCH_WINDOW {
-            end.saturating_add(1)
-                .min(crate::localindex::MAX_SEARCH_WINDOW)
-        } else {
-            end
-        };
-        index.search_range(&text, start..end, &include_domains, &exclude_domains, loose)
-    });
-    match tokio::time::timeout_at(expires, task).await {
-        Ok(Ok(Ok(hits))) => Ok(hits),
-        Ok(Ok(Err(message))) => Err(IndexFailure {
-            kind: FailureKind::Other,
-            message,
-        }),
-        Ok(Err(error)) => Err(IndexFailure {
-            kind: FailureKind::Other,
-            message: format!("local search task failed: {error}"),
-        }),
-        Err(_) => Err(IndexFailure {
-            kind: FailureKind::Timeout,
-            message: "local search timed out".to_string(),
-        }),
-    }
-}
-
-/// At most this many hits per host from a multi-host index. A single-host
-/// index (the encyclopedia) is exempt: every hit is the same host.
-const MAX_PER_HOST: usize = 3;
-
 /// Largest lift a local-index hit's semantic score may add to its merge
 /// weight. Kept below 1.0: the merge is a position fusion, and the semantic
 /// score refines it instead of replacing it.
+#[cfg(test)]
 const SEMANTIC_MERGE_LIFT: f64 = 0.5;
 
 /// Per-item merge weights for local-index hits.
@@ -405,6 +329,7 @@ const SEMANTIC_MERGE_LIFT: f64 = 0.5;
 /// hit's weight is lifted by its cosine similarity instead, and never above
 /// the previous hit's weight. Non-increasing weights keep the blended order
 /// intact, because weight / position stays descending.
+#[cfg(test)]
 fn semantic_weights(hits: &[Hit]) -> Vec<f64> {
     let mut weights = Vec::with_capacity(hits.len());
     let mut previous = f64::INFINITY;
@@ -434,6 +359,7 @@ fn semantic_weights(hits: &[Hit]) -> Vec<f64> {
 const MAX_RAW_CONTENT_LIMIT: usize = 10;
 
 /// Keep at most MAX hits per host, best first.
+#[cfg(test)]
 fn cap_per_host(hits: Vec<Hit>, max: usize) -> Vec<Hit> {
     let hosts: std::collections::HashSet<_> = hits
         .iter()
@@ -462,46 +388,6 @@ fn cap_per_host(hits: Vec<Hit>, max: usize) -> Vec<Hit> {
             true
         })
         .collect()
-}
-
-/// What one local index returned, trimmed to the hits that get merged.
-struct IndexAnswer {
-    elapsed: Duration,
-    more: bool,
-    hits: Result<Vec<Hit>, IndexFailure>,
-}
-
-type IndexTasks = tokio::task::JoinSet<(&'static str, Duration, Result<Vec<Hit>, IndexFailure>)>;
-
-/// Wait for the index searches. The map keeps the merge order fixed.
-async fn collect_index_answers(
-    mut tasks: IndexTasks,
-    single_source: bool,
-    page_size: usize,
-) -> BTreeMap<&'static str, IndexAnswer> {
-    let mut answers = BTreeMap::new();
-    while let Some(joined) = tasks.join_next().await {
-        let Ok((source, elapsed, mut hits)) = joined else {
-            continue;
-        };
-        let mut more = false;
-        if let Ok(hits) = &mut hits {
-            more = hits.len() > page_size;
-            hits.truncate(page_size);
-            if source == "local_index" && !single_source {
-                *hits = cap_per_host(std::mem::take(hits), MAX_PER_HOST);
-            }
-        }
-        answers.insert(
-            source,
-            IndexAnswer {
-                elapsed,
-                more,
-                hits,
-            },
-        );
-    }
-    answers
 }
 
 /// The embedded fork ships without a real local index, so no index ever
@@ -624,66 +510,6 @@ impl Searcher {
         });
         container.set_explain(explain);
         container
-    }
-
-    fn merge_index_hits(&self, container: &mut ResultContainer, source: &str, hits: Vec<Hit>) {
-        let source_weight = if source == "wikipedia_index" {
-            self.settings.search.wikipedia_index_weight
-        } else {
-            self.settings.search.local_index_weight
-        };
-        let weights = semantic_weights(&hits);
-        let items = hits
-            .into_iter()
-            .zip(weights)
-            .map(|(hit, weight)| {
-                let url = if source == "wikipedia_index" {
-                    crate::official::article_of(&hit.url)
-                        .map(|article| crate::official::article_iri(&article))
-                        .unwrap_or(hit.url)
-                } else {
-                    hit.url
-                };
-                let mut result = SearchResult::new(url, hit.title);
-                result.content = hit.snippet;
-                (weight * source_weight, EngineItem::Result(result))
-            })
-            .collect();
-        container.extend_weighted(source, items);
-    }
-
-    fn local_answers_suffice(
-        &self,
-        answers: &BTreeMap<&'static str, IndexAnswer>,
-        request: &SearchRequest,
-        close: impl FnOnce(&mut ResultContainer),
-    ) -> bool {
-        let settings = &self.settings.search;
-        if !answers
-            .values()
-            .flat_map(|answer| answer.hits.iter().flatten())
-            .any(|hit| f64::from(hit.score) >= settings.local_first_min_score)
-        {
-            return false;
-        }
-        let mut local = self.result_container(false);
-        for (&source, answer) in answers {
-            if let Ok(hits) = &answer.hits {
-                self.merge_index_hits(&mut local, source, hits.clone());
-            }
-        }
-        if local.main_results().len() < settings.local_first_min_results {
-            return false;
-        }
-        close(&mut local);
-        let mut results = local.ordered().to_vec();
-        crate::results::filter_results(
-            &mut results,
-            &request.include_domains,
-            &request.exclude_domains,
-            None,
-        );
-        results.len() >= settings.local_first_min_results
     }
 
     /// Engines that answer a request, in registry order.
@@ -1046,54 +872,6 @@ impl Searcher {
         let now = Instant::now();
         let deadline = now + budget;
         let single_source = request.is_single_source();
-        let local_page_size = if mode == SearchMode::LocalFirst {
-            self.settings
-                .search
-                .local_first_min_results
-                .clamp(LOCAL_PAGE_SIZE, crate::settings::MAX_LOCAL_FIRST_RESULTS)
-        } else {
-            LOCAL_PAGE_SIZE
-        };
-        let local_start =
-            (request.pageno.saturating_sub(1) as usize).saturating_mul(local_page_size);
-        let local_end = local_start.saturating_add(local_page_size);
-        // A slow index must leave half the budget to the external fallback.
-        let index_deadline = if mode == SearchMode::LocalFirst && !engines.is_empty() {
-            (now + budget / 2).checked_sub(INDEX_GRACE).unwrap_or(now)
-        } else {
-            deadline
-        };
-        let mut index_tasks = IndexTasks::new();
-        for (source, index, loose) in [
-            ("local_index", local_index, false),
-            ("wikipedia_index", wiki_index, true),
-        ] {
-            if let Some(index) = index {
-                let text = if loose {
-                    crate::engine::util::search_keywords(
-                        &crate::engines::wikipedia::without_site_name(&request.query.query_text()),
-                    )
-                } else {
-                    request.query.query_text()
-                };
-                let include_domains = request.include_domains.clone();
-                let exclude_domains = request.exclude_domains.clone();
-                index_tasks.spawn(async move {
-                    let started = Instant::now();
-                    let hits = bounded_index_search(
-                        &index,
-                        text,
-                        loose,
-                        include_domains,
-                        exclude_domains,
-                        local_start..local_end,
-                        index_deadline,
-                    )
-                    .await;
-                    (source, started.elapsed(), hits)
-                });
-            }
-        }
         // Relevance re-ranking only applies when the response merges several
         // engines (the general search). A single pinned engine keeps the
         // engine's own order, which preserves exact SearXNG overlap@10.
@@ -1136,22 +914,9 @@ impl Searcher {
                 |_, _| {},
             );
         };
-        // `local_first` decides about external engines before starting any.
-        let mut index_answers = None;
-        let mut external_allowed = mode != SearchMode::LocalOnly;
-        if mode == SearchMode::LocalFirst {
-            let answers = collect_index_answers(
-                std::mem::take(&mut index_tasks),
-                single_source,
-                local_page_size,
-            )
-            .await;
-            if self.local_answers_suffice(&answers, &request, close) {
-                external_allowed = false;
-                engines.clear();
-            }
-            index_answers = Some(answers);
-        }
+        // The embedded fork ships with no open local index, so external engines
+        // answer whenever the mode is not LocalOnly.
+        let external_allowed = mode != SearchMode::LocalOnly;
         // A general search that names a specialised source ("... arxiv",
         // "... github") also asks that source, without the site's name.
         let routed = external_allowed
@@ -1278,37 +1043,6 @@ impl Searcher {
                     }
                 }
             }
-        }
-
-        let index_answers = match index_answers {
-            Some(answers) => answers,
-            None => collect_index_answers(index_tasks, single_source, local_page_size).await,
-        };
-        let mut index_errors = Vec::new();
-        for (source, answer) in index_answers {
-            response.engines.push(source.to_string());
-            container.add_timing(source, answer.elapsed.as_secs_f64(), 0.0);
-            let mut hits = match answer.hits {
-                Ok(hits) => hits,
-                Err(error) => {
-                    tracing::debug!(source, message = %error.message, "local index search failed");
-                    container.add_unresponsive_engine(source, error.kind.error_type(), false);
-                    index_errors.push(format!("{source}: {}", error.message));
-                    continue;
-                }
-            };
-            container.paging |= answer.more;
-            // The merge keeps only the position of these hits, not their BM25
-            // score, so this is the last point where a local-index hit can
-            // carry a semantic score. A named source keeps its own order, and
-            // without an embeddings endpoint nothing is requested.
-            if !single_source && !engines.is_empty() {
-                self.blend_index_hits(&request.query, &mut hits).await;
-            }
-            self.merge_index_hits(&mut container, source, hits);
-        }
-        if engines.is_empty() && container.main_results().is_empty() && !index_errors.is_empty() {
-            response.error = Some(index_errors.join("; "));
         }
 
         if !official_tasks.is_empty() {
@@ -1944,47 +1678,6 @@ impl Searcher {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         results
-    }
-
-    /// Blend the embeddings cosine into the BM25 order of local index hits.
-    ///
-    /// The merge keeps only the position of a hit, not its BM25 score, so this
-    /// is the last point where a local-index hit can carry a semantic score.
-    /// It runs only when an embeddings endpoint is configured; without one
-    /// nothing is requested and the hits keep the BM25 order.
-    async fn blend_index_hits(&self, query: &Query, hits: &mut [Hit]) {
-        let settings = &self.settings.search;
-        let topk = hits.len().min(settings.embedding_topk);
-        if settings.embedding_url.is_empty() || topk == 0 {
-            return;
-        }
-        let mut texts = Vec::with_capacity(topk + 1);
-        texts.push(query.query_text());
-        for hit in &hits[..topk] {
-            let snippet: String = hit.snippet.chars().take(240).collect();
-            texts.push(format!("{} {snippet}", hit.title));
-        }
-        let vectors = match self.embed(&texts).await {
-            Ok(vectors) if vectors.len() == texts.len() => vectors,
-            Ok(_) | Err(_) => {
-                tracing::warn!("local index embedding re-ranking skipped (bad response)");
-                return;
-            }
-        };
-        let query_vec = &vectors[0];
-        for (index, hit) in hits.iter_mut().take(topk).enumerate() {
-            let cosine = dot(query_vec, &vectors[index + 1]);
-            hit.semantic = Some(cosine as f32);
-            let lift = (settings.embedding_weight * cosine) as f32;
-            if lift.is_finite() {
-                hit.score += lift;
-            }
-        }
-        hits[..topk].sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
     }
 
     /// Ask the embeddings endpoint for one vector per input text.
