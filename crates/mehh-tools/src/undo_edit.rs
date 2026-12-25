@@ -1660,7 +1660,7 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
     let res: Result<(), String> = async {
         // Pass 1a: normal restores and cross-path move writes before case renames and deletions.
         for item in prepared {
-            match item {
+            let (key, path, expected_target, pre_bytes, prev_disk, permissions) = match item {
                 PreparedUndoOp::RestoreExisted {
                     queue_key,
                     path,
@@ -1668,32 +1668,14 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
                     pre_bytes,
                     prev_disk,
                     permissions,
-                } => {
-                    let prev_perms = if matches!(prev_disk, DiskSnapshot::Present(_)) {
-                        tokio::fs::symlink_metadata(expected_target)
-                            .await
-                            .ok()
-                            .map(|m| m.permissions())
-                    } else {
-                        None
-                    };
-                    create_parent_dirs_with_rollback(expected_target, &mut rollback_log).await?;
-                    atomic_write_checked_with_permissions(
-                        path,
-                        expected_target,
-                        pre_bytes,
-                        permissions.clone(),
-                    )
-                    .await?;
-                    record_write_rollback(
-                        &mut rollback_log,
-                        path,
-                        expected_target,
-                        prev_disk,
-                        prev_perms,
-                    );
-                    restored_keys.insert(queue_key.as_str());
-                }
+                } => (
+                    queue_key.as_str(),
+                    path.as_path(),
+                    expected_target.as_path(),
+                    pre_bytes,
+                    prev_disk,
+                    permissions,
+                ),
                 PreparedUndoOp::RevertMove {
                     from_key,
                     from_path,
@@ -1703,37 +1685,43 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
                     prev_from_disk,
                     permissions,
                     ..
-                } => {
-                    let prev_perms = if matches!(prev_from_disk, DiskSnapshot::Present(_)) {
-                        tokio::fs::symlink_metadata(from_expected)
-                            .await
-                            .ok()
-                            .map(|m| m.permissions())
-                    } else {
-                        None
-                    };
-                    create_parent_dirs_with_rollback(from_expected, &mut rollback_log).await?;
-                    atomic_write_checked_with_permissions(
-                        from_path,
-                        from_expected,
-                        pre_bytes,
-                        permissions.clone(),
-                    )
-                    .await?;
-                    record_write_rollback(
-                        &mut rollback_log,
-                        from_path,
-                        from_expected,
-                        prev_from_disk,
-                        prev_perms,
-                    );
-                    restored_keys.insert(from_key.as_str());
-                }
+                } => (
+                    from_key.as_str(),
+                    from_path.as_path(),
+                    from_expected.as_path(),
+                    pre_bytes,
+                    prev_from_disk,
+                    permissions,
+                ),
                 PreparedUndoOp::RevertMove {
                     is_case_only: true, ..
                 }
-                | PreparedUndoOp::DeleteCreated { .. } => {}
-            }
+                | PreparedUndoOp::DeleteCreated { .. } => continue,
+            };
+            let prev_perms = if matches!(prev_disk, DiskSnapshot::Present(_)) {
+                tokio::fs::symlink_metadata(expected_target)
+                    .await
+                    .ok()
+                    .map(|m| m.permissions())
+            } else {
+                None
+            };
+            create_parent_dirs_with_rollback(expected_target, &mut rollback_log).await?;
+            atomic_write_checked_with_permissions(
+                path,
+                expected_target,
+                pre_bytes,
+                permissions.clone(),
+            )
+            .await?;
+            record_write_rollback(
+                &mut rollback_log,
+                path,
+                expected_target,
+                prev_disk,
+                prev_perms,
+            );
+            restored_keys.insert(key);
         }
 
         // Pass 1b: case-only renames only after all normal writes succeed.
@@ -1775,76 +1763,43 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
             }
         }
 
-        // Pass 2a: restorable file deletions first after all writes and case renames succeed.
+        // Pass 2a (restorable) then Pass 2b (unrestorable oversized) after all writes and case renames.
         // Skip paths restored by Pass 1a/1b (e.g., overlapping move+create or chained renames).
-        for item in prepared {
-            match item {
-                PreparedUndoOp::DeleteCreated {
-                    queue_key,
-                    path,
-                    expected_target,
-                    prev_disk,
-                } if !matches!(prev_disk, DiskSnapshot::PresentOversized)
-                    && !restored_keys.contains(queue_key.as_str()) =>
+        for oversized_pass in [false, true] {
+            for item in prepared {
+                let (key, path, expected_target, prev_disk) = match item {
+                    PreparedUndoOp::DeleteCreated {
+                        queue_key,
+                        path,
+                        expected_target,
+                        prev_disk,
+                    } => (
+                        queue_key.as_str(),
+                        path.as_path(),
+                        expected_target.as_path(),
+                        prev_disk,
+                    ),
+                    PreparedUndoOp::RevertMove {
+                        to_key,
+                        to_path,
+                        to_expected,
+                        is_case_only: false,
+                        prev_to_disk,
+                        ..
+                    } => (
+                        to_key.as_str(),
+                        to_path.as_path(),
+                        to_expected.as_path(),
+                        prev_to_disk,
+                    ),
+                    _ => continue,
+                };
+                if matches!(prev_disk, DiskSnapshot::PresentOversized) == oversized_pass
+                    && !restored_keys.contains(key)
                 {
                     delete_checked_target(path, expected_target, prev_disk, &mut rollback_log)
                         .await?;
                 }
-                PreparedUndoOp::RevertMove {
-                    to_key,
-                    to_path,
-                    to_expected,
-                    is_case_only: false,
-                    prev_to_disk,
-                    ..
-                } if !matches!(prev_to_disk, DiskSnapshot::PresentOversized)
-                    && !restored_keys.contains(to_key.as_str()) =>
-                {
-                    delete_checked_target(
-                        to_path,
-                        to_expected,
-                        prev_to_disk,
-                        &mut rollback_log,
-                    )
-                    .await?;
-                }
-                _ => {}
-            }
-        }
-
-        // Pass 2b: unrestorable oversized deletions last so restorable failures can still roll back.
-        for item in prepared {
-            match item {
-                PreparedUndoOp::DeleteCreated {
-                    queue_key,
-                    path,
-                    expected_target,
-                    prev_disk,
-                } if matches!(prev_disk, DiskSnapshot::PresentOversized)
-                    && !restored_keys.contains(queue_key.as_str()) =>
-                {
-                    delete_checked_target(path, expected_target, prev_disk, &mut rollback_log)
-                        .await?;
-                }
-                PreparedUndoOp::RevertMove {
-                    to_key,
-                    to_path,
-                    to_expected,
-                    is_case_only: false,
-                    prev_to_disk,
-                    ..
-                } if matches!(prev_to_disk, DiskSnapshot::PresentOversized)
-                    && !restored_keys.contains(to_key.as_str()) =>
-                {
-                    delete_checked_target(
-                        to_path,
-                        to_expected,
-                        prev_to_disk,
-                        &mut rollback_log,
-                    )
-                    .await?;
-                }
-                _ => {}
             }
         }
         Ok(())
@@ -4452,5 +4407,133 @@ mod tests {
         assert!(inner.file_revisions.is_empty());
         assert!(inner.empty_revision_keys.is_empty());
         assert!(inner.clear_revision_floor > 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_undo_pass_order() {
+        let dir = crate::TempTestDir::new("cleanup_undo_pass_order");
+        let shared = dir.path().join("shared.txt");
+        let moved_dst = dir.path().join("moved_dst.txt");
+        let created_sub = dir.path().join("new_dir").join("restored.txt");
+        let bad_del = dir.path().join("bad_del.txt");
+        let oversized_del = dir.path().join("oversized.txt");
+
+        std::fs::write(&shared, b"shared_post").unwrap();
+        std::fs::write(&moved_dst, b"dst_post").unwrap();
+        std::fs::write(&bad_del, b"bad_keep").unwrap();
+        std::fs::write(&oversized_del, b"huge_keep").unwrap();
+
+        let t_shared = std::fs::canonicalize(&shared).unwrap();
+        let t_dst = std::fs::canonicalize(&moved_dst).unwrap();
+        let t_bad = std::fs::canonicalize(&bad_del).unwrap();
+        let t_over = std::fs::canonicalize(&oversized_del).unwrap();
+        let k_shared = get_mutation_queue_key(&t_shared);
+        let k_dst = get_mutation_queue_key(&t_dst);
+        let k_created = get_mutation_queue_key(&created_sub);
+        let k_bad = get_mutation_queue_key(&t_bad);
+        let k_over = get_mutation_queue_key(&t_over);
+
+        // 1. Failure during restorable delete (Pass 2a) rolls back Pass 1a writes and keeps Pass 2b oversized file untouched.
+        let store = EditUndoStore::new();
+        assert!(store.push_transaction(
+            "pass_order_rollback".to_string(),
+            vec![
+                UndoOp::RestoreExisted {
+                    queue_key: k_shared.clone(),
+                    path: shared.clone(),
+                    target: t_shared.clone(),
+                    pre_bytes: Arc::from(b"shared_pre".as_slice()),
+                    expected_post_hash: Some(mehh_ai::sha256_bytes(b"shared_post")),
+                    permissions: None,
+                },
+                UndoOp::RevertMove {
+                    from_key: k_shared.clone(),
+                    to_key: k_dst.clone(),
+                    from_path: shared.clone(),
+                    to_path: moved_dst.clone(),
+                    from_target: t_shared.clone(),
+                    to_target: t_dst.clone(),
+                    pre_bytes: Arc::from(b"shared_pre".as_slice()),
+                    post_hash: mehh_ai::sha256_bytes(b"dst_post"),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: k_created.clone(),
+                    path: created_sub.clone(),
+                    target: created_sub.clone(),
+                    pre_bytes: Arc::from(b"created_pre".as_slice()),
+                    expected_post_hash: None,
+                    permissions: None,
+                },
+            ],
+        ));
+        let tx_id_before = store.lock_inner().transactions.back().map(|t| t.id);
+        let prepared = vec![
+            PreparedUndoOp::RestoreExisted {
+                queue_key: k_shared.clone(),
+                path: shared.clone(),
+                expected_target: t_shared.clone(),
+                pre_bytes: Arc::from(b"shared_pre".as_slice()),
+                prev_disk: DiskSnapshot::Present(Arc::new(b"shared_post".to_vec())),
+                permissions: None,
+            },
+            PreparedUndoOp::RestoreExisted {
+                queue_key: k_created.clone(),
+                path: created_sub.clone(),
+                expected_target: created_sub.clone(),
+                pre_bytes: Arc::from(b"created_pre".as_slice()),
+                prev_disk: DiskSnapshot::Absent,
+                permissions: None,
+            },
+            PreparedUndoOp::DeleteCreated {
+                queue_key: k_over,
+                path: oversized_del.clone(),
+                expected_target: t_over,
+                prev_disk: DiskSnapshot::PresentOversized,
+            },
+            PreparedUndoOp::DeleteCreated {
+                queue_key: k_bad,
+                path: bad_del.clone(),
+                expected_target: dir.path().join("wrong_target.txt"),
+                prev_disk: DiskSnapshot::Present(Arc::new(b"bad_keep".to_vec())),
+            },
+        ];
+        let err = execute_transaction_undo_phase2(&prepared)
+            .await
+            .expect_err("target mismatch in pass 2a must fail");
+        assert!(err.contains("target changed before delete"), "unexpected: {err}");
+        assert_eq!(std::fs::read(&shared).unwrap(), b"shared_post");
+        assert!(!created_sub.exists(), "created file must be rolled back");
+        assert!(!created_sub.parent().unwrap().exists(), "created parent dir must be removed on rollback");
+        assert_eq!(std::fs::read(&oversized_del).unwrap(), b"huge_keep");
+        assert_eq!(store.lock_inner().transactions.back().map(|t| t.id), tx_id_before);
+
+        // 2. DeleteCreated targeting a key restored by Pass 1a must be skipped, while move dst is deleted.
+        let ok_prepared = vec![
+            PreparedUndoOp::RevertMove {
+                from_key: k_shared.clone(),
+                to_key: k_dst,
+                from_path: shared.clone(),
+                to_path: moved_dst.clone(),
+                from_expected: t_shared.clone(),
+                to_expected: t_dst,
+                is_case_only: false,
+                pre_bytes: Arc::from(b"shared_pre".as_slice()),
+                prev_from_disk: DiskSnapshot::Present(Arc::new(b"shared_post".to_vec())),
+                prev_to_disk: DiskSnapshot::Present(Arc::new(b"dst_post".to_vec())),
+                permissions: None,
+            },
+            PreparedUndoOp::DeleteCreated {
+                queue_key: k_shared,
+                path: shared.clone(),
+                expected_target: t_shared,
+                prev_disk: DiskSnapshot::Present(Arc::new(b"shared_post".to_vec())),
+            },
+        ];
+        execute_transaction_undo_phase2(&ok_prepared)
+            .await
+            .expect("overlapping move+delete must keep restored key");
+        assert_eq!(std::fs::read(&shared).unwrap(), b"shared_pre");
+        assert!(!moved_dst.exists());
     }
 }
