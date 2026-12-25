@@ -390,6 +390,20 @@ pub fn find_word_forward(text: &str, cursor: usize) -> usize {
     pos
 }
 
+fn slice_visible_rows_around_cursor(rows: Vec<String>, max_lines: usize) -> Vec<String> {
+    if max_lines != usize::MAX && rows.len() > max_lines {
+        let marker_row = rows
+            .iter()
+            .position(|line| line.contains(CURSOR_MARKER))
+            .unwrap_or(0);
+        let start = marker_row.saturating_sub(max_lines / 2);
+        let end = (start + max_lines).min(rows.len());
+        let start = end.saturating_sub(max_lines);
+        return rows.into_iter().skip(start).take(end - start).collect();
+    }
+    rows
+}
+
 fn split_char_at(s: &str, char_idx: usize) -> (&str, &str) {
     match s.char_indices().nth(char_idx) {
         Some((byte_idx, _)) => (&s[..byte_idx], &s[byte_idx..]),
@@ -573,11 +587,8 @@ impl Editor {
                     theme.fg(&theme.dim, "no match")
                 ),
             };
-            let mut rows = wrap_text_with_ansi(&search_line, width);
-            if rows.len() > max_lines {
-                rows.truncate(max_lines);
-            }
-            return rows;
+            let rows = wrap_text_with_ansi(&search_line, width);
+            return slice_visible_rows_around_cursor(rows, max_lines);
         }
         let mut result = Vec::new();
 
@@ -632,18 +643,7 @@ impl Editor {
             }
         }
 
-        if max_lines != usize::MAX && result.len() > max_lines {
-            let marker_row = result
-                .iter()
-                .position(|line| line.contains(CURSOR_MARKER))
-                .unwrap_or(0);
-            let start = marker_row.saturating_sub(max_lines / 2);
-            let end = (start + max_lines).min(result.len());
-            let start = end.saturating_sub(max_lines);
-            result = result.into_iter().skip(start).take(end - start).collect();
-        }
-
-        result
+        slice_visible_rows_around_cursor(result, max_lines)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3393,5 +3393,36 @@ mod tests {
             "CLEANUP_MEASURE editor case=10k_mixed_w80 chars={} rows={row_count} median_us={median:.2} p95_us={p95:.2} samples={samples:?}",
             text.chars().count()
         );
+    }
+
+    #[test]
+    fn cleanup_history_cursor_visible() {
+        let theme = Theme::dark();
+        let kb = Keybindings::default_bindings();
+        let query = "Vie\u{0323}\u{0302}t_cafe\u{0301}_history_query_long_nfd";
+        for with_match in [false, true] {
+            let mut ed = Editor::new().with_prefix("> ");
+            if with_match {
+                ed.set_history(vec![format!("{query} matched entry")]);
+            }
+            let _ = ed.handle_editor_key_action("ctrl+r", &kb);
+            for ch in query.chars() {
+                let s = ch.to_string();
+                let _ = ed.handle_editor_key_action(&s, &kb);
+            }
+            assert!(
+                ed.render_with_options(0, &theme, 1).is_empty(),
+                "width 0 must return empty"
+            );
+            for max_lines in [1usize, 2usize] {
+                let rows = ed.render_with_options(8, &theme, max_lines);
+                assert!(rows.len() <= max_lines);
+                assert_eq!(
+                    rows.concat().matches(CURSOR_MARKER).count(),
+                    1,
+                    "with_match={with_match} max_lines={max_lines}: cursor marker must appear once"
+                );
+            }
+        }
     }
 }
