@@ -13832,3 +13832,135 @@ fn cleanup_paste_warm_redraw() {
     assert!(app_editor.autocomplete.is_none());
     assert_eq!(app_outcome, super::events::PasteDispatch::RenderApprovalGuard);
 }
+
+#[tokio::test]
+async fn cleanup_input_approval_sequence() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new().with_prefix("> ");
+    editor.set_text("user draft");
+    let kb = Keybindings::default_bindings();
+    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let (reply1_tx, mut reply1_rx) = tokio::sync::oneshot::channel();
+    let (reply2_tx, mut reply2_rx) = tokio::sync::oneshot::channel();
+
+    // Send first approval via the real signal channel (approvals are serialized by ToolInspectionManager).
+    agent_tx
+        .send(AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+            tool_name: "bash".to_string(),
+            args: serde_json::Map::new(),
+            reason: "first approval".to_string(),
+            preview: Some("echo 1".to_string()),
+            reply_tx: reply1_tx,
+        })))
+        .unwrap();
+
+    // Drain first approval.
+    let _ = super::events::drain_agent_signals_report_async(
+        &mut agent_rx,
+        &mut session,
+        &mut state,
+        &agent_tx,
+        None,
+        &mut false,
+        &mut false,
+    )
+    .await;
+    assert!(state.has_tool_approval());
+    assert!(state.approval_first_rendered_at.is_none());
+
+    // Paste before first frame must trigger RenderApprovalGuard and leave draft intact.
+    let paste_out = super::events::process_paste_after_drain(
+        "should not paste",
+        &session,
+        &mut state,
+        &mut editor,
+        &agent_tx,
+        false,
+    );
+    assert_eq!(paste_out, super::events::PasteDispatch::RenderApprovalGuard);
+    assert_eq!(editor.text(), "user draft");
+    assert!(reply1_rx.try_recv().is_err());
+
+    // Key before first frame and < 250ms must be ignored.
+    assert!(!super::events::handle_tool_approval_key("y", &kb, &mut session, &mut state).await);
+    state.approval_first_rendered_at = Some(std::time::Instant::now());
+    assert!(!super::events::handle_tool_approval_key("y", &kb, &mut session, &mut state).await);
+    assert!(reply1_rx.try_recv().is_err());
+
+    // After >= 250ms, approve request 1 explicitly.
+    state.approval_first_rendered_at =
+        Some(std::time::Instant::now() - Duration::from_millis(300));
+    assert!(super::events::handle_tool_approval_key("y", &kb, &mut session, &mut state).await);
+    assert_eq!(reply1_rx.try_recv().ok(), Some(true));
+    assert!(reply2_rx.try_recv().is_err());
+    assert!(!state.has_tool_approval());
+
+    // Enqueue second approval back-to-back and drain it.
+    agent_tx
+        .send(AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+            tool_name: "bash".to_string(),
+            args: serde_json::Map::new(),
+            reason: "second approval".to_string(),
+            preview: Some("echo 2".to_string()),
+            reply_tx: reply2_tx,
+        })))
+        .unwrap();
+    let _ = super::events::drain_agent_signals_report_async(
+        &mut agent_rx,
+        &mut session,
+        &mut state,
+        &agent_tx,
+        None,
+        &mut false,
+        &mut false,
+    )
+    .await;
+    assert!(state.has_tool_approval());
+    assert!(
+        state.approval_first_rendered_at.is_none(),
+        "second approval must reset render timestamp"
+    );
+    assert_eq!(
+        super::events::process_paste_after_drain(
+            "ignored",
+            &session,
+            &mut state,
+            &mut editor,
+            &agent_tx,
+            false,
+        ),
+        super::events::PasteDispatch::RenderApprovalGuard
+    );
+    assert_eq!(editor.text(), "user draft");
+    assert!(reply2_rx.try_recv().is_err());
+
+    // Mouse click before first frame and < 250ms must not approve request 2.
+    let mut wheel = WheelScrollAccelerator::new(mehh_tui::WheelScrollLines::Auto, false);
+    let click = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 2,
+        row: 2,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    let _ = super::events::handle_mouse_event_with_mcp(
+        click,
+        &mut session,
+        &mut state,
+        &mut editor,
+        &mut wheel,
+        &kb,
+        &agent_tx,
+        None,
+    )
+    .await;
+    assert!(reply2_rx.try_recv().is_err());
+
+    // Approve/deny second request explicitly after >= 250ms.
+    state.approval_first_rendered_at =
+        Some(std::time::Instant::now() - Duration::from_millis(300));
+    assert!(super::events::handle_tool_approval_key("n", &kb, &mut session, &mut state).await);
+    assert_eq!(reply2_rx.try_recv().ok(), Some(false));
+    assert_eq!(editor.text(), "user draft");
+}

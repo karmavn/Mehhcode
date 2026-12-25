@@ -1610,3 +1610,51 @@ pub(in crate::interactive) async fn queue_busy_submission(
     }
     true
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::interactive) enum PasteDispatch {
+    Noop,
+    Redraw,
+    RenderApprovalGuard,
+}
+
+pub(in crate::interactive) fn prepare_editor_input(
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    session: &AgentSession,
+    tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> (bool, bool) {
+    let restored_draft = super::restore_pending_editor_text(state, editor);
+    let mut warmed_ac = false;
+    if std::mem::take(&mut state.file_completion_warmed)
+        && state.selector.is_none()
+        && !state.has_tool_approval()
+    {
+        update_autocomplete_for_state(editor, session, state, Some(tx));
+        warmed_ac = true;
+    }
+    (restored_draft, warmed_ac)
+}
+
+pub(in crate::interactive) fn process_paste_after_drain(
+    pasted: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    prior_dirty: bool,
+) -> PasteDispatch {
+    let (restored_draft, warmed_ac) = prepare_editor_input(state, editor, session, agent_tx);
+    if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+        return PasteDispatch::RenderApprovalGuard;
+    }
+    if handle_interactive_paste_with_tx(pasted, session, state, editor, Some(agent_tx))
+        || prior_dirty
+        || restored_draft
+        || warmed_ac
+    {
+        PasteDispatch::Redraw
+    } else {
+        PasteDispatch::Noop
+    }
+}
