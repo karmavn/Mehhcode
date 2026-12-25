@@ -1218,4 +1218,67 @@ mod tests {
         assert_eq!(report2.sources.len(), 1);
         assert_eq!(report2.sources[0].url, "https://good.test/checked");
     }
+
+    #[tokio::test]
+    async fn cleanup_index_research_local_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSource {
+            pages: Arc<AtomicUsize>,
+        }
+        impl crate::fetch::PageSource for CountingSource {
+            fn fetch<'a>(
+                &'a self,
+                _url: &'a reqwest::Url,
+                _max_chars: usize,
+            ) -> futures::future::BoxFuture<'a, Result<crate::fetch::FetchedPage, String>> {
+                self.pages.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err("unexpected fetch in local_only".to_string()) })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = listener.local_addr().unwrap();
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let llm_hits_task = llm_hits.clone();
+        let llm_server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                llm_hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut settings = crate::settings::Settings::defaults();
+        settings.search.mode = Some(crate::settings::SearchMode::LocalOnly);
+        settings.research.enabled = true;
+        settings.research.api_key = "fake-key".to_string();
+        settings.research.base_url = format!("http://{llm_addr}");
+        settings.research.model = "fake-model".to_string();
+
+        let page_hits = Arc::new(AtomicUsize::new(0));
+        let mut searcher = Searcher::new(settings).unwrap();
+        searcher.page_reader = searcher.page_reader.with_source(Some(Arc::new(
+            CountingSource {
+                pages: page_hits.clone(),
+            },
+        )));
+        assert!(searcher.is_local_only());
+
+        let options = ResearchOptions {
+            question: "rust local only test".to_string(),
+            queries: None,
+            max_sources: 5,
+            max_queries: 2,
+            depth: 2,
+            timeout: Duration::from_secs(5),
+            max_requests: 5,
+            tokenizer: crate::budget::PayloadTokenizer::Cl100kBase,
+            max_tokens: None,
+            include_evidence: false,
+        };
+        let report = execute(&searcher, &options, CancelToken::never(), EventSink::none()).await;
+        llm_server.abort();
+        assert!(report.sources.is_empty());
+        assert_eq!(page_hits.load(Ordering::SeqCst), 0, "local_only must not fetch pages or sitemaps");
+        assert_eq!(llm_hits.load(Ordering::SeqCst), 0, "local_only must not call LLM");
+    }
 }

@@ -3849,6 +3849,138 @@ mod orchestration_tests {
         assert_eq!(entry.error_type, "circuit open");
         assert!(entry.suspended, "a skipped engine is reported as suspended");
     }
+
+    #[tokio::test]
+    async fn cleanup_index_modes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSource(Arc<AtomicUsize>);
+        impl crate::fetch::PageSource for CountingSource {
+            fn fetch<'a>(
+                &'a self,
+                _url: &'a reqwest::Url,
+                _max_chars: usize,
+            ) -> futures::future::BoxFuture<'a, Result<crate::fetch::FetchedPage, String>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err("unexpected fetch".to_string()) })
+            }
+        }
+
+        let make_searcher = || {
+            let fake = FakeEngine::build("fake", &["general"], 2, false);
+            let page_calls = Arc::new(AtomicUsize::new(0));
+            let mut s = searcher(vec![fake.clone()]);
+            s.page_reader = s
+                .page_reader
+                .with_source(Some(Arc::new(CountingSource(page_calls.clone()))));
+            (s, fake, page_calls)
+        };
+
+        // 1. Implicit Hybrid keeps search_mode=None, fallback_used=None and calls fake once.
+        let (s, fake, _) = make_searcher();
+        let resp = s.search(SearchRequest::new(query("rust", &s.registry))).await;
+        assert!(resp.error.is_none());
+        assert_eq!(resp.search_mode, None);
+        assert_eq!(resp.fallback_used, None);
+        assert_eq!(fake.queries.lock().unwrap().len(), 1);
+        let urls: Vec<&str> = resp.results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], "https://example.com/fake/0");
+        assert_eq!(urls[1], "https://example.com/fake/1");
+
+        // 2. Explicit Hybrid reports Hybrid/Some(false).
+        let (s, fake, _) = make_searcher();
+        let mut req = SearchRequest::new(query("rust", &s.registry));
+        req.mode = Some(SearchMode::Hybrid);
+        let resp = s.search(req).await;
+        assert_eq!(resp.search_mode, Some(SearchMode::Hybrid));
+        assert_eq!(resp.fallback_used, Some(false));
+        assert_eq!(fake.queries.lock().unwrap().len(), 1);
+
+        // 3. Explain reports Hybrid/Some(false) even when mode is implicit.
+        let (s, _, _) = make_searcher();
+        let mut req = SearchRequest::new(query("rust", &s.registry));
+        req.explain = true;
+        let resp = s.search(req).await;
+        assert_eq!(resp.search_mode, Some(SearchMode::Hybrid));
+        assert_eq!(resp.fallback_used, Some(false));
+
+        // 4. LocalFirst falls back to real external engine -> fallback_used=Some(true).
+        let (s, fake, _) = make_searcher();
+        let mut req = SearchRequest::new(query("rust", &s.registry));
+        req.mode = Some(SearchMode::LocalFirst);
+        let resp = s.search(req).await;
+        assert_eq!(resp.search_mode, Some(SearchMode::LocalFirst));
+        assert_eq!(resp.fallback_used, Some(true));
+        assert_eq!(fake.queries.lock().unwrap().len(), 1);
+
+        // 5. ExternalOnly reports ExternalOnly/Some(false).
+        let (s, fake, _) = make_searcher();
+        let mut req = SearchRequest::new(query("rust", &s.registry));
+        req.mode = Some(SearchMode::ExternalOnly);
+        let resp = s.search(req).await;
+        assert_eq!(resp.search_mode, Some(SearchMode::ExternalOnly));
+        assert_eq!(resp.fallback_used, Some(false));
+        assert_eq!(fake.queries.lock().unwrap().len(), 1);
+
+        // 6. Explicit LocalOnly refuses external fake engine (including with raw content).
+        let (s, fake, page_calls) = make_searcher();
+        let mut req = SearchRequest::new(query("rust", &s.registry));
+        req.mode = Some(SearchMode::LocalOnly);
+        req.include_raw_content = true;
+        let resp = s.search(req).await;
+        assert_eq!(resp.search_mode, Some(SearchMode::LocalOnly));
+        assert_eq!(resp.fallback_used, Some(false));
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("no engine selected for this request")
+        );
+        assert!(fake.queries.lock().unwrap().is_empty());
+        assert_eq!(page_calls.load(Ordering::SeqCst), 0);
+
+        // 7. Strict external engine in LocalOnly returns unknown engines error.
+        let (s, fake, _) = make_searcher();
+        let mut req = SearchRequest::new(query("!fake rust", &s.registry));
+        req.mode = Some(SearchMode::LocalOnly);
+        req.strict_engines = true;
+        let resp = s.search(req).await;
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("unknown engines:")),
+            "unexpected strict error: {:?}",
+            resp.error
+        );
+        assert!(fake.queries.lock().unwrap().is_empty());
+
+        // 8. Local/wiki bang sources with no open index never hit fake engine.
+        for bang in ["!local_index rust", "!wikipedia_index rust"] {
+            let (s, fake, _) = make_searcher();
+            let resp = s.search(SearchRequest::new(query(bang, &s.registry))).await;
+            assert_eq!(
+                resp.error.as_deref(),
+                Some("no engine selected for this request")
+            );
+            assert!(fake.queries.lock().unwrap().is_empty());
+        }
+
+        // 9. Offline engine is NOT a local index: runs in Hybrid, blocked in LocalOnly.
+        let (s, fake, _) = make_searcher();
+        let r_hyb = s.search(SearchRequest::new(query("rust", &s.registry))).await;
+        assert_eq!(r_hyb.results.len(), 2);
+        let mut req_loc = SearchRequest::new(query("rust", &s.registry));
+        req_loc.mode = Some(SearchMode::LocalOnly);
+        let r_loc = s.search(req_loc).await;
+        assert_eq!(
+            r_loc.error.as_deref(),
+            Some("no engine selected for this request")
+        );
+        assert_eq!(fake.queries.lock().unwrap().len(), 1);
+
+        // 10. reload_local_indexes leaves both handles closed in embedded build.
+        s.reload_local_indexes();
+        assert!(!s.has_open_index());
+    }
 }
 #[cfg(test)]
 mod tests {
