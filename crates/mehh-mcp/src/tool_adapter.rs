@@ -942,6 +942,17 @@ fn project_mcp_resource_template_entry(
     Some(serde_json::Value::Object(map))
 }
 
+async fn lookup_server(
+    registry: &McpServerRegistry,
+    name: &str,
+) -> Result<Arc<McpClient>, String> {
+    let reg = registry.read().await;
+    reg.iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, c)| c.clone())
+        .ok_or_else(|| format!("MCP server '{name}' not found in registry"))
+}
+
 async fn execute_mcp_resource_list<F>(
     registry: &McpServerRegistry,
     method: &str,
@@ -959,37 +970,33 @@ where
 
     let server_name = params.get("server").and_then(|v| v.as_str());
     let cursor = params.get("cursor").and_then(|v| v.as_str());
+    let make_req_params = || match cursor {
+        Some(c) => serde_json::json!({ "cursor": c }),
+        None => serde_json::json!({}),
+    };
+    let project_entries = |srv: &str, res: &serde_json::Value, out: &mut Vec<serde_json::Value>| {
+        if let Some(arr) = res.get(array_key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(projected) = project(srv, item) {
+                    out.push(projected);
+                }
+            }
+        }
+    };
 
     let result_json = if let Some(srv) = server_name {
-        let reg = registry.read().await;
-        let client = reg
-            .iter()
-            .find(|(n, _)| n == srv)
-            .map(|(_, c)| c.clone())
-            .ok_or_else(|| format!("MCP server '{srv}' not found in registry"))?;
-        drop(reg);
-
-        let req_params = match cursor {
-            Some(c) => serde_json::json!({ "cursor": c }),
-            None => serde_json::json!({}),
-        };
+        let client = lookup_server(registry, srv).await?;
         let res = client
             .request_with_options(
                 method,
-                Some(req_params),
+                Some(make_req_params()),
                 McpRequestOptions::new().with_cancel(cancel.clone()),
             )
             .await
             .map_err(|e| e.to_string())?;
 
         let mut entries = Vec::new();
-        if let Some(arr) = res.get(array_key).and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(projected) = project(srv, item) {
-                    entries.push(projected);
-                }
-            }
-        }
+        project_entries(srv, &res, &mut entries);
 
         let mut out = serde_json::Map::new();
         out.insert("server".to_string(), serde_json::json!(srv));
@@ -1005,10 +1012,7 @@ where
 
         let requests = reg.into_iter().map(|(srv, client)| {
             let cancel = cancel.clone();
-            let req_params = match cursor {
-                Some(c) => serde_json::json!({ "cursor": c }),
-                None => serde_json::json!({}),
-            };
+            let req_params = make_req_params();
             async move {
                 let res = client
                     .request_with_options(
@@ -1031,13 +1035,7 @@ where
                     if let Some(next) = res.get("nextCursor").filter(|v| !v.is_null()) {
                         next_cursors.insert(srv.clone(), next.clone());
                     }
-                    if let Some(arr) = res.get(array_key).and_then(|v| v.as_array()) {
-                        for item in arr {
-                            if let Some(projected) = project(&srv, item) {
-                                all_entries.push(projected);
-                            }
-                        }
-                    }
+                    project_entries(&srv, &res, &mut all_entries);
                 }
                 Err(e) => {
                     errors.push(serde_json::json!({ "server": srv, "error": e.to_string() }));
@@ -1305,13 +1303,7 @@ impl AgentTool for ReadMcpResourceTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter: uri".to_string())?;
 
-        let reg = self.registry.read().await;
-        let client = reg
-            .iter()
-            .find(|(n, _)| n == server)
-            .map(|(_, c)| c.clone())
-            .ok_or_else(|| format!("MCP server '{server}' not found in registry"))?;
-        drop(reg);
+        let client = lookup_server(&self.registry, server).await?;
 
         let res = client
             .request_with_options(
@@ -2582,5 +2574,119 @@ mod tests {
         assert!(!txt.contains("\"description\":null"), "null fields must be omitted: {txt}");
         client.close().await.unwrap();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cleanup_resource_projection() {
+        use crate::{JsonRpcMessage, JsonRpcResponse};
+        let make_srv = |mode: &'static str| {
+            let (client_tr, server_tr) = crate::transport::InMemoryTransport::pair();
+            let srv = tokio::spawn(async move {
+                while let Some(Ok(msg)) = server_tr.recv().await {
+                    let JsonRpcMessage::Request(req) = msg else {
+                        continue;
+                    };
+                    let resp = if req.method == "initialize" {
+                        JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": { "resources": {} },
+                                "serverInfo": { "name": mode, "version": "1.0" }
+                            }),
+                        )
+                    } else if mode == "err" {
+                        JsonRpcResponse::error(req.id, -32000, "boom", None)
+                    } else {
+                        let cursor_seen = req
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("cursor"))
+                            .and_then(|v| v.as_str());
+                        JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "resources": [
+                                    { "uri": format!("file:///{mode}.txt"), "name": mode, "cursorSeen": cursor_seen },
+                                    { "uri": "ui://hidden-app/panel", "name": "hidden" }
+                                ],
+                                "nextCursor": if mode == "a" { serde_json::json!("c2") } else { serde_json::Value::Null }
+                            }),
+                        )
+                    };
+                    let _ = server_tr.send(JsonRpcMessage::Response(resp)).await;
+                }
+            });
+            (client_tr, srv)
+        };
+
+        let (tr_a, srv_a) = make_srv("a");
+        let (tr_b, srv_b) = make_srv("err");
+        let (tr_n, srv_n) = make_srv("nullcur");
+        let client_a = Arc::new(McpClient::connect(Arc::new(tr_a)).await.unwrap());
+        let client_b = Arc::new(McpClient::connect(Arc::new(tr_b)).await.unwrap());
+        let client_n = Arc::new(McpClient::connect(Arc::new(tr_n)).await.unwrap());
+        let reg: McpServerRegistry = Arc::new(RwLock::new(vec![
+            ("srv_a".to_string(), client_a.clone()),
+            ("srv_b".to_string(), client_b.clone()),
+            ("srv_n".to_string(), client_n.clone()),
+        ]));
+        let tool = ListMcpResourcesTool::new(reg.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        // 1. Single server with cursor preserves nextCursor (singular).
+        let mut args = serde_json::Map::new();
+        args.insert("server".to_string(), serde_json::json!("srv_a"));
+        args.insert("cursor".to_string(), serde_json::json!("c1"));
+        let single = tool.execute("r1", args, cancel.clone(), None).await.unwrap();
+        let details = single.details.unwrap();
+        assert_eq!(details["server"], "srv_a");
+        assert_eq!(details["nextCursor"], "c2");
+        assert!(details.get("nextCursors").is_none());
+        assert_eq!(details["resources"].as_array().unwrap().len(), 1);
+        assert_eq!(details["resources"][0]["uri"], "file:///a.txt");
+
+        // 2. Missing server errors clearly.
+        let mut missing = serde_json::Map::new();
+        missing.insert("server".to_string(), serde_json::json!("nope"));
+        let err = tool.execute("r2", missing, cancel.clone(), None).await.unwrap_err();
+        assert!(err.contains("not found in registry"), "unexpected: {err}");
+
+        // 3. Fan-out: srv_a succeeds (nextCursors.srv_a = "c2"), srv_b reports error, srv_n omits null cursor.
+        let fan = tool
+            .execute("r3", serde_json::Map::new(), cancel.clone(), None)
+            .await
+            .unwrap();
+        let fd = fan.details.unwrap();
+        assert!(fd.get("nextCursor").is_none());
+        assert_eq!(fd["nextCursors"]["srv_a"], "c2");
+        assert!(fd["nextCursors"].get("srv_n").is_none());
+        assert_eq!(fd["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(fd["errors"][0]["server"], "srv_b");
+        assert_eq!(fd["resources"].as_array().unwrap().len(), 2);
+
+        // 4. Cancelled token fails closed immediately.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let cerr = tool
+            .execute("r4", serde_json::Map::new(), cancelled, None)
+            .await
+            .unwrap_err();
+        assert_eq!(cerr, "Tool execution cancelled");
+
+        // 5. ReadMcpResourceTool denies missing server cleanly.
+        let read_tool = ReadMcpResourceTool::new(reg);
+        let mut read_args = serde_json::Map::new();
+        read_args.insert("server".to_string(), serde_json::json!("missing"));
+        read_args.insert("uri".to_string(), serde_json::json!("file:///x"));
+        let rerr = read_tool.execute("r5", read_args, cancel, None).await.unwrap_err();
+        assert!(rerr.contains("not found in registry"), "unexpected: {rerr}");
+
+        client_a.close().await.unwrap();
+        client_b.close().await.unwrap();
+        client_n.close().await.unwrap();
+        srv_a.abort();
+        srv_b.abort();
+        srv_n.abort();
     }
 }
