@@ -384,6 +384,17 @@ pub struct McpClient {
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+fn timeout_error(total: bool, idle: Duration, maximum: Duration) -> anyhow::Error {
+    if total {
+        anyhow::anyhow!(
+            "MCP request timed out after max total duration of {}ms",
+            maximum.as_millis()
+        )
+    } else {
+        anyhow::anyhow!("MCP request timed out after {}ms", idle.as_millis())
+    }
+}
+
 impl McpClient {
     /// Connects to an MCP server using the provided transport, negotiating protocol version
     /// and initializing the session.
@@ -876,15 +887,7 @@ impl McpClient {
                     _ = &mut deadline_sleep => {
                         is_timeout = true;
                         is_total_timeout = tokio::time::Instant::now() >= total_deadline;
-                        let msg = if is_total_timeout {
-                            format!(
-                                "MCP request timed out after max total duration of {}ms",
-                                max_total_dur.as_millis()
-                            )
-                        } else {
-                            format!("MCP request timed out after {}ms", timeout_dur.as_millis())
-                        };
-                        break Err(anyhow::anyhow!("{msg}"));
+                        break Err(timeout_error(is_total_timeout, timeout_dur, max_total_dur));
                     }
                     _ = cancel.cancelled() => {
                         is_cancelled = true;
@@ -908,15 +911,7 @@ impl McpClient {
                     _ = &mut deadline_sleep => {
                         is_timeout = true;
                         is_total_timeout = tokio::time::Instant::now() >= total_deadline;
-                        let msg = if is_total_timeout {
-                            format!(
-                                "MCP request timed out after max total duration of {}ms",
-                                max_total_dur.as_millis()
-                            )
-                        } else {
-                            format!("MCP request timed out after {}ms", timeout_dur.as_millis())
-                        };
-                        break Err(anyhow::anyhow!("{msg}"));
+                        break Err(timeout_error(is_total_timeout, timeout_dur, max_total_dur));
                     }
                     _ = cancel.cancelled() => {
                         is_cancelled = true;
@@ -932,10 +927,7 @@ impl McpClient {
                         if now >= total_deadline {
                             is_timeout = true;
                             is_total_timeout = true;
-                            break Err(anyhow::anyhow!(
-                                "MCP request timed out after max total duration of {}ms",
-                                max_total_dur.as_millis()
-                            ));
+                            break Err(timeout_error(true, timeout_dur, max_total_dur));
                         }
                         let next_deadline = (now + timeout_dur).min(total_deadline);
                         deadline_sleep.as_mut().reset(next_deadline);
@@ -3017,5 +3009,163 @@ mod client_tests {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(seen_errors.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn cleanup_timeout_notifications() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingTransport {
+            cancels: Arc<std::sync::Mutex<Vec<String>>>,
+            delay_send: bool,
+            closed: AtomicBool,
+            sent_count: AtomicUsize,
+        }
+        #[async_trait]
+        impl McpTransport for RecordingTransport {
+            async fn send(&self, msg: JsonRpcMessage) -> anyhow::Result<()> {
+                if self.delay_send {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                self.sent_count.fetch_add(1, Ordering::SeqCst);
+                if let JsonRpcMessage::Notification(n) = msg {
+                    if n.method == "notifications/cancelled" {
+                        let reason = n
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("reason"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        self.cancels.lock().unwrap().push(reason);
+                    }
+                }
+                Ok(())
+            }
+            async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+                std::future::pending().await
+            }
+            async fn close(&self) -> anyhow::Result<()> {
+                self.closed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let make_client = |delay_send: bool| {
+            let cancels = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let tr = Arc::new(RecordingTransport {
+                cancels: cancels.clone(),
+                delay_send,
+                closed: AtomicBool::new(false),
+                sent_count: AtomicUsize::new(0),
+            });
+            let client = McpClient {
+                transport: tr,
+                pending_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                progress_senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                incoming_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                incoming_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                request_handlers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                notification_listeners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                error_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+                close_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+                is_closed: Arc::new(AtomicBool::new(false)),
+                server_protocol_version: Arc::new(RwLock::new(None)),
+                server_info: Arc::new(RwLock::new(None)),
+                server_capabilities: Arc::new(RwLock::new(None)),
+                roots: Arc::new(Vec::new()),
+                reader_task: Mutex::new(None),
+                writer_task: Mutex::new(None),
+            };
+            (client, cancels)
+        };
+
+        // 1. Blocked during send -> 0 cancels, exact idle message.
+        let (c1, k1) = make_client(true);
+        let e1 = c1
+            .request_with_options(
+                "tools/list",
+                None,
+                McpRequestOptions::new().with_timeout(Duration::from_millis(40)),
+            )
+            .await
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(e1.to_string(), "MCP request timed out after 40ms");
+        assert!(k1.lock().unwrap().is_empty());
+        assert!(lock_std(&c1.pending_requests).is_empty());
+        assert!(lock_std(&c1.progress_senders).is_empty());
+
+        // 2. initialize sent -> 0 cancels.
+        let (c2, k2) = make_client(false);
+        let e2 = c2
+            .request_with_options(
+                "initialize",
+                Some(serde_json::json!({})),
+                McpRequestOptions::new().with_timeout(Duration::from_millis(40)),
+            )
+            .await
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(e2.to_string(), "MCP request timed out after 40ms");
+        assert!(k2.lock().unwrap().is_empty());
+        assert!(lock_std(&c2.pending_requests).is_empty());
+
+        // 3. Normal sent request -> 1 cancel with exact idle reason.
+        let (c3, k3) = make_client(false);
+        let e3 = c3
+            .request_with_options(
+                "tools/list",
+                None,
+                McpRequestOptions::new().with_timeout(Duration::from_millis(40)),
+            )
+            .await
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(e3.to_string(), "MCP request timed out after 40ms");
+        assert_eq!(k3.lock().unwrap().as_slice(), ["timeout after 40ms"]);
+        assert!(lock_std(&c3.pending_requests).is_empty());
+        assert!(lock_std(&c3.progress_senders).is_empty());
+
+        // 4. Continuous progress hitting max total timeout -> 1 cancel with exact total reason.
+        let (c4, k4) = make_client(false);
+        let progress_map = c4.progress_senders.clone();
+        let feeder = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let tx = lock_std(&progress_map).values().next().cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.try_send(McpProgressNotification {
+                        progress_token: serde_json::json!("tok"),
+                        progress: 1.0,
+                        total: None,
+                        message: None,
+                    });
+                }
+            }
+        });
+        let e4 = c4
+            .request_with_options(
+                "tools/call",
+                Some(serde_json::json!({ "name": "slow" })),
+                McpRequestOptions::new()
+                    .with_timeout(Duration::from_millis(80))
+                    .with_max_total_timeout(Duration::from_millis(110))
+                    .with_progress(Arc::new(|_| {})),
+            )
+            .await
+            .unwrap_err();
+        feeder.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            e4.to_string(),
+            "MCP request timed out after max total duration of 110ms"
+        );
+        assert_eq!(
+            k4.lock().unwrap().as_slice(),
+            ["max total timeout after 110ms"]
+        );
+        assert!(lock_std(&c4.pending_requests).is_empty());
+        assert!(lock_std(&c4.progress_senders).is_empty());
     }
 }
