@@ -3531,4 +3531,152 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn cleanup_measure_undo_prepare() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn report(case: &str, mut samples_us: Vec<f64>, extra: &str) {
+            samples_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = (samples_us[9] + samples_us[10]) / 2.0;
+            let p95 = samples_us[18];
+            println!(
+                "CLEANUP_MEASURE undo case={case} median_us={median:.2} p95_us={p95:.2} {extra} samples={samples_us:?}"
+            );
+        }
+
+        fn snapshot_totals(prepared: &[PreparedUndoOp]) -> (usize, usize) {
+            let mut len = 0usize;
+            let mut cap = 0usize;
+            for op in prepared {
+                let mut add = |s: &DiskSnapshot| {
+                    if let DiskSnapshot::Present(b) = s {
+                        len += b.len();
+                        cap += b.capacity();
+                    }
+                };
+                match op {
+                    PreparedUndoOp::RestoreExisted { prev_disk, .. }
+                    | PreparedUndoOp::DeleteCreated { prev_disk, .. } => add(prev_disk),
+                    PreparedUndoOp::RevertMove {
+                        prev_from_disk,
+                        prev_to_disk,
+                        ..
+                    } => {
+                        add(prev_from_disk);
+                        add(prev_to_disk);
+                    }
+                }
+            }
+            (len, cap)
+        }
+
+        let dir = crate::TempTestDir::new("cleanup_measure_undo");
+        let make_tx = |id: u64, sizes: &[usize]| -> UndoTransaction {
+            let mut ops = Vec::with_capacity(sizes.len());
+            for (idx, &sz) in sizes.iter().enumerate() {
+                let path = dir.path().join(format!("tx_{id}_{idx}.bin"));
+                let data = vec![b'x'; sz];
+                std::fs::write(&path, &data).unwrap();
+                let target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let hash = mehh_ai::sha256_bytes(&data);
+                ops.push(UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&target),
+                    path,
+                    target,
+                    pre_bytes: Arc::from(b"pre".as_slice()),
+                    expected_post_hash: Some(hash),
+                    permissions: None,
+                });
+            }
+            UndoTransaction {
+                id,
+                summary: format!("measure_{id}"),
+                ops,
+            }
+        };
+
+        let small_sizes = vec![4 * 1024usize; 256];
+        let cases: [(&str, &[usize], u64); 3] = [
+            ("256x4KiB", &small_sizes, 1),
+            ("8MiB_plus_8MiB", &[8 * 1024 * 1024, 8 * 1024 * 1024], 2),
+            (
+                "8MiB_plus_8MiB_plus_1",
+                &[8 * 1024 * 1024, 8 * 1024 * 1024 + 1],
+                3,
+            ),
+        ];
+
+        for (case, sizes, id) in cases {
+            let tx = make_tx(id, sizes);
+            let cancel = CancellationToken::new();
+            for _ in 0..3 {
+                let res = prepare_transaction_undo(
+                    black_box(&tx),
+                    &PathPolicy::Unrestricted,
+                    false,
+                    None,
+                    &cancel,
+                )
+                .await;
+                black_box(res.is_ok());
+            }
+            let mut samples = Vec::with_capacity(20);
+            let mut peak_len = 0usize;
+            let mut peak_cap = 0usize;
+            let mut ok_count = 0usize;
+            let mut err_count = 0usize;
+            for _ in 0..20 {
+                let start = Instant::now();
+                let res = prepare_transaction_undo(
+                    black_box(&tx),
+                    &PathPolicy::Unrestricted,
+                    false,
+                    None,
+                    &cancel,
+                )
+                .await;
+                let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+                match res {
+                    Ok(prepared) => {
+                        ok_count += 1;
+                        let (len, cap) = snapshot_totals(&prepared);
+                        peak_len = peak_len.max(len);
+                        peak_cap = peak_cap.max(cap);
+                    }
+                    Err(_) => {
+                        err_count += 1;
+                    }
+                }
+                samples.push(elapsed);
+            }
+            report(
+                case,
+                samples,
+                &format!(
+                    "ok={ok_count} err={err_count} peak_len={peak_len} peak_cap={peak_cap} rss=unavailable"
+                ),
+            );
+        }
+
+        let rev_store = EditUndoStore::new();
+        for i in 0..2049usize {
+            let p = PathBuf::from(format!("/virtual/rev_{i}.txt"));
+            rev_store.push_snapshot(
+                &p,
+                FileSnapshot::Existed {
+                    bytes: vec![1u8],
+                    timestamp_ms: i as i64,
+                    target: p.clone(),
+                    permissions: None,
+                },
+            );
+            let _ = rev_store.pop_snapshot(&p);
+        }
+        let rev_len = rev_store.lock_inner().file_revisions.len();
+        let snap_len = rev_store.lock_inner().snapshots.len();
+        println!("CLEANUP_MEASURE undo_revisions keys=2049 file_revisions_len={rev_len} snapshots_len={snap_len}");
+    }
 }

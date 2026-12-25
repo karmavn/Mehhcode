@@ -2518,4 +2518,65 @@ mod tests {
         let explicit_scores: Vec<f64> = explicit.ordered().iter().map(|r| r.score).collect();
         assert_eq!(legacy_scores, explicit_scores);
     }
+
+    #[test]
+    #[ignore]
+    fn cleanup_measure_dedup() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn report(case: &str, mut samples_us: Vec<f64>, extra: &str) {
+            samples_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = (samples_us[9] + samples_us[10]) / 2.0;
+            let p95 = samples_us[18];
+            println!(
+                "CLEANUP_MEASURE search case={case} median_us={median:.2} p95_us={p95:.2} {extra} samples={samples_us:?}"
+            );
+        }
+
+        let make_batch = |same_bucket: bool| -> Vec<SearchResult> {
+            (0..100usize)
+                .map(|i| {
+                    let url = if same_bucket {
+                        format!("https://docs.example.test/page-{i}")
+                    } else {
+                        format!("https://site-{i}.example.test/article")
+                    };
+                    let title = if same_bucket {
+                        "shared benchmark article title".to_string()
+                    } else {
+                        format!("unique benchmark article title {i}")
+                    };
+                    let mut r = SearchResult::new(url, title);
+                    r.score = 1.0 - (i as f64) * 0.001;
+                    r.content = format!(
+                        "Normalized benchmark snippet payload number {i:03} designed to exceed eighty alphanumeric characters cleanly for four gram shingles comparison."
+                    );
+                    r.engines.push("a".to_string());
+                    r.positions.push((i + 1) as u32);
+                    r
+                })
+                .collect()
+        };
+
+        for (case, same_bucket) in [("unique_100_buckets", false), ("single_bucket_100", true)] {
+            let base = make_batch(same_bucket);
+            for _ in 0..3 {
+                let mut input = base.clone();
+                merge_near_duplicates(black_box(&mut input));
+                black_box(input.len());
+            }
+            let mut samples = Vec::with_capacity(20);
+            let mut out_len = 0usize;
+            for _ in 0..20 {
+                let mut input = base.clone();
+                let start = Instant::now();
+                merge_near_duplicates(black_box(&mut input));
+                let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+                out_len = black_box(input.len());
+                samples.push(elapsed);
+            }
+            report(case, samples, &format!("out_len={out_len}"));
+        }
+    }
 }

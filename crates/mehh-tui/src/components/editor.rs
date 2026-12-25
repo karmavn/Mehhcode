@@ -3355,4 +3355,43 @@ mod tests {
         );
         assert_eq!(edit_ed.text(), "hello world");
     }
+
+    #[test]
+    #[ignore]
+    fn cleanup_measure_editor_render() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let unit = "Vie\u{0323}\u{0302}t \u{6F22}\u{5B57} \u{1F469}\u{200D}\u{1F4BB} cafe\u{0301} ";
+        let mut text = String::new();
+        while text.chars().count() < 10_000 {
+            text.push_str(unit);
+        }
+        let text: String = text.chars().take(10_000).collect();
+
+        let mut editor = Editor::new().with_prefix("> ");
+        editor.set_text(&text);
+        let theme = Theme::dark();
+
+        for _ in 0..3 {
+            let rows = editor.render_with_options(black_box(80), &theme, 40);
+            black_box(rows.len());
+        }
+        let mut samples = Vec::with_capacity(20);
+        let mut row_count = 0usize;
+        for _ in 0..20 {
+            let start = Instant::now();
+            let rows = editor.render_with_options(black_box(80), &theme, 40);
+            let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+            row_count = black_box(rows.len());
+            samples.push(elapsed);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = (samples[9] + samples[10]) / 2.0;
+        let p95 = samples[18];
+        println!(
+            "CLEANUP_MEASURE editor case=10k_mixed_w80 chars={} rows={row_count} median_us={median:.2} p95_us={p95:.2} samples={samples:?}",
+            text.chars().count()
+        );
+    }
 }

@@ -13668,3 +13668,87 @@ async fn launch_foreground_turn_forwards_pending_images_and_restores_on_prep_fai
     .await;
     assert!(state.pending_restore_images.is_empty());
 }
+
+#[test]
+#[ignore]
+fn cleanup_measure_frame_render() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn report(case: &str, mut samples_us: Vec<f64>, rows: usize) {
+        samples_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = (samples_us[9] + samples_us[10]) / 2.0;
+        let p95 = samples_us[18];
+        println!(
+            "CLEANUP_MEASURE frame case={case} rows={rows} median_us={median:.2} p95_us={p95:.2} samples={samples_us:?}"
+        );
+    }
+
+    let build_state = |count: usize, settings: &Settings| {
+        let mut state = InteractiveState::new(Vec::new(), settings);
+        state.connected_provider_count = 1;
+        for i in 0..count {
+            match i % 4 {
+                0 => state.push_item(TranscriptItem::User(format!("Question #{i} about cleanup"))),
+                1 => state.push_item(TranscriptItem::Assistant {
+                    thinking: String::new(),
+                    text: format!(
+                        "Answer #{i} with **bold**, `code_{i}`, and [link](https://example.test/{i})."
+                    ),
+                }),
+                2 => state.push_item(TranscriptItem::ToolCall {
+                    id: format!("tc_{i}"),
+                    name: "read".to_string(),
+                    status: "completed".to_string(),
+                    is_error: false,
+                    args_summary: format!("src/file_{i}.rs"),
+                    output_preview: vec![format!("ok {i}")],
+                    diff: None,
+                    duration_ms: Some(3),
+                }),
+                _ => state.push_item(TranscriptItem::System(format!("System #{i}"))),
+            }
+        }
+        state
+    };
+
+    let session = make_test_session_in(PathBuf::from("cleanup-bench-cwd"));
+    let editor = Editor::new().with_prefix("> ");
+
+    for count in [1_000usize, 10_000usize] {
+        let state = build_state(count, &session.settings);
+
+        // Cold cache: clear transcript_cache before every sample.
+        for _ in 0..3 {
+            state.transcript_cache.lock().unwrap().clear();
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            black_box(frame.len());
+        }
+        let mut cold_samples = Vec::with_capacity(20);
+        let mut rows = 0usize;
+        for _ in 0..20 {
+            state.transcript_cache.lock().unwrap().clear();
+            let start = Instant::now();
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+            rows = black_box(frame.len());
+            cold_samples.push(elapsed);
+        }
+        report(&format!("{count}_cold_100x30"), cold_samples, rows);
+
+        // Hot cache: keep transcript_cache populated across calls.
+        for _ in 0..3 {
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            black_box(frame.len());
+        }
+        let mut hot_samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let start = Instant::now();
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+            rows = black_box(frame.len());
+            hot_samples.push(elapsed);
+        }
+        report(&format!("{count}_hot_100x30"), hot_samples, rows);
+    }
+}
