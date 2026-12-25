@@ -673,7 +673,11 @@ struct RuleEvalShared<'a> {
 }
 
 struct RuleEvalPass<'a> {
-    best_match: Option<(RuleSpecificity, &'a PermissionRule)>,
+    best_match: Option<(
+        RuleSpecificity,
+        &'a PermissionRule,
+        Option<mehh_execpolicy::PrefixEval>,
+    )>,
     matched_never_allow: bool,
     matched_non_wildcard_never_allow: bool,
     matched_shell_never_allow: bool,
@@ -1216,7 +1220,11 @@ impl PermissionStore {
         shared: &RuleEvalShared<'_>,
         canon_paths_cache: &mut Option<Option<Vec<String>>>,
     ) -> RuleEvalPass<'a> {
-        let mut best_match: Option<(RuleSpecificity, &'a PermissionRule)> = None;
+        let mut best_match: Option<(
+            RuleSpecificity,
+            &'a PermissionRule,
+            Option<mehh_execpolicy::PrefixEval>,
+        )> = None;
         let mut matched_never_allow = false;
         let mut matched_non_wildcard_never_allow = false;
         let mut matched_shell_never_allow = false;
@@ -1238,69 +1246,70 @@ impl PermissionStore {
                 PermissionAction::NeverAllow | PermissionAction::AskBefore
             );
 
-            let (matches_prefix, matched_url) = if let Some(ref pfx) = rule.arg_prefix {
-                if pfx.trim().is_empty() {
-                    (false, false)
-                } else if ctx.tool_name.eq_ignore_ascii_case("web_fetch") {
-                    let ok = ctx
-                        .args
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|url| url_matches_prefix(url, pfx, !fail_closed_rule));
-                    (ok, ok)
-                } else if ctx.tool_name.eq_ignore_ascii_case("web_search")
-                    || ctx.tool_name.eq_ignore_ascii_case("web_research")
-                {
-                    let trimmed_pfx = pfx.trim();
-                    let ok = ctx
-                        .args
-                        .get("query")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|q| {
-                            if fail_closed_rule {
-                                q.trim()
-                                    .to_lowercase()
-                                    .starts_with(&trimmed_pfx.to_lowercase())
-                            } else {
-                                q.trim().starts_with(trimmed_pfx)
+            let (matches_prefix, matched_url, shell_prefix_eval) =
+                if let Some(ref pfx) = rule.arg_prefix {
+                    if pfx.trim().is_empty() {
+                        (false, false, None)
+                    } else if ctx.tool_name.eq_ignore_ascii_case("web_fetch") {
+                        let ok = ctx
+                            .args
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|url| url_matches_prefix(url, pfx, !fail_closed_rule));
+                        (ok, ok, None)
+                    } else if ctx.tool_name.eq_ignore_ascii_case("web_search")
+                        || ctx.tool_name.eq_ignore_ascii_case("web_research")
+                    {
+                        let trimmed_pfx = pfx.trim();
+                        let ok = ctx
+                            .args
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|q| {
+                                if fail_closed_rule {
+                                    q.trim()
+                                        .to_lowercase()
+                                        .starts_with(&trimmed_pfx.to_lowercase())
+                                } else {
+                                    q.trim().starts_with(trimmed_pfx)
+                                }
+                            });
+                        (ok, false, None)
+                    } else if is_shell {
+                        let eval = parsed_shell.map(|cmd| cmd.check_prefix(pfx));
+                        let ok = eval.is_some_and(|e| e.matched);
+                        (ok, false, eval)
+                    } else if is_path_tool {
+                        let raw_ok = Self::resolve_canon_paths_cached(canon_paths_cache, ctx)
+                            .map_or(fail_closed_rule && !allow_empty_targets, |candidates| {
+                                candidates
+                                    .iter()
+                                    .any(|candidate| path_matches_prefix(candidate, pfx, &ctx.cwd))
+                            });
+                        let trimmed_ok = fail_closed_rule
+                            && shared.trimmed_extra_candidates.is_some_and(|cands| {
+                                cands
+                                    .iter()
+                                    .any(|candidate| path_matches_prefix(candidate, pfx, &ctx.cwd))
+                            });
+                        (raw_ok || trimmed_ok, false, None)
+                    } else if rule.action == PermissionAction::AlwaysAllow {
+                        let (ok, url) = match_generic_args_all_strings(ctx, &ctx.args, pfx);
+                        (ok, url, None)
+                    } else {
+                        let mut found = (false, false);
+                        for (k, v) in &ctx.args {
+                            let m = match_generic_arg_value(ctx, Some(k), v, pfx, fail_closed_rule);
+                            if m.0 {
+                                found = m;
+                                break;
                             }
-                        });
-                    (ok, false)
-                } else if is_shell {
-                    let ok = parsed_shell.is_some_and(|cmd| cmd.check_prefix(pfx).matched);
-                    (ok, false)
-                } else if is_path_tool {
-                    let raw_ok = Self::resolve_canon_paths_cached(canon_paths_cache, ctx).map_or(
-                        fail_closed_rule && !allow_empty_targets,
-                        |candidates| {
-                            candidates
-                                .iter()
-                                .any(|candidate| path_matches_prefix(candidate, pfx, &ctx.cwd))
-                        },
-                    );
-                    let trimmed_ok = fail_closed_rule
-                        && shared.trimmed_extra_candidates.is_some_and(|cands| {
-                            cands
-                                .iter()
-                                .any(|candidate| path_matches_prefix(candidate, pfx, &ctx.cwd))
-                        });
-                    (raw_ok || trimmed_ok, false)
-                } else if rule.action == PermissionAction::AlwaysAllow {
-                    match_generic_args_all_strings(ctx, &ctx.args, pfx)
-                } else {
-                    let mut found = (false, false);
-                    for (k, v) in &ctx.args {
-                        let m = match_generic_arg_value(ctx, Some(k), v, pfx, fail_closed_rule);
-                        if m.0 {
-                            found = m;
-                            break;
                         }
+                        (found.0, found.1, None)
                     }
-                    found
-                }
-            } else {
-                (true, false)
-            };
+                } else {
+                    (true, false, None)
+                };
             if !matches_prefix {
                 continue;
             }
@@ -1385,12 +1394,12 @@ impl PermissionStore {
                 action_rank,
             );
 
-            if let Some((best_spec, _)) = best_match {
+            if let Some((best_spec, _, _)) = best_match {
                 if specificity > best_spec {
-                    best_match = Some((specificity, rule));
+                    best_match = Some((specificity, rule, shell_prefix_eval));
                 }
             } else {
-                best_match = Some((specificity, rule));
+                best_match = Some((specificity, rule, shell_prefix_eval));
             }
         }
 
@@ -1622,34 +1631,35 @@ impl PermissionStore {
             });
         }
 
-        let rule: &PermissionRule = if global_pass.matched_never_allow {
-            match global_pass.best_match {
-                Some((_, r))
-                    if r.action == PermissionAction::AskBefore
-                        && !global_pass.matched_non_wildcard_never_allow =>
-                {
-                    r
-                }
-                _ => {
-                    return Some(InspectionVerdict::Deny {
-                        reason: format!("Permission rule forbids tool '{}'", ctx.tool_name),
-                    });
-                }
-            }
-        } else {
-            match (global_pass.best_match, session_pass.best_match) {
-                (Some((gs, gr)), Some((ss, sr))) => {
-                    if (ss.0, ss.1, ss.2, ss.3) >= (gs.0, gs.1, gs.2, gs.3) {
-                        sr
-                    } else {
-                        gr
+        let (rule, winning_prefix_eval): (&PermissionRule, Option<mehh_execpolicy::PrefixEval>) =
+            if global_pass.matched_never_allow {
+                match global_pass.best_match {
+                    Some((_, r, eval))
+                        if r.action == PermissionAction::AskBefore
+                            && !global_pass.matched_non_wildcard_never_allow =>
+                    {
+                        (r, eval)
+                    }
+                    _ => {
+                        return Some(InspectionVerdict::Deny {
+                            reason: format!("Permission rule forbids tool '{}'", ctx.tool_name),
+                        });
                     }
                 }
-                (Some((_, gr)), None) => gr,
-                (None, Some((_, sr))) => sr,
-                (None, None) => return None,
-            }
-        };
+            } else {
+                match (global_pass.best_match, session_pass.best_match) {
+                    (Some((gs, gr, ge)), Some((ss, sr, se))) => {
+                        if (ss.0, ss.1, ss.2, ss.3) >= (gs.0, gs.1, gs.2, gs.3) {
+                            (sr, se)
+                        } else {
+                            (gr, ge)
+                        }
+                    }
+                    (Some((_, gr, ge)), None) => (gr, ge),
+                    (None, Some((_, sr, se))) => (sr, se),
+                    (None, None) => return None,
+                }
+            };
 
         // Shell rules are decided by the whole parsed command line, not by a
         // raw string prefix. Every sub-command must be covered before an
@@ -1660,7 +1670,7 @@ impl PermissionStore {
             if let (Some(pfx), Some(cmd), Some(parsed)) =
                 (rule.arg_prefix.as_deref(), shell_cmd, parsed_shell.as_ref())
             {
-                let eval = parsed.check_prefix(pfx);
+                let eval = winning_prefix_eval.unwrap_or_else(|| parsed.check_prefix(pfx));
                 let prompt = || InspectionVerdict::RequireApproval {
                     reason: format!(
                         "Permission rule for '{}' cannot safely cover this command",
@@ -1705,7 +1715,9 @@ impl PermissionStore {
         if is_shell && matched_shell_never_allow && rule.action == PermissionAction::AskBefore {
             if let (Some(cmd), Some(parsed)) = (shell_cmd, parsed_shell.as_ref()) {
                 let uncovered = match rule.arg_prefix.as_deref() {
-                    Some(pfx) => !parsed.check_prefix(pfx).all_covered,
+                    Some(pfx) => !winning_prefix_eval
+                        .unwrap_or_else(|| parsed.check_prefix(pfx))
+                        .all_covered,
                     None => rule.path_glob.is_some(),
                 };
                 if uncovered {
