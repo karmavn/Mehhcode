@@ -4536,4 +4536,104 @@ mod tests {
         assert_eq!(std::fs::read(&shared).unwrap(), b"shared_pre");
         assert!(!moved_dst.exists());
     }
+
+    #[tokio::test]
+    async fn cleanup_undo_diff_inputs() {
+        let utf8_path = PathBuf::from("notes.txt");
+        let bin_path = PathBuf::from("blob.bin");
+        let exact_path = PathBuf::from("exact_4m.txt");
+        let over_path = PathBuf::from("over_4m.txt");
+        let move_from = PathBuf::from("old_name.txt");
+        let move_to = PathBuf::from("new_name.txt");
+
+        let exact_len = MAX_DIFF_INPUT_BYTES;
+        assert_eq!(exact_len % 2, 0);
+        let mut exact_before = "x\n".repeat(exact_len / 2);
+        exact_before.truncate(exact_len - 1);
+        exact_before.push('a');
+        let mut exact_after = exact_before.clone();
+        exact_after.pop();
+        exact_after.push('b');
+        assert_eq!(exact_before.len(), MAX_DIFF_INPUT_BYTES);
+        assert_eq!(exact_after.len(), MAX_DIFF_INPUT_BYTES);
+
+        let mut over_bytes = vec![b'a'; MAX_DIFF_INPUT_BYTES + 1];
+        over_bytes[MAX_DIFF_INPUT_BYTES] = b'z';
+
+        let cases = vec![
+            PreparedUndoOp::RestoreExisted {
+                queue_key: "k1".to_string(),
+                path: utf8_path.clone(),
+                expected_target: utf8_path.clone(),
+                pre_bytes: Arc::from(b"line1\nold\nline3\n".as_slice()),
+                prev_disk: DiskSnapshot::Present(Arc::new(b"line1\nnew\nline3\n".to_vec())),
+                permissions: None,
+            },
+            PreparedUndoOp::RestoreExisted {
+                queue_key: "k2".to_string(),
+                path: bin_path.clone(),
+                expected_target: bin_path.clone(),
+                pre_bytes: Arc::from(&[0xff, 0x00, 0x01][..]),
+                prev_disk: DiskSnapshot::Present(Arc::new(vec![0x00, 0xfe, 0x02])),
+                permissions: None,
+            },
+            PreparedUndoOp::RestoreExisted {
+                queue_key: "k3".to_string(),
+                path: exact_path.clone(),
+                expected_target: exact_path.clone(),
+                pre_bytes: Arc::from(exact_before.as_bytes()),
+                prev_disk: DiskSnapshot::Present(Arc::new(exact_after.into_bytes())),
+                permissions: None,
+            },
+            PreparedUndoOp::DeleteCreated {
+                queue_key: "k4".to_string(),
+                path: over_path.clone(),
+                expected_target: over_path.clone(),
+                prev_disk: DiskSnapshot::Present(Arc::new(over_bytes)),
+            },
+            PreparedUndoOp::RevertMove {
+                from_key: "k5".to_string(),
+                to_key: "k6".to_string(),
+                from_path: move_from.clone(),
+                to_path: move_to.clone(),
+                from_expected: move_from.clone(),
+                to_expected: move_to.clone(),
+                is_case_only: false,
+                pre_bytes: Arc::from(b"moved old\n".as_slice()),
+                prev_from_disk: DiskSnapshot::Absent,
+                prev_to_disk: DiskSnapshot::Present(Arc::new(b"moved new\n".to_vec())),
+                permissions: None,
+            },
+        ];
+
+        let diff = build_transaction_undo_diff(cases)
+            .await
+            .expect("diff task must join");
+        assert!(diff.contains("--- notes.txt\n+++ notes.txt"), "utf8 header missing:\n{diff}");
+        assert!(diff.contains("-new") && diff.contains("+old"), "utf8 hunk missing:\n{diff}");
+        assert!(
+            diff.contains("--- blob.bin\n+++ blob.bin\n(binary content)"),
+            "binary marker missing:\n{diff}"
+        );
+        assert!(
+            diff.contains("--- exact_4m.txt\n+++ exact_4m.txt")
+                && diff.contains("-xb")
+                && diff.contains("+xa"),
+            "exact 4 MiB file must render diff:\n{diff}"
+        );
+        assert!(
+            !diff.contains("--- exact_4m.txt\n+++ exact_4m.txt\n(file exceeded diff size limit)"),
+            "exact 4 MiB must not trip size limit:\n{diff}"
+        );
+        assert!(
+            diff.contains("--- over_4m.txt\n+++ over_4m.txt\n(file exceeded diff size limit)"),
+            "4 MiB + 1 must report size limit:\n{diff}"
+        );
+        assert!(
+            diff.contains("--- new_name.txt\n+++ old_name.txt")
+                && diff.contains("-moved new")
+                && diff.contains("+moved old"),
+            "move diff must use to_path -> from_path headers:\n{diff}"
+        );
+    }
 }
