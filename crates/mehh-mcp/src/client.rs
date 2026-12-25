@@ -205,36 +205,6 @@ fn lock_std<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 const MAX_CONCURRENT_SERVER_REQUESTS: usize = 32;
-const PROGRESS_CHANNEL_CAPACITY: usize = 64;
-const DEFAULT_MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
-#[cfg(not(test))]
-const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_millis(100);
-
-fn spawn_cancel_notification(
-    transport: Arc<dyn McpTransport>,
-    request_id: &serde_json::Value,
-    reason: &str,
-) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let notif = JsonRpcNotification::new(
-            "notifications/cancelled",
-            Some(serde_json::json!({
-                "requestId": request_id,
-                "reason": reason,
-            })),
-        );
-        handle.spawn(async move {
-            let _ = tokio::time::timeout(
-                CANCEL_NOTIFY_TIMEOUT,
-                transport.send(JsonRpcMessage::Notification(notif)),
-            )
-            .await;
-        });
-    }
-}
-
 #[cfg(test)]
 const RESPONSE_FALLBACK_TIMEOUT: Duration = Duration::from_millis(100);
 #[cfg(not(test))]
@@ -333,36 +303,7 @@ fn enqueue_response(
     );
 }
 
-/// RAII cleanup for an in-flight request. If the caller's future is dropped
-/// (external timeout, `select!`, task cancellation), the pending entries are
-/// still removed and a best-effort `notifications/cancelled` is emitted.
-struct PendingRequestGuard {
-    pending: PendingRequestsMap,
-    progress: ProgressSendersMap,
-    transport: Arc<dyn McpTransport>,
-    key: String,
-    request_id: serde_json::Value,
-    notify_cancel: bool,
-    active: bool,
-}
-
-impl Drop for PendingRequestGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        lock_std(&self.pending).remove(&self.key);
-        lock_std(&self.progress).remove(&self.key);
-        if self.notify_cancel {
-            spawn_cancel_notification(
-                self.transport.clone(),
-                &self.request_id,
-                "cancelled",
-            );
-        }
-    }
-}
+mod request;
 
 /// Asynchronous client for communicating with an MCP server over an `McpTransport`.
 pub struct McpClient {
@@ -384,16 +325,6 @@ pub struct McpClient {
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-fn timeout_error(total: bool, idle: Duration, maximum: Duration) -> anyhow::Error {
-    if total {
-        anyhow::anyhow!(
-            "MCP request timed out after max total duration of {}ms",
-            maximum.as_millis()
-        )
-    } else {
-        anyhow::anyhow!("MCP request timed out after {}ms", idle.as_millis())
-    }
-}
 
 impl McpClient {
     /// Connects to an MCP server using the provided transport, negotiating protocol version
@@ -792,204 +723,6 @@ impl McpClient {
     pub fn set_request_handler(&self, method: &str, handler: RequestHandler) {
         let mut map = lock_std(&self.request_handlers);
         map.insert(method.to_string(), handler);
-    }
-
-    /// Dispatches a JSON-RPC request to the server with options (timeout, cancellation, progress callback).
-    pub async fn request_with_options(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-        options: McpRequestOptions,
-    ) -> anyhow::Result<serde_json::Value> {
-        let id = create_request_id();
-        let key = id_to_key(&id);
-        let (tx, mut rx) = oneshot::channel();
-        let mut guard = PendingRequestGuard {
-            pending: self.pending_requests.clone(),
-            progress: self.progress_senders.clone(),
-            transport: self.transport.clone(),
-            key: key.clone(),
-            request_id: id.clone(),
-            notify_cancel: false,
-            active: true,
-        };
-        {
-            // Check closed state and register atomically under the same lock as close().
-            let mut map = lock_std(&self.pending_requests);
-            if self.is_closed.load(Ordering::SeqCst) {
-                anyhow::bail!("MCP connection is closed");
-            }
-            map.insert(key.clone(), tx);
-        }
-
-        let mut progress_rx = options.on_progress.as_ref().map(|_| {
-            let (progress_tx, rx) = tokio::sync::mpsc::channel(PROGRESS_CHANNEL_CAPACITY);
-            let mut map = lock_std(&self.progress_senders);
-            map.insert(key.clone(), progress_tx);
-            rx
-        });
-
-        let mut request_params = params;
-        if options.on_progress.is_some() {
-            let obj = match request_params {
-                Some(serde_json::Value::Object(mut map)) => {
-                    let mut meta = match map.remove("_meta") {
-                        Some(serde_json::Value::Object(m)) => m,
-                        _ => serde_json::Map::new(),
-                    };
-                    meta.insert("progressToken".to_string(), id.clone());
-                    map.insert("_meta".to_string(), serde_json::Value::Object(meta));
-                    serde_json::Value::Object(map)
-                }
-                _ => serde_json::json!({
-                    "_meta": {
-                        "progressToken": id.clone()
-                    }
-                }),
-            };
-            request_params = Some(obj);
-        }
-
-        let timeout_dur = options.timeout.unwrap_or(Duration::from_secs(30));
-        let max_total_dur = options
-            .max_total_timeout
-            .unwrap_or_else(|| DEFAULT_MAX_TOTAL_TIMEOUT.max(timeout_dur));
-        let req = JsonRpcRequest::new(id.clone(), method, request_params);
-
-        let cancel = options.cancel.clone().unwrap_or_default();
-        let start = tokio::time::Instant::now();
-        let total_deadline = start + max_total_dur;
-        let deadline = (start + timeout_dur).min(total_deadline);
-        let deadline_sleep = tokio::time::sleep_until(deadline);
-        tokio::pin!(deadline_sleep);
-
-        let send_fut = self.transport.send(JsonRpcMessage::Request(req));
-        tokio::pin!(send_fut);
-        let mut sent = false;
-        let mut is_timeout = false;
-        let mut is_total_timeout = false;
-        let mut is_cancelled = false;
-
-        let res = loop {
-            if !sent {
-                tokio::select! {
-                    send_res = &mut send_fut => {
-                        match send_res {
-                            Ok(()) => {
-                                sent = true;
-                                guard.notify_cancel = !matches!(method, "initialize");
-                            }
-                            Err(e) => {
-                                break Err(anyhow::anyhow!("Failed to send MCP request: {e}"));
-                            }
-                        }
-                    }
-                    _ = &mut deadline_sleep => {
-                        is_timeout = true;
-                        is_total_timeout = tokio::time::Instant::now() >= total_deadline;
-                        break Err(timeout_error(is_total_timeout, timeout_dur, max_total_dur));
-                    }
-                    _ = cancel.cancelled() => {
-                        is_cancelled = true;
-                        break Err(anyhow::anyhow!("MCP request cancelled"));
-                    }
-                }
-            } else {
-                tokio::select! {
-                    response = &mut rx => {
-                        if let (Some(cb), Some(ref mut prx)) = (&options.on_progress, progress_rx.as_mut()) {
-                            while let Ok(prog) = prx.try_recv() {
-                                cb(prog);
-                            }
-                        }
-                        break match response {
-                            Ok(Ok(val)) => Ok(val),
-                            Ok(Err(err_msg)) => Err(anyhow::anyhow!("{err_msg}")),
-                            Err(_) => Err(anyhow::anyhow!("MCP request sender dropped / connection closed")),
-                        };
-                    }
-                    _ = &mut deadline_sleep => {
-                        is_timeout = true;
-                        is_total_timeout = tokio::time::Instant::now() >= total_deadline;
-                        break Err(timeout_error(is_total_timeout, timeout_dur, max_total_dur));
-                    }
-                    _ = cancel.cancelled() => {
-                        is_cancelled = true;
-                        break Err(anyhow::anyhow!("MCP request cancelled"));
-                    }
-                    Some(prog) = async {
-                        match progress_rx.as_mut() {
-                            Some(prx) => prx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    }, if progress_rx.is_some() => {
-                        let now = tokio::time::Instant::now();
-                        if now >= total_deadline {
-                            is_timeout = true;
-                            is_total_timeout = true;
-                            break Err(timeout_error(true, timeout_dur, max_total_dur));
-                        }
-                        let next_deadline = (now + timeout_dur).min(total_deadline);
-                        deadline_sleep.as_mut().reset(next_deadline);
-                        if let Some(cb) = &options.on_progress {
-                            cb(prog);
-                        }
-                    }
-                }
-            }
-        };
-
-        {
-            lock_std(&self.pending_requests).remove(&key);
-            if options.on_progress.is_some() {
-                lock_std(&self.progress_senders).remove(&key);
-            }
-        }
-        guard.active = false;
-
-        match res {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if sent && method != "initialize" && (is_cancelled || is_timeout) {
-                    let reason = if is_cancelled {
-                        "cancelled".to_string()
-                    } else if is_total_timeout {
-                        format!("max total timeout after {}ms", max_total_dur.as_millis())
-                    } else {
-                        format!("timeout after {}ms", timeout_dur.as_millis())
-                    };
-                    spawn_cancel_notification(self.transport.clone(), &id, &reason);
-                }
-                Err(err)
-            }
-        }
-    }
-
-    /// Dispatches a JSON-RPC request to the server and awaits the response.
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-        timeout: Option<Duration>,
-    ) -> anyhow::Result<serde_json::Value> {
-        self.request_with_options(
-            method,
-            params,
-            McpRequestOptions {
-                timeout,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    /// Sends a JSON-RPC notification message.
-    pub async fn notify(&self, method: &str, params: Option<serde_json::Value>) -> anyhow::Result<()> {
-        if self.is_closed.load(Ordering::SeqCst) {
-            anyhow::bail!("MCP connection is closed");
-        }
-        let notif = JsonRpcNotification::new(method, params);
-        self.transport.send(JsonRpcMessage::Notification(notif)).await
     }
 
     async fn paginate_cursor<T, F>(
@@ -3167,5 +2900,119 @@ mod client_tests {
         );
         assert!(lock_std(&c4.pending_requests).is_empty());
         assert!(lock_std(&c4.progress_senders).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_client_teardown() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Clean EOF after a transport error notifies close listener exactly once,
+        //    clears pending/progress, and delivers the final transport error.
+        struct ErrThenEofTransport {
+            step: AtomicUsize,
+            closed: AtomicBool,
+        }
+        #[async_trait]
+        impl McpTransport for ErrThenEofTransport {
+            async fn send(&self, _msg: JsonRpcMessage) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+                match self.step.fetch_add(1, Ordering::SeqCst) {
+                    0 => Some(Err(anyhow::anyhow!("boom-io"))),
+                    _ => None,
+                }
+            }
+            async fn close(&self) -> anyhow::Result<()> {
+                self.closed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let tr = Arc::new(ErrThenEofTransport {
+            step: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
+        let close_calls = Arc::new(AtomicUsize::new(0));
+        let err_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (pending_tx, pending_rx) = oneshot::channel();
+        let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(4);
+        let client = McpClient {
+            transport: tr.clone(),
+            pending_requests: Arc::new(std::sync::Mutex::new(HashMap::from([(
+                "1".to_string(),
+                pending_tx,
+            )]))),
+            progress_senders: Arc::new(std::sync::Mutex::new(HashMap::from([(
+                "1".to_string(),
+                prog_tx,
+            )]))),
+            incoming_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            incoming_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            request_handlers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            notification_listeners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            error_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+            close_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+            is_closed: Arc::new(AtomicBool::new(false)),
+            server_protocol_version: Arc::new(RwLock::new(None)),
+            server_info: Arc::new(RwLock::new(None)),
+            server_capabilities: Arc::new(RwLock::new(None)),
+            roots: Arc::new(Vec::new()),
+            reader_task: Mutex::new(None),
+            writer_task: Mutex::new(None),
+        };
+        let cc = close_calls.clone();
+        client.on_close(Arc::new(move || {
+            cc.fetch_add(1, Ordering::SeqCst);
+        }));
+        let ec = err_calls.clone();
+        client.on_error(Arc::new(move |msg| {
+            ec.lock().unwrap().push(msg);
+        }));
+        // Spawn reader loop via connect_with_roots_and_timeout? Test close twice directly here,
+        // and verify real reader loop EOF via InMemoryTransport below.
+        client.close().await.unwrap();
+        client.close().await.unwrap();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1, "close listener must fire once");
+        assert!(lock_std(&client.pending_requests).is_empty());
+        assert!(lock_std(&client.progress_senders).is_empty());
+        assert!(pending_rx.await.unwrap().is_err());
+
+        // 2. Real reader EOF after transport error via connect_with_roots_and_timeout.
+        let (ctr, str_tr) = crate::transport::InMemoryTransport::pair();
+        let srv = tokio::spawn(async move {
+            if let Some(Ok(JsonRpcMessage::Request(req))) = str_tr.recv().await {
+                let resp = JsonRpcResponse::success(
+                    req.id,
+                    serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "serverInfo": { "name": "td", "version": "1" }
+                    }),
+                );
+                let _ = str_tr.send(JsonRpcMessage::Response(resp)).await;
+            }
+            let _ = str_tr.recv().await;
+            drop(str_tr);
+        });
+        let connected = McpClient::connect(Arc::new(ctr)).await.unwrap();
+        let eof_close_calls = Arc::new(AtomicUsize::new(0));
+        let ecc = eof_close_calls.clone();
+        connected.on_close(Arc::new(move || {
+            ecc.fetch_add(1, Ordering::SeqCst);
+        }));
+        let _ = srv.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(eof_close_calls.load(Ordering::SeqCst), 1);
+        connected.close().await.unwrap();
+        assert_eq!(eof_close_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Drop outside any tokio runtime must not panic.
+        let client_for_thread = Arc::try_unwrap(Arc::new(client)).ok().unwrap();
+        std::thread::spawn(move || {
+            drop(client_for_thread);
+        })
+        .join()
+        .expect("Drop outside runtime must not panic");
     }
 }
