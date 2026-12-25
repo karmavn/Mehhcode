@@ -581,7 +581,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
-                        bytes: orig_bytes.to_vec(),
+                        bytes: Arc::new(orig_bytes.to_vec()),
                         permissions: Some(orig_permissions.clone()),
                     });
                 }
@@ -639,7 +639,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     from_expected: expected_to.clone(),
                     to_req: full_from.clone(),
                     to_expected: expected_from.clone(),
-                    bytes: orig_bytes.to_vec(),
+                    bytes: Arc::new(orig_bytes.to_vec()),
                 });
             }
         }
@@ -659,7 +659,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
-                        bytes: bytes.to_vec(),
+                        bytes: Arc::new(bytes.to_vec()),
                         permissions: Some(orig_permissions.clone()),
                     });
                 }
@@ -676,7 +676,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_from.clone(),
                         expected_target: expected_from.clone(),
-                        bytes: orig_bytes.to_vec(),
+                        bytes: Arc::new(orig_bytes.to_vec()),
                         permissions: Some(from_permissions.clone()),
                     });
                 }

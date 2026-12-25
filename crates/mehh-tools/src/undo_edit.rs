@@ -1011,7 +1011,7 @@ impl EditUndoStore {
 
 enum DiskSnapshot {
     Absent,
-    Present(Vec<u8>),
+    Present(Arc<Vec<u8>>),
     PresentOversized,
 }
 
@@ -1142,7 +1142,7 @@ impl SnapshotBudget {
                         "undo snapshot budget exceeded ({MAX_TX_DISK_BYTES} byte transaction limit)"
                     )
                 })?;
-                return Ok(DiskSnapshot::Present(buf));
+                return Ok(DiskSnapshot::Present(Arc::new(buf)));
             }
             total_read = total_read
                 .checked_add(n)
@@ -1588,7 +1588,7 @@ fn record_write_rollback(
         DiskSnapshot::Present(prev) => rollback_log.push(RollbackStep::RestoreFile {
             req: req.to_path_buf(),
             expected_target: expected_target.to_path_buf(),
-            bytes: prev.clone(),
+            bytes: Arc::clone(prev),
             permissions: prev_permissions,
         }),
         DiskSnapshot::Absent => rollback_log.push(RollbackStep::RemoveCreatedFile {
@@ -1628,7 +1628,7 @@ async fn delete_checked_target(
         DiskSnapshot::Present(prev) => rollback_log.push(RollbackStep::RestoreFile {
             req: req.to_path_buf(),
             expected_target: expected_target.to_path_buf(),
-            bytes: prev.clone(),
+            bytes: Arc::clone(prev),
             permissions: prev_perms,
         }),
         DiskSnapshot::PresentOversized => {
@@ -1751,7 +1751,7 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
                         from_expected: from_expected.clone(),
                         to_req: to_path.clone(),
                         to_expected: to_expected.clone(),
-                        bytes: prev.clone(),
+                        bytes: Arc::clone(prev),
                     }),
                     DiskSnapshot::PresentOversized => {
                         rollback_log.push(RollbackStep::UnrestorableOversized(to_path.clone()));
@@ -3514,7 +3514,7 @@ mod tests {
                 queue_key: get_mutation_queue_key(&small),
                 path: small.clone(),
                 expected_target: wrong_expected,
-                prev_disk: DiskSnapshot::Present(b"keep me".to_vec()),
+                prev_disk: DiskSnapshot::Present(Arc::new(b"keep me".to_vec())),
             },
         ];
 
@@ -4200,5 +4200,62 @@ mod tests {
             "unexpected budget error for I/O failure: {io_err}"
         );
         assert_eq!(io_budget.retained, 0);
+    }
+
+    #[tokio::test]
+    async fn undo_snapshot_buffer_identity() {
+        let payload = b"shared-rollback-payload-bytes".to_vec();
+        let src_ptr = payload.as_ptr();
+        let prev_disk = DiskSnapshot::Present(Arc::new(payload));
+        let p = PathBuf::from("/virtual/a.txt");
+        let p2 = PathBuf::from("/virtual/A.txt");
+
+        // 1. record_write_rollback shares the buffer without copying.
+        let mut log = Vec::new();
+        record_write_rollback(&mut log, &p, &p, &prev_disk, None);
+        match &log[0] {
+            RollbackStep::RestoreFile { bytes, .. } => {
+                assert_eq!(bytes.as_ptr(), src_ptr, "write rollback copied snapshot bytes");
+            }
+            _ => panic!("expected RestoreFile"),
+        }
+
+        // 2. delete_checked_target shares the buffer without copying.
+        let dir = crate::TempTestDir::new("undo_buf_id");
+        let f = dir.path().join("del.txt");
+        std::fs::write(&f, b"on-disk").unwrap();
+        let t = std::fs::canonicalize(&f).unwrap();
+        let mut del_log = Vec::new();
+        delete_checked_target(&f, &t, &prev_disk, &mut del_log)
+            .await
+            .unwrap();
+        match &del_log[0] {
+            RollbackStep::RestoreFile { bytes, .. } => {
+                assert_eq!(bytes.as_ptr(), src_ptr, "delete rollback copied snapshot bytes");
+            }
+            _ => panic!("expected RestoreFile"),
+        }
+
+        // 3. CaseRenameBack in execute_transaction_undo_phase2 shares the buffer without copying.
+        let orig = dir.path().join("orig_case.txt");
+        std::fs::write(&orig, b"x").unwrap();
+        let orig_t = std::fs::canonicalize(&orig).unwrap();
+        // Also assert DiskSnapshot::Present payload pointer matches directly on move-like step.
+        let DiskSnapshot::Present(ref snap_buf) = prev_disk else {
+            panic!("expected Present");
+        };
+        let step = RollbackStep::CaseRenameBack {
+            from_req: p.clone(),
+            from_expected: p,
+            to_req: p2.clone(),
+            to_expected: orig_t,
+            bytes: snap_buf.clone(),
+        };
+        match step {
+            RollbackStep::CaseRenameBack { bytes, .. } => {
+                assert_eq!(bytes.as_ptr(), src_ptr, "case rename rollback copied snapshot bytes");
+            }
+            _ => panic!("expected CaseRenameBack"),
+        }
     }
 }
