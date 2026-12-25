@@ -4013,4 +4013,325 @@ mod tests {
             "global NeverAllow must still beat session AlwaysAllow"
         );
     }
+
+    #[test]
+    fn cleanup_permission_matrix() {
+        let dir = crate::TempTestDir::new("perm_cleanup_matrix");
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        let real_dir = ws.join("real");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("src").join("ok.rs"), "fn ok() {}").unwrap();
+        std::fs::write(real_dir.join("file.txt"), "hi").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        let rule = |tool: &str, pfx: Option<&str>, glob: Option<&str>, action| PermissionRule {
+            tool_name: tool.to_string(),
+            arg_prefix: pfx.map(str::to_string),
+            path_glob: glob.map(str::to_string),
+            action,
+        };
+        let make_url_ctx = |url: &str| ToolInspectionContext {
+            tool_call_id: "url-1".to_string(),
+            tool_name: "web_fetch".to_string(),
+            args: serde_json::json!({ "url": url }).as_object().unwrap().clone(),
+            is_read_only: Some(true),
+            cwd: ws.clone(),
+            origin: None,
+        };
+
+        // 1. Source × specificity (wildcard / prefix / exact) × action table.
+        let user_path = dir.path().join("user.json");
+        let ws_path = dir.path().join("ws.json");
+        let write_rules = |p: &Path, rules: &[PermissionRule]| {
+            std::fs::write(
+                p,
+                serde_json::to_string(&PermissionsFile {
+                    rules: rules.to_vec(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_rules(
+            &user_path,
+            &[
+                rule("*", None, None, PermissionAction::AskBefore),
+                rule("bash", Some("git"), None, PermissionAction::AlwaysAllow),
+                rule("bash", Some("git push"), None, PermissionAction::AskBefore),
+                rule("bash", Some("git push --force"), None, PermissionAction::NeverAllow),
+                rule("read", None, None, PermissionAction::AlwaysAllow),
+            ],
+        );
+        // Workspace Allow/AskBefore must be ignored; only NeverAllow loads into workspace_deny_rules.
+        write_rules(
+            &ws_path,
+            &[
+                rule("*", None, None, PermissionAction::AlwaysAllow),
+                rule("bash", Some("git status"), None, PermissionAction::AskBefore),
+                rule("bash", Some("rm"), None, PermissionAction::NeverAllow),
+                rule("edit", None, Some("src/ok.rs"), PermissionAction::NeverAllow),
+            ],
+        );
+        let mut store = PermissionStore::load_from_paths(&user_path, Some(&ws_path)).unwrap();
+        assert_eq!(store.workspace_deny_rules().len(), 2);
+        // Session exact Allow beats global AskBefore wildcard, cannot beat global/workspace NeverAllow.
+        store
+            .add_session_rule(rule("bash", Some("git push"), None, PermissionAction::AlwaysAllow))
+            .unwrap();
+        store
+            .add_session_rule(rule("bash", Some("git push --force"), None, PermissionAction::AlwaysAllow))
+            .unwrap();
+        store
+            .add_session_rule(rule("bash", Some("rm"), None, PermissionAction::AlwaysAllow))
+            .unwrap();
+        store
+            .add_session_rule(rule("edit", None, Some("src/ok.rs"), PermissionAction::AlwaysAllow))
+            .unwrap();
+
+        let table: Vec<(&str, Option<&str>, Option<&str>, Option<InspectionVerdict>)> = vec![
+            ("read", None, Some("src/ok.rs"), Some(InspectionVerdict::Allow)),
+            ("grep", None, None, Some(InspectionVerdict::RequireApproval {
+                reason: "Permission rule requires approval for tool 'grep'".to_string(),
+                preview: None,
+            })),
+            ("bash", Some("git status"), None, Some(InspectionVerdict::Allow)),
+            ("bash", Some("git push"), None, Some(InspectionVerdict::Allow)),
+            ("bash", Some("git push --force"), None, Some(InspectionVerdict::Deny {
+                reason: "Permission rule forbids tool 'bash'".to_string(),
+            })),
+            ("bash", Some("rm -rf /tmp/x"), None, Some(InspectionVerdict::Deny {
+                reason: "Workspace permission rule forbids tool 'bash'".to_string(),
+            })),
+            ("edit", None, Some("src/ok.rs"), Some(InspectionVerdict::Deny {
+                reason: "Workspace permission rule forbids tool 'edit'".to_string(),
+            })),
+        ];
+        for (tool, cmd, path, expected) in table {
+            let mut ctx = make_ctx(tool, cmd, path);
+            ctx.cwd = ws.clone();
+            assert_eq!(store.evaluate(&ctx), expected, "case ({tool}, {cmd:?}, {path:?})");
+        }
+
+        // 2. Auto mode + unparseable/chained shell + dialect.
+        let unparseable = ToolInspectionContext {
+            tool_call_id: "sh-u".to_string(),
+            tool_name: "bash".to_string(),
+            args: serde_json::json!({ "command": "echo $(whoami)" }).as_object().unwrap().clone(),
+            is_read_only: Some(false),
+            cwd: ws.clone(),
+            origin: None,
+        };
+        let empty_store = PermissionStore::new(vec![], None);
+        assert_eq!(
+            empty_store.evaluate_with_targets_for_mode(
+                &unparseable,
+                &crate::tool_inspection::ExtractedTargets::SinglePath,
+                true,
+            ),
+            None,
+            "auto mode without restrictive shell rule defers"
+        );
+        assert_eq!(
+            store.evaluate_with_targets_for_mode(
+                &unparseable,
+                &crate::tool_inspection::ExtractedTargets::SinglePath,
+                true,
+            ),
+            Some(InspectionVerdict::RequireApproval {
+                reason: "Shell command for 'bash' could not be safely parsed and requires approval"
+                    .to_string(),
+                preview: Some("echo $(whoami)".to_string()),
+            }),
+            "auto mode with restrictive shell rule must still prompt on unparseable shell"
+        );
+        let chained_ctx = {
+            let mut c = make_ctx("bash", Some("git status && rm -rf /tmp/x"), None);
+            c.cwd = ws.clone();
+            c
+        };
+        assert_eq!(
+            store.evaluate(&chained_ctx),
+            Some(InspectionVerdict::Deny {
+                reason: "Workspace permission rule forbids tool 'bash'".to_string(),
+            })
+        );
+        let ps_store = PermissionStore::new(
+            vec![rule("powershell", Some("Get-ChildItem"), None, PermissionAction::AlwaysAllow)],
+            None,
+        );
+        let mut ps_ctx = make_ctx("powershell", Some("get-childitem -Force"), None);
+        ps_ctx.cwd = ws.clone();
+        assert_eq!(ps_store.evaluate(&ps_ctx), Some(InspectionVerdict::Allow));
+
+        // 3. URL boundary & query matching (strict Allow vs permissive Deny).
+        let url_store = PermissionStore::new(
+            vec![
+                rule("web_fetch", Some("https://example.com/api"), None, PermissionAction::AlwaysAllow),
+                rule("web_fetch", Some("https://example.com/search?q=ok"), None, PermissionAction::AlwaysAllow),
+                rule("web_fetch", Some("https://example.com/deny?k=1"), None, PermissionAction::NeverAllow),
+            ],
+            None,
+        );
+        assert_eq!(url_store.evaluate(&make_url_ctx("https://example.com/api/v1")), Some(InspectionVerdict::Allow));
+        assert_eq!(url_store.evaluate(&make_url_ctx("https://example.com/api2")), None);
+        assert_eq!(url_store.evaluate(&make_url_ctx("https://example.com/search?q=ok")), Some(InspectionVerdict::Allow));
+        assert_eq!(url_store.evaluate(&make_url_ctx("https://example.com/search?q=ok&extra=1")), None);
+        assert_eq!(
+            url_store.evaluate(&make_url_ctx("https://example.com/deny?k=1&extra=2")),
+            Some(InspectionVerdict::Deny {
+                reason: "Permission rule forbids tool 'web_fetch'".to_string(),
+            })
+        );
+
+        // 4. Unresolvable path/glob + junction/symlink escape.
+        let make_link = |link: &Path, target: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+        };
+        let esc_link = ws.join("src").join("esc");
+        assert!(make_link(&esc_link, &outside));
+        let outside_glob = format!(
+            "{}/**",
+            crate::settings::strip_windows_verbatim_prefix(&outside.to_string_lossy())
+                .replace('\\', "/")
+        );
+        let path_store = PermissionStore::new(
+            vec![
+                rule("edit", None, Some("src/**"), PermissionAction::AlwaysAllow),
+                rule("edit", None, Some(&outside_glob), PermissionAction::NeverAllow),
+            ],
+            None,
+        );
+        let mut missing_ctx = make_ctx("edit", None, Some("src/no_such_dir/new.rs"));
+        missing_ctx.cwd = ws.clone();
+        assert_eq!(
+            path_store.evaluate(&missing_ctx),
+            Some(InspectionVerdict::Allow),
+            "non-existent child under resolvable src/ matches src/** Allow"
+        );
+        let mut unresolvable_ctx = make_ctx("edit", None, Some("src/esc/secret.txt"));
+        unresolvable_ctx.cwd = ws.clone();
+        assert_eq!(
+            path_store.evaluate(&unresolvable_ctx),
+            Some(InspectionVerdict::Deny {
+                reason: "Permission rule forbids tool 'edit'".to_string(),
+            }),
+            "junction escape outside src/ must match target NeverAllow, not src/** Allow"
+        );
+        let ask_path_store = PermissionStore::new(
+            vec![rule("edit", None, Some("src/**"), PermissionAction::AskBefore)],
+            None,
+        );
+        let mut bad_ctx = make_ctx("edit", None, Some("Z:/__nonexistent_drive_path__/x.rs"));
+        bad_ctx.cwd = ws.clone();
+        assert!(matches!(
+            ask_path_store.evaluate(&bad_ctx),
+            Some(InspectionVerdict::RequireApproval { .. })
+        ));
+
+        // 5. Multi-target evaluation: Deny wins, AskBefore preserves preview, empty targets preserve preview.
+        let multi_store = PermissionStore::new(
+            vec![
+                rule("edit", None, Some("src/**"), PermissionAction::AlwaysAllow),
+                rule("edit", None, Some("real/**"), PermissionAction::AskBefore),
+            ],
+            None,
+        );
+        let base_edit = {
+            let mut c = make_ctx("edit", None, Some("src/ok.rs"));
+            c.cwd = ws.clone();
+            c
+        };
+        let multi_ask = crate::tool_inspection::ExtractedTargets::Multi {
+            targets: vec![
+                crate::tool_inspection::ResolvedToolTarget {
+                    binding_key: None,
+                    display_label: "src/ok.rs".to_string(),
+                    resolved: ws.join("src").join("ok.rs"),
+                    resolved_utf8: ws.join("src").join("ok.rs").to_string_lossy().into_owned(),
+                },
+                crate::tool_inspection::ResolvedToolTarget {
+                    binding_key: None,
+                    display_label: "real/file.txt".to_string(),
+                    resolved: real_dir.join("file.txt"),
+                    resolved_utf8: real_dir.join("file.txt").to_string_lossy().into_owned(),
+                },
+            ],
+            preview: Some("batch preview".to_string()),
+            tx_id: None,
+            single_approved_path: None,
+        };
+        assert_eq!(
+            multi_store.evaluate_with_targets_for_mode(&base_edit, &multi_ask, false),
+            Some(InspectionVerdict::RequireApproval {
+                reason: "Permission rule requires approval for tool 'edit'".to_string(),
+                preview: Some("batch preview".to_string()),
+            })
+        );
+        let multi_deny = crate::tool_inspection::ExtractedTargets::Multi {
+            targets: vec![
+                crate::tool_inspection::ResolvedToolTarget {
+                    binding_key: None,
+                    display_label: "src/ok.rs".to_string(),
+                    resolved: ws.join("src").join("ok.rs"),
+                    resolved_utf8: ws.join("src").join("ok.rs").to_string_lossy().into_owned(),
+                },
+                crate::tool_inspection::ResolvedToolTarget {
+                    binding_key: None,
+                    display_label: "outside/secret.txt".to_string(),
+                    resolved: outside.join("secret.txt"),
+                    resolved_utf8: outside.join("secret.txt").to_string_lossy().into_owned(),
+                },
+            ],
+            preview: Some("deny preview".to_string()),
+            tx_id: None,
+            single_approved_path: None,
+        };
+        assert_eq!(
+            path_store.evaluate_with_targets_for_mode(&base_edit, &multi_deny, false),
+            Some(InspectionVerdict::Deny {
+                reason: "Permission rule forbids tool 'edit'".to_string(),
+            })
+        );
+        let multi_empty = crate::tool_inspection::ExtractedTargets::Multi {
+            targets: vec![],
+            preview: Some("empty preview".to_string()),
+            tx_id: None,
+            single_approved_path: None,
+        };
+        let ask_all = PermissionStore::new(vec![rule("edit", None, None, PermissionAction::AskBefore)], None);
+        assert_eq!(
+            ask_all.evaluate_with_targets_for_mode(&base_edit, &multi_empty, false),
+            Some(InspectionVerdict::RequireApproval {
+                reason: "Permission rule requires approval for tool 'edit'".to_string(),
+                preview: Some("empty preview".to_string()),
+            })
+        );
+
+        // 6. Corrupt store fails closed with Deny.
+        let bad_user = dir.path().join("corrupt.json");
+        std::fs::write(&bad_user, "{not valid json").unwrap();
+        let load_err = PermissionStore::load_from_paths(&bad_user, None).unwrap_err();
+        let corrupt = PermissionStore::deny_all(Some(bad_user), format!("{load_err:#}"));
+        match corrupt.evaluate(&base_edit) {
+            Some(InspectionVerdict::Deny { reason }) => {
+                assert!(reason.contains("Permissions store failed to load:"));
+            }
+            other => panic!("corrupt store must Deny, got {other:?}"),
+        }
+    }
 }
