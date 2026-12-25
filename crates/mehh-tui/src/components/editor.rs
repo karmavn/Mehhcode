@@ -17,6 +17,8 @@ use crate::keys::{Keybindings, TuiAction};
 use crate::theme::Theme;
 use crate::tui::{Component, CURSOR_MARKER};
 
+mod navigation;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorOutput {
     None,
@@ -1256,19 +1258,6 @@ impl Editor {
         }
     }
 
-    fn vertical_cursor_context(&mut self) -> (usize, usize, Vec<VisualWrapChunk>, usize, usize) {
-        let (prefix_w, total_w) = self.visual_wrap_params();
-        let line = &self.lines[self.cursor_row];
-        let clamped_col = self.cursor_col.min(line.chars().count());
-        let chunks = visual_wrap_chunks(line, prefix_w, total_w);
-        let cur_chunk_idx = chunk_index_for_char_col(&chunks, clamped_col);
-        let (cur_start, _, cur_indent) = chunks[cur_chunk_idx];
-        let target_screen_x = *self.preferred_display_col.get_or_insert_with(|| {
-            cur_indent + display_col_in_chunk(line, cur_start, clamped_col)
-        });
-        (prefix_w, total_w, chunks, cur_chunk_idx, target_screen_x)
-    }
-
     fn remove_paste_marker_span(&mut self, start_col: usize, end_col: usize) {
         self.push_undo();
         let (del_start, del_end) = {
@@ -1414,169 +1403,6 @@ impl Editor {
             }
             _ => None,
         }
-    }
-
-    fn handle_cursor_navigation_key(
-        &mut self,
-        mask: u64,
-    ) -> Option<(EditorKeyResult, Option<String>)> {
-        let has = |action: TuiAction| (mask & action.bit()) != 0;
-
-        if has(TuiAction::CursorLeft) {
-            self.last_action = Some(EditorLastAction::Other);
-            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_row].chars().count());
-            if self.cursor_col > 0 {
-                let markers = find_paste_markers(&self.lines[self.cursor_row]);
-                if let Some(m) = markers
-                    .iter()
-                    .find(|m| self.cursor_col > m.start_col && self.cursor_col <= m.end_col)
-                {
-                    self.cursor_col = m.start_col;
-                } else {
-                    self.cursor_col =
-                        prev_grapheme_char_col(&self.lines[self.cursor_row], self.cursor_col);
-                }
-            } else if self.cursor_row > 0 {
-                self.cursor_row -= 1;
-                self.cursor_col = self.lines[self.cursor_row].chars().count();
-            }
-            self.sync_autocomplete_after_cursor_move();
-            return Some((EditorKeyResult::HandledNoChange, None));
-        }
-
-        if has(TuiAction::CursorRight) {
-            self.last_action = Some(EditorLastAction::Other);
-            let len = self.lines[self.cursor_row].chars().count();
-            if self.cursor_col < len {
-                let markers = find_paste_markers(&self.lines[self.cursor_row]);
-                if let Some(m) = markers
-                    .iter()
-                    .find(|m| self.cursor_col >= m.start_col && self.cursor_col < m.end_col)
-                {
-                    self.cursor_col = m.end_col;
-                } else {
-                    self.cursor_col =
-                        next_grapheme_char_col(&self.lines[self.cursor_row], self.cursor_col);
-                }
-            } else if self.cursor_row + 1 < self.lines.len() {
-                self.cursor_row += 1;
-                self.cursor_col = 0;
-            }
-            self.sync_autocomplete_after_cursor_move();
-            return Some((EditorKeyResult::HandledNoChange, None));
-        }
-
-        if has(TuiAction::CursorUp) {
-            self.last_action = Some(EditorLastAction::Other);
-            let (prefix_w, total_w, chunks, cur_chunk_idx, target_screen_x) =
-                self.vertical_cursor_context();
-            if cur_chunk_idx > 0 {
-                let line = &self.lines[self.cursor_row];
-                let prev_chunk_idx = cur_chunk_idx - 1;
-                let (prev_start, prev_end, prev_indent) = chunks[prev_chunk_idx];
-                let target_local = target_screen_x.saturating_sub(prev_indent);
-                let raw_target =
-                    char_col_for_display_col(line, prev_start, prev_end, target_local);
-                self.cursor_col = if raw_target >= prev_end && prev_end > prev_start {
-                    prev_grapheme_char_col(line, prev_end)
-                } else {
-                    raw_target
-                };
-                self.sync_autocomplete_after_cursor_move();
-                return Some((EditorKeyResult::HandledNoChange, None));
-            } else if self.cursor_row > 0 {
-                self.cursor_row -= 1;
-                let prev_line = &self.lines[self.cursor_row];
-                let prev_chunks = visual_wrap_chunks(prev_line, prefix_w, total_w);
-                let (last_start, last_end, last_indent) =
-                    prev_chunks.last().copied().unwrap_or((0, 0, 0));
-                let target_local = target_screen_x.saturating_sub(last_indent);
-                self.cursor_col =
-                    char_col_for_display_col(prev_line, last_start, last_end, target_local);
-                self.sync_autocomplete_after_cursor_move();
-                return Some((EditorKeyResult::HandledNoChange, None));
-            } else if self.history_prev() {
-                self.preferred_display_col = None;
-                self.sync_autocomplete_after_cursor_move();
-                return Some((EditorKeyResult::Changed, None));
-            } else {
-                return Some((EditorKeyResult::HandledNoChange, None));
-            }
-        }
-
-        if has(TuiAction::CursorDown) {
-            self.last_action = Some(EditorLastAction::Other);
-            let (prefix_w, total_w, chunks, cur_chunk_idx, target_screen_x) =
-                self.vertical_cursor_context();
-            if cur_chunk_idx + 1 < chunks.len() {
-                let line = &self.lines[self.cursor_row];
-                let next_idx = cur_chunk_idx + 1;
-                let (next_start, next_end, next_indent) = chunks[next_idx];
-                let target_local = target_screen_x.saturating_sub(next_indent);
-                let raw_target =
-                    char_col_for_display_col(line, next_start, next_end, target_local);
-                let is_last = next_idx + 1 == chunks.len();
-                self.cursor_col = if !is_last && raw_target >= next_end && next_end > next_start {
-                    prev_grapheme_char_col(line, next_end)
-                } else {
-                    raw_target
-                };
-                self.sync_autocomplete_after_cursor_move();
-                return Some((EditorKeyResult::HandledNoChange, None));
-            } else if self.cursor_row + 1 < self.lines.len() {
-                self.cursor_row += 1;
-                let next_line = &self.lines[self.cursor_row];
-                let next_chunks = visual_wrap_chunks(next_line, prefix_w, total_w);
-                let (first_start, first_end, first_indent) =
-                    next_chunks.first().copied().unwrap_or((0, 0, 0));
-                let target_local = target_screen_x.saturating_sub(first_indent);
-                let raw_target =
-                    char_col_for_display_col(next_line, first_start, first_end, target_local);
-                let is_last = next_chunks.len() <= 1;
-                self.cursor_col =
-                    if !is_last && raw_target >= first_end && first_end > first_start {
-                        prev_grapheme_char_col(next_line, first_end)
-                    } else {
-                        raw_target
-                    };
-                self.sync_autocomplete_after_cursor_move();
-                return Some((EditorKeyResult::HandledNoChange, None));
-            } else if self.history_next() {
-                self.preferred_display_col = None;
-                self.sync_autocomplete_after_cursor_move();
-                return Some((EditorKeyResult::Changed, None));
-            } else {
-                return Some((EditorKeyResult::HandledNoChange, None));
-            }
-        }
-
-        if has(TuiAction::LineStart) {
-            self.last_action = Some(EditorLastAction::Other);
-            self.cursor_col = 0;
-            self.sync_autocomplete_after_cursor_move();
-            return Some((EditorKeyResult::HandledNoChange, None));
-        }
-
-        if has(TuiAction::LineEnd) {
-            self.last_action = Some(EditorLastAction::Other);
-            self.cursor_col = self.lines[self.cursor_row].chars().count();
-            self.sync_autocomplete_after_cursor_move();
-            return Some((EditorKeyResult::HandledNoChange, None));
-        }
-
-        if has(TuiAction::WordLeft) {
-            self.move_word_left();
-            self.sync_autocomplete_after_cursor_move();
-            return Some((EditorKeyResult::HandledNoChange, None));
-        }
-
-        if has(TuiAction::WordRight) {
-            self.move_word_right();
-            self.sync_autocomplete_after_cursor_move();
-            return Some((EditorKeyResult::HandledNoChange, None));
-        }
-
-        None
     }
 
     fn handle_edit_and_kill_ring_key(
@@ -3424,5 +3250,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cleanup_wrap_parity() {
+        let samples = [
+            ("ascii", "> ", "hello world foo bar baz"),
+            ("long_prefix", "PROMPT>>> ", "alpha beta gamma"),
+            ("url", "> ", "see https://example.com/very/long/path/with/segments end"),
+            ("spaces_tabs", "> ", "a          \t   b"),
+            ("nfd_vi", "> ", "Vie\u{0323}\u{0302}t cafe\u{0301} hoa\u{0300}"),
+            ("zwj", "> ", "dev \u{1F469}\u{200D}\u{1F4BB} code \u{1F469}\u{200D}\u{1F4BB}"),
+            ("cjk", "> ", "\u{6F22}\u{5B57}\u{30C6}\u{30B9}\u{30C8}\u{6587}\u{5B57}\u{5217}"),
+            ("paste", "> ", "before [paste #1 +12 lines] after"),
+        ];
+        for (name, prefix, text) in samples {
+            let prefix_w = visible_width(prefix);
+            let total_chars = text.chars().count();
+            for width in [0usize, 1, 2, 8, 80] {
+                let chunks = visual_wrap_chunks(text, prefix_w, width);
+                assert!(!chunks.is_empty(), "{name} w={width}");
+                // Contiguous char coverage [0..total_chars] and grapheme safety.
+                let mut prev_end = 0usize;
+                for &(start, end, _indent) in &chunks {
+                    assert_eq!(start, prev_end, "{name} w={width}: gap/overlap in chunks {chunks:?}");
+                    assert!(end >= start && end <= total_chars, "{name} w={width}: bad bounds");
+                    // Neither boundary splits a grapheme cluster.
+                    if end < total_chars {
+                        let (byte_pos, _) = char_to_byte_idx(text, end);
+                        let is_g_boundary = text
+                            .grapheme_indices(true)
+                            .any(|(idx, _)| idx == byte_pos);
+                        assert!(is_g_boundary, "{name} w={width}: split grapheme at char {end}");
+                    }
+                    prev_end = end;
+                }
+                assert_eq!(prev_end, total_chars, "{name} w={width}: truncated coverage");
+            }
+        }
+
+        // ANSI style & OSC 8 hyperlink preservation in wrap_text_with_ansi.
+        let styled = "\x1b]8;;https://example.test\x07\x1b[32mhello world long text\x1b[0m\x1b]8;;\x07";
+        let wrapped = wrap_text_with_ansi(styled, 8);
+        assert!(wrapped.len() >= 2);
+        for row in &wrapped {
+            assert!(row.contains("https://example.test"), "lost OSC 8 link in row: {row:?}");
+            assert!(row.contains("\x1b[32m"), "lost SGR color in row: {row:?}");
+        }
+
+        // Paste marker atomicity when moving cursor left/right.
+        let mut ed = Editor::new();
+        ed.set_text("a [paste #1 +5 lines] b");
+        ed.cursor_col = 2;
+        let kb = Keybindings::default_bindings();
+        let _ = ed.handle_editor_key_action("right", &kb);
+        assert_eq!(ed.cursor_col, "a [paste #1 +5 lines]".chars().count());
+        let _ = ed.handle_editor_key_action("left", &kb);
+        assert_eq!(ed.cursor_col, 2);
+
+        // Record exact divergence cases vs wrap_text_with_ansi (whitespace-only tokens > width
+        // and trailing space trimming are intentionally different because cursor chunks must
+        // stay contiguous over [0..total_chars]).
+        let ws_line = "a          b";
+        let ansi_ws = wrap_text_with_ansi(ws_line, 4);
+        let chunk_ws = visual_wrap_chunks(ws_line, 0, 4);
+        assert_ne!(
+            ansi_ws.len(),
+            chunk_ws.len(),
+            "document expected whitespace-drop divergence between wrap_text_with_ansi and visual_wrap_chunks"
+        );
     }
 }
