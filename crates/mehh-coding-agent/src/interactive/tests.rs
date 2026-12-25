@@ -13964,3 +13964,69 @@ async fn cleanup_input_approval_sequence() {
     assert_eq!(reply2_rx.try_recv().ok(), Some(false));
     assert_eq!(editor.text(), "user draft");
 }
+
+#[test]
+fn cleanup_frame_cache_parity() {
+    let session = make_test_session();
+    let mut editor = Editor::new().with_prefix("> ");
+    editor.set_text("hello Vie\u{0323}\u{0302}t");
+
+    let assert_cached_eq_fresh =
+        |state: &InteractiveState, editor: &Editor, w: usize, h: usize, label: &str| {
+            let cached = render_interactive_frame(state, editor, &session, w, h);
+            let cached_regions = state.click_regions.lock().unwrap().clone();
+            state.transcript_cache.lock().unwrap().clear();
+            let fresh = render_interactive_frame(state, editor, &session, w, h);
+            let fresh_regions = state.click_regions.lock().unwrap().clone();
+            assert_eq!(cached, fresh, "{label}: cached frame diverged from fresh");
+            assert_eq!(
+                cached_regions, fresh_regions,
+                "{label}: click regions diverged"
+            );
+            assert!(cached.len() <= h, "{label}: frame exceeded height {h}");
+        };
+
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+    state.connected_provider_count = 1;
+    state.push_item(TranscriptItem::User("Check frame cache parity".to_string()));
+    state.push_item(TranscriptItem::Assistant {
+        thinking: "Thinking\nline 2".to_string(),
+        text: "```rust\nfn unclosed() { let s = \"Vie\u{0323}\u{0302}t\";".to_string(),
+    });
+    // Populate cache once.
+    let _ = render_interactive_frame(&state, &editor, &session, 60, 20);
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "unclosed_md_60x20");
+    // Resize down to 12 and 15 rows.
+    assert_cached_eq_fresh(&state, &editor, 60, 12, "resize_60x12");
+    assert_cached_eq_fresh(&state, &editor, 80, 15, "resize_80x15");
+    // Theme change invalidates cached theme generation.
+    state.theme = Theme::light();
+    state.theme_generation = state.theme_generation.wrapping_add(1);
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "theme_change");
+    // Mid-stream UTF-8 edit on assistant text.
+    let last_idx = state.items.len() - 1;
+    if let Some(TranscriptItem::Assistant { text, .. }) = state.item_mut(last_idx) {
+        text.push_str("\n}\n```\nTi\u{1EBF}p tu\u{0323}c");
+    }
+    state.bump_item_revision(last_idx);
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "mid_stream_utf8");
+    // Scroll anchor active.
+    state.scroll_offset = 2;
+    assert_cached_eq_fresh(&state, &editor, 60, 15, "scroll_anchor");
+    // Pending approval at compact 60x12 and 60x20.
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".to_string(),
+        args: serde_json::Map::new(),
+        reason: "Approve check".to_string(),
+        preview: Some("cargo test".to_string()),
+        reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![SelectItem::new("allow_once", "Allow once")], 4),
+        settings_list: None,
+    });
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "approval_60x20");
+    assert_cached_eq_fresh(&state, &editor, 60, 12, "approval_60x12");
+}
