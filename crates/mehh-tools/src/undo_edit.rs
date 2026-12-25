@@ -1069,18 +1069,127 @@ fn validate_inspected_entry(
     Ok(())
 }
 
+const MAX_TX_DISK_BYTES: usize = 16 * 1024 * 1024;
+const SNAPSHOT_SCRATCH_BYTES: usize = 64 * 1024;
+
+struct SnapshotBudget {
+    retained: usize,
+    scratch: Vec<u8>,
+}
+
+impl SnapshotBudget {
+    fn new() -> Self {
+        Self {
+            retained: 0,
+            scratch: vec![0u8; SNAPSHOT_SCRATCH_BYTES],
+        }
+    }
+
+    async fn read(
+        &mut self,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DiskSnapshot, String> {
+        use tokio::io::AsyncReadExt;
+
+        debug_assert_eq!(self.scratch.len(), SNAPSHOT_SCRATCH_BYTES);
+        if cancel.is_cancelled() {
+            return Err("Tool execution cancelled".to_string());
+        }
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let probe_limit = MAX_TOTAL_UNDO_BYTES
+            .checked_add(1)
+            .ok_or_else(|| "undo snapshot size limit overflow".to_string())?;
+        let mut total_read = 0usize;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut over_budget = false;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+            debug_assert!(
+                self.retained
+                    .checked_add(buf.len())
+                    .is_some_and(|n| n <= MAX_TX_DISK_BYTES)
+            );
+            let remaining_probe = probe_limit
+                .checked_sub(total_read)
+                .ok_or_else(|| "undo snapshot probe overflow".to_string())?;
+            if remaining_probe == 0 {
+                drop(buf);
+                return Ok(DiskSnapshot::PresentOversized);
+            }
+            let chunk_cap = self.scratch.len().min(remaining_probe);
+            let n = match file.read(&mut self.scratch[..chunk_cap]).await {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+            if n == 0 {
+                if over_budget {
+                    return Err(format!(
+                        "undo snapshot budget exceeded ({MAX_TX_DISK_BYTES} byte transaction limit)"
+                    ));
+                }
+                self.retained = self.retained.checked_add(buf.len()).ok_or_else(|| {
+                    format!(
+                        "undo snapshot budget exceeded ({MAX_TX_DISK_BYTES} byte transaction limit)"
+                    )
+                })?;
+                return Ok(DiskSnapshot::Present(buf));
+            }
+            total_read = total_read
+                .checked_add(n)
+                .ok_or_else(|| "undo snapshot size overflow".to_string())?;
+            if total_read > MAX_TOTAL_UNDO_BYTES {
+                drop(buf);
+                return Ok(DiskSnapshot::PresentOversized);
+            }
+            if !over_budget {
+                let remaining_budget = MAX_TX_DISK_BYTES.checked_sub(self.retained).unwrap_or(0);
+                match buf.len().checked_add(n) {
+                    Some(next_len) if next_len <= remaining_budget => {
+                        buf.extend_from_slice(&self.scratch[..n]);
+                    }
+                    _ => {
+                        over_budget = true;
+                        buf = Vec::new();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn map_snapshot_read_error(display_path: &Path, context: &str, err: String) -> String {
+    if err == "Tool execution cancelled" {
+        err
+    } else if err.contains("undo snapshot budget exceeded") {
+        format!("Refusing to undo {}: {err}", display_path.display())
+    } else {
+        format!(
+            "Failed to read {} for {context}: {err}",
+            display_path.display()
+        )
+    }
+}
+
 async fn read_bounded_disk_snapshot(
     target: &Path,
     display_path: &Path,
+    budget: &mut SnapshotBudget,
+    cancel: &CancellationToken,
 ) -> Result<DiskSnapshot, String> {
-    match read_file_bounded(target, MAX_TOTAL_UNDO_BYTES as u64).await {
-        Ok(Some(bytes)) => Ok(DiskSnapshot::Present(bytes)),
-        Ok(None) => Ok(DiskSnapshot::PresentOversized),
-        Err(e) => Err(format!(
-            "Failed to read {} for undo snapshot: {e}",
-            display_path.display()
-        )),
-    }
+    budget
+        .read(target, cancel)
+        .await
+        .map_err(|e| map_snapshot_read_error(display_path, "undo snapshot", e))
 }
 
 async fn read_checked_bytes_for_drift(
@@ -1088,9 +1197,11 @@ async fn read_checked_bytes_for_drift(
     display_path: &Path,
     expected_hash: [u8; 32],
     force: bool,
+    budget: &mut SnapshotBudget,
+    cancel: &CancellationToken,
 ) -> Result<DiskSnapshot, String> {
-    match read_file_bounded(target, MAX_TOTAL_UNDO_BYTES as u64).await {
-        Ok(Some(bytes)) => {
+    match budget.read(target, cancel).await {
+        Ok(DiskSnapshot::Present(bytes)) => {
             if !force && sha256_bytes(&bytes) != expected_hash {
                 return Err(format!(
                     "Refusing to undo {}: file was modified externally since the edit (pass force=true to overwrite)",
@@ -1099,7 +1210,8 @@ async fn read_checked_bytes_for_drift(
             }
             Ok(DiskSnapshot::Present(bytes))
         }
-        Ok(None) => {
+        Ok(DiskSnapshot::Absent) => Ok(DiskSnapshot::Absent),
+        Ok(DiskSnapshot::PresentOversized) => {
             if !force {
                 return Err(format!(
                     "Refusing to undo {}: current file exceeds undo drift-check size limit (pass force=true to overwrite)",
@@ -1108,9 +1220,10 @@ async fn read_checked_bytes_for_drift(
             }
             Ok(DiskSnapshot::PresentOversized)
         }
-        Err(e) => Err(format!(
-            "Failed to read {} for undo drift check: {e}",
-            display_path.display()
+        Err(e) => Err(map_snapshot_read_error(
+            display_path,
+            "undo drift check",
+            e,
         )),
     }
 }
@@ -1145,6 +1258,7 @@ async fn prepare_transaction_undo(
         }
     }
 
+    let mut budget = SnapshotBudget::new();
     let mut prepared = Vec::with_capacity(tx.ops.len());
     for op in &tx.ops {
         if cancel.is_cancelled() {
@@ -1184,8 +1298,15 @@ async fn prepare_transaction_undo(
                     }
                     Ok(_) => match expected_post_hash {
                         Some(expected) => {
-                            read_checked_bytes_for_drift(&current_target, path, *expected, force)
-                                .await?
+                            read_checked_bytes_for_drift(
+                                &current_target,
+                                path,
+                                *expected,
+                                force,
+                                &mut budget,
+                                cancel,
+                            )
+                            .await?
                         }
                         None => {
                             if !force && !vacated_by_tx.contains(queue_key) {
@@ -1194,7 +1315,8 @@ async fn prepare_transaction_undo(
                                     path.display()
                                 ));
                             }
-                            read_bounded_disk_snapshot(&current_target, path).await?
+                            read_bounded_disk_snapshot(&current_target, path, &mut budget, cancel)
+                                .await?
                         }
                     },
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1253,8 +1375,15 @@ async fn prepare_transaction_undo(
                         ));
                     }
                     Ok(_) => {
-                        read_checked_bytes_for_drift(&current_target, path, *post_hash, force)
-                            .await?
+                        read_checked_bytes_for_drift(
+                            &current_target,
+                            path,
+                            *post_hash,
+                            force,
+                            &mut budget,
+                            cancel,
+                        )
+                        .await?
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskSnapshot::Absent,
                     Err(e) => {
@@ -1312,9 +1441,15 @@ async fn prepare_transaction_undo(
                                     to_path.display()
                                 ));
                             }
-                            let prev_to_disk =
-                                read_checked_bytes_for_drift(to_path, to_path, *post_hash, force)
-                                    .await?;
+                            let prev_to_disk = read_checked_bytes_for_drift(
+                                to_path,
+                                to_path,
+                                *post_hash,
+                                force,
+                                &mut budget,
+                                cancel,
+                            )
+                            .await?;
                             prepared.push(PreparedUndoOp::RevertMove {
                                 from_key: from_key.clone(),
                                 to_key: to_key.clone(),
@@ -1362,8 +1497,15 @@ async fn prepare_transaction_undo(
                             ));
                         }
                         Ok(_) => {
-                            read_checked_bytes_for_drift(&current_to, to_path, *post_hash, force)
-                                .await?
+                            read_checked_bytes_for_drift(
+                                &current_to,
+                                to_path,
+                                *post_hash,
+                                force,
+                                &mut budget,
+                                cancel,
+                            )
+                            .await?
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             if !force {
@@ -1403,7 +1545,8 @@ async fn prepare_transaction_undo(
                                     from_path.display()
                                 ));
                             }
-                            read_bounded_disk_snapshot(&current_from, from_path).await?
+                            read_bounded_disk_snapshot(&current_from, from_path, &mut budget, cancel)
+                                .await?
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskSnapshot::Absent,
                         Err(e) => {
@@ -3678,5 +3821,384 @@ mod tests {
         let rev_len = rev_store.lock_inner().file_revisions.len();
         let snap_len = rev_store.lock_inner().snapshots.len();
         println!("CLEANUP_MEASURE undo_revisions keys=2049 file_revisions_len={rev_len} snapshots_len={snap_len}");
+    }
+
+    #[tokio::test]
+    async fn undo_budget_exact_and_plus_one() {
+        let dir = crate::TempTestDir::new("undo_budget_exact");
+        let eight_mib = 8 * 1024 * 1024;
+        let data_a = vec![b'a'; eight_mib];
+        let data_b_exact = vec![b'b'; eight_mib];
+        let data_b_plus_one = vec![b'b'; eight_mib + 1];
+        let hash_a = mehh_ai::sha256_bytes(&data_a);
+        let hash_b_exact = mehh_ai::sha256_bytes(&data_b_exact);
+        let hash_b_plus_one = mehh_ai::sha256_bytes(&data_b_plus_one);
+
+        // 1. Exact 16 MiB (8 MiB + 8 MiB) succeeds even with an extra empty file (remaining = 0).
+        let f1 = dir.path().join("f1_exact.bin");
+        let f2 = dir.path().join("f2_exact.bin");
+        let f_empty = dir.path().join("f_empty.bin");
+        std::fs::write(&f1, &data_a).unwrap();
+        std::fs::write(&f2, &data_b_exact).unwrap();
+        std::fs::write(&f_empty, b"").unwrap();
+        let t1 = std::fs::canonicalize(&f1).unwrap();
+        let t2 = std::fs::canonicalize(&f2).unwrap();
+        let te = std::fs::canonicalize(&f_empty).unwrap();
+        let store = EditUndoStore::new();
+        assert!(store.push_transaction(
+            "exact_16mib".to_string(),
+            vec![
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&t1),
+                    path: f1.clone(),
+                    target: t1,
+                    pre_bytes: Arc::from(b"p1".as_slice()),
+                    expected_post_hash: Some(hash_a),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&t2),
+                    path: f2.clone(),
+                    target: t2,
+                    pre_bytes: Arc::from(b"p2".as_slice()),
+                    expected_post_hash: Some(hash_b_exact),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&te),
+                    path: f_empty.clone(),
+                    target: te,
+                    pre_bytes: Arc::from(b"pe".as_slice()),
+                    expected_post_hash: Some(mehh_ai::sha256_bytes(b"")),
+                    permissions: None,
+                },
+            ],
+        ));
+        store
+            .undo_last_transaction(&PathPolicy::Unrestricted, false, None)
+            .await
+            .expect("8 MiB + 8 MiB + 0 bytes must succeed");
+        assert_eq!(std::fs::read(&f1).unwrap(), b"p1");
+        assert_eq!(std::fs::read(&f2).unwrap(), b"p2");
+        assert_eq!(std::fs::read(&f_empty).unwrap(), b"pe");
+
+        // 2. 8 MiB + (8 MiB + 1 byte) fails for both force=false and force=true; nothing mutated,
+        //    no missing parent directory created, tx and revision remain intact.
+        let p1 = dir.path().join("p1_over.bin");
+        let p2 = dir.path().join("p2_over.bin");
+        let missing_parent = dir.path().join("must_not_exist");
+        let p3 = missing_parent.join("recreate.txt");
+        std::fs::write(&p1, &data_a).unwrap();
+        std::fs::write(&p2, &data_b_plus_one).unwrap();
+        let tp1 = std::fs::canonicalize(&p1).unwrap();
+        let tp2 = std::fs::canonicalize(&p2).unwrap();
+        let store2 = EditUndoStore::new();
+        assert!(store2.push_transaction(
+            "over_16mib".to_string(),
+            vec![
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&tp1),
+                    path: p1.clone(),
+                    target: tp1.clone(),
+                    pre_bytes: Arc::from(b"r1".as_slice()),
+                    expected_post_hash: Some(hash_a),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&tp2),
+                    path: p2.clone(),
+                    target: tp2.clone(),
+                    pre_bytes: Arc::from(b"r2".as_slice()),
+                    expected_post_hash: Some(hash_b_plus_one),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&p3),
+                    path: p3.clone(),
+                    target: p3.clone(),
+                    pre_bytes: Arc::from(b"r3".as_slice()),
+                    expected_post_hash: None,
+                    permissions: None,
+                },
+            ],
+        ));
+        let tx_before = store2.lock_inner().transactions.back().map(|t| t.id);
+        let rev_before = store2
+            .lock_inner()
+            .current_file_revision(&get_mutation_queue_key(&tp1));
+        for force in [false, true] {
+            let err = store2
+                .undo_last_transaction(&PathPolicy::Unrestricted, force, None)
+                .await
+                .expect_err("16 MiB + 1 byte must fail even when force=true");
+            assert!(
+                err.contains("undo snapshot budget exceeded"),
+                "force={force}: unexpected error: {err}"
+            );
+            assert_eq!(std::fs::metadata(&p1).unwrap().len(), eight_mib as u64);
+            assert_eq!(std::fs::metadata(&p2).unwrap().len(), (eight_mib + 1) as u64);
+            assert!(!missing_parent.exists(), "must not create parent dir on budget failure");
+            assert_eq!(
+                store2.lock_inner().transactions.back().map(|t| t.id),
+                tx_before
+            );
+            assert_eq!(
+                store2
+                    .lock_inner()
+                    .current_file_revision(&get_mutation_queue_key(&tp1)),
+                rev_before
+            );
+        }
+
+        // 3. Remaining budget = 0 rejects a 1-byte file with aggregate budget error.
+        let z1 = dir.path().join("z1.bin");
+        let z2 = dir.path().join("z2.bin");
+        let z_one = dir.path().join("z_one.bin");
+        std::fs::write(&z1, &data_a).unwrap();
+        std::fs::write(&z2, &data_b_exact).unwrap();
+        std::fs::write(&z_one, b"x").unwrap();
+        let tz1 = std::fs::canonicalize(&z1).unwrap();
+        let tz2 = std::fs::canonicalize(&z2).unwrap();
+        let tzo = std::fs::canonicalize(&z_one).unwrap();
+        let store3 = EditUndoStore::new();
+        assert!(store3.push_transaction(
+            "rem_zero_one_byte".to_string(),
+            vec![
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&tz1),
+                    path: z1,
+                    target: tz1,
+                    pre_bytes: Arc::from(b"1".as_slice()),
+                    expected_post_hash: Some(hash_a),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&tz2),
+                    path: z2,
+                    target: tz2,
+                    pre_bytes: Arc::from(b"2".as_slice()),
+                    expected_post_hash: Some(hash_b_exact),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&tzo),
+                    path: z_one,
+                    target: tzo,
+                    pre_bytes: Arc::from(b"3".as_slice()),
+                    expected_post_hash: Some(mehh_ai::sha256_bytes(b"x")),
+                    permissions: None,
+                },
+            ],
+        ));
+        let err = store3
+            .undo_last_transaction(&PathPolicy::Unrestricted, true, None)
+            .await
+            .expect_err("remaining 0 must reject 1-byte file");
+        assert!(
+            err.contains("undo snapshot budget exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn undo_budget_move_counts_both_ends() {
+        let dir = crate::TempTestDir::new("undo_budget_move");
+        let eight_mib = 8 * 1024 * 1024;
+        let dst_bytes = vec![b'd'; eight_mib];
+        let src_bytes_over = vec![b's'; eight_mib + 1];
+        let dst_hash = mehh_ai::sha256_bytes(&dst_bytes);
+
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, &src_bytes_over).unwrap();
+        std::fs::write(&dst, &dst_bytes).unwrap();
+        let src_t = std::fs::canonicalize(&src).unwrap();
+        let dst_t = std::fs::canonicalize(&dst).unwrap();
+
+        let store = EditUndoStore::new();
+        assert!(store.push_transaction(
+            "move_over".to_string(),
+            vec![UndoOp::RevertMove {
+                from_key: get_mutation_queue_key(&src_t),
+                to_key: get_mutation_queue_key(&dst_t),
+                from_path: src.clone(),
+                to_path: dst.clone(),
+                from_target: src_t.clone(),
+                to_target: dst_t.clone(),
+                pre_bytes: Arc::from(b"orig".as_slice()),
+                post_hash: dst_hash,
+                permissions: None,
+            }],
+        ));
+        let tx_before = store.lock_inner().transactions.back().map(|t| t.id);
+        let rev_from_before = store
+            .lock_inner()
+            .current_file_revision(&get_mutation_queue_key(&src_t));
+        let rev_to_before = store
+            .lock_inner()
+            .current_file_revision(&get_mutation_queue_key(&dst_t));
+
+        let err = store
+            .undo_last_transaction(&PathPolicy::Unrestricted, true, None)
+            .await
+            .expect_err("move with 8 MiB dst + (8 MiB + 1) src must fail even with force=true");
+        assert!(
+            err.contains("undo snapshot budget exceeded"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::metadata(&src).unwrap().len(), (eight_mib + 1) as u64);
+        assert_eq!(std::fs::metadata(&dst).unwrap().len(), eight_mib as u64);
+        assert_eq!(
+            store.lock_inner().transactions.back().map(|t| t.id),
+            tx_before
+        );
+        assert_eq!(
+            store
+                .lock_inner()
+                .current_file_revision(&get_mutation_queue_key(&src_t)),
+            rev_from_before
+        );
+        assert_eq!(
+            store
+                .lock_inner()
+                .current_file_revision(&get_mutation_queue_key(&dst_t)),
+            rev_to_before
+        );
+
+        // Exact 8 MiB + 8 MiB across both ends succeeds.
+        let src_ok = vec![b's'; eight_mib];
+        std::fs::write(&src, &src_ok).unwrap();
+        store
+            .undo_last_transaction(&PathPolicy::Unrestricted, true, None)
+            .await
+            .expect("move with 8 MiB dst + 8 MiB src must succeed");
+        assert_eq!(std::fs::read(&src).unwrap(), b"orig");
+        assert!(!dst.exists());
+
+        // Case-only move reads only once (16 MiB fits budget).
+        #[cfg(windows)]
+        {
+            let sixteen_mib = 16 * 1024 * 1024;
+            let case_data = vec![b'c'; sixteen_mib];
+            let case_hash = mehh_ai::sha256_bytes(&case_data);
+            let old_case = dir.path().join("CaseFile.bin");
+            let new_case = dir.path().join("casefile.bin");
+            std::fs::write(&new_case, &case_data).unwrap();
+            let old_t = std::fs::canonicalize(&new_case).unwrap();
+            let store_c = EditUndoStore::new();
+            assert!(store_c.push_transaction(
+                "case_move_16mib".to_string(),
+                vec![UndoOp::RevertMove {
+                    from_key: get_mutation_queue_key(&old_t),
+                    to_key: get_mutation_queue_key(&old_t),
+                    from_path: old_case.clone(),
+                    to_path: new_case,
+                    from_target: old_t.clone(),
+                    to_target: old_t,
+                    pre_bytes: Arc::from(b"case_orig".as_slice()),
+                    post_hash: case_hash,
+                    permissions: None,
+                }],
+            ));
+            store_c
+                .undo_last_transaction(&PathPolicy::Unrestricted, false, None)
+                .await
+                .expect("case-only move must count its single read once");
+            assert_eq!(std::fs::read(&old_case).unwrap(), b"case_orig");
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_budget_oversized_is_not_aggregate() {
+        let dir = crate::TempTestDir::new("undo_budget_oversized");
+        let eight_mib = 8 * 1024 * 1024;
+        let data_a = vec![b'a'; eight_mib];
+        let data_b = vec![b'b'; eight_mib];
+        let oversized = vec![b'o'; MAX_TOTAL_UNDO_BYTES + 1];
+        let f1 = dir.path().join("o1.bin");
+        let f2 = dir.path().join("o2.bin");
+        let f3 = dir.path().join("o3_huge.bin");
+        std::fs::write(&f1, &data_a).unwrap();
+        std::fs::write(&f2, &data_b).unwrap();
+        std::fs::write(&f3, &oversized).unwrap();
+        let t1 = std::fs::canonicalize(&f1).unwrap();
+        let t2 = std::fs::canonicalize(&f2).unwrap();
+        let t3 = std::fs::canonicalize(&f3).unwrap();
+
+        let tx = UndoTransaction {
+            id: 1,
+            summary: "oversized_after_full_budget".to_string(),
+            ops: vec![
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&t1),
+                    path: f1,
+                    target: t1,
+                    pre_bytes: Arc::from(b"1".as_slice()),
+                    expected_post_hash: Some(mehh_ai::sha256_bytes(&data_a)),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&t2),
+                    path: f2,
+                    target: t2,
+                    pre_bytes: Arc::from(b"2".as_slice()),
+                    expected_post_hash: Some(mehh_ai::sha256_bytes(&data_b)),
+                    permissions: None,
+                },
+                UndoOp::RestoreExisted {
+                    queue_key: get_mutation_queue_key(&t3),
+                    path: f3,
+                    target: t3,
+                    pre_bytes: Arc::from(b"3".as_slice()),
+                    expected_post_hash: Some([0u8; 32]),
+                    permissions: None,
+                },
+            ],
+        };
+
+        let cancel = CancellationToken::new();
+        let err = prepare_transaction_undo(&tx, &PathPolicy::Unrestricted, false, None, &cancel)
+            .await
+            .err()
+            .expect("oversized file with force=false must fail with drift size limit");
+        assert!(
+            err.contains("exceeds undo drift-check size limit"),
+            "must distinguish oversized file from aggregate budget: {err}"
+        );
+
+        let prepared =
+            prepare_transaction_undo(&tx, &PathPolicy::Unrestricted, true, None, &cancel)
+                .await
+                .expect("oversized file with force=true must yield PresentOversized, not aggregate budget error");
+        match &prepared[2] {
+            PreparedUndoOp::RestoreExisted { prev_disk, .. } => {
+                assert!(matches!(prev_disk, DiskSnapshot::PresentOversized));
+            }
+            _ => panic!("expected RestoreExisted"),
+        }
+
+        // Cancelled token returns cancel error, never PresentOversized.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cerr =
+            prepare_transaction_undo(&tx, &PathPolicy::Unrestricted, true, None, &cancelled)
+                .await
+                .err()
+                .expect("cancelled prepare must error");
+        assert_eq!(cerr, "Tool execution cancelled");
+
+        // I/O error (e.g. missing path) returns read failure, never PresentOversized.
+        let mut io_budget = SnapshotBudget::new();
+        assert_eq!(io_budget.scratch.len(), 65_536);
+        let io_err = io_budget
+            .read(&dir.path().join("does_not_exist.bin"), &cancel)
+            .await
+            .err()
+            .expect("missing path must return I/O error");
+        assert!(
+            !io_err.contains("undo snapshot budget exceeded"),
+            "unexpected budget error for I/O failure: {io_err}"
+        );
+        assert_eq!(io_budget.retained, 0);
     }
 }
