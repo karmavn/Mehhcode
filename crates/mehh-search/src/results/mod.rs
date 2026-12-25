@@ -856,6 +856,24 @@ fn title_numbers(title: &str) -> Vec<String> {
 ///  3. 異なるホスト間（同一ホストの別ページは転載ではない）
 ///
 /// 統合時はスコアの高い方を代表とし、engines / positions / merged_sources を寄せる。
+fn absorb_sources(winner: &mut SearchResult, loser: &mut SearchResult) {
+    let absorbed = format!("{} | {}", loser.title, loser.url);
+    winner.merged_sources.push(absorbed);
+    for source in loser.merged_sources.drain(..) {
+        if !winner.merged_sources.contains(&source) {
+            winner.merged_sources.push(source);
+        }
+    }
+    // engines / positions are parallel arrays: append position only for newly added engines.
+    let positions = std::mem::take(&mut loser.positions);
+    for (engine, position) in loser.engines.drain(..).zip(positions) {
+        if !winner.engines.contains(&engine) {
+            winner.engines.push(engine);
+            winner.positions.push(position);
+        }
+    }
+}
+
 fn distill_transfers(results: &mut Vec<SearchResult>) {
     if results.len() < 2 {
         return;
@@ -899,24 +917,7 @@ fn distill_transfers(results: &mut Vec<SearchResult>) {
                     // 正規化タイトルは一致済みなのでバケツの所属は変わらない。
                     std::mem::swap(existing, &mut candidate);
                 }
-                // 転載として統合する。吸収された側（交換済みなら常に candidate）の
-                // 出所を merged_sources に記録する（代表自身を指す項目は残さない）。
-                let absorbed = format!("{} | {}", candidate.title, candidate.url);
-                existing.merged_sources.push(absorbed);
-                for source in candidate.merged_sources.drain(..) {
-                    if !existing.merged_sources.contains(&source) {
-                        existing.merged_sources.push(source);
-                    }
-                }
-                // engines / positions は並行配列: 新しく加わる engine の分だけ
-                // 対応する position を足す（同一 engine の重複は position も畳む）。
-                let positions = std::mem::take(&mut candidate.positions);
-                for (engine, position) in candidate.engines.drain(..).zip(positions) {
-                    if !existing.engines.contains(&engine) {
-                        existing.engines.push(engine);
-                        existing.positions.push(position);
-                    }
-                }
+                absorb_sources(existing, &mut candidate);
                 continue 'outer;
             }
         }
@@ -987,22 +988,7 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
                     // 一致済みで、バケツの所属は変わらない）。
                     grams[index] = Some(candidate_grams.clone());
                 }
-                let absorbed = format!("{} | {}", candidate.title, candidate.url);
-                existing.merged_sources.push(absorbed);
-                for source in candidate.merged_sources.drain(..) {
-                    if !existing.merged_sources.contains(&source) {
-                        existing.merged_sources.push(source);
-                    }
-                }
-                // engines / positions は並行配列: 新しく加わる engine の分だけ
-                // 対応する position を足す。
-                let positions = std::mem::take(&mut candidate.positions);
-                for (engine, position) in candidate.engines.drain(..).zip(positions) {
-                    if !existing.engines.contains(&engine) {
-                        existing.engines.push(engine);
-                        existing.positions.push(position);
-                    }
-                }
+                absorb_sources(existing, &mut candidate);
                 continue 'outer;
             }
         }
@@ -2578,5 +2564,52 @@ mod tests {
             }
             report(case, samples, &format!("out_len={out_len}"));
         }
+    }
+
+    #[test]
+    fn cleanup_absorb_preserves_order() {
+        let mut r1 = sr("Article 1.0", "https://a.example/post", "e1");
+        r1.score = 2.0;
+        r1.positions = vec![10];
+        r1.published_date = Some("2026-01-01T00:00:00Z".into());
+        r1.thumbnail = Some("https://a.example/t.png".into());
+        r1.merged_sources = vec!["Inherited A | https://legacy-a.example".into()];
+
+        let mut r2 = sr("Article 1.0", "https://b.example/post", "e1");
+        r2.score = 2.0; // tie: must NOT swap
+        r2.positions = vec![20];
+        r2.merged_sources = vec![
+            "Inherited A | https://legacy-a.example".into(),
+            "Inherited B | https://legacy-b.example".into(),
+        ];
+
+        let mut r3 = sr("Article 1.0", "https://c.example/post", "e2");
+        r3.score = 5.0; // strictly higher: becomes winner
+        r3.positions = vec![3];
+        r3.published_date = Some("2026-02-02T00:00:00Z".into());
+        r3.thumbnail = Some("https://c.example/t.png".into());
+        r3.merged_sources = vec!["Inherited C | https://legacy-c.example".into()];
+
+        let mut results = vec![r1, r2, r3];
+        distill_transfers(&mut results);
+        assert_eq!(results.len(), 1);
+        let winner = &results[0];
+        assert_eq!(winner.url, "https://c.example/post");
+        assert_eq!(winner.published_date.as_deref(), Some("2026-02-02T00:00:00Z"));
+        assert_eq!(winner.thumbnail.as_deref(), Some("https://c.example/t.png"));
+        assert_eq!(winner.engines.len(), winner.positions.len());
+        assert_eq!(winner.engines, vec!["e2", "e1"]);
+        assert_eq!(winner.positions, vec![3, 10]);
+        assert!(!winner.merged_sources.iter().any(|s| s.contains(&winner.url)));
+        assert_eq!(
+            winner.merged_sources,
+            vec![
+                "Inherited C | https://legacy-c.example",
+                "Article 1.0 | https://a.example/post",
+                "Inherited A | https://legacy-a.example",
+                "Article 1.0 | https://b.example/post",
+                "Inherited B | https://legacy-b.example",
+            ]
+        );
     }
 }
