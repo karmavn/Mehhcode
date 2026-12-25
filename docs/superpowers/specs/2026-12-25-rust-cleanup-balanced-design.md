@@ -1,6 +1,6 @@
 # Dọn 11 file Rust: giảm code thừa, giữ hợp đồng của Mehhcode
 
-Ngày: 2026-12-25. Trạng thái: đề xuất B, chờ duyệt thiết kế. Chưa cho phép sửa source.
+Ngày: 2026-12-25. Bản B sau review, chờ duyệt. [Kế hoạch triển khai](../plans/2026-12-25-rust-cleanup-balanced.md) là bản dự thảo để duyệt cùng thiết kế, chưa cho phép sửa source.
 
 ## Mục tiêu và giới hạn
 
@@ -42,7 +42,7 @@ Không thêm dependency, không sửa manifest, không đổi API public, key TO
 
 Tại `mehh-coding-agent/src/agent_session/{mod,tools,tests}.rs` và `subagent/runner.rs`, phân biệt cập nhật dữ liệu sống với thay đổi cấu trúc. Khi chỉ đổi model/handler, cùng `Arc` phải quan sát handler, model, provider và khóa hiện hành ở lần chạy mới. Kiểm tra worker riêng, đổi provider và xóa cache khóa; không bỏ refresh nếu nó còn phục vụ cấu hình chỉ được chụp lúc dựng tool. Khi rebuild hoặc đổi catalog, cho phép `Arc` mới, đồng bộ mọi slot hiện diện trong `eager_builtin_source`, `deferred_builtin_tools`, `tools`, `deferred_catalog` sau khi gán danh sách mới; không đưa tool bị lọc trở lại. Không sửa assertion để hợp thức hóa lỗi.
 
-Đây là hạng mục riêng ngoài 11 file. Các file đang bẩn: chỉ chẩn đoán trên bản hiện tại. Tái hiện ở baseline sạch được phép dùng; nếu chỉ lỗi ở bản bẩn, trả lại phiên sở hữu và không ghi nhận đã sửa. Không trộn bản bẩn vào commit dọn code.
+Đây là hạng mục riêng ngoài 11 file. Dùng checkout sạch ở SHA đã ghi nhận, không dựa vào thay đổi chưa commit. Test đổi model đã có trong Git. Với rebuild, kiểm tra đồng nhất các slot bằng test độc lập trên baseline sạch, không lấy code của phiên khác. Nếu lỗi chỉ xảy ra ở bản bẩn, ghi rõ không tái hiện ở baseline, trả lại phiên sở hữu và không nhận đã sửa. Khi tích hợp, đối chiếu lại với nhánh đích, không áp chồng bản sửa tương đương.
 
 ### Undo: giới hạn dữ liệu khôi phục trước lần ghi đầu tiên
 
@@ -50,15 +50,17 @@ Tại `mehh-coding-agent/src/agent_session/{mod,tools,tests}.rs` và `subagent/r
 
 Trong `prepare_transaction_undo`, tính tổng bằng phép cộng có kiểm tra tràn cho tất cả `Present`, bao gồm cả hai đầu move. Tính theo bytes thực đọc, không chỉ metadata. Chấp nhận đúng giới hạn. Vượt tổng: trả lỗi rõ trước phase 2, không tạo thư mục, ghi, xóa hay tiêu thụ transaction, kể cả `force=true`. Không đánh dấu file là `PresentOversized` chỉ vì hết ngân sách chung. Giữ ngữ nghĩa file vượt ngưỡng riêng: không force thì từ chối theo kiểm tra drift hiện hành; force vẫn giữ cảnh báo không thể khôi phục và thứ tự xóa cuối. Không hứa rollback tuyệt đối khi thao tác đã thuộc diện unrestorable.
 
-Đọc tuần tự từng file bằng `read_file_bounded`, kiểm tra và trừ ngân sách ngay sau mỗi lần đọc, trước khi giữ buffer để đọc đầu move tiếp theo. Ngoài phần đã giữ, cho phép tối đa một buffer đọc tạm với byte thăm dò. Kiểm thử cap+1 bằng hai file đều dưới ngưỡng từng file, không dùng một file oversized làm bằng chứng cho giới hạn tổng. Không nhân bản payload vào rollback log. Đề xuất chia sẻ buffer bất biến qua `Arc<Vec<u8>>` giữa `DiskSnapshot`, `RollbackStep` và diff, tránh copy lại dữ liệu khi chuyển từ `Vec`. `RollbackStep` dùng chung tại `mehh-tools/src/core/fs.rs` và `apply_patch/tool.rs`: kiểm tra mọi constructor, consumer và test trong cùng thay đổi. Không đổi API public. Nếu cần sửa file dùng chung đang bẩn, dừng hạng mục đó. Đo riêng dung lượng logic, cấp phát tạm và chi phí diff; không gộp các con số này.
+Đổi riêng đường đọc snapshot transaction sang đọc tuần tự từng khối, không sửa `core/fs.rs::read_file_bounded` cho caller khác. Một vùng đệm 64 KiB dùng lại. Tại mọi bước, tổng độ dài payload đã giữ và đang tích lũy không quá 16 MiB; cộng vùng đọc tối đa 16.842.752 byte dữ liệu logic. Không cấp trước 16 MiB cho mỗi file. Nếu vượt phần còn lại, bỏ buffer file đang đọc, chỉ đếm tiếp tới EOF hoặc byte 16 MiB + 1 của file đó. EOF trong ngưỡng riêng là lỗi ngân sách tổng; vượt ngưỡng riêng đi theo quy tắc oversized hiện có. Byte thăm dò nằm trong vùng đọc. Lỗi I/O hoặc hủy trước ghi không được biến thành oversized. Giới hạn này không bao gồm dung lượng dư của `Vec`, realloc, runtime, history, diff hay các transaction khác. Báo riêng đỉnh payload, capacity và RSS nếu đo được.
+
+Kiểm thử cap+1 bằng hai file dưới ngưỡng riêng. Không nhân bản payload vào rollback log: dùng `Arc<Vec<u8>>` cho snapshot và hai biến thể chứa bytes của `RollbackStep`; diff mượn slice. `RollbackStep` dùng chung tại `mehh-tools/src/core/fs.rs` và `apply_patch/tool.rs`: kiểm tra mọi constructor, consumer và test cùng thay đổi. Không đổi API public.
 
 Giữ thứ tự: restore bình thường → đổi tên chỉ khác hoa thường → xóa có thể rollback → xóa oversized. Không xóa key vừa restore. Kiểm tra cancel trước ghi; sau khi bắt đầu ghi không tự thêm điểm thoát bỏ qua rollback. Trả cả lỗi gốc và lỗi rollback nếu có.
 
 ### Undo: thu hồi revision không tái sử dụng quyền cũ
 
-Giữ revision riêng cho key còn history. Khi key mất history cuối, bỏ entry và nâng `clear_revision_floor` lên revision toàn cục mới. Key không có history trả floor; không trả lại giá trị cũ sau chuỗi absent → push → pop → absent. `clear` tiếp tục nâng floor. Áp dụng cả eviction theo ngân sách, detach move, pop, invalidate và xóa transaction. Kiểm tra tại cuối mutation dưới mutex: số revision riêng không lớn hơn số key còn history. Không lọc theo TTL.
+Giữ revision riêng cho key còn history. Khi mất history cuối, giữ bản ghi revision mới cho key đã rỗng trong FIFO tối đa `MAX_TOTAL_UNDO_ENTRIES` (1.024 key), không tăng floor sau mỗi lần pop. Mỗi key chỉ có một vị trí; khi có history trở lại, bỏ khỏi FIFO. Khi cần loại bản ghi rỗng cũ nhất, xóa revision tương ứng và tăng `clear_revision_floor` bằng một revision toàn cục mới, không dùng lại revision vừa xóa. `clear` xóa cả FIFO và map, nâng floor. Áp dụng dưới mutex ở cuối mutation, kể cả eviction, detach move, pop, invalidate và xóa transaction. `file_revisions.len() <= snapshots.len() + 1024`; không giữ đường dẫn vô hạn.
 
-Đánh đổi: thay đổi ở key khác có thể làm approval của một key **không có history** hết hiệu lực sớm, phải kiểm tra lại; không được làm approval cũ hợp lệ trở lại. Key còn history không đổi revision chỉ vì key khác bị thu hồi. Giữ cách so sánh revision sau approval trong `tool_inspection.rs` và `undo_edit.rs`. Test giả lập approval cũ, không chỉ so kích thước map.
+Quy tắc chấp nhận: pop B bình thường không làm đổi revision của A. A có history hoặc còn bản ghi riêng giữ nguyên qua thu hồi B. Chỉ key không có bản ghi riêng có thể phải xin duyệt lại khi FIFO tràn hoặc `clear`. Không chấp nhận approval cũ sau absent → push → pop → absent, kể cả bị thu hồi. `tool_inspection.rs` so sánh `fresh_tx_id` và `post_tx_id` sau approval; `undo_edit.rs` kiểm tra lại target dưới queue, không phải nơi so sánh hai revision đó. Không mở rộng phạm vi sang đổi wire format.
 
 ### Search: giữ stub, bỏ xử lý đầu vào bất khả thi
 
@@ -82,7 +84,7 @@ Mỗi dòng là một mốc kiểm tra thiết kế; không phải lệnh cho ph
 | Wave | Phạm vi và phụ thuộc | Điều kiện kết thúc |
 |---|---|---|
 | 0 | Chụp SHA, status, baseline sạch và kết quả bản đang sửa riêng; kiểm tra API, caller, test và số đo | Có danh sách file thuộc phiên khác, lỗi tái hiện, fixtures và lệnh chạy lại. Không dùng baseline bẩn để xác nhận bản sạch. |
-| 1 | Sau 0: ba hạng mục độc lập: session, ngân sách undo, revision. Sửa TUI xác nhận được trong commit riêng | Hai test session dưới đây đúng contract; undo tại cap, cap+1, nhiều file, move, force, rollback lỗi giữa chừng, eviction >1.024 key và approval cũ đạt yêu cầu. Hạng mục do phiên khác giữ phải ghi blocked; không nhận đã hoàn thành. |
+| 1 | Sau 0: ba hạng mục độc lập: session, ngân sách undo, revision. Sửa TUI xác nhận được trong commit riêng | Test đổi model và kiểm tra rebuild độc lập trên checkout sạch đúng contract; undo tại cap, cap+1, nhiều file, move, force, rollback lỗi giữa chừng, eviction >1.024 key và approval cũ đạt yêu cầu. Hạng mục do phiên khác giữ phải ghi blocked; không nhận đã hoàn thành. |
 | 2 | Sau 0 và kiểm tra xung đột port: thu gọn index và tham số private | Không còn tạo hàng đợi hay chờ kết quả index luôn rỗng; test mode, bang, offline, reload, config, redirect và consumer `mehh-tools` qua. |
 | 3 | Sau 2: gộp accessor/dedup; sau 1: gộp restore/deletion; MCP gộp timeout và projection độc lập | So đầu ra fixture trước/sau; không dựng grams cho bucket đơn; không đổi thứ tự rollback hoặc hành vi cancel. |
 | 4 | Sau test TUI ở 0/1: input, editor, render tách riêng | Approval liên tiếp, hotkey, cursor, frame, scroll, autocomplete và terminal teardown qua. |
@@ -98,7 +100,7 @@ Chạy từng lệnh trong repo, mỗi lần 1–2 crate, timeout 180 giây. Kh�
 
 ```text
 cargo test -p mehh-coding-agent --lib set_approval_handler_and_set_model_take_effect_in_existing_subagent_without_rebuilding
-cargo test -p mehh-coding-agent --lib rebuild_tool_exposure_keeps_refreshed_subagent_tool
+cargo test -p mehh-coding-agent --lib bootstrap_with_mcp_or_codemode_does_not_build_subagent_before_finish_when_deferred
 cargo test -p mehh-tools --test test_undo_edit --test test_regressions
 cargo test -p mehh-search --test redirect_policy
 cargo test -p mehh-coding-agent --test test_approval_gate --test test_interactive_approvals --test test_tool_inspection
@@ -106,7 +108,7 @@ cargo test -p mehh-mcp --test test_annotations
 cargo test -p mehh-cli --test anti_drift_guardrails --test workspace_guardrails --test wiring_contracts
 ```
 
-Test thứ hai của session có trong thay đổi chưa commit lúc khảo sát. Nếu baseline sạch chưa có, ghi thiếu và phối hợp với phiên sở hữu; chạy 0 test không tính pass. Với test môi trường dùng `ENV_MUTEX`/`ENV_LOCK` và khôi phục biến. Không phụ thuộc mạng thật. Chạy guardrail CLI cùng cụm trên khi thay đổi đường dẫn và ở wave 7. `wiring_contracts.rs` phải đọc handler thực; `anti_drift_guardrails.rs` phải quét production module mới; `workspace_guardrails.rs` không tăng tổng budget HTTP builder. Kiểm tra âm bằng fixture thiếu handler hoặc thêm builder, không sửa checkout chung để thử.
+Hai filter trên có trong Git tại `0c5a9ba`; bootstrap không thay thế kiểm tra identity sau rebuild. Task 1b bổ sung kiểm tra này độc lập. Không lấy test chưa commit làm điều kiện đầu vào. Chạy 0 test không tính pass. Với test môi trường dùng `ENV_MUTEX`/`ENV_LOCK` và khôi phục biến. Không phụ thuộc mạng thật. Chạy guardrail CLI cùng cụm trên khi thay đổi đường dẫn và ở wave 7. `wiring_contracts.rs` phải đọc handler thực; `anti_drift_guardrails.rs` phải quét production module mới; `workspace_guardrails.rs` không tăng tổng budget HTTP builder. Kiểm tra âm bằng fixture thiếu handler hoặc thêm builder, không sửa checkout chung để thử.
 
 Với `mehh-search` chạy thêm `cargo check -p mehh-tools` để kiểm tra adapter, kể cả khi không sửa adapter. Thực hiện test rollback theo platform: case-only và readonly trên Windows; permission và symlink trên Unix. Ghi rõ platform chưa chạy, không tính test bị loại bởi cfg là đã kiểm chứng.
 
