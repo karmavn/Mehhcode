@@ -8362,4 +8362,190 @@ mod tests {
             "non-object details must still carry harnessSemanticBreakNotice: {details}"
         );
     }
+
+    #[tokio::test]
+    async fn undo_revision_approval_aba() {
+        use std::sync::Arc;
+        use mehh_tools::FileSnapshot;
+        const MAX_EMPTY_REVISIONS: usize = 1024;
+
+        enum Mutate {
+            AbaNoEvict(PathBuf),
+            AbaWithEvict(PathBuf),
+            EvictUnrelated,
+        }
+        struct MutatingApprove {
+            store: Arc<mehh_tools::EditUndoStore>,
+            action: Mutate,
+        }
+        #[async_trait]
+        impl ApprovalHandler for MutatingApprove {
+            async fn request_approval(
+                &self,
+                _ctx: &ToolInspectionContext,
+                _reason: &str,
+                _preview: Option<&str>,
+            ) -> bool {
+                let push_pop = |p: &Path| {
+                    let _ = self.store.push_snapshot(
+                        p,
+                        FileSnapshot::Existed {
+                            bytes: vec![1u8],
+                            timestamp_ms: 1,
+                            target: p.to_path_buf(),
+                            permissions: None,
+                        },
+                    );
+                    let _ = self.store.pop_snapshot(p);
+                };
+                match &self.action {
+                    Mutate::AbaNoEvict(p) => push_pop(p),
+                    Mutate::AbaWithEvict(p) => {
+                        push_pop(p);
+                        for i in 0..(MAX_EMPTY_REVISIONS + 5) {
+                            push_pop(&PathBuf::from(format!("/virtual/evict_{i}.txt")));
+                        }
+                    }
+                    Mutate::EvictUnrelated => {
+                        for i in 0..(MAX_EMPTY_REVISIONS + 5) {
+                            push_pop(&PathBuf::from(format!("/virtual/other_{i}.txt")));
+                        }
+                    }
+                }
+                true
+            }
+        }
+
+        let dir = crate::TempTestDir::new("undo_rev_aba");
+        let cwd = dir.path().to_path_buf();
+        let target_a = cwd.join("a.txt");
+        let target_b = cwd.join("b.txt");
+        let target_c = cwd.join("c.txt");
+        std::fs::write(&target_a, "a").unwrap();
+        std::fs::write(&target_b, "b").unwrap();
+        std::fs::write(&target_c, "c").unwrap();
+        let make_ctx = |name: &str| {
+            let mut args = serde_json::Map::new();
+            args.insert("path".to_string(), serde_json::json!(name));
+            ToolInspectionContext {
+                tool_call_id: format!("tc_aba_{name}"),
+                tool_name: "undo_edit".to_string(),
+                args,
+                cwd: cwd.clone(),
+                is_read_only: Some(false),
+                origin: None,
+            }
+        };
+
+        // 1. absent -> push -> pop -> absent without eviction blocks stale approval.
+        let store1 = Arc::new(mehh_tools::EditUndoStore::new());
+        let mgr1 = ToolInspectionManager::new_with_store(
+            PermissionMode::Approve,
+            cwd.clone(),
+            crate::permissions::PermissionStore::default(),
+        );
+        mgr1.set_undo_store(store1.clone());
+        let r1 = mgr1
+            .inspect_and_authorize(
+                &make_ctx("b.txt"),
+                Some(&MutatingApprove {
+                    store: store1,
+                    action: Mutate::AbaNoEvict(std::fs::canonicalize(&target_b).unwrap()),
+                }),
+            )
+            .await;
+        assert!(r1.block, "ABA without eviction must block stale approval");
+        assert!(
+            r1.reason
+                .as_deref()
+                .is_some_and(|s| s.contains("target or undo transaction changed")),
+            "unexpected reason: {:?}",
+            r1.reason
+        );
+
+        // 2. absent -> push -> pop -> absent WITH FIFO eviction still blocks stale approval.
+        let store2 = Arc::new(mehh_tools::EditUndoStore::new());
+        let mgr2 = ToolInspectionManager::new_with_store(
+            PermissionMode::Approve,
+            cwd.clone(),
+            crate::permissions::PermissionStore::default(),
+        );
+        mgr2.set_undo_store(store2.clone());
+        let r2 = mgr2
+            .inspect_and_authorize(
+                &make_ctx("b.txt"),
+                Some(&MutatingApprove {
+                    store: store2,
+                    action: Mutate::AbaWithEvict(std::fs::canonicalize(&target_b).unwrap()),
+                }),
+            )
+            .await;
+        assert!(r2.block, "ABA with eviction must block stale approval");
+        assert!(
+            r2.reason
+                .as_deref()
+                .is_some_and(|s| s.contains("target or undo transaction changed")),
+            "unexpected reason: {:?}",
+            r2.reason
+        );
+
+        // 3. Control: A with live history is NOT blocked when unrelated B is evicted.
+        let store3 = Arc::new(mehh_tools::EditUndoStore::new());
+        let canon_a = std::fs::canonicalize(&target_a).unwrap();
+        assert!(store3.push_snapshot(
+            &canon_a,
+            FileSnapshot::Existed {
+                bytes: vec![7u8],
+                timestamp_ms: 1,
+                target: canon_a.clone(),
+                permissions: None,
+            },
+        ));
+        let mgr3 = ToolInspectionManager::new_with_store(
+            PermissionMode::Approve,
+            cwd.clone(),
+            crate::permissions::PermissionStore::default(),
+        );
+        mgr3.set_undo_store(store3.clone());
+        let r3 = mgr3
+            .inspect_and_authorize(
+                &make_ctx("a.txt"),
+                Some(&MutatingApprove {
+                    store: store3,
+                    action: Mutate::EvictUnrelated,
+                }),
+            )
+            .await;
+        assert!(
+            !r3.block,
+            "live history key A must not be blocked by evicting unrelated keys: {:?}",
+            r3.reason
+        );
+
+        // 4. Unseen key C without its own record re-prompts when FIFO overflow bumps floor.
+        let store4 = Arc::new(mehh_tools::EditUndoStore::new());
+        let mgr4 = ToolInspectionManager::new_with_store(
+            PermissionMode::Approve,
+            cwd.clone(),
+            crate::permissions::PermissionStore::default(),
+        );
+        mgr4.set_undo_store(store4.clone());
+        let r4 = mgr4
+            .inspect_and_authorize(
+                &make_ctx("c.txt"),
+                Some(&MutatingApprove {
+                    store: store4,
+                    action: Mutate::EvictUnrelated,
+                }),
+            )
+            .await;
+        assert!(r4.block, "unseen key C must re-approve when floor advances");
+        assert!(
+            r4.reason
+                .as_deref()
+                .is_some_and(|s| s.contains("target or undo transaction changed")),
+            "unexpected reason: {:?}",
+            r4.reason
+        );
+    }
 }

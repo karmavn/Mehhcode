@@ -227,6 +227,7 @@ struct EditUndoStoreInner {
     next_file_revision: u64,
     clear_revision_floor: u64,
     file_revisions: HashMap<String, u64>,
+    empty_revision_keys: VecDeque<String>,
     total_bytes: usize,
     order: VecDeque<String>,
 }
@@ -240,6 +241,7 @@ impl Default for EditUndoStoreInner {
             next_file_revision: 0,
             clear_revision_floor: 0,
             file_revisions: HashMap::new(),
+            empty_revision_keys: VecDeque::new(),
             total_bytes: 0,
             order: VecDeque::new(),
         }
@@ -261,6 +263,17 @@ impl EditUndoStoreInner {
         self.next_file_revision = self.next_file_revision.wrapping_add(1).max(1);
         self.file_revisions
             .insert(key.to_string(), self.next_file_revision);
+        self.empty_revision_keys.retain(|k| k != key);
+        if self.snapshots.get(key).is_none_or(VecDeque::is_empty) {
+            self.empty_revision_keys.push_back(key.to_string());
+            while self.empty_revision_keys.len() > MAX_TOTAL_UNDO_ENTRIES {
+                if let Some(oldest) = self.empty_revision_keys.pop_front() {
+                    self.file_revisions.remove(&oldest);
+                    self.next_file_revision = self.next_file_revision.wrapping_add(1).max(1);
+                    self.clear_revision_floor = self.next_file_revision;
+                }
+            }
+        }
     }
 
     fn current_file_revision(&self, key: &str) -> u64 {
@@ -480,6 +493,7 @@ impl EditUndoStore {
         inner.next_file_revision = inner.next_file_revision.wrapping_add(1).max(1);
         inner.clear_revision_floor = inner.next_file_revision;
         inner.file_revisions.clear();
+        inner.empty_revision_keys.clear();
     }
 
     pub fn has_transaction(&self) -> bool {
@@ -813,7 +827,6 @@ impl EditUndoStore {
         };
 
         if let Some(snapshot) = snapshot {
-            inner.bump_file_revision(key);
             if let Some(pos) = inner.order.iter().rposition(|k| k == key) {
                 inner.order.remove(pos);
             }
@@ -836,6 +849,7 @@ impl EditUndoStore {
                     inner.remove_tx_by_id(tid, false);
                 }
             }
+            inner.bump_file_revision(key);
             inner.recompute_total_bytes();
             snapshot.to_public()
         } else {
@@ -4257,5 +4271,186 @@ mod tests {
             }
             _ => panic!("expected CaseRenameBack"),
         }
+    }
+
+    #[test]
+    fn undo_revision_fifo_bound() {
+        let store = EditUndoStore::new();
+        let a = PathBuf::from("/virtual/keep_a.txt");
+        assert!(store.push_snapshot(
+            &a,
+            FileSnapshot::Existed {
+                bytes: vec![1u8],
+                timestamp_ms: 0,
+                target: a.clone(),
+                permissions: None,
+            },
+        ));
+        let (rev_a_before, _) = store.peek_file_recorded_targets_with_rev(&a);
+
+        for count in [1025usize, 2049usize] {
+            for i in 0..count {
+                let p = PathBuf::from(format!("/virtual/ephemeral_{count}_{i}.txt"));
+                assert!(store.push_snapshot(
+                    &p,
+                    FileSnapshot::Existed {
+                        bytes: vec![2u8],
+                        timestamp_ms: i as i64,
+                        target: p.clone(),
+                        permissions: None,
+                    },
+                ));
+                assert!(store.pop_snapshot(&p).is_some());
+            }
+            let inner = store.lock_inner();
+            assert!(
+                inner.file_revisions.len() <= inner.snapshots.len() + MAX_TOTAL_UNDO_ENTRIES,
+                "count={count}: file_revisions={} exceeded snapshots={} + {MAX_TOTAL_UNDO_ENTRIES}",
+                inner.file_revisions.len(),
+                inner.snapshots.len()
+            );
+            let unique_empty: HashSet<&str> = inner
+                .empty_revision_keys
+                .iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                unique_empty.len(),
+                inner.empty_revision_keys.len(),
+                "empty_revision_keys must not contain duplicates"
+            );
+            drop(inner);
+            let (rev_a_after, _) = store.peek_file_recorded_targets_with_rev(&a);
+            assert_eq!(
+                rev_a_after, rev_a_before,
+                "count={count}: live history key A must retain its revision"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_revision_unrelated_keys() {
+        let store = EditUndoStore::new();
+        let a = PathBuf::from("/virtual/rel_a.txt");
+        let b = PathBuf::from("/virtual/rel_b.txt");
+        let c = PathBuf::from("/virtual/rel_c.txt");
+        let d = PathBuf::from("/virtual/rel_d.txt");
+        let push_one = |s: &EditUndoStore, p: &Path| {
+            assert!(s.push_snapshot(
+                p,
+                FileSnapshot::Existed {
+                    bytes: vec![1u8],
+                    timestamp_ms: 0,
+                    target: p.to_path_buf(),
+                    permissions: None,
+                },
+            ));
+        };
+
+        push_one(&store, &a);
+        push_one(&store, &b);
+        assert!(store.pop_snapshot(&b).is_some());
+
+        let (ra0, _) = store.peek_file_recorded_targets_with_rev(&a);
+        let (rb0, _) = store.peek_file_recorded_targets_with_rev(&b);
+        let (rc0, _) = store.peek_file_recorded_targets_with_rev(&c);
+
+        push_one(&store, &d);
+        assert!(store.pop_snapshot(&d).is_some());
+
+        assert_eq!(store.peek_file_recorded_targets_with_rev(&a).0, ra0);
+        assert_eq!(store.peek_file_recorded_targets_with_rev(&b).0, rb0);
+        assert_eq!(store.peek_file_recorded_targets_with_rev(&c).0, rc0);
+
+        // Re-pushing B must advance B's revision, remove B from empty_revision_keys, and keep A/C unchanged.
+        push_one(&store, &b);
+        assert_ne!(store.peek_file_recorded_targets_with_rev(&b).0, rb0);
+        assert_eq!(store.peek_file_recorded_targets_with_rev(&a).0, ra0);
+        assert_eq!(store.peek_file_recorded_targets_with_rev(&c).0, rc0);
+        assert!(
+            !store
+                .lock_inner()
+                .empty_revision_keys
+                .iter()
+                .any(|k| k == &get_mutation_queue_key(&b)),
+            "re-pushed key B must leave empty_revision_keys"
+        );
+    }
+
+    #[test]
+    fn undo_revision_move_eviction() {
+        let store = EditUndoStore::new();
+        let src = PathBuf::from("/virtual/mv_src.txt");
+        let dst = PathBuf::from("/virtual/mv_dst.txt");
+        let ks = get_mutation_queue_key(&src);
+        let kd = get_mutation_queue_key(&dst);
+        let (rs0, _) = store.peek_file_recorded_targets_with_rev(&src);
+        let (rd0, _) = store.peek_file_recorded_targets_with_rev(&dst);
+
+        assert!(store.push_transaction(
+            "mv".to_string(),
+            vec![UndoOp::RevertMove {
+                from_key: ks.clone(),
+                to_key: kd.clone(),
+                from_path: src.clone(),
+                to_path: dst.clone(),
+                from_target: src.clone(),
+                to_target: dst.clone(),
+                pre_bytes: Arc::from(b"mv".as_slice()),
+                post_hash: [1u8; 32],
+                permissions: None,
+            }],
+        ));
+        let (rs1, _) = store.peek_file_recorded_targets_with_rev(&src);
+        let (rd1, _) = store.peek_file_recorded_targets_with_rev(&dst);
+        assert_ne!(rs1, rs0);
+        assert_ne!(rd1, rd0);
+
+        // Transaction removal with clear_linked_snapshots=true advances both endpoints.
+        let tid = store.lock_inner().transactions.back().unwrap().id;
+        store.lock_inner().remove_tx_by_id(tid, true);
+        let (rs2, _) = store.peek_file_recorded_targets_with_rev(&src);
+        let (rd2, _) = store.peek_file_recorded_targets_with_rev(&dst);
+        assert_ne!(rs2, rs1);
+        assert_ne!(rd2, rd1);
+
+        // invalidate_file_with_key on absent key after push+pop advances revision.
+        assert!(store.push_snapshot(
+            &src,
+            FileSnapshot::Existed {
+                bytes: vec![9u8; 1024],
+                timestamp_ms: 0,
+                target: src.clone(),
+                permissions: None,
+            },
+        ));
+        store.invalidate_file_with_key(&ks);
+        let (rs3, _) = store.peek_file_recorded_targets_with_rev(&src);
+        assert_ne!(rs3, rs2);
+
+        // Eviction by entries and bytes stays bounded.
+        let big = 3 * 1024 * 1024;
+        for i in 0..8usize {
+            let p = PathBuf::from(format!("/virtual/big_{i}.bin"));
+            assert!(store.push_snapshot(
+                &p,
+                FileSnapshot::Existed {
+                    bytes: vec![i as u8; big],
+                    timestamp_ms: i as i64,
+                    target: p.clone(),
+                    permissions: None,
+                },
+            ));
+        }
+        {
+            let inner = store.lock_inner();
+            assert!(inner.file_revisions.len() <= inner.snapshots.len() + MAX_TOTAL_UNDO_ENTRIES);
+        }
+
+        store.clear();
+        let inner = store.lock_inner();
+        assert!(inner.file_revisions.is_empty());
+        assert!(inner.empty_revision_keys.is_empty());
+        assert!(inner.clear_revision_floor > 0);
     }
 }
