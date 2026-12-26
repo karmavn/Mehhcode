@@ -8,6 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 
+pub(crate) type DeferredTargetsCache = Arc<
+    std::sync::Mutex<std::collections::HashMap<String, (String, Map<String, Value>)>>,
+>;
+
 pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for chunk in text.split(|c: char| !c.is_alphanumeric()) {

@@ -7,6 +7,23 @@ use mehh_ai::Message;
 
 use crate::compaction::estimate_message_tokens;
 
+fn message_fingerprint(msg: &Message) -> u64 {
+    use std::fmt::Write as _;
+    use std::hash::Hasher;
+
+    struct HashWriter<'a, H>(&'a mut H);
+    impl<H: Hasher> std::fmt::Write for HashWriter<'_, H> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let _ = write!(HashWriter(&mut hasher), "{msg:?}");
+    hasher.finish()
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ContextAccountant {
     synced_len: usize,
@@ -15,8 +32,10 @@ pub(crate) struct ContextAccountant {
     pub(crate) total_input: u64,
     pub(crate) total_cached: u64,
     pub(crate) total_output: u64,
-    /// `(anchor_idx, prompt_used + estimate_message_tokens(messages[anchor_idx]))`
-    anchor: Option<(usize, usize)>,
+    /// `(anchor_idx, prompt_used + estimate_message_tokens(msg), fingerprint)`
+    /// The fingerprint guards against in-place mutation of the anchor
+    /// message that bypasses `record_replacement`.
+    anchor: Option<(usize, usize, u64)>,
     tail_tokens_after_anchor: usize,
     unanchored_msg_tokens: usize,
     pub(crate) context_tokens: usize,
@@ -39,7 +58,7 @@ impl ContextAccountant {
         if idx >= self.synced_len {
             return;
         }
-        if self.anchor.is_some_and(|(a_idx, _)| a_idx == idx) {
+        if self.anchor.is_some_and(|(a_idx, ..)| a_idx == idx) {
             self.invalidate();
             return;
         }
@@ -49,14 +68,14 @@ impl ContextAccountant {
             .unanchored_msg_tokens
             .saturating_sub(old_est)
             .saturating_add(new_est);
-        if self.anchor.is_some_and(|(a_idx, _)| idx > a_idx) {
+        if self.anchor.is_some_and(|(a_idx, ..)| idx > a_idx) {
             self.tail_tokens_after_anchor = self
                 .tail_tokens_after_anchor
                 .saturating_sub(old_est)
                 .saturating_add(new_est);
         }
         self.context_tokens = match self.anchor {
-            Some((_, base)) => base.saturating_add(self.tail_tokens_after_anchor),
+            Some((_, base, _)) => base.saturating_add(self.tail_tokens_after_anchor),
             None => self.unanchored_msg_tokens.saturating_add(overhead),
         };
     }
@@ -64,6 +83,14 @@ impl ContextAccountant {
     pub(crate) fn sync(&mut self, messages: &[Message], overhead: usize) {
         if messages.len() < self.synced_len {
             self.invalidate();
+        }
+        if let Some((anchor_idx, _base, fingerprint)) = self.anchor {
+            let stale = messages
+                .get(anchor_idx)
+                .is_none_or(|m| message_fingerprint(m) != fingerprint);
+            if stale {
+                self.invalidate();
+            }
         }
         let start = self.synced_len;
         for (offset, msg) in messages[start..].iter().enumerate() {
@@ -86,7 +113,7 @@ impl ContextAccountant {
                         let base = usize::try_from(prompt_used)
                             .unwrap_or(usize::MAX)
                             .saturating_add(est);
-                        self.anchor = Some((idx, base));
+                        self.anchor = Some((idx, base, message_fingerprint(msg)));
                         self.tail_tokens_after_anchor = 0;
                         continue;
                     }
@@ -98,7 +125,7 @@ impl ContextAccountant {
         }
         self.synced_len = messages.len();
         self.context_tokens = match self.anchor {
-            Some((_, base)) => base.saturating_add(self.tail_tokens_after_anchor),
+            Some((_, base, _)) => base.saturating_add(self.tail_tokens_after_anchor),
             None => self.unanchored_msg_tokens.saturating_add(overhead),
         };
     }
@@ -168,5 +195,49 @@ mod tests {
         // Next sync on unchanged length must preserve parity.
         acct.sync(&msgs, overhead);
         assert_eq!(acct.context_tokens, effective_context_tokens(&msgs, overhead));
+    }
+
+    #[test]
+    fn dc_wave3_accountant_anchor_fingerprint_detects_mutation() {
+        let overhead = 500;
+        let user = Message::User(UserMessage {
+            content: UserContent::Text("hello".into()),
+            timestamp: 1,
+        });
+        let mut assistant = AssistantMessage {
+            content: vec![AssistantContentBlock::Text(TextContent {
+                text: "checking".into(),
+                text_signature: None,
+            })],
+            api: "openai".into(),
+            provider: "openai".into(),
+            model: "test".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: 2,
+            response_id: None,
+        };
+        assistant.usage.input = 1000;
+        let mut msgs = vec![user, Message::Assistant(assistant)];
+        let mut acct = ContextAccountant::default();
+        acct.sync(&msgs, overhead);
+        assert_eq!(acct.context_tokens, effective_context_tokens(&msgs, overhead));
+
+        // Mutate the anchor assistant in place (same length, no
+        // record_replacement call): sync must detect the fingerprint
+        // mismatch and rescan instead of reusing the stale anchor base.
+        if let Message::Assistant(a) = &mut msgs[1] {
+            a.content = vec![AssistantContentBlock::Text(TextContent {
+                text: "checking with a much longer replacement body".into(),
+                text_signature: None,
+            })];
+        }
+        acct.sync(&msgs, overhead);
+        assert_eq!(
+            acct.context_tokens,
+            effective_context_tokens(&msgs, overhead),
+            "anchor mutation without record_replacement must resync"
+        );
     }
 }

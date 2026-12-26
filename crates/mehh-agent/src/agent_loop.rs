@@ -325,16 +325,18 @@ pub async fn run_agent_loop(
                             }
                         }
                         if let Some(msgs) = update.messages {
-                            let msgs_mut = make_mut_current(&mut current_messages);
-                            for msg in msgs {
-                                emit(AgentEvent::MessageStart {
-                                    message: msg.clone(),
-                                });
-                                emit(AgentEvent::MessageEnd {
-                                    message: msg.clone(),
-                                });
-                                push_msg(msgs_mut, msg.clone());
-                                push_msg(&mut new_messages, msg);
+                            if !msgs.is_empty() {
+                                let msgs_mut = make_mut_current(&mut current_messages);
+                                for msg in msgs {
+                                    emit(AgentEvent::MessageStart {
+                                        message: msg.clone(),
+                                    });
+                                    emit(AgentEvent::MessageEnd {
+                                        message: msg.clone(),
+                                    });
+                                    push_msg(msgs_mut, msg.clone());
+                                    push_msg(&mut new_messages, msg);
+                                }
                             }
                         }
                         if let Some(m) = update.model {
@@ -379,12 +381,14 @@ pub async fn run_agent_loop(
             }
             let mut pending_gate_consumed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> =
                 None;
+            let mut drained_user_messages: Vec<(PendingSource, Message)> = Vec::new();
+            let drained_new_len = new_messages.len();
             if !pending_messages.is_empty() {
                 let msgs_mut = make_mut_current(&mut current_messages);
                 for (source, msg) in pending_messages.drain(..) {
                     let is_gate = match source {
-                        PendingSource::HarnessGate(consumed) => {
-                            pending_gate_consumed = consumed;
+                        PendingSource::HarnessGate(ref consumed) => {
+                            pending_gate_consumed = consumed.clone();
                             true
                         }
                         PendingSource::Steering | PendingSource::FollowUp => false,
@@ -397,7 +401,8 @@ pub async fn run_agent_loop(
                     });
                     push_msg(msgs_mut, msg.clone());
                     if !is_gate {
-                        push_msg(&mut new_messages, msg);
+                        push_msg(&mut new_messages, msg.clone());
+                        drained_user_messages.push((source, msg));
                     }
                 }
             }
@@ -406,6 +411,12 @@ pub async fn run_agent_loop(
                 let owned = std::mem::take(make_mut_current(&mut current_messages));
                 current_messages = Arc::new(hook(owned, config.cancel.clone()).await);
                 if config.cancel.is_cancelled() {
+                    new_messages.truncate(drained_new_len);
+                    restore_pending_messages(
+                        &mut drained_user_messages,
+                        &config.steering_queue,
+                        &config.follow_up_queue,
+                    );
                     break 'outer;
                 }
             }
@@ -469,13 +480,26 @@ pub async fn run_agent_loop(
                     }
                 }
                 if config.cancel.is_cancelled() {
+                    new_messages.truncate(drained_new_len);
+                    restore_pending_messages(
+                        &mut drained_user_messages,
+                        &config.steering_queue,
+                        &config.follow_up_queue,
+                    );
                     break 'outer;
                 }
             }
 
             if config.cancel.is_cancelled() {
+                new_messages.truncate(drained_new_len);
+                restore_pending_messages(
+                    &mut drained_user_messages,
+                    &config.steering_queue,
+                    &config.follow_up_queue,
+                );
                 break 'outer;
             }
+            drained_user_messages.clear();
             if let Some(flag) = pending_gate_consumed.take() {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -752,9 +776,11 @@ pub async fn run_agent_loop(
         });
     }
 
-    emit(AgentEvent::AgentEnd {
-        messages: clone_new_for_agent_end(&new_messages),
-    });
+    if on_event.is_some() {
+        emit(AgentEvent::AgentEnd {
+            messages: clone_new_for_agent_end(&new_messages),
+        });
+    }
 
     new_messages
 }
@@ -832,6 +858,50 @@ impl SpeculativePool {
         self.ready.clear();
         self.metas.clear();
     }
+
+    /// Drop speculative work that cannot be consumed by `tool_calls`.
+    /// Unpopped futures are never polled again, so retaining one would
+    /// hold its `ReadLimits` permit indefinitely and can deadlock a later
+    /// fresh execution waiting on `acquire_owned`.
+    fn retain_for(&mut self, tool_calls: &[ToolCall]) {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for tc in tool_calls {
+            *counts.entry(tc.id.as_str()).or_insert(0) += 1;
+        }
+        let keep: HashMap<&str, (&str, &serde_json::Map<String, serde_json::Value>)> =
+            tool_calls
+                .iter()
+                .filter(|tc| counts.get(tc.id.as_str()) == Some(&1))
+                .map(|tc| (tc.id.as_str(), (tc.name.as_str(), &tc.arguments)))
+                .collect();
+        let mut dropped: Vec<String> = Vec::new();
+        self.metas.retain(|id, (name, arguments, _approval, cancel)| {
+            let matched = keep
+                .get(id.as_str())
+                .is_some_and(|(n, a)| *n == name.as_str() && *a == arguments);
+            if !matched {
+                cancel.cancel();
+                dropped.push(id.clone());
+            }
+            matched
+        });
+        if !dropped.is_empty() {
+            self.in_flight.retain(|(id, _)| self.metas.contains_key(id));
+            self.ready.retain(|id, _| self.metas.contains_key(id));
+        }
+    }
+
+    /// Drop every remaining speculative future (freeing its permit).
+    /// Used before sequential execution, where later futures would sit
+    /// unpolled while the current call may block acquiring a permit.
+    fn discard_all(&mut self) {
+        for (_name, _args, _approval, cancel) in self.metas.values() {
+            cancel.cancel();
+        }
+        self.in_flight.clear();
+        self.ready.clear();
+        self.metas.clear();
+    }
 }
 
 impl Drop for SpeculativePool {
@@ -856,6 +926,22 @@ fn find_tool_def<'a>(
     }
 }
 
+/// Validated (coerced, inspected-target-stripped) args used for every
+/// scheduling decision, so spawn-time batching and execute-time batching
+/// cannot diverge on raw-vs-validated argument shapes.
+fn validated_scheduling_args(
+    tc: &ToolCall,
+    tool: &Arc<dyn AgentTool>,
+    tool_idx: usize,
+    static_tool_defs: Option<&[ToolDefinition]>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut owned_def = None;
+    let tool_def = find_tool_def(tool, tool_idx, static_tool_defs, &mut owned_def);
+    let mut validated = mehh_ai::validation::validate_tool_arguments(tool_def, tc).ok()?;
+    crate::types::strip_inspected_target_args(&mut validated);
+    Some(validated)
+}
+
 fn maybe_spawn_speculative(
     pool: &mut SpeculativePool,
     tc: &ToolCall,
@@ -874,6 +960,19 @@ fn maybe_spawn_speculative(
         pool.seen_sequential_barrier = true;
         return;
     }
+    let validated_args = if tc.arguments_error.is_none() {
+        validated_scheduling_args(tc, tool, tool_idx, static_tool_defs)
+    } else {
+        None
+    };
+    let sched_policy = match validated_args.as_ref() {
+        Some(args) => tool.scheduling_policy(args),
+        None => tool.scheduling_policy(&tc.arguments),
+    };
+    if sched_policy.mode == ToolExecutionMode::Sequential {
+        pool.seen_sequential_barrier = true;
+        return;
+    }
     if pool.metas.len() >= MAX_SPECULATIVE_TASKS
         || pool.metas.contains_key(&tc.id)
         || tc.arguments_error.is_some()
@@ -881,18 +980,9 @@ fn maybe_spawn_speculative(
     {
         return;
     }
-
-    let mut owned_def = None;
-    let tool_def = find_tool_def(tool, tool_idx, static_tool_defs, &mut owned_def);
-    let Ok(mut validated_args) = mehh_ai::validation::validate_tool_arguments(tool_def, tc) else {
+    let Some(mut validated_args) = validated_args else {
         return;
     };
-    crate::types::strip_inspected_target_args(&mut validated_args);
-    let sched_policy = tool.scheduling_policy(&validated_args);
-    if sched_policy.mode == ToolExecutionMode::Sequential {
-        pool.seen_sequential_barrier = true;
-        return;
-    }
     if tool.is_safe_for_auto_approve(&validated_args) != Some(true) {
         return;
     }
@@ -1498,6 +1588,9 @@ async fn execute_single_tool(
                         .await;
                     (res, Some(start.elapsed().as_millis() as u64))
                 }
+                Err(_err_msg) if config.cancel.is_cancelled() => {
+                    return aborted_tool_outcome(tool_call, on_event);
+                }
                 Err(err_msg) => (Err(err_msg), Some(0)),
             }
         }
@@ -1607,6 +1700,11 @@ async fn execute_tool_calls_sequential(
         }
 
         let spec_entry = pop_matching_speculative(spec_pool.as_deref_mut(), tc);
+        // Later speculative futures would sit unpolled (holding permits)
+        // while this call executes; a fresh permit wait could deadlock.
+        if let Some(pool) = spec_pool.as_deref_mut() {
+            pool.discard_all();
+        }
         emit(AgentEvent::ToolExecutionStart {
             tool_call_id: tc.id.clone(),
             tool_name: tc.name.clone(),
@@ -1681,6 +1779,12 @@ async fn execute_tool_calls_parallel(
         .iter()
         .map(|tc| pop_matching_speculative(spec_pool.as_deref_mut(), tc))
         .collect();
+    // Unpopped speculative futures (e.g. spawned past a non-speculatable
+    // sequential barrier or stale pool entries) would sit unpolled holding
+    // permits while this batch waits on `acquire_owned`.
+    if let Some(pool) = spec_pool {
+        pool.discard_all();
+    }
     for tc in tool_calls {
         emit(AgentEvent::ToolExecutionStart {
             tool_call_id: tc.id.clone(),
@@ -1726,9 +1830,13 @@ fn is_tool_sequential(
     tc: &ToolCall,
     tools: &[Arc<dyn AgentTool>],
     tool_index: Option<&HashMap<&str, usize>>,
+    static_tool_defs: Option<&[ToolDefinition]>,
 ) -> bool {
-    find_tool_with_index(&tc.name, tools, tool_index)
-        .is_some_and(|(_, t)| t.scheduling_policy(&tc.arguments).mode == ToolExecutionMode::Sequential)
+    find_tool_with_index(&tc.name, tools, tool_index).is_some_and(|(idx, t)| {
+        let args = validated_scheduling_args(tc, t, idx, static_tool_defs)
+            .unwrap_or_else(|| tc.arguments.clone());
+        t.scheduling_policy(&args).mode == ToolExecutionMode::Sequential
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1751,6 +1859,10 @@ async fn execute_tool_calls(
     });
     let tool_index = tool_index_storage.as_ref();
 
+    if let Some(pool) = spec_pool.as_deref_mut() {
+        pool.retain_for(tool_calls);
+    }
+
     let mut messages = Vec::with_capacity(tool_calls.len());
     let mut terminate = false;
     let mut idx = 0usize;
@@ -1767,7 +1879,7 @@ async fn execute_tool_calls(
         }
 
         let (batch, batch_terminate, next_idx) =
-            if is_tool_sequential(&tool_calls[idx], tools, tool_index) {
+            if is_tool_sequential(&tool_calls[idx], tools, tool_index, static_tool_defs) {
                 let next_idx = idx + 1;
                 let (batch, batch_terminate) = execute_tool_calls_sequential(
                     assistant_message,
@@ -1784,7 +1896,7 @@ async fn execute_tool_calls(
                 (batch, batch_terminate, next_idx)
             } else {
                 let end = (idx + 1..tool_calls.len())
-                    .find(|&i| is_tool_sequential(&tool_calls[i], tools, tool_index))
+                    .find(|&i| is_tool_sequential(&tool_calls[i], tools, tool_index, static_tool_defs))
                     .unwrap_or(tool_calls.len());
                 let (batch, batch_terminate) = if end - idx == 1 {
                     execute_tool_calls_sequential(
@@ -4956,5 +5068,448 @@ mod tests {
         assert_eq!(cancelled_msgs.len(), 12);
         assert_eq!(limits.available_global(), 8);
         assert_eq!(limits.tracked_web_hosts(), 0);
+    }
+
+    #[tokio::test]
+    async fn speculative_permit_not_deadlocked_by_sequential_fresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SeqReadTool {
+            sequential: bool,
+            speculatable: bool,
+            exec_count: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for SeqReadTool {
+            fn name(&self) -> &str {
+                "read"
+            }
+            fn description(&self) -> &str {
+                "seq-read"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } }
+                })
+            }
+            fn execution_mode(&self) -> ToolExecutionMode {
+                if self.sequential {
+                    ToolExecutionMode::Sequential
+                } else {
+                    ToolExecutionMode::Parallel
+                }
+            }
+            fn is_read_only(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn is_speculatable(&self) -> bool {
+                self.speculatable
+            }
+            fn scheduling_policy(
+                &self,
+                _args: &serde_json::Map<String, serde_json::Value>,
+            ) -> crate::types::ToolSchedulingPolicy {
+                crate::types::ToolSchedulingPolicy {
+                    mode: if self.sequential {
+                        ToolExecutionMode::Sequential
+                    } else {
+                        ToolExecutionMode::Parallel
+                    },
+                    concurrency_bucket: crate::types::ConcurrencyBucket::Read,
+                }
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<crate::types::AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                Ok(AgentToolResult::text("ok"))
+            }
+        }
+
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let spec_tool: Arc<dyn AgentTool> = Arc::new(SeqReadTool {
+            sequential: false,
+            speculatable: true,
+            exec_count: Arc::clone(&exec_count),
+        });
+        let seq_tool: Arc<dyn AgentTool> = Arc::new(SeqReadTool {
+            sequential: true,
+            speculatable: false,
+            exec_count: Arc::clone(&exec_count),
+        });
+        let limits = Arc::new(crate::scheduling::ReadLimits::new(1));
+        let mut cfg =
+            AgentLoopConfig::new(mehh_ai::faux_model(), Arc::new(mehh_ai::FauxProvider::new()));
+        cfg.read_limits = Arc::clone(&limits);
+
+        let make_tc = |id: &str| ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::Map::new(),
+            arguments_error: None,
+            thought_signature: None,
+        };
+        let tc_r = make_tc("r1");
+        let tc_s = make_tc("s1");
+
+        let mut pool = SpeculativePool::new(&cfg.cancel);
+        maybe_spawn_speculative(&mut pool, &tc_r, &[Arc::clone(&spec_tool)], None, &cfg);
+        assert_eq!(pool.in_flight.len(), 1, "speculative r1 holds the sole permit");
+
+        let assistant = AssistantMessage {
+            content: Vec::new(),
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            usage: mehh_ai::Usage::default(),
+            stop_reason: mehh_ai::StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        };
+        let tools_exec = vec![Arc::clone(&seq_tool)];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_tool_calls(
+                &assistant,
+                &[tc_s, tc_r],
+                &tools_exec,
+                None,
+                &Arc::new(Vec::new()),
+                &cfg,
+                &None,
+                Some(&mut pool),
+            ),
+        )
+        .await;
+        let (msgs, _) = result.expect("sequential fresh execution must not deadlock on speculative permit");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+        assert_eq!(limits.available_global(), 1);
+    }
+
+    #[tokio::test]
+    async fn speculative_parallel_batch_discards_retained_unpopped_and_respects_non_spec_barrier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BarrierReadTool {
+            name: &'static str,
+            sequential: bool,
+            speculatable: bool,
+            exec_count: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for BarrierReadTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                "barrier-read"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "p": { "type": "string" } }
+                })
+            }
+            fn execution_mode(&self) -> ToolExecutionMode {
+                if self.sequential {
+                    ToolExecutionMode::Sequential
+                } else {
+                    ToolExecutionMode::Parallel
+                }
+            }
+            fn is_read_only(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn is_speculatable(&self) -> bool {
+                self.speculatable
+            }
+            fn scheduling_policy(
+                &self,
+                _args: &serde_json::Map<String, serde_json::Value>,
+            ) -> crate::types::ToolSchedulingPolicy {
+                crate::types::ToolSchedulingPolicy {
+                    mode: if self.sequential {
+                        ToolExecutionMode::Sequential
+                    } else {
+                        ToolExecutionMode::Parallel
+                    },
+                    concurrency_bucket: crate::types::ConcurrencyBucket::Read,
+                }
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<crate::types::AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                Ok(AgentToolResult::text("ok"))
+            }
+        }
+
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let par_tool: Arc<dyn AgentTool> = Arc::new(BarrierReadTool {
+            name: "par_read",
+            sequential: false,
+            speculatable: true,
+            exec_count: Arc::clone(&exec_count),
+        });
+        let seq_non_spec: Arc<dyn AgentTool> = Arc::new(BarrierReadTool {
+            name: "seq_read",
+            sequential: true,
+            speculatable: false,
+            exec_count: Arc::clone(&exec_count),
+        });
+        let limits = Arc::new(crate::scheduling::ReadLimits::new(1));
+        let mut cfg =
+            AgentLoopConfig::new(mehh_ai::faux_model(), Arc::new(mehh_ai::FauxProvider::new()));
+        cfg.read_limits = Arc::clone(&limits);
+        let tools = vec![Arc::clone(&par_tool), Arc::clone(&seq_non_spec)];
+        let make_tc = |id: &str, name: &str| ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: serde_json::Map::new(),
+            arguments_error: None,
+            thought_signature: None,
+        };
+        let r1 = make_tc("r1", "par_read");
+        let r2 = make_tc("r2", "par_read");
+        let r3 = make_tc("r3", "seq_read");
+        let r4 = make_tc("r4", "par_read");
+
+        // Part A: non-speculatable sequential read-only tool must set barrier so r4 is not spawned.
+        let mut pool = SpeculativePool::new(&cfg.cancel);
+        maybe_spawn_speculative(&mut pool, &r3, &tools, None, &cfg);
+        assert!(
+            pool.seen_sequential_barrier,
+            "non-speculatable sequential read-only tool must set barrier"
+        );
+        maybe_spawn_speculative(&mut pool, &r4, &tools, None, &cfg);
+        assert!(pool.in_flight.is_empty(), "r4 must not spawn past r3 barrier");
+
+        // Part B: even if r4 is already in pool holding the sole permit, parallel batch [r1, r2]
+        // must discard unpopped futures and finish without deadlocking.
+        let mut pool2 = SpeculativePool::new(&cfg.cancel);
+        maybe_spawn_speculative(&mut pool2, &r4, &tools, None, &cfg);
+        assert_eq!(pool2.in_flight.len(), 1);
+        let assistant = AssistantMessage {
+            content: Vec::new(),
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            usage: mehh_ai::Usage::default(),
+            stop_reason: mehh_ai::StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_tool_calls(
+                &assistant,
+                &[r1, r2, r3, r4],
+                &tools,
+                None,
+                &Arc::new(Vec::new()),
+                &cfg,
+                &None,
+                Some(&mut pool2),
+            ),
+        )
+        .await;
+        let (msgs, _) = res.expect("parallel batch must not deadlock on unpopped speculative r4");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 4);
+        assert_eq!(limits.available_global(), 1);
+    }
+
+    #[test]
+    fn is_tool_sequential_uses_validated_args() {
+        struct CoerceTool;
+
+        #[async_trait::async_trait]
+        impl AgentTool for CoerceTool {
+            fn name(&self) -> &str {
+                "coerce"
+            }
+            fn description(&self) -> &str {
+                "coerce"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "seq": { "type": "boolean" } }
+                })
+            }
+            fn execution_mode(&self) -> ToolExecutionMode {
+                ToolExecutionMode::Parallel
+            }
+            fn is_read_only(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn is_speculatable(&self) -> bool {
+                false
+            }
+            fn scheduling_policy(
+                &self,
+                args: &serde_json::Map<String, serde_json::Value>,
+            ) -> crate::types::ToolSchedulingPolicy {
+                crate::types::ToolSchedulingPolicy {
+                    mode: if args.get("seq") == Some(&serde_json::json!(true)) {
+                        ToolExecutionMode::Sequential
+                    } else {
+                        ToolExecutionMode::Parallel
+                    },
+                    concurrency_bucket: crate::types::ConcurrencyBucket::Other,
+                }
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _p: serde_json::Map<String, serde_json::Value>,
+                _c: CancellationToken,
+                _u: Option<crate::types::AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                Ok(AgentToolResult::text("ok"))
+            }
+        }
+
+        let tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(CoerceTool)];
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("seq".to_string(), serde_json::json!("true"));
+        let tc = ToolCall {
+            id: "c1".to_string(),
+            name: "coerce".to_string(),
+            arguments,
+            arguments_error: None,
+            thought_signature: None,
+        };
+        assert!(
+            is_tool_sequential(&tc, &tools, None, None),
+            "string \"true\" coerces to bool true; scheduling must use validated args"
+        );
+    }
+
+    #[tokio::test]
+    async fn permit_wait_cancel_skips_after_tool_call() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReadTool;
+
+        #[async_trait::async_trait]
+        impl AgentTool for ReadTool {
+            fn name(&self) -> &str {
+                "read"
+            }
+            fn description(&self) -> &str {
+                "read"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+            fn execution_mode(&self) -> ToolExecutionMode {
+                ToolExecutionMode::Parallel
+            }
+            fn is_read_only(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn is_speculatable(&self) -> bool {
+                false
+            }
+            fn scheduling_policy(
+                &self,
+                _args: &serde_json::Map<String, serde_json::Value>,
+            ) -> crate::types::ToolSchedulingPolicy {
+                crate::types::ToolSchedulingPolicy {
+                    mode: ToolExecutionMode::Parallel,
+                    concurrency_bucket: crate::types::ConcurrencyBucket::Read,
+                }
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _p: serde_json::Map<String, serde_json::Value>,
+                _c: CancellationToken,
+                _u: Option<crate::types::AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                Ok(AgentToolResult::text("ok"))
+            }
+        }
+
+        let limits = Arc::new(crate::scheduling::ReadLimits::new(1));
+        let _held = limits
+            .try_acquire_owned(&crate::types::ConcurrencyBucket::Read)
+            .expect("sole permit");
+        let after_called = Arc::new(AtomicBool::new(false));
+        let after_flag = Arc::clone(&after_called);
+        let cancel = CancellationToken::new();
+        let mut cfg =
+            AgentLoopConfig::new(mehh_ai::faux_model(), Arc::new(mehh_ai::FauxProvider::new()));
+        cfg.read_limits = Arc::clone(&limits);
+        cfg.cancel = cancel.clone();
+        cfg.after_tool_call = Some(Arc::new(move |_ctx, _c| {
+            let flag = Arc::clone(&after_flag);
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+                crate::types::AfterToolCallResult::default()
+            })
+        }));
+
+        let assistant = AssistantMessage {
+            content: Vec::new(),
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            usage: mehh_ai::Usage::default(),
+            stop_reason: mehh_ai::StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        };
+        let tc = ToolCall {
+            id: "p1".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::Map::new(),
+            arguments_error: None,
+            thought_signature: None,
+        };
+        let tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(ReadTool)];
+        let empty = Arc::new(Vec::new());
+        let handle = tokio::spawn(async move {
+            execute_tool_calls(
+                &assistant,
+                &[tc],
+                &tools,
+                None,
+                &empty,
+                &cfg,
+                &None,
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel.cancel();
+        let (msgs, _) = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("permit wait must end on cancel")
+            .expect("task join");
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            !after_called.load(Ordering::SeqCst),
+            "permit-wait cancel must not route through after_tool_call"
+        );
     }
 }

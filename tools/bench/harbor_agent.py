@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import tempfile
 from importlib.metadata import distribution
@@ -122,6 +123,13 @@ def extract_behavioral_argv(argv: Sequence[str]) -> list[str]:
             skip_next = True
             continue
         if token.startswith("--bench-summary=") or token.startswith("--session-id="):
+            continue
+        if token.startswith("--") and "=" in token:
+            # Canonicalize `--flag=value` to the two-token form so argv
+            # comparison does not depend on which spelling was recorded.
+            flag, value = token.split("=", 1)
+            out.append(flag)
+            out.append(value)
             continue
         out.append(token)
     return out
@@ -237,8 +245,11 @@ def score_harbor_trial(
             incomplete_calls = incomplete_val
             if incomplete_val != 0:
                 missing_data = True
-        cost_usd = total_cost_from_usage(sidecar.get("usage"))
-        if cost_usd is None:
+        try:
+            validated_usage = validate_usage_map(sidecar.get("usage"))
+            cost_usd = sum(entry["cost_usd"] for entry in validated_usage.values())
+        except ValueError:
+            cost_usd = None
             missing_data = True
         if "semantic_loop_events" in sidecar and sidecar["semantic_loop_events"] is not None:
             if not _is_nonneg_int(sidecar["semantic_loop_events"]):
@@ -386,7 +397,8 @@ async def run_trial(task, spec):
 
 def windows_peak_rss_mb(pid: int) -> float | None:
     """Reads PeakWorkingSetSize (MB) for a Windows PID before closing its process handle."""
-    if sys.platform != "win32" or type(pid) is not int or pid <= 0:
+    if sys.platform != "win32" or type(pid) is not int or pid <= 0 or pid > 0xFFFFFFFF:
+        # c_ulong is 32-bit on Windows: a wider PID would silently truncate.
         return None
 
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -424,3 +436,24 @@ def windows_peak_rss_mb(pid: int) -> float | None:
         return float(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
     finally:
         kernel32.CloseHandle(handle)
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def is_symlink_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def assert_not_symlink_or_reparse(path: Path, label: str) -> None:
+    if is_symlink_or_reparse(path):
+        raise ValueError(f"Symlink or reparse point not allowed in {label} path: {path}")

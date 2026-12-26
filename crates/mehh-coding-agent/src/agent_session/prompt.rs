@@ -357,6 +357,7 @@ pub(crate) struct PendingPromptSnapshot {
 impl PendingPromptSnapshot {
     pub(crate) async fn finish(self, cancel: &CancellationToken) {
         if cancel.is_cancelled() {
+            // Preserve prior prompt's verification state on cancel (matching `begin_new_external_user_prompt`).
             return;
         }
         let snap = if self.gate_enabled {
@@ -535,6 +536,9 @@ impl AgentSession {
         let before_sb = self.sandbox_config.clone();
         let before_deferred_catalog = self.deferred_catalog.clone();
         let before_prune_state = self.context_prune_state.clone();
+        let deferred_targets_map: crate::tool_search::DeferredTargetsCache =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let after_deferred_targets = Arc::clone(&deferred_targets_map);
 
         config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
             let inspection_mgr = inspection_mgr.clone();
@@ -544,11 +548,28 @@ impl AgentSession {
             let before_sb = before_sb.clone();
             let before_prune_state = before_prune_state.clone();
             let before_deferred_catalog = before_deferred_catalog.clone();
+            let before_deferred_targets = Arc::clone(&deferred_targets_map);
 
             Box::pin(async move {
                 let tool_call_id = before_ctx.tool_call.id.clone();
                 let (tool_name, inspect_args, is_read_only, origin) =
                     if before_ctx.tool_call.name == "call_deferred_tool" {
+                        if before_ctx.tool_call.arguments_error.is_some() {
+                            let reason = "Blocked malformed call_deferred_tool arguments".to_string();
+                            crate::audit::record_blocked_tool_call(
+                                Some(&before_audit),
+                                Some(&before_sb),
+                                &tool_call_id,
+                                "call_deferred_tool",
+                                &before_ctx.args,
+                                "",
+                            );
+                            return mehh_agent::BeforeToolCallResult {
+                                block: true,
+                                reason: Some(reason),
+                                ..Default::default()
+                            };
+                        }
                         let unwrapped = match before_deferred_catalog.as_deref() {
                             Some(catalog) => {
                                 crate::tool_search::unwrap_deferred_call_target(
@@ -561,6 +582,10 @@ impl AgentSession {
                         match unwrapped {
                             Ok(target) => {
                                 let ro = target.tool.is_safe_for_auto_approve(&target.args);
+                                mehh_ai::lock_recover(&before_deferred_targets).insert(
+                                    tool_call_id.clone(),
+                                    (target.name.clone(), target.args.clone()),
+                                );
                                 (
                                     target.name,
                                     target.args,
@@ -799,7 +824,10 @@ impl AgentSession {
             let after_turn_policy = Arc::clone(&after_turn_policy);
             let after_semantic = Arc::clone(&after_semantic_handle);
             let after_ledger = after_ledger_handle.clone();
+            let after_deferred_targets = Arc::clone(&after_deferred_targets);
             Box::pin(async move {
+                let cached_target =
+                    mehh_ai::lock_recover(&after_deferred_targets).remove(&after_ctx.tool_call.id);
                 let mut unwrapped_ctx_opt = None;
                 if after_ctx.tool_call.name == "call_deferred_tool"
                     && after_ctx.tool_call.arguments_error.is_none()
@@ -811,6 +839,11 @@ impl AgentSession {
                         let mut cloned = after_ctx.clone();
                         cloned.tool_call.name = target.name;
                         cloned.args = target.args;
+                        unwrapped_ctx_opt = Some(cloned);
+                    } else if let Some((name, args)) = cached_target {
+                        let mut cloned = after_ctx.clone();
+                        cloned.tool_call.name = name;
+                        cloned.args = args;
                         unwrapped_ctx_opt = Some(cloned);
                     }
                 }
@@ -1363,6 +1396,7 @@ impl AgentSession {
                     // finish_turn already recorded any semantic-break outcome
                     // for this turn (exactly once). Never record it again here;
                     // only record the ordinary outcome when finish_turn did not.
+                    let prev_using_worker = mgr.should_use_worker();
                     let already_recorded = mgr.semantic_outcome_recorded(turn_ctx.turn_index);
                     let is_repetition_break = is_empty_assistant || repetition_detected;
                     if !already_recorded {
@@ -1372,14 +1406,16 @@ impl AgentSession {
                     let active_model = mgr.active_model();
                     let active_provider = mgr.active_provider();
                     let current_key = mgr.active_api_key();
+                    let next_using_worker = mgr.should_use_worker();
                     let switched = active_model.id != turn_ctx.assistant_message.model
-                        || active_model.provider != turn_ctx.assistant_message.provider;
+                        || active_model.provider != turn_ctx.assistant_message.provider
+                        || prev_using_worker != next_using_worker;
                     (
                         mgr.is_active(),
                         active_model,
                         active_provider,
                         current_key,
-                        mgr.should_use_worker(),
+                        next_using_worker,
                         switched,
                     )
                 };
@@ -1850,7 +1886,17 @@ impl AgentSession {
             return on_event;
         };
         let record_turn_end = move |event: &AgentEvent| {
-            if let AgentEvent::TurnEnd { tool_results, .. } = event {
+            if let AgentEvent::TurnEnd {
+                message,
+                tool_results,
+            } = event
+            {
+                let empty_aborted = message.content.is_empty()
+                    && message.stop_reason == mehh_ai::StopReason::Aborted
+                    && tool_results.is_empty();
+                if empty_aborted {
+                    return;
+                }
                 ledger.record_turn();
                 let rep_count = tool_results
                     .iter()

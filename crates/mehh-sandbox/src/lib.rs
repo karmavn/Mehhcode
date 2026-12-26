@@ -95,6 +95,40 @@ pub fn restrict_file_to_current_user(file: &std::fs::File) -> std::io::Result<()
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
+/// Verifies on an open Unix file handle that it is a regular non-symlink, single-link
+/// file owned exclusively by the effective UID with no group/world permission bits.
+#[cfg(unix)]
+pub fn verify_private_file_handle(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing symlink or non-regular spill file",
+        ));
+    }
+    if meta.uid() != current_euid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing spill file owned by another user",
+        ));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing spill file with group/world permissions",
+        ));
+    }
+    if meta.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing hardlinked spill file",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn create_restricted_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;

@@ -6,10 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from harbor_agent import assert_not_symlink_or_reparse, clean_runtime_env
 
 REQUIRED_SIZES = (10, 50, 100, 200)
 SAMPLES_PER_SIZE = 7
@@ -141,7 +145,37 @@ def summarize_micro(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _validate_micro_out_dir(out_dir: Path) -> Path:
+    abs_out_dir = Path(os.path.abspath(out_dir))
+    # Anchor ancestor checks below the nearest known base (REPO_ROOT or OS temp dir)
+    # so macOS system symlinks (/var -> /private/var, /tmp -> /private/tmp) do not fail.
+    temp_root = Path(os.path.abspath(tempfile.gettempdir()))
+    rel_base: Path | None = None
+    for base in (REPO_ROOT, temp_root):
+        try:
+            abs_out_dir.relative_to(base)
+            rel_base = base
+            break
+        except ValueError:
+            continue
+    if rel_base is not None:
+        cur = rel_base
+        for part in abs_out_dir.relative_to(rel_base).parts:
+            cur = cur / part
+            assert_not_symlink_or_reparse(cur, "micro output")
+    elif abs_out_dir.anchor:
+        cur = Path(abs_out_dir.anchor)
+        for part in abs_out_dir.parts[1:]:
+            cur = cur / part
+            if sys.platform == "darwin" and cur in (Path("/var"), Path("/tmp"), Path("/etc")):
+                continue
+            assert_not_symlink_or_reparse(cur, "micro output")
+    assert_not_symlink_or_reparse(abs_out_dir, "micro output")
+    return abs_out_dir
+
+
 def run_micro(out_dir: Path) -> Path:
+    abs_out_dir = _validate_micro_out_dir(out_dir)
     cmd = [
         "cargo",
         "test",
@@ -156,7 +190,14 @@ def run_micro(out_dir: Path) -> Path:
         "--nocapture",
         "--test-threads=1",
     ]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=clean_runtime_env(os.environ),
+    )
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
         sys.stderr.write(proc.stderr)
@@ -168,8 +209,10 @@ def run_micro(out_dir: Path) -> Path:
             rows.append(json.loads(line[len("MICRO_JSON:") :]))
 
     payload = summarize_micro(rows)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "micro.json"
+    abs_out_dir = _validate_micro_out_dir(abs_out_dir)
+    abs_out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = abs_out_dir / "micro.json"
+    assert_not_symlink_or_reparse(out_path, "micro output")
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return out_path
 

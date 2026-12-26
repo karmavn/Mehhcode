@@ -357,8 +357,10 @@ struct HeadTailCapture {
     cur_line_buf: Vec<u8>,
     priority_followup_remaining: u8,
     spill_buf: Option<Vec<u8>>,
+    spill_stderr_buf: Option<Vec<u8>>,
     spill_cap: usize,
     spill_truncated: bool,
+    spill_stderr_truncated: bool,
 }
 
 impl HeadTailCapture {
@@ -372,8 +374,10 @@ impl HeadTailCapture {
             cur_line_buf: Vec::new(),
             priority_followup_remaining: 0,
             spill_buf: None,
+            spill_stderr_buf: None,
             spill_cap: 0,
             spill_truncated: false,
+            spill_stderr_truncated: false,
         }
     }
 
@@ -381,6 +385,7 @@ impl HeadTailCapture {
         let mut cap = Self::new(head_cap, tail_cap);
         if spill_cap > 0 {
             cap.spill_buf = Some(Vec::new());
+            cap.spill_stderr_buf = Some(Vec::new());
             cap.spill_cap = spill_cap;
         }
         cap
@@ -444,17 +449,30 @@ impl HeadTailCapture {
         }
     }
 
+    #[cfg(test)]
     fn extend(&mut self, chunk: &[u8]) {
+        self.extend_stream(false, chunk);
+    }
+
+    fn extend_stream(&mut self, is_stderr: bool, chunk: &[u8]) {
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
-        if let Some(buf) = self.spill_buf.as_mut() {
-            if buf.len() < self.spill_cap {
-                let take = chunk.len().min(self.spill_cap - buf.len());
+        let used = self.spill_buf.as_ref().map_or(0, Vec::len)
+            .saturating_add(self.spill_stderr_buf.as_ref().map_or(0, Vec::len));
+        let remaining = self.spill_cap.saturating_sub(used);
+        let (target_buf, trunc_flag) = if is_stderr {
+            (self.spill_stderr_buf.as_mut(), &mut self.spill_stderr_truncated)
+        } else {
+            (self.spill_buf.as_mut(), &mut self.spill_truncated)
+        };
+        if let Some(buf) = target_buf {
+            if remaining > 0 {
+                let take = chunk.len().min(remaining);
                 buf.extend_from_slice(&chunk[..take]);
                 if take < chunk.len() {
-                    self.spill_truncated = true;
+                    *trunc_flag = true;
                 }
             } else if !chunk.is_empty() {
-                self.spill_truncated = true;
+                *trunc_flag = true;
             }
         }
         if self.head.len() < self.head_cap {
@@ -539,37 +557,52 @@ impl HeadTailCapture {
         )
     }
 
-    /// Builds a single-pass redacted spill payload from the joined RAM buffer.
+    /// Builds a single-pass redacted spill payload, redacting stdout and stderr separately
+    /// so interleaved chunks can never split a secret across stream boundaries.
     /// Drops any trailing incomplete line/token when capped at `spill_cap` so partial
     /// secrets split across the truncation boundary are never persisted.
-    fn build_redacted_spill(&self) -> Option<String> {
-        let buf = self.spill_buf.as_deref()?;
-        if buf.is_empty() {
-            return None;
-        }
-        let mut slice = trim_incomplete_trailing_utf8(buf);
-        if self.spill_truncated {
-            slice = trim_to_safe_spill_boundary(slice)?;
-        }
-        if slice.is_empty() {
-            return None;
-        }
-        let raw = String::from_utf8_lossy(slice);
-        let cleaned = clean_terminal_output(&raw);
-        let (mut redacted, _) = mehh_sandbox::redact_secrets(&cleaned);
-        if redacted.len() > crate::session_spill::MAX_SHELL_SPILL_BYTES {
-            let cap = floor_char_boundary(&redacted, crate::session_spill::MAX_SHELL_SPILL_BYTES);
-            let safe = trim_to_safe_spill_boundary(&redacted.as_bytes()[..cap])?;
+    fn build_redacted_spill(&mut self) -> Option<String> {
+        let redact_stream = |buf_opt: Option<Vec<u8>>, truncated: bool| -> Option<String> {
+            let buf = buf_opt?;
+            if buf.is_empty() {
+                return None;
+            }
+            let mut slice = trim_incomplete_trailing_utf8(&buf);
+            if truncated {
+                slice = trim_to_safe_spill_boundary(slice)?;
+            }
+            if slice.is_empty() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(slice);
+            let cleaned = clean_terminal_output(&raw);
+            let (redacted, _) = mehh_sandbox::redact_secrets(&cleaned);
+            (!redacted.is_empty()).then_some(redacted)
+        };
+        let stdout_redacted = redact_stream(self.spill_buf.take(), self.spill_truncated);
+        let stderr_redacted = redact_stream(self.spill_stderr_buf.take(), self.spill_stderr_truncated);
+        let mut combined = match (stdout_redacted, stderr_redacted) {
+            (Some(out), Some(err)) if out.ends_with('\n') => format!("{out}{err}"),
+            (Some(out), Some(err)) => format!("{out}\n{err}"),
+            (Some(out), None) => out,
+            (None, Some(err)) => err,
+            (None, None) => return None,
+        };
+        if combined.len() > crate::session_spill::MAX_SHELL_SPILL_BYTES {
+            let cap = floor_char_boundary(&combined, crate::session_spill::MAX_SHELL_SPILL_BYTES);
+            let safe = trim_to_safe_spill_boundary(&combined.as_bytes()[..cap])?;
             let safe_len = safe.len();
-            redacted.truncate(safe_len);
+            combined.truncate(safe_len);
         }
-        (!redacted.is_empty()).then_some(redacted)
+        (!combined.is_empty()).then_some(combined)
     }
 }
 
 fn trim_to_safe_spill_boundary(slice: &[u8]) -> Option<&[u8]> {
     if let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') {
-        return (last_nl > 0).then_some(&slice[..=last_nl]);
+        if last_nl > 0 {
+            return Some(&slice[..=last_nl]);
+        }
     }
     if let Some(last_ws) = slice.iter().rposition(|b| b.is_ascii_whitespace()) {
         return (last_ws > 0).then_some(&slice[..=last_ws]);
@@ -966,7 +999,7 @@ pub(crate) async fn execute_shell_tool(
         .unwrap_or(false);
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
     let effective_spill = match spill_registry {
-        Some(reg) => {
+        Some(reg) if reg.supports_spill_root() => {
             let hint = reg.effective_hint(spill_hint);
             match hint {
                 crate::session_spill::SpillAccessHint::Disabled => None,
@@ -983,7 +1016,7 @@ pub(crate) async fn execute_shell_tool(
                 }
             }
         }
-        None => None,
+        _ => None,
     };
 
     let (mut outcome, from_readonly_fast_path) = {
@@ -1033,10 +1066,16 @@ pub(crate) async fn execute_shell_tool(
         outcome.text = folded;
     }
 
-    if let (Some((_, hint)), Some(ref path)) = (effective_spill, &outcome.spilled_path) {
-        if let Some(footer) = format_shell_spill_footer(hint, path, outcome.spilled_bytes) {
-            outcome.text.push_str(&footer);
-            outcome.sent_bytes = outcome.text.len();
+    if let (Some((reg, _)), Some(ref path)) = (effective_spill, &outcome.spilled_path) {
+        let live_hint = reg.effective_hint(spill_hint);
+        let hint_allowed = live_hint != crate::session_spill::SpillAccessHint::DirectPathOnly
+            || path_policy.validate(reg.session_dir()).is_ok();
+        if hint_allowed {
+            if let Some(footer) = format_shell_spill_footer(live_hint, path, outcome.spilled_bytes)
+            {
+                outcome.text.push_str(&footer);
+                outcome.sent_bytes = outcome.text.len();
+            }
         }
     }
 
@@ -2091,7 +2130,7 @@ async fn run_command_spec_with_config(
     #[cfg(not(any(unix, windows)))]
     let spawn_pid = child.id();
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, Vec<u8>)>(64);
     let mut out_handle = AbortOnDrop(child.stdout.take().map(|mut pipe| {
         let tx_out = tx.clone();
         tokio::spawn(async move {
@@ -2101,7 +2140,7 @@ async fn run_command_spec_with_config(
                 if n == 0 {
                     break;
                 }
-                if tx_out.send(buf[..n].to_vec()).await.is_err() {
+                if tx_out.send((false, buf[..n].to_vec())).await.is_err() {
                     break;
                 }
             }
@@ -2116,7 +2155,7 @@ async fn run_command_spec_with_config(
                 if n == 0 {
                     break;
                 }
-                if tx_err.send(buf[..n].to_vec()).await.is_err() {
+                if tx_err.send((true, buf[..n].to_vec())).await.is_err() {
                     break;
                 }
             }
@@ -2156,8 +2195,8 @@ async fn run_command_spec_with_config(
 
     // Drain chunks already buffered before break (timeout, cancel, or pipe grace)
     // so partial output emitted just before termination is never lost.
-    while let Ok(chunk) = rx.try_recv() {
-        captured.extend(&chunk);
+    while let Ok((is_stderr, chunk)) = rx.try_recv() {
+        captured.extend_stream(is_stderr, &chunk);
     }
 
     if action.interrupted() {
@@ -2242,7 +2281,7 @@ struct SubprocessOutcomeMeta<'a> {
 }
 
 async fn drive_subprocess_streaming<W>(
-    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    rx: &mut tokio::sync::mpsc::Receiver<(bool, Vec<u8>)>,
     mut deadline: Pin<&mut Sleep>,
     cancel: &CancellationToken,
     on_update: Option<&AgentToolUpdateCallback>,
@@ -2287,8 +2326,8 @@ where
             }
             maybe_chunk = rx.recv(), if !rx_closed => {
                 match maybe_chunk {
-                    Some(chunk) => {
-                        captured.extend(&chunk);
+                    Some((is_stderr, chunk)) => {
+                        captured.extend_stream(is_stderr, &chunk);
                         if let Some(max_dl) = post_exit_deadline {
                             let next_grace = (tokio::time::Instant::now() + PIPE_GRACE).min(max_dl);
                             grace = Some(Box::pin(tokio::time::sleep_until(next_grace)));
@@ -2337,7 +2376,7 @@ where
 }
 
 async fn build_subprocess_shell_outcome(
-    captured: HeadTailCapture,
+    mut captured: HeadTailCapture,
     exit_status: Option<std::process::ExitStatus>,
     action: SelectAction,
     timeout_ms: u64,
@@ -2527,9 +2566,10 @@ async fn run_shell_windows_sandboxed(
     let child_arc = Arc::new(child);
     let mut child_guard = WindowsSandboxedChildGuard::new(Arc::clone(&child_arc));
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, Vec<u8>)>(64);
     let spawn_reader = |pipe_opt: Option<std::fs::File>,
-                        tx: tokio::sync::mpsc::Sender<Vec<u8>>| {
+                        is_stderr: bool,
+                        tx: tokio::sync::mpsc::Sender<(bool, Vec<u8>)>| {
         pipe_opt.map(|mut file| {
             std::thread::spawn(move || {
                 let mut buf = [0u8; CHUNK_READ_SIZE];
@@ -2537,15 +2577,15 @@ async fn run_shell_windows_sandboxed(
                     if n == 0 {
                         break;
                     }
-                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    if tx.blocking_send((is_stderr, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
             })
         })
     };
-    let out_thread = spawn_reader(stdout_pipe, tx.clone());
-    let err_thread = spawn_reader(stderr_pipe, tx.clone());
+    let out_thread = spawn_reader(stdout_pipe, false, tx.clone());
+    let err_thread = spawn_reader(stderr_pipe, true, tx.clone());
     drop(tx);
 
     let mut wait_handle = tokio::task::spawn_blocking({
@@ -2591,8 +2631,8 @@ async fn run_shell_windows_sandboxed(
     if action.interrupted() {
         child_arc.terminate();
     }
-    while let Ok(chunk) = rx.try_recv() {
-        captured.extend(&chunk);
+    while let Ok((is_stderr, chunk)) = rx.try_recv() {
+        captured.extend_stream(is_stderr, &chunk);
     }
     drop(rx);
     // Terminate any detached descendants in the sandbox Job Object and perform
@@ -3384,5 +3424,21 @@ test result: FAILED. 1 passed; 1 failed\n";
             big_out.raw_bytes,
             big_out.sent_bytes
         );
+    }
+
+    #[test]
+    fn head_tail_capture_separates_interleaved_stdout_stderr_for_redaction() {
+        let mut cap = HeadTailCapture::with_spill_buffer(64, 64, 4096);
+        let secret_part1 = b"OPENAI_API_KEY=sk-proj-1234567890";
+        let secret_part2 = b"abcdefghijklmnopqrstuvwxyz123456\n";
+        cap.extend_stream(false, secret_part1);
+        cap.extend_stream(true, b"stderr-interleave-line\n");
+        cap.extend_stream(false, secret_part2);
+        let spilled = cap.build_redacted_spill().expect("spill output");
+        assert!(
+            !spilled.contains("sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456"),
+            "interleaved stderr must not split stdout secret past redactor: {spilled}"
+        );
+        assert!(spilled.contains("stderr-interleave-line"));
     }
 }

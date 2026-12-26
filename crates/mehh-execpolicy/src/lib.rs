@@ -456,6 +456,24 @@ pub fn executable_key(name: &str) -> String {
     executable_key_cow(name).into_owned()
 }
 
+/// True for `python`, `python3`, `python3.11`, `python312`, paths to them,
+/// and Windows `.exe` forms. Version suffix must be digits/dots only, so
+/// `pythonfoo` does not qualify.
+pub fn is_python_executable(name: &str) -> bool {
+    let raw_base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if raw_base.ends_with('.') {
+        return false;
+    }
+    let key = executable_key(name);
+    let Some(rest) = key.strip_prefix("python") else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Pipeline-safe classification of verification commands for completion gating.
 ///
 /// This is deliberately separate from permission scoring: it answers "did this
@@ -472,6 +490,79 @@ pub enum VerificationClass {
     NonVerification,
 }
 
+/// Runner-specific informational/non-executing flags that turn a recognized
+/// verification command into a probe or bypass. Shared with anti-loop gating.
+pub fn is_verification_probe_word(kind: &str, word: &str) -> bool {
+    matches!(word, "--help" | "-h" | "--version")
+        || match kind {
+            "go" => {
+                matches!(
+                    word,
+                    "-help"
+                        | "-version"
+                        | "-c"
+                        | "--c"
+                        | "-n"
+                        | "--n"
+                        | "-list"
+                        | "--list"
+                        | "-compile"
+                        | "--compile"
+                        | "-exec"
+                        | "--exec"
+                        | "-toolexec"
+                        | "--toolexec"
+                ) || word.starts_with("-help=")
+                    || word.starts_with("-version=")
+                    || word.starts_with("-c=")
+                    || word.starts_with("--c=")
+                    || word.starts_with("-n=")
+                    || word.starts_with("--n=")
+                    || word.starts_with("-list=")
+                    || word.starts_with("--list=")
+                    || word.starts_with("-compile=")
+                    || word.starts_with("--compile=")
+                    || word.starts_with("-exec=")
+                    || word.starts_with("--exec=")
+                    || word.starts_with("-toolexec=")
+                    || word.starts_with("--toolexec=")
+            }
+            "pytest" => {
+                matches!(
+                    word,
+                    "--collect-only"
+                        | "--co"
+                        | "-V"
+                        | "--fixtures"
+                        | "--fixtures-per-test"
+                        | "--cache-show"
+                        | "--markers"
+                        | "--setup-plan"
+                        | "--setup-only"
+                        | "-o"
+                        | "--override-ini"
+                ) || word.starts_with("--collect-only=")
+                    || word.starts_with("--co=")
+                    || word.starts_with("--cache-show=")
+                    || word.starts_with("--fixtures-per-test=")
+                    || (word.starts_with("-o") && word.len() > 2)
+                    || word.starts_with("--override-ini=")
+            }
+            "cargo" => {
+                matches!(word, "--no-run" | "--list" | "--config")
+                    || word.starts_with("--list=")
+                    || word.starts_with("--config=")
+            }
+            "npm" => {
+                matches!(word, "--dry-run" | "--if-present" | "--script-shell")
+                    || word.starts_with("--dry-run=")
+                    || word.starts_with("--if-present=")
+                    || word.starts_with("--script-shell=")
+            }
+            _ => true,
+        }
+}
+
 /// Accept a small literal grammar, not arbitrary shell programs. In particular,
 /// never infer the status of an earlier command from the last command's exit.
 pub fn classify_verification(command: &str, dialect: ShellDialect) -> VerificationClass {
@@ -480,7 +571,13 @@ pub fn classify_verification(command: &str, dialect: ShellDialect) -> Verificati
     let guarded = command.strip_prefix("set -o pipefail;")
         .or_else(|| command.strip_prefix("set -o pipefail &&"));
     let body = guarded.unwrap_or(command);
-    if body.contains(['\n', '\r', '#', '$', '`', '\\', '\'', '"', '(', ')', '<'])
+    if body.contains([
+        '\n', '\r', '#', '$', '`', '\\', '\'', '"', '(', ')', '<', '{', '}', '%', '!', '^',
+        // PowerShell smart quotes and en/em dashes are not ASCII quotes/dashes;
+        // fail closed rather than treating them as ordinary argument text.
+        '\u{2013}', '\u{2014}', '\u{2015}', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}',
+        '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}',
+    ])
         || body.contains("||") || body.chars().any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t'))
     {
         return NonVerification;
@@ -500,9 +597,61 @@ pub fn classify_verification(command: &str, dialect: ShellDialect) -> Verificati
                     // Reject env vars that can inject non-verifying runner flags
                     // (e.g. `PYTEST_ADDOPTS=--collect-only pytest`, `GOFLAGS=-n go test`).
                     if let Some((var, _)) = env_word.split_once('=') {
-                        if matches!(var, "PYTEST_ADDOPTS" | "GOFLAGS")
-                            || var.eq_ignore_ascii_case("npm_config_dry_run")
-                            || var.eq_ignore_ascii_case("npm_config_if_present")
+                        // Runner-flag injection vars plus loader/interpreter
+                        // hijack vars (PATH search, preload libraries,
+                        // interpreter module paths) can turn a known command
+                        // into a non-verifying one. Benign vars (RUST_LOG)
+                        // remain allowed.
+                        let lower = var.to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "pytest_addopts"
+                                | "pytest_plugins"
+                                | "pythonstartup"
+                                | "goflags"
+                                | "goenv"
+                                | "gopath"
+                                | "goroot"
+                                | "gotoolchain"
+                                | "gowork"
+                                | "path"
+                                | "home"
+                                | "xdg_config_home"
+                                | "bash_env"
+                                | "env"
+                                | "ifs"
+                                | "cc"
+                                | "cxx"
+                                | "rustc"
+                                | "rustc_wrapper"
+                                | "rustc_workspace_wrapper"
+                                | "rustc_bootstrap"
+                                | "rustdoc"
+                                | "rustflags"
+                                | "rustdocflags"
+                                | "cargo_home"
+                                | "cargo_encoded_rustflags"
+                                | "cargo_build_rustc"
+                                | "cargo_build_rustc_wrapper"
+                                | "cargo_build_rustc_workspace_wrapper"
+                                | "cargo_build_rustdoc"
+                                | "cargo_build_rustflags"
+                                | "ld_preload"
+                                | "ld_library_path"
+                                | "dyld_insert_libraries"
+                                | "dyld_library_path"
+                                | "pythonpath"
+                                | "pythonhome"
+                                | "node_options"
+                                | "node_path"
+                                | "perl5lib"
+                                | "rubylib"
+                                | "java_tool_options"
+                                | "_java_options"
+                                | "jdk_java_options"
+                        ) || lower.starts_with("npm_config_")
+                            || (lower.starts_with("cargo_target_")
+                                && lower.ends_with("_runner"))
                         {
                             return NonVerification;
                         }
@@ -530,56 +679,11 @@ pub fn classify_verification(command: &str, dialect: ShellDialect) -> Verificati
                 ["cargo", "test", ..] => "cargo",
                 ["go", "test", ..] => "go",
                 ["npm", "test", ..] => "npm",
-                ["pytest", ..] | ["python" | "python3", "-m", "pytest", ..] => "pytest",
+                ["pytest", ..] => "pytest",
+                [exec, "-m", "pytest", ..] if is_python_executable(exec) => "pytest",
                 _ => return NonVerification,
             };
-            if args.iter().any(|w| {
-                matches!(*w, "--help" | "-h" | "--version")
-                    || match kind {
-                        "go" => {
-                            matches!(
-                                *w,
-                                "-c" | "--c"
-                                    | "-n"
-                                    | "--n"
-                                    | "-list"
-                                    | "--list"
-                                    | "-compile"
-                                    | "--compile"
-                                    | "-exec"
-                                    | "--exec"
-                            ) || w.starts_with("-c=")
-                                || w.starts_with("--c=")
-                                || w.starts_with("-n=")
-                                || w.starts_with("--n=")
-                                || w.starts_with("-list=")
-                                || w.starts_with("--list=")
-                                || w.starts_with("-compile=")
-                                || w.starts_with("--compile=")
-                                || w.starts_with("-exec=")
-                                || w.starts_with("--exec=")
-                        }
-                        "pytest" => {
-                            matches!(
-                                *w,
-                                "--collect-only"
-                                    | "--co"
-                                    | "-V"
-                                    | "--fixtures"
-                                    | "--markers"
-                                    | "--setup-plan"
-                                    | "--setup-only"
-                                    | "-o"
-                                    | "--override-ini"
-                            ) || w.starts_with("--collect-only=")
-                                || (w.starts_with("-o") && w.len() > 2)
-                                || w.starts_with("--override-ini=")
-                        }
-                        "cargo" => matches!(*w, "--no-run" | "--list") || w.starts_with("--list="),
-                        "npm" => matches!(*w, "--dry-run" | "--if-present"),
-                        _ => true,
-                    }
-            }) {
+            if args.iter().any(|w| is_verification_probe_word(kind, w)) {
                 return NonVerification;
             }
             verified = true;
@@ -2888,11 +2992,146 @@ mod tests {
     }
 
     #[test]
+    fn dc_gate_classify_rejects_metachar_and_bypass_forms() {
+        use VerificationClass::NonVerification;
+        for cmd in [
+            // Shell metacharacters must fail closed, not ride along as args.
+            "cargo test %PATH%",
+            "cargo test ^foo",
+            "cargo test {a,b}",
+            "pytest !!",
+            "cargo test \u{2013}help",
+            "\u{201C}cargo test\u{201D}",
+            // Loader/interpreter hijack assignments before a known command.
+            "PATH=/tmp/evil cargo test",
+            "LD_PRELOAD=/tmp/x.so cargo test",
+            "LD_LIBRARY_PATH=/tmp/evil cargo test",
+            "PYTHONPATH=/tmp/evil pytest",
+            "PYTHONHOME=/tmp/evil pytest",
+            "NODE_OPTIONS=--require=/tmp/x.js npm test",
+            "DYLD_INSERT_LIBRARIES=/tmp/x.dylib go test ./...",
+            "JAVA_TOOL_OPTIONS=-agentlib:x go test ./...",
+            "RUSTC=/bin/true cargo test",
+            "RUSTC_WRAPPER=/bin/true cargo test",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/bin/true cargo test",
+            "npm_config_script_shell=/bin/true npm test",
+            // npm equals/sibling forms.
+            "npm test --dry-run=true",
+            "npm test --if-present=true",
+            "npm test --script-shell=/tmp/x.sh",
+            "npm test --script-shell /tmp/x.sh",
+            // go single-dash long flags.
+            "go test -help ./...",
+            "go test -version ./...",
+            // pytest non-running modes.
+            "pytest --cache-show",
+            "pytest --cache-show=cache",
+            "pytest --fixtures-per-test",
+        ] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::Posix),
+                NonVerification,
+                "{cmd}"
+            );
+        }
+        // PowerShell curly-quote / en-dash forms on the PS dialect too.
+        for cmd in ["cargo test \u{2013}help", "\u{2018}cargo test\u{2019}"] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::PowerShell),
+                NonVerification,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn dc_wave3_versioned_python_pytest_classifies() {
+        use VerificationClass::{DirectVerification, NonVerification};
+        for cmd in [
+            "python3.11 -m pytest",
+            "python3.11 -m pytest -q tests/",
+            "python3 -m pytest",
+            "python -m pytest",
+            "/usr/bin/python3.12 -m pytest",
+        ] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::Posix),
+                DirectVerification,
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "python3.11 -m pytest --collect-only",
+            "pythonfoo -m pytest",
+            "python3.11 -m notpytest",
+        ] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::Posix),
+                NonVerification,
+                "{cmd}"
+            );
+        }
+        assert!(is_python_executable("python"));
+        assert!(is_python_executable("python3.11"));
+        assert!(is_python_executable(r"C:\Python312\python.exe"));
+        assert!(!is_python_executable("pythonfoo"));
+        assert!(!is_python_executable("pytest"));
+    }
+
+    #[test]
     fn check_prefix_powershell_fast_path_rejects_dot_source_prefix() {
         let eval = ParsedCommand::parse_with_dialect("echo hi", ShellDialect::PowerShell)
             .check_prefix(". ./script.ps1");
         assert!(!eval.matched);
         assert!(!eval.all_covered);
         assert!(!eval.safe_parse);
+    }
+
+    #[test]
+    fn classify_verification_blocks_config_toolexec_case_env_and_bad_python_suffix() {
+        use VerificationClass::NonVerification;
+        for cmd in [
+            "cargo test --config build.rustc-wrapper=/bin/true",
+            "cargo test --config=build.rustc-wrapper=/bin/true",
+            "go test -toolexec=/bin/true ./...",
+            "go test --toolexec=/bin/true ./...",
+            "go test -toolexec /bin/true ./...",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=/bin/true cargo test",
+            "CARGO_BUILD_RUSTDOC=/bin/true cargo test",
+            "CARGO_BUILD_RUSTFLAGS=-Awarnings cargo test",
+            "CARGO_HOME=/tmp/c cargo test",
+            "RUSTDOCFLAGS=-Awarnings cargo test",
+            "RUSTC_BOOTSTRAP=1 cargo test",
+            "GOENV=/tmp/e go test ./...",
+            "GOPATH=/tmp/g go test ./...",
+            "GOROOT=/tmp/g go test ./...",
+            "GOTOOLCHAIN=local go test ./...",
+            "GOWORK=off go test ./...",
+            "PYTEST_PLUGINS=evil pytest",
+            "PYTHONSTARTUP=/tmp/s.py pytest",
+            "BASH_ENV=/tmp/b.sh cargo test",
+            "ENV=/tmp/e.sh cargo test",
+            "IFS=: cargo test",
+            "HOME=/tmp/h cargo test",
+            "XDG_CONFIG_HOME=/tmp/x cargo test",
+            "CC=/bin/true cargo test",
+            "CXX=/bin/true cargo test",
+            // Case-insensitive spoofs (Windows Git Bash / MSYS2).
+            "rustflags=-Awarnings cargo test",
+            "path=/tmp/evil cargo test",
+            "pytest_addopts=--collect-only pytest",
+            "goflags=-n go test ./...",
+        ] {
+            assert_eq!(
+                classify_verification(cmd, ShellDialect::Posix),
+                NonVerification,
+                "{cmd}"
+            );
+        }
+        assert!(!is_python_executable("python3."));
+        assert!(!is_python_executable("python3..1"));
+        assert!(!is_python_executable("python.1"));
+        assert!(is_python_executable("python3.11"));
+        assert!(is_python_executable("python312"));
     }
 }

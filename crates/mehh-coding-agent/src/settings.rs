@@ -737,22 +737,20 @@ impl SettingsManager {
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
         enforce_verify_timeouts_guard(&global.verify_timeouts, &mut local.verify_timeouts);
-        if global.harness_profile == Some(HarnessProfile::Minimal)
-            && matches!(
-                local.harness_profile,
-                Some(HarnessProfile::Auto | HarnessProfile::Guided)
-            )
-        {
-            local.harness_profile = None;
+        // A project file may tighten the harness profile but never escalate
+        // it above the global effective profile (None defaults to Auto).
+        // Escalating Auto -> Guided would split session policy (merged
+        // profile) from turn policy (pre-merge global authority).
+        if let Some(project_profile) = local.harness_profile {
+            let global_effective = global.harness_profile.unwrap_or(HarnessProfile::Auto);
+            if harness_profile_rank(project_profile) > harness_profile_rank(global_effective) {
+                local.harness_profile = None;
+            }
         }
-        let global_effective_profile = global.harness_profile.unwrap_or(HarnessProfile::Auto);
-        let global_allows_level1 = global
-            .auto_verify
-            .unwrap_or(matches!(global_effective_profile, HarnessProfile::Guided));
-        if !global_allows_level1 && local.auto_verify == Some(true) {
-            // Project settings may never opt in to Level 1 on the user's behalf.
-            // Per-role ceilings (without mutating `auto_verify` to a fake `Some(false)`)
-            // are enforced via `GlobalL1Authority` and `TurnHarnessPolicy`.
+        if global.auto_verify != Some(true) && local.auto_verify == Some(true) {
+            // Project settings may never upgrade an implicit default or `false`
+            // into an explicit `autoVerify: true` opt-in on the user's behalf.
+            // Per-role defaults/ceilings are enforced via `GlobalL1Authority` and `TurnHarnessPolicy`.
             local.auto_verify = None;
         }
         let project_cwd = project_cwd_from_settings_path(project_path);
@@ -988,6 +986,15 @@ fn enforce_web_escalation_guard(global: &Option<WebSettings>, local: &mut Option
 
 /// Permissiveness ranking used by the project-settings escalation guard: Chat is the strictest
 /// and Auto is the most permissive.
+/// Escalation ranking for harness profiles: Minimal < Auto < Guided.
+pub(crate) fn harness_profile_rank(profile: HarnessProfile) -> u8 {
+    match profile {
+        HarnessProfile::Minimal => 0,
+        HarnessProfile::Auto => 1,
+        HarnessProfile::Guided => 2,
+    }
+}
+
 pub(crate) fn permission_mode_rank(mode: crate::tool_inspection::PermissionMode) -> u8 {
     use crate::tool_inspection::PermissionMode::*;
     match mode {
@@ -1838,5 +1845,84 @@ mod tests {
         let merged_tighten = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
             .unwrap();
         assert_eq!(merged_tighten.auto_verify, Some(false));
+    }
+
+    #[test]
+    fn project_harness_profile_cannot_escalate_above_global() {
+        let dir = crate::TempTestDir::new("settings_harness_clamp");
+        let global_path = dir.path().join("global.json");
+        let project_path = dir.path().join("project").join(".mehh").join("settings.json");
+        let load = |global: Option<HarnessProfile>, project: Option<HarnessProfile>| {
+            SettingsManager::save_file(
+                &global_path,
+                &Settings {
+                    harness_profile: global,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            SettingsManager::save_file(
+                &project_path,
+                &Settings {
+                    harness_profile: project,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            SettingsManager::try_load_from_paths(&global_path, &project_path, true).unwrap()
+        };
+
+        // Global None defaults to Auto: project Guided must not escalate.
+        assert_eq!(
+            load(None, Some(HarnessProfile::Guided)).harness_profile,
+            None
+        );
+        assert_eq!(
+            load(Some(HarnessProfile::Auto), Some(HarnessProfile::Guided)).harness_profile,
+            Some(HarnessProfile::Auto)
+        );
+        // Existing Minimal guard generalized: Auto above Minimal dropped.
+        assert_eq!(
+            load(Some(HarnessProfile::Minimal), Some(HarnessProfile::Auto)).harness_profile,
+            Some(HarnessProfile::Minimal)
+        );
+        // No escalation when global already Guided; tightening still allowed.
+        assert_eq!(
+            load(Some(HarnessProfile::Guided), Some(HarnessProfile::Guided)).harness_profile,
+            Some(HarnessProfile::Guided)
+        );
+        assert_eq!(
+            load(Some(HarnessProfile::Auto), Some(HarnessProfile::Minimal)).harness_profile,
+            Some(HarnessProfile::Minimal)
+        );
+        assert_eq!(
+            load(Some(HarnessProfile::Guided), Some(HarnessProfile::Auto)).harness_profile,
+            Some(HarnessProfile::Auto)
+        );
+
+        // Global Guided with auto_verify=None must not let project upgrade implicit default to Some(true).
+        SettingsManager::save_file(
+            &global_path,
+            &Settings {
+                harness_profile: Some(HarnessProfile::Guided),
+                auto_verify: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        SettingsManager::save_file(
+            &project_path,
+            &Settings {
+                auto_verify: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+                .unwrap()
+                .auto_verify,
+            None
+        );
     }
 }

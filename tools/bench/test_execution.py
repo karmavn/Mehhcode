@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
@@ -235,6 +236,21 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(v['failure_reasons']['ref'], {'timeout': 1})
         self.assertEqual(v['failure_reasons']['cand'], {'nonzero_exit': 1})
 
+    def test_frontier_gate(self):
+        base_trial = test_bench.RunnerTests()._trial
+        thresholds = {'score_pp': 1, 'cost_per_solved_pct': 5}
+        # Stage C frontier requires strictly lower cost per solved.
+        equal = [(base_trial(task_id=f't{i}', tier='frontier', cost_usd=1.0, rounds=1),
+                  base_trial(task_id=f't{i}', tier='frontier', cost_usd=1.0, rounds=1,
+                             binary_digest='sha256:c')) for i in range(3)]
+        self.assertFalse(run.gate('C', equal, regression_thresholds=thresholds,
+                                  seed=1, resamples=50)['pass'])
+        cheaper = [(base_trial(task_id=f't{i}', tier='frontier', cost_usd=1.0, rounds=1),
+                    base_trial(task_id=f't{i}', tier='frontier', cost_usd=0.5, rounds=1,
+                               binary_digest='sha256:c')) for i in range(3)]
+        self.assertTrue(run.gate('C', cheaper, regression_thresholds=thresholds,
+                                 seed=1, resamples=50)['pass'])
+
     def test_compare_1a_requires_micro_independent_of_trials(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(run, 'REPO_ROOT', Path(tmp)), \
                 patch.object(run, 'BENCH_DIR', Path(tmp)), redirect_stdout(io.StringIO()) as out_buf, \
@@ -248,7 +264,7 @@ class ExecutionTests(unittest.TestCase):
             # Missing micro must fail even with no trials (or with trials).
             self.assertEqual(run.main(['compare', '--stage', '1A', '--against', 'A', '--manifest', str(mpath)]), 2)
 
-            def micro_rows(wall_200, cows_200, allocs_200):
+            def micro_rows(wall_200, cows_200, allocs_200, loop_allocs_200=1):
                 rows = []
                 for t in (10, 50, 100, 200):
                     for _ in range(7):
@@ -256,13 +272,13 @@ class ExecutionTests(unittest.TestCase):
                             'turns': t, 'provider_calls': t, 'owned_calls': 0, 'retained_requests': 0,
                             'wall_ms': wall_200 if t == 200 else 10.0,
                             'session': {'cow_clones': cows_200 if t == 200 else 0, 'explicit_clones': 0, 'growths': 1, 'allocations': allocs_200 if t == 200 else 1},
-                            'loop': {'cow_clones': 0, 'explicit_clones': 0, 'growths': 1, 'allocations': 1},
+                            'loop': {'cow_clones': 0, 'explicit_clones': 0, 'growths': 1, 'allocations': loop_allocs_200 if t == 200 else 1},
                             'measurement_points': ['session.cow', 'loop.alloc'],
                         })
                 return summarize_micro(rows)
 
-            (root / 'target/bench/A/micro.json').write_text(json.dumps(micro_rows(100.0, 20, 20)), encoding='utf-8')
-            (root / 'target/bench/1A/micro.json').write_text(json.dumps(micro_rows(50.0, 0, 1)), encoding='utf-8')
+            (root / 'target/bench/A/micro.json').write_text(json.dumps(micro_rows(100.0, 20, 20, 20)), encoding='utf-8')
+            (root / 'target/bench/1A/micro.json').write_text(json.dumps(micro_rows(50.0, 0, 1, 1)), encoding='utf-8')
             rc = run.main(['compare', '--stage', '1A', '--against', 'A', '--manifest', str(mpath)])
             self.assertEqual(rc, 0)
             payload = json.loads(out_buf.getvalue())
@@ -630,6 +646,7 @@ class ExecutionTests(unittest.TestCase):
                 base_trial(
                     task_id='t1', tier='frontier', model='f', trial=i, cost_usd=0.8,
                     variant='minimal-core4', binary_digest='sha256:c',
+                    raw_harness_profile='minimal',
                     behavior_argv=['--harness-profile', 'minimal', '--no-mcp'],
                 )
                 for i in (1, 2, 3)
@@ -638,6 +655,7 @@ class ExecutionTests(unittest.TestCase):
                 base_trial(
                     task_id='t1', tier='frontier', model='f', trial=i, cost_usd=0.7,
                     variant='minimal-bash', binary_digest='sha256:c',
+                    raw_harness_profile='minimal',
                     behavior_argv=['--harness-profile', 'minimal', '--no-mcp', '--tools', 'bash'],
                 )
                 for i in (1, 2, 3)
@@ -696,10 +714,11 @@ class ExecutionTests(unittest.TestCase):
     def test_resolve_contained_path_rejects_drive_relative_and_reparse(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            with self.assertRaises(ValueError):
-                run._resolve_contained_path(base, r'\rooted\escape', 'test')
-            with self.assertRaises(ValueError):
-                run._resolve_contained_path(base, 'C:relative\\escape', 'test')
+            if sys.platform == 'win32':
+                with self.assertRaises(ValueError):
+                    run._resolve_contained_path(base, r'\rooted\escape', 'test')
+                with self.assertRaises(ValueError):
+                    run._resolve_contained_path(base, 'C:relative\\escape', 'test')
             target = base / 'reparse_dir'
             target.mkdir()
             fake_stat = SimpleNamespace(st_mode=0, st_file_attributes=0x400)

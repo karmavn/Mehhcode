@@ -6358,6 +6358,50 @@ fn bootstrap_with_mcp_or_codemode_does_not_build_subagent_before_finish_when_def
     assert!(!replaced.tools().iter().any(|t| t.name() == "subagent"));
 }
 
+#[test]
+fn rebuild_tool_exposure_keeps_refreshed_subagent_tool() {
+    let dir = crate::TempTestDir::new("c2_rebuild_subagent");
+    let mut session = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+        SessionInitOptions {
+            skip_default_tools: false,
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            ..SessionInitOptions::default()
+        },
+    );
+    assert!(
+        session.tools().iter().any(|t| t.name() == "subagent"),
+        "precondition: subagent present before rebuild"
+    );
+    let builds_before = session.subagent_build_count_for_test();
+    session.rebuild_tool_exposure_inner(true);
+    assert!(
+        session.subagent_build_count_for_test() > builds_before,
+        "rebuild with refresh_subagent=true must rebuild the SubagentTool"
+    );
+    let in_tools = session
+        .tools
+        .iter()
+        .find(|t| t.name() == "subagent")
+        .expect("subagent present in self.tools after rebuild");
+    let in_source = session
+        .eager_builtin_source
+        .iter()
+        .find(|t| t.name() == "subagent")
+        .expect("subagent present in eager_builtin_source after rebuild");
+    assert!(
+        Arc::ptr_eq(in_tools, in_source),
+        "self.tools must hold the refreshed SubagentTool Arc, not the stale pre-refresh Arc"
+    );
+}
+
 struct SchemaDeferredMcpTool {
     name: &'static str,
     calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -10092,31 +10136,45 @@ async fn dc_exposure_resume_preserves_history_schemas_and_builtins() {
         },
         true,
     );
-    let old_builtin_ids: Vec<String> = session
+    let old_builtin_arcs: Vec<Arc<dyn AgentTool>> = session
         .deferred_catalog()
         .unwrap()
         .lookup_by_names(&["grep".to_string(), "find".to_string(), "ls".to_string()])
-        .0
-        .into_iter()
+        .0;
+    let old_builtin_ids: Vec<String> = old_builtin_arcs
+        .iter()
         .map(|t| t.name().to_string())
         .collect();
 
-    // Sync/clear MCP twice and refresh web tools: deferred builtins must survive!
-    session.sync_mcp_tools(Vec::new());
+    // Sync/clear non-empty MCP twice and refresh web tools: deferred builtins must survive with identical Arcs!
+    let mcp_echo: Arc<dyn AgentTool> = Arc::new(SchemaDeferredMcpTool {
+        name: "mcp__srv__echo",
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    session.sync_mcp_tools(vec![Arc::clone(&mcp_echo)]);
+    assert!(session.tools().iter().any(|t| t.name() == "mcp__srv__echo"));
     session.clear_deferred_mcp_tools();
     session.refresh_web_tools();
-    session.sync_mcp_tools(Vec::new());
+    session.sync_mcp_tools(vec![mcp_echo]);
     session.clear_deferred_mcp_tools();
 
-    let new_builtin_ids: Vec<String> = session
+    let new_builtin_arcs: Vec<Arc<dyn AgentTool>> = session
         .deferred_catalog()
         .unwrap()
         .lookup_by_names(&["grep".to_string(), "find".to_string(), "ls".to_string()])
-        .0
-        .into_iter()
+        .0;
+    let new_builtin_ids: Vec<String> = new_builtin_arcs
+        .iter()
         .map(|t| t.name().to_string())
         .collect();
     assert_eq!(old_builtin_ids, new_builtin_ids);
+    for (old_arc, new_arc) in old_builtin_arcs.iter().zip(new_builtin_arcs.iter()) {
+        assert!(
+            Arc::ptr_eq(old_arc, new_arc),
+            "deferred builtin {} Arc changed across MCP sync/clear + web refresh",
+            old_arc.name()
+        );
+    }
 
     // Switch to Guided (no deferred builtins, no deferred MCP) while history references dispatcher:
     // both proxy schemas remain present, but forbidden dispatch fails closed!
@@ -10668,4 +10726,32 @@ async fn dc_gate_persistence_and_text_notice() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn pending_prompt_snapshot_cancel_preserves_verification_state() {
+    let dir = crate::TempTestDir::new("dc_pending_snap_cancel");
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_standard_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        true,
+    );
+    mehh_ai::lock_recover(&session.verification).l1_passed = Some(false);
+    let cancel = CancellationToken::new();
+    let snap = session
+        .begin_new_external_user_prompt(&cancel)
+        .expect("uncancelled prompt returns snapshot");
+    cancel.cancel();
+    snap.finish(&cancel).await;
+    assert_eq!(
+        mehh_ai::lock_recover(&session.verification).l1_passed,
+        Some(false),
+        "cancelled PendingPromptSnapshot::finish must preserve prior verification state"
+    );
 }

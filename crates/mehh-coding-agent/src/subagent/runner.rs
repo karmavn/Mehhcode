@@ -894,6 +894,8 @@ impl SubagentTool {
         });
 
         let coding = identity.mode == "coding";
+        let deferred_targets_map: crate::tool_search::DeferredTargetsCache =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         if lead_worker.is_some()
             || self.sandbox_config.is_some()
             || self.audit_log.is_some()
@@ -926,6 +928,7 @@ impl SubagentTool {
             let finish_turn_policy = Arc::clone(turn_policy);
             let after_turn_policy = Arc::clone(turn_policy);
             let after_deferred_catalog = self.deferred_catalog.clone();
+            let after_deferred_targets = Arc::clone(&deferred_targets_map);
             let runtime_with_policy = |base: crate::post_edit_check::AutoVerifyRuntime,
                                        p: crate::harness_policy::TurnHarnessPolicy| {
                 let allow_l1 = base.l1_ceiling == crate::harness_policy::L1SubprocessCeiling::Allowed
@@ -1056,7 +1059,10 @@ impl SubagentTool {
                 let semantic = after_semantic.clone();
                 let child_ledger = after_child_ledger.clone();
                 let after_deferred_catalog = after_deferred_catalog.clone();
+                let after_deferred_targets = Arc::clone(&after_deferred_targets);
                 Box::pin(async move {
+                    let cached_target = mehh_ai::lock_recover(&after_deferred_targets)
+                        .remove(&after_ctx.tool_call.id);
                     let mut unwrapped_ctx_opt = None;
                     if after_ctx.tool_call.name == "call_deferred_tool"
                         && after_ctx.tool_call.arguments_error.is_none()
@@ -1073,6 +1079,11 @@ impl SubagentTool {
                             let mut cloned = after_ctx.clone();
                             cloned.tool_call.name = target.name;
                             cloned.args = target.args;
+                            unwrapped_ctx_opt = Some(cloned);
+                        } else if let Some((name, args)) = cached_target {
+                            let mut cloned = after_ctx.clone();
+                            cloned.tool_call.name = name;
+                            cloned.args = args;
                             unwrapped_ctx_opt = Some(cloned);
                         }
                     }
@@ -1192,6 +1203,7 @@ impl SubagentTool {
                 let before_mode = before_mode.clone();
                 let before_prefix = before_prefix.clone();
                 let before_deferred_catalog = before_deferred_catalog.clone();
+                let before_deferred_targets = Arc::clone(&deferred_targets_map);
                 Box::pin(async move {
                     let tool_call_id = before_ctx.tool_call.id.clone();
                     let (tool_name, inspect_args, is_read_only) =
@@ -1231,6 +1243,10 @@ impl SubagentTool {
                             match crate::tool_search::unwrap_deferred_call_target(cat, &before_ctx.args) {
                                 Ok(unwrapped) => {
                                     let ro = unwrapped.tool.is_safe_for_auto_approve(&unwrapped.args);
+                                    mehh_ai::lock_recover(&before_deferred_targets).insert(
+                                        tool_call_id.clone(),
+                                        (unwrapped.name.clone(), unwrapped.args.clone()),
+                                    );
                                     (unwrapped.name, unwrapped.args, ro)
                                 }
                                 Err(reason) => {
@@ -1671,6 +1687,9 @@ impl SubagentTool {
                         }
                     }
                     if rescued {
+                        if let Some(lw) = ctx.lead_worker {
+                            mehh_ai::lock_recover(lw).semantic_recorded_turn = None;
+                        }
                         while let Some(Message::Assistant(last_a)) = all_messages.last() {
                             if last_a.stop_reason.is_error_like()
                                 && last_a.text_content().trim().is_empty()

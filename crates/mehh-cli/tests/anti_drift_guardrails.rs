@@ -3540,7 +3540,8 @@ fn dual_core_security_and_wiring_invariants() {
         "TUI tasks.rs must reuse begin_new_external_user_prompt instead of duplicating snapshot logic"
     );
 
-    // 5. classify_verification must exclude go test -c / -list / -compile / = forms in its rejection block.
+    // 5. classify_verification must delegate to is_verification_probe_word, which must exclude
+    //    go test -c / -list / -compile / -toolexec / cargo --config / = forms.
     let ep_src = fs::read_to_string(root.join("crates/mehh-execpolicy/src/lib.rs"))
         .expect("mehh-execpolicy/src/lib.rs readable");
     let ep_views = extract_production_views(&ep_src);
@@ -3551,10 +3552,26 @@ fn dual_core_security_and_wiring_invariants() {
         .find("args.iter().any(")
         .expect("classify_verification flag rejection block");
     let rej_block = &cv_cf[rej_start..];
-    for flag in ["\"-c\"", "\"-list\"", "\"-compile\"", "\"-list=\"", "\"--list=\"", "\"--collect-only=\""] {
+    assert!(
+        rej_block.contains("is_verification_probe_word("),
+        "classify_verification rejection block must delegate to is_verification_probe_word"
+    );
+    let probe_span = extract_fn_span(&ep_views.code_only, "fn is_verification_probe_word(")
+        .expect("is_verification_probe_word must exist");
+    let probe_cf = &ep_views.comment_free[probe_span.0..probe_span.1];
+    for flag in [
+        "\"-c\"",
+        "\"-list\"",
+        "\"-compile\"",
+        "\"-list=\"",
+        "\"--list=\"",
+        "\"--collect-only=\"",
+        "\"--config\"",
+        "\"-toolexec\"",
+    ] {
         assert!(
-            rej_block.contains(flag),
-            "classify_verification rejection block must explicitly exclude {flag}"
+            probe_cf.contains(flag),
+            "is_verification_probe_word must explicitly exclude {flag}"
         );
     }
 

@@ -2725,12 +2725,83 @@ pub fn semantic_nudge_enabled(policy: crate::harness_policy::AntiLoopPolicy) -> 
         && matches!(policy, crate::harness_policy::AntiLoopPolicy::SemanticNudge { .. })
 }
 
+/// Verification families whose success must not reset the anti-loop window.
+/// Versioned pythons (`python3.11 -m pytest`) count via the shared
+/// execpolicy predicate instead of a hardcoded `python`/`python3` list.
+fn is_verification_family(family: &str) -> bool {
+    matches!(family, "cargo test" | "go test" | "npm test" | "pytest")
+        || family
+            .strip_suffix(" -m pytest")
+            .is_some_and(mehh_execpolicy::is_python_executable)
+}
+
+/// Informational probe flags that must not reset the anti-loop window:
+/// the command listed/described without actually exercising the code.
+/// Universal flags apply everywhere; runner-specific flags are scoped by
+/// family via `mehh_execpolicy::is_verification_probe_word`.
+fn is_probe_word(family: &str, word: &str) -> bool {
+    if matches!(word, "--help" | "-h" | "--version" | "--dry-run" | "--list")
+        || word.starts_with("--dry-run=")
+        || word.starts_with("--list=")
+    {
+        return true;
+    }
+    let kind = if matches!(family, "cargo test" | "cargo") {
+        Some("cargo")
+    } else if matches!(family, "go test" | "go") {
+        Some("go")
+    } else if matches!(family, "npm test" | "npm") {
+        Some("npm")
+    } else if family == "pytest"
+        || family
+            .strip_suffix(" -m pytest")
+            .is_some_and(mehh_execpolicy::is_python_executable)
+    {
+        Some("pytest")
+    } else {
+        None
+    };
+    kind.is_some_and(|k| mehh_execpolicy::is_verification_probe_word(k, word))
+}
+
+fn first_unquoted_shell_segment(cmd: &str, dialect: mehh_execpolicy::ShellDialect) -> &str {
+    let bytes = cmd.as_bytes();
+    let is_ps = dialect == mehh_execpolicy::ShellDialect::PowerShell;
+    let escape_byte = if is_ps { b'`' } else { b'\\' };
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == escape_byte && !in_single {
+            escaped = true;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && matches!(b, b';' | b'|' | b'&' | b'\n' | b'\r') {
+            return &cmd[..i];
+        }
+    }
+    cmd
+}
+
 /// Derives the anti-loop failure family: shell commands use `executable [subcommand]`
 /// (plus `-m <module>` for python) so unrelated commands do not collapse into `"bash"`.
 pub fn semantic_tool_family(ctx: &mehh_agent::types::AfterToolCallContext) -> String {
     if mehh_execpolicy::is_shell_tool(&ctx.tool_call.name) {
         if let Some(cmd) = ctx.args.get("command").and_then(|c| c.as_str()) {
-            let first_seg = cmd.split(&[';', '|', '&'][..]).next().unwrap_or(cmd);
+            let dialect = mehh_execpolicy::ShellDialect::for_tool(&ctx.tool_call.name);
+            let first_seg = first_unquoted_shell_segment(cmd, dialect);
             let words: Vec<&str> = first_seg
                 .split_ascii_whitespace()
                 .skip_while(|w| w.contains('=') && !w.starts_with('-'))
@@ -2882,23 +2953,12 @@ fn apply_semantic_anti_loop_inner(
     let direct_pass =
         verification_class == Some(mehh_execpolicy::VerificationClass::DirectVerification);
     if is_shell && !failed && !direct_pass {
-        let is_ver_family = matches!(
-            family.as_str(),
-            "cargo test"
-                | "go test"
-                | "npm test"
-                | "pytest"
-                | "python -m pytest"
-                | "python3 -m pytest"
-        );
+        let is_ver_family = is_verification_family(&family);
         let allow_family_reset = !is_ver_family
             && cmd_opt.is_some_and(|cmd| {
                 verification_class != Some(mehh_execpolicy::VerificationClass::PipedVerification)
                     && is_single_unmasked_shell_command(cmd)
-                    && !cmd.split_ascii_whitespace().any(|w| {
-                        matches!(w, "--help" | "-h" | "--version" | "--dry-run" | "--list")
-                            || w.starts_with("--list=")
-                    })
+                    && !cmd.split_ascii_whitespace().any(|w| is_probe_word(&family, w))
             });
         if !allow_family_reset {
             return;
@@ -8105,6 +8165,99 @@ mod tests {
             "cargo test"
         );
         assert_eq!(semantic_tool_family(&make_ctx("read", None)), "read");
+    }
+
+    #[test]
+    fn dc_wave3_verification_family_and_probe_flags() {
+        for family in [
+            "cargo test",
+            "go test",
+            "npm test",
+            "pytest",
+            "python -m pytest",
+            "python3 -m pytest",
+            "python3.11 -m pytest",
+            "python3.12 -m pytest",
+        ] {
+            assert!(is_verification_family(family), "{family}");
+        }
+        for family in ["pythonfoo -m pytest", "python3.11 -m notpytest", "cargo build"] {
+            assert!(!is_verification_family(family), "{family}");
+        }
+        for (family, flag) in [
+            ("grep", "--help"),
+            ("grep", "-h"),
+            ("grep", "--version"),
+            ("npm test", "--dry-run"),
+            ("npm test", "--dry-run=true"),
+            ("cargo test", "--list"),
+            ("pytest", "--collect-only"),
+            ("pytest", "--collect-only=tests"),
+            ("cargo test", "--no-run"),
+            ("pytest", "--fixtures"),
+            ("pytest", "--markers"),
+            ("pytest", "--cache-show"),
+            ("pytest", "-V"),
+            ("pytest", "--co"),
+            ("pytest", "-o"),
+            ("npm test", "--script-shell=true"),
+            ("go test", "-n"),
+            ("cargo test", "--config=build.rustc-wrapper=/bin/true"),
+        ] {
+            assert!(is_probe_word(family, flag), "{family}: {flag}");
+        }
+        assert!(!is_probe_word("cargo test", "--lib"));
+        assert!(!is_probe_word("pytest", "-q"));
+        // Ordinary non-verification commands must NOT be locked out by runner-specific flags.
+        assert!(!is_probe_word("grep", "-n"));
+        assert!(!is_probe_word("head", "-n"));
+        assert!(!is_probe_word("gcc", "-o"));
+        assert!(!is_probe_word("rustc", "-o"));
+        assert!(!is_probe_word("sh", "-c"));
+        assert_eq!(
+            first_unquoted_shell_segment(
+                r#"FOO="a;b" cargo test && echo done"#,
+                mehh_execpolicy::ShellDialect::Posix,
+            ),
+            r#"FOO="a;b" cargo test "#
+        );
+        // On PowerShell, trailing `\` is a literal path separator, not an escape for `"`.
+        assert_eq!(
+            first_unquoted_shell_segment(
+                r#"Get-Content "C:\dir\" && echo done"#,
+                mehh_execpolicy::ShellDialect::PowerShell,
+            ),
+            r#"Get-Content "C:\dir\" "#
+        );
+        // Universal dry-run / list flags stay blocked on non-core commands.
+        for (family, flag) in [
+            ("npm run", "--dry-run"),
+            ("npm run", "--dry-run=true"),
+            ("cargo nextest", "--list"),
+            ("cargo nextest", "--list=full"),
+            ("git push", "--dry-run"),
+        ] {
+            assert!(is_probe_word(family, flag), "{family}: {flag}");
+        }
+        // PowerShell backtick escapes `" and `;, and unquoted newlines split segments.
+        assert_eq!(
+            first_unquoted_shell_segment(
+                "Write-Host \"a`\" && b\"",
+                mehh_execpolicy::ShellDialect::PowerShell,
+            ),
+            "Write-Host \"a`\" && b\""
+        );
+        assert_eq!(
+            first_unquoted_shell_segment(
+                "Write-Host a`;b",
+                mehh_execpolicy::ShellDialect::PowerShell,
+            ),
+            "Write-Host a`;b"
+        );
+        assert_eq!(
+            first_unquoted_shell_segment("VAR=1\ncargo test", mehh_execpolicy::ShellDialect::Posix),
+            "VAR=1"
+        );
     }
 
     #[test]

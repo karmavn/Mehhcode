@@ -845,10 +845,13 @@ async fn run_async_cli(
     }
     drop(boot);
     run_res?;
+    if interrupted {
+        return Ok(Some(130));
+    }
     if let Some(err) = summary_write_err {
         anyhow::bail!("Failed to write benchmark summary: {err}");
     }
-    Ok(interrupted.then_some(130))
+    Ok(None)
 }
 
 fn prepare_print_prompt_args(
@@ -2399,6 +2402,45 @@ mod tests {
         assert!(validate_bench_summary_mode(true, false).is_ok());
         assert!(validate_bench_summary_mode(false, true).is_ok());
         assert!(validate_bench_summary_mode(false, false).is_ok());
+    }
+
+    #[test]
+    fn dc_summary_invalid_bench_trial_env_returns_zero() {
+        struct RestoreVar {
+            key: &'static str,
+            prev: Option<String>,
+        }
+        impl Drop for RestoreVar {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.prev {
+                    std::env::set_var(self.key, v);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+        let _guard = crate::bootstrap::tests::ENV_LOCK.blocking_lock();
+        let _restore = RestoreVar {
+            key: "MEHH_BENCH_TRIAL",
+            prev: std::env::var("MEHH_BENCH_TRIAL").ok(),
+        };
+        let args = CliArgs::try_parse_from(["mehh", "--provider", "faux"]).unwrap();
+        let ledger = Arc::new(mehh_coding_agent::usage_ledger::SessionUsageLedger::new());
+        let model = mehh_ai::faux_model();
+        let settings = Settings::default();
+        for (raw, expected) in [("abc", 0), ("0", 0), ("-1", 0), ("3", 3), ("", 1)] {
+            std::env::set_var("MEHH_BENCH_TRIAL", raw);
+            let row = bench_summary::build_summary(
+                &args,
+                &model,
+                &settings,
+                mehh_coding_agent::HarnessProfile::Guided,
+                &ledger,
+                0,
+                std::time::Instant::now(),
+            );
+            assert_eq!(row["trial"], expected, "MEHH_BENCH_TRIAL={raw:?}");
+        }
     }
 }
 

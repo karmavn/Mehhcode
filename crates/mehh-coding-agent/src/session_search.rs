@@ -940,6 +940,27 @@ fn execute_search_spill(
             ));
         }
 
+        #[cfg(windows)]
+        let file = {
+            let file = mehh_sandbox::open_file_nofollow_read(&canon_file)
+                .map_err(|e| format!("Failed opening spill file '{}': {e}", canon_file.display()))?;
+            mehh_sandbox::verify_private_file_handle(&file)
+                .map_err(|e| format!("Refusing spill file '{}': {e}", canon_file.display()))?;
+            file
+        };
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(mehh_sandbox::o_nofollow_flag())
+                .open(&canon_file)
+                .map_err(|e| format!("Failed opening spill file '{}': {e}", canon_file.display()))?;
+            mehh_sandbox::verify_private_file_handle(&file)
+                .map_err(|e| format!("Refusing spill file '{}': {e}", canon_file.display()))?;
+            file
+        };
+        #[cfg(not(any(unix, windows)))]
         let file = File::open(&canon_file)
             .map_err(|e| format!("Failed opening spill file '{}': {e}", canon_file.display()))?;
         let mut buf = Vec::new();

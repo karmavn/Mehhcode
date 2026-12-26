@@ -28,10 +28,6 @@ pub enum SpillAccessHint {
 }
 
 impl SpillAccessHint {
-    pub fn can_spill(self) -> bool {
-        !matches!(self, Self::Disabled)
-    }
-
     fn to_u8(self) -> u8 {
         match self {
             Self::EagerSessionSearch => 0,
@@ -120,7 +116,11 @@ pub fn is_valid_shell_spill_filename(name: &str) -> bool {
 /// or any path containing a `sessions` segment under spill storage).
 pub fn looks_like_shell_spill_target(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.starts_with("shell-") {
+    if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"shell-"))
+    {
         return true;
     }
     let path = Path::new(trimmed);
@@ -155,7 +155,7 @@ fn open_file_nofollow_read_unix(path: &Path) -> std::io::Result<std::fs::File> {
         ));
     }
     let file = opts.open(path)?;
-    verify_private_file_handle_unix(&file)?;
+    mehh_sandbox::verify_private_file_handle(&file)?;
     Ok(file)
 }
 
@@ -185,32 +185,6 @@ fn verify_private_dir_unix(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn verify_private_file_handle_unix(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    let meta = file.metadata()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Refusing symlink or non-regular spill file",
-        ));
-    }
-    if meta.uid() != current_euid() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Refusing spill file owned by another user",
-        ));
-    }
-    if (meta.mode() & 0o077) != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Refusing spill file with group/world permissions",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(windows)]
 fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
@@ -225,7 +199,7 @@ fn component_eq_ignore_case(a: Component<'_>, b: Component<'_>) -> bool {
 }
 
 #[cfg(windows)]
-fn matching_profile_root(target: &Path) -> Option<PathBuf> {
+pub(crate) fn matching_profile_root(target: &Path) -> Option<PathBuf> {
     let norm_target = strip_windows_verbatim_prefix(target);
     let target_comps: Vec<Component<'_>> = norm_target.components().collect();
     if target_comps
@@ -257,13 +231,31 @@ fn matching_profile_root(target: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn verify_no_reparse_from_root(root: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn verify_no_reparse_from_root(root: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::MetadataExt;
 
     let norm_root = strip_windows_verbatim_prefix(root);
     let norm_target = strip_windows_verbatim_prefix(target);
+    match std::fs::symlink_metadata(&norm_root) {
+        Ok(root_meta) => {
+            if (root_meta.file_attributes() & 0x400) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing reparse point at spill root",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let root_len = norm_root.components().count();
     let target_comps: Vec<Component<'_>> = norm_target.components().collect();
+    if target_comps.len() < root_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing spill path shorter than spill root",
+        ));
+    }
     let mut cur = norm_root;
     for comp in &target_comps[root_len..] {
         if !matches!(comp, Component::Normal(_)) {
@@ -313,11 +305,17 @@ fn verify_and_optionally_create_dir(path: &Path, create: bool) -> std::io::Resul
     }
     #[cfg(windows)]
     {
-        if create && std::fs::symlink_metadata(path).is_err() {
-            match mehh_sandbox::create_restricted_dir(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
+        if create {
+            if let Err(e) = std::fs::symlink_metadata(path) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    match crate::web::output::create_restricted_dir_recursive_windows(path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    return Err(e);
+                }
             }
         }
         verify_windows_dir_component(path)
@@ -422,6 +420,19 @@ impl SessionSpillRegistry {
         self.hint_override.store(raw, Ordering::Release);
     }
 
+    /// Returns whether `base_spill_dir` is eligible under the active platform's root policy
+    /// (prevents buffering/redacting up to 4 MiB in RAM only to fail `store()` with `PermissionDenied`).
+    pub fn supports_spill_root(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matching_profile_root(&self.base_spill_dir).is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     /// Returns the active session access hint, falling back to `tool_hint` when unset.
     pub fn effective_hint(&self, tool_hint: SpillAccessHint) -> SpillAccessHint {
         SpillAccessHint::from_u8(self.hint_override.load(Ordering::Acquire)).unwrap_or(tool_hint)
@@ -519,6 +530,29 @@ impl SessionSpillRegistry {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
         }
+        #[cfg(unix)]
+        let created_identity: FileIdentity = {
+            use std::os::unix::fs::MetadataExt;
+            match file.metadata() {
+                Ok(meta) => (meta.dev(), meta.ino()),
+                Err(err) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            }
+        };
+        #[cfg(windows)]
+        let created_identity: FileIdentity = match mehh_sandbox::file_handle_identity(&file) {
+            Ok(id) => id,
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        #[cfg(not(any(unix, windows)))]
+        let created_identity: FileIdentity = ();
         drop(file);
 
         if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
@@ -534,12 +568,21 @@ impl SessionSpillRegistry {
             }
         };
         drop(verified_file);
+        if identity != created_identity {
+            // `final_path` lives inside the handle-verified user-private session dir.
+            let _ = std::fs::remove_file(&final_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Shell spill file identity changed during publish",
+            ));
+        }
 
         let now = (self.clock)();
         let to_delete = {
             let mut st = mehh_ai::lock_recover(&self.state);
             if st.revoked {
                 let _ = std::fs::remove_file(&final_path);
+                let _ = std::fs::remove_dir(&self.session_dir);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "Shell spill registry was revoked during store",
@@ -657,7 +700,7 @@ impl SessionSpillRegistry {
             ));
         }
         if let Some(entry) = st.entries.get_mut(path) {
-            entry.last_read_at = now;
+            entry.last_read_at = entry.last_read_at.max(now);
         }
         Ok(buf)
     }
@@ -677,6 +720,34 @@ impl SessionSpillRegistry {
         };
         for path in to_remove {
             let _ = std::fs::remove_file(path);
+        }
+        // Sweep orphaned `.tmp-*` / `shell-*.log` regular files left by interrupted stores
+        // only when the session directory chain passes reparse/ownership checks.
+        if self.verify_dir_chain(false).is_ok() {
+            if let Ok(entries) = std::fs::read_dir(&self.session_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if !(name_str.starts_with(".tmp-") || is_valid_shell_spill_filename(&name_str)) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if (meta.file_attributes() & 0x400) != 0 {
+                            continue;
+                        }
+                    }
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
         let _ = std::fs::remove_dir(&self.session_dir);
     }
@@ -972,5 +1043,82 @@ mod tests {
         assert!(!is_valid_session_id_hash(""));
         assert!(!is_valid_session_id_hash("deadbeef"));
         assert!(!is_valid_session_id_hash(&"A".repeat(64)));
+    }
+
+    #[test]
+    fn dc_spill_revoke_sweeps_orphans_and_root_eligibility_is_checked() {
+        let base = PrivateSpillBase::new("revoke_orphans");
+        let ws = crate::TempTestDir::new("dc_spill_revoke_ws");
+        let reg = SessionSpillRegistry::new_with_base_dir(
+            fake_hash('c'),
+            ws.path(),
+            base.path.clone(),
+        )
+        .unwrap();
+        assert!(reg.supports_spill_root());
+        let p = reg.store(b"tracked").unwrap();
+        let orphan_tmp = reg.session_dir().join(format!(".tmp-99-{}", Uuid::new_v4()));
+        let orphan_log = reg
+            .session_dir()
+            .join(format!("shell-99-{}.log", Uuid::new_v4()));
+        std::fs::write(&orphan_tmp, b"partial").unwrap();
+        std::fs::write(&orphan_log, b"orphan").unwrap();
+        reg.revoke();
+        assert!(!p.exists());
+        assert!(!orphan_tmp.exists());
+        assert!(!orphan_log.exists());
+        assert!(!reg.session_dir().exists());
+
+        #[cfg(windows)]
+        {
+            let outside_base = PathBuf::from(r"C:\__mehh_outside_profile_spill_check__");
+            let ineligible = SessionSpillRegistry::new_with_base_dir(
+                fake_hash('d'),
+                ws.path(),
+                outside_base,
+            )
+            .unwrap();
+            assert!(!ineligible.supports_spill_root());
+        }
+    }
+
+    #[test]
+    fn dc_spill_last_read_at_is_monotonic_under_clock_skew() {
+        use std::sync::atomic::AtomicU64;
+        let base = PrivateSpillBase::new("mono_clock");
+        let ws = crate::TempTestDir::new("dc_spill_mono_ws");
+        let secs = Arc::new(AtomicU64::new(1000));
+        let secs_cb = Arc::clone(&secs);
+        let reg = SessionSpillRegistry::new_with_base_dir(
+            fake_hash('e'),
+            ws.path(),
+            base.path.clone(),
+        )
+        .unwrap()
+        .with_clock(Arc::new(move || {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(secs_cb.load(Ordering::SeqCst))
+        }));
+
+        let p1 = reg.store(b"one").unwrap();
+        secs.store(2000, Ordering::SeqCst);
+        let _ = reg.read_owned(&p1, ws.path()).unwrap();
+        // Jump clock backwards — `last_read_at` must stay at 2000.
+        secs.store(1200, Ordering::SeqCst);
+        let _ = reg.read_owned(&p1, ws.path()).unwrap();
+        // Verify recorded timestamp did not regress below 2000.
+        let st = mehh_ai::lock_recover(&reg.state);
+        assert_eq!(
+            st.entries.get(&p1).unwrap().last_read_at,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(2000)
+        );
+    }
+
+    #[test]
+    fn dc_spill_looks_like_shell_spill_target_is_utf8_safe() {
+        assert!(!looks_like_shell_spill_target("a中中"));
+        assert!(!looks_like_shell_spill_target("é中中"));
+        assert!(looks_like_shell_spill_target("SHELL-1.log"));
+        assert!(looks_like_shell_spill_target("shell-1.log"));
+        assert!(looks_like_shell_spill_target("  shell-99-foo.log"));
     }
 }

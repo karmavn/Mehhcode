@@ -646,10 +646,76 @@ pub fn spill_dir() -> PathBuf {
     {
         unix_spill_dir()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_spill_dir()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::env::temp_dir().join("mehh-web-fetch")
     }
+}
+
+#[cfg(windows)]
+fn windows_spill_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        return PathBuf::from(local).join("mehh").join("web-fetch");
+    }
+    std::env::temp_dir().join("mehh-web-fetch")
+}
+
+/// Creates `path` and any missing parent directories on Windows using restricted DACLs,
+/// without modifying ACLs on directories that already exist.
+#[cfg(windows)]
+pub(crate) fn create_restricted_dir_recursive_windows(path: &std::path::Path) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur);
+                match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() && parent != cur => cur = parent,
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match mehh_sandbox::create_restricted_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_web_spill_ancestors(dir: &std::path::Path) -> std::io::Result<()> {
+    if let Some(root) = crate::session_spill::matching_profile_root(dir) {
+        return crate::session_spill::verify_no_reparse_from_root(&root, dir);
+    }
+    use std::os::windows::fs::MetadataExt;
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if (meta.file_attributes() & 0x400) != 0 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing reparse point in web fetch spill path",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -697,6 +763,13 @@ fn prune_spill_dir(dir: &std::path::Path, preserve: Option<&std::path::Path>) {
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (meta.file_attributes() & 0x400) != 0 {
+                continue;
+            }
         }
         let modified = meta.modified().unwrap_or(now);
         if now.duration_since(modified).is_ok_and(|age| age > SPILL_MAX_AGE) {
@@ -784,7 +857,30 @@ fn reuse_or_write_spill(content: &str, extension: &str, source_url: Option<&str>
                     // The cached page is already in memory. Compare exact bytes,
                     // bounded even if another writer grows the file after stat.
                     let mut actual = Vec::with_capacity(content.len());
-                    let matches = std::fs::File::open(path)
+                    #[cfg(windows)]
+                    let open_res = verify_windows_web_spill_ancestors(&dir)
+                        .and_then(|()| mehh_sandbox::open_dir_nofollow(&dir))
+                        .and_then(|dir_handle| mehh_sandbox::verify_private_dir_handle(&dir_handle))
+                        .and_then(|()| mehh_sandbox::open_file_nofollow_read(path))
+                        .and_then(|file| {
+                            mehh_sandbox::verify_private_file_handle(&file)?;
+                            Ok(file)
+                        });
+                    #[cfg(unix)]
+                    let open_res = {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(mehh_sandbox::o_nofollow_flag())
+                            .open(path)
+                            .and_then(|file| {
+                                mehh_sandbox::verify_private_file_handle(&file)?;
+                                Ok(file)
+                            })
+                    };
+                    #[cfg(not(any(unix, windows)))]
+                    let open_res = std::fs::File::open(path);
+                    let matches = open_res
                         .and_then(|file| {
                             let opened = file.metadata()?;
                             #[cfg(unix)]
@@ -902,7 +998,46 @@ fn write_spill_file_with_url(
         path
     };
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let path = {
+        use std::io::Write;
+        let dir = spill_dir();
+        verify_windows_web_spill_ancestors(&dir)
+            .map_err(|e| format!("Refusing web fetch spill directory: {e}"))?;
+        if let Err(e) = std::fs::symlink_metadata(&dir) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                match create_restricted_dir_recursive_windows(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(format!("Failed creating web fetch spill directory: {e}"))
+                    }
+                }
+            } else {
+                return Err(format!("Refusing web fetch spill directory: {e}"));
+            }
+        }
+        verify_windows_web_spill_ancestors(&dir)
+            .map_err(|e| format!("Refusing web fetch spill directory: {e}"))?;
+        let dir_handle = mehh_sandbox::open_dir_nofollow(&dir)
+            .map_err(|e| format!("Refusing web fetch spill directory: {e}"))?;
+        mehh_sandbox::verify_private_dir_handle(&dir_handle)
+            .map_err(|e| format!("Refusing web fetch spill directory: {e}"))?;
+
+        let path = dir.join(&filename);
+        let mut file = mehh_sandbox::create_restricted_file(&path)
+            .map_err(|e| format!("Failed creating web fetch spill file: {e}"))?;
+        if let Err(e) = file.write_all(content.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Failed writing web fetch spill file: {e}"));
+        }
+        drop(file);
+        prune_spill_dir(&dir, Some(&path));
+        path
+    };
+
+    #[cfg(not(any(unix, windows)))]
     let path = {
         use std::io::Write;
         let dir = spill_dir();
@@ -912,14 +1047,6 @@ fn write_spill_file_with_url(
             .map_err(|e| format!("Failed inspecting web fetch spill directory: {e}"))?;
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Err("Refusing web fetch spill directory: not a regular directory".to_string());
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if dir_meta.file_attributes() & 0x400 != 0 {
-                return Err("Refusing web fetch spill directory: reparse point".into());
-            }
         }
         prune_spill_dir(&dir, None);
 

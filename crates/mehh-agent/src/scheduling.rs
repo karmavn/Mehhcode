@@ -188,6 +188,11 @@ pub fn normalize_web_host(url_str: Option<&str>) -> Option<String> {
     };
     let host = if let Some(rest) = host_port.strip_prefix('[') {
         rest.split_once(']')?.0
+    } else if host_port.matches(':').count() >= 2 {
+        // Bare IPv6 literal (e.g. normalized output re-fed as input): the
+        // whole value is the host, never a host:port split. Without this,
+        // "::1" re-normalizes to ":" and the host bucket key changes.
+        host_port
     } else {
         match host_port.rsplit_once(':') {
             Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
@@ -540,6 +545,19 @@ mod tests {
             normalize_web_host(Some("http://[::1]:8080/api")),
             Some("::1".to_string())
         );
+        // Idempotent: normalized output re-fed as input must be a fixed point
+        // (callers re-normalize the returned host key).
+        for url in [
+            "http://[::1]:8080/api",
+            "http://[2001:DB8::1]:443/api",
+            "https://Example.COM:443/path",
+            "::1",
+            "2001:db8::1",
+        ] {
+            let once = normalize_web_host(Some(url)).expect("host");
+            let twice = normalize_web_host(Some(&once)).expect("host");
+            assert_eq!(twice, once, "normalize must be idempotent for {url}");
+        }
         assert_eq!(normalize_web_host(None), None);
         assert_eq!(normalize_web_host(Some("")), None);
     }

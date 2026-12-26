@@ -101,6 +101,7 @@ class RunnerTests(unittest.TestCase):
         behavior_argv=None,
         build_variant=None,
         missing_data=False,
+        raw_harness_profile="auto",
     ):
         return {
             "schema_version": 1,
@@ -124,6 +125,7 @@ class RunnerTests(unittest.TestCase):
             "incomplete_calls": incomplete_calls,
             "binary_digest": binary_digest,
             "behavior_argv": list(behavior_argv if behavior_argv is not None else ["--harness-profile", "auto"]),
+            "raw_harness_profile": raw_harness_profile,
             "build_variant": build_variant,
             "missing_data": missing_data,
         }
@@ -499,6 +501,294 @@ class RunnerTests(unittest.TestCase):
         manifest = load_manifest(manifest_path)
         self.assertEqual(manifest["dev"]["path"], "dev.jsonl")
         self.assertEqual((manifest_path.parent / manifest["dev"]["path"]).resolve(), (BENCH_DIR / "dev.jsonl").resolve())
+
+    def _micro_payload(self, wall_200, loop_alloc_200, session_alloc_200=0):
+        from micro import summarize_micro
+
+        rows = []
+        for t in (10, 50, 100, 200):
+            for _ in range(7):
+                rows.append({
+                    "turns": t,
+                    "provider_calls": t,
+                    "owned_calls": 0,
+                    "retained_requests": 0,
+                    "wall_ms": wall_200 if t == 200 else 100.0,
+                    "session": {
+                        "cow_clones": 0,
+                        "explicit_clones": 0,
+                        "growths": 1,
+                        "allocations": session_alloc_200 if t == 200 else 0,
+                    },
+                    "loop": {
+                        "cow_clones": 0,
+                        "explicit_clones": 0,
+                        "growths": 1,
+                        "allocations": loop_alloc_200 if t == 200 else 0,
+                    },
+                    "measurement_points": ["session.cow", "loop.alloc"],
+                })
+        return summarize_micro(rows)
+
+    def test_dc_wave5_perf_gate_recomputes_summary_from_raw(self):
+        from run import perf_gate
+
+        ref = self._micro_payload(1000.0, 200)
+        tampered = self._micro_payload(1000.0, 200)
+        tampered["summary"]["200"]["median_wall_ms"] = 1.0
+        with self.assertRaises(ValueError):
+            perf_gate(ref, tampered)
+
+    def test_dc_wave5_perf_gate_loop_half_ratio(self):
+        from run import perf_gate
+
+        ref = self._micro_payload(1000.0, 200)
+        cand = self._micro_payload(700.0, 150)
+        result = perf_gate(ref, cand)
+        self.assertFalse(result["pass"], result)
+        self.assertTrue(any("loop.allocations" in r and "0.50x" in r for r in result["reasons"]), result)
+
+    def test_dc_wave5_score_trial_validates_usage_map(self):
+        from harbor_agent import score_harbor_trial
+
+        sidecar = {
+            "schema_version": 1,
+            "incomplete_calls": 0,
+            "usage": {"evil": {"input": 1, "cached": 0, "cache_write": 0, "output": 1, "cost_usd": 1.0}},
+        }
+        scored = score_harbor_trial(sidecar=sidecar, reward=1.0, verifier_ok=True)
+        self.assertTrue(scored["missing_data"])
+        sidecar["usage"] = {"main": {"input": 1, "cached": 0, "cache_write": 0, "output": 1, "cost_usd": 1.0}}
+        scored_ok = score_harbor_trial(sidecar=sidecar, reward=1.0, verifier_ok=True)
+        self.assertFalse(scored_ok["missing_data"])
+
+    def test_dc_wave5_gate_requires_nonempty_tier_and_valid_sidecar(self):
+        from run import gate
+
+        bad_tier = [(self._trial(task_id="t1", tier="", rounds=1),
+                     self._trial(task_id="t1", tier="", rounds=1, binary_digest="sha256:b"))]
+        with self.assertRaises(ValueError):
+            gate("3", bad_tier, regression_thresholds={"score_pp": 1, "cost_per_solved_pct": 5}, resamples=10)
+        bad_usage = self._trial(task_id="t1", rounds=1)
+        bad_usage["usage"] = {"evil": {"input": 1, "cached": 0, "cache_write": 0, "output": 1, "cost_usd": 1.0}}
+        with self.assertRaises(ValueError):
+            gate("3", [(bad_usage, self._trial(task_id="t1", rounds=1, binary_digest="sha256:b"))],
+                 regression_thresholds={"score_pp": 1, "cost_per_solved_pct": 5}, resamples=10)
+
+    def test_dc_wave5_mandatory_behavioral_fields_and_strict_flags(self):
+        from run import _verify_behavioral_flags
+
+        resolved = {"profile": "minimal", "no_mcp": True, "extra_argv": []}
+        base = {"raw_harness_profile": "minimal",
+                "behavior_argv": ["-p", "--harness-profile", "minimal", "--no-mcp"]}
+        _verify_behavioral_flags(base, resolved, "test")
+        with self.assertRaises(ValueError):
+            _verify_behavioral_flags({"behavior_argv": base["behavior_argv"]}, resolved, "test")
+        with self.assertRaises(ValueError):
+            _verify_behavioral_flags({"raw_harness_profile": "minimal"}, resolved, "test")
+        with self.assertRaises(ValueError):
+            _verify_behavioral_flags(
+                {**base, "behavior_argv": [*base["behavior_argv"], "--bogus-flag", "x"]},
+                resolved, "test")
+
+    def test_dc_wave5_extract_behavioral_argv_canonicalizes_equals(self):
+        from harbor_agent import extract_behavioral_argv
+        from run import check_distinct_artifacts
+
+        self.assertEqual(
+            extract_behavioral_argv(["mehh", "--tools=bash", "--mode", "json"]),
+            ["--tools", "bash", "--mode", "json"],
+        )
+        a = self._trial(task_id="t1", binary_digest="sha256:same", behavior_argv=["--tools=bash"])
+        b = self._trial(task_id="t1", binary_digest="sha256:same", behavior_argv=["--tools", "bash"])
+        with self.assertRaises(ValueError):
+            check_distinct_artifacts([(a, b)])
+
+    def test_dc_wave5_reserved_names_and_ads_rejected(self):
+        import tempfile
+
+        import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for bad in ("CON", "con.txt", "dir/NUL", "file.txt:stream", "a:b"):
+                with self.subTest(path=bad):
+                    with self.assertRaises(ValueError):
+                        run._resolve_contained_path(base, bad, "test")
+            with self.assertRaises(ValueError):
+                run._safe_bench_dir("CON")
+            with self.assertRaises(ValueError):
+                run._safe_bench_dir("aux")
+
+    def test_dc_wave5_raw_metrics_type_tightening(self):
+        import run
+
+        raw = dict(schema_version=1, task_id="t1", trial=1, model="m", provider="p",
+                   tier="standard", build_variant=None, raw_harness_profile="auto",
+                   effective_harness_profile="guided", solved=None, exit_status=0,
+                   incomplete_calls=0, wall_ms=10, peak_rss_mb=24.0, turns=2,
+                   compactions=1, repetition_loop_events=0, semantic_loop_events=3,
+                   usage={"main": dict(input=100, cached=20, cache_write=5, output=40, cost_usd=0.25)})
+        run._raw_metrics(raw)
+        for mutate in (
+            lambda r: r.update(schema_version=2),
+            lambda r: r.update(solved="yes"),
+            lambda r: r.update(model=""),
+            lambda r: r.update(model=123),
+            lambda r: r.update(task_id=""),
+        ):
+            bad = dict(raw)
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                run._raw_metrics(bad)
+
+    def test_dc_wave5_windows_peak_rss_pid_guard(self):
+        from harbor_agent import windows_peak_rss_mb
+
+        self.assertIsNone(windows_peak_rss_mb(0x1_0000_0000))
+        self.assertIsNone(windows_peak_rss_mb(0))
+
+    def test_dc_wave5_micro_strips_bench_variant_env(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import micro
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(returncode=3, stdout="", stderr="")
+
+        with patch.dict(os.environ, {"MEHH_BENCH_VARIANT": "verify", "PATH": "/bin"}), \
+                patch.object(micro.subprocess, "run", fake_run):
+            with self.assertRaises(SystemExit):
+                micro.run_micro(Path(tempfile.gettempdir()))
+        self.assertIsNotNone(captured.get("env"))
+        self.assertNotIn("MEHH_BENCH_VARIANT", captured["env"])
+        self.assertEqual(captured["env"].get("PATH"), "/bin")
+
+    def test_verify_behavioral_flags_strict_profile_values_and_duplicates(self):
+        import run
+
+        resolved = {"profile": "minimal", "no_mcp": True, "extra_argv": []}
+        good = {
+            "raw_harness_profile": "minimal",
+            "behavior_argv": ["--harness-profile", "minimal", "--no-mcp", "--model", "claude-sonnet-5-5"],
+        }
+        run._verify_behavioral_flags(good, resolved, "good")
+
+        for bad_argv in (
+            ["--no-mcp", "--model", "claude-sonnet-5-5"],
+            ["--harness-profile", "minimal", "--model", "--no-mcp"],
+            ["--harness-profile", "minimal", "--no-mcp", "--model", "a", "--model", "b"],
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {bad_argv!r}"):
+                run._verify_behavioral_flags(
+                    {"raw_harness_profile": "minimal", "behavior_argv": bad_argv},
+                    resolved,
+                    "bad",
+                )
+
+    def test_raw_metrics_rejects_unknown_raw_harness_profile_and_pilot_traversal(self):
+        import argparse
+        import run
+
+        bad = dict(
+            schema_version=1, task_id="t1", trial=1, model="m", provider="p",
+            tier="standard", build_variant="A", raw_harness_profile="bogus",
+            effective_harness_profile="minimal", solved=None, exit_status=0,
+            wall_ms=10, peak_rss_mb=1.0, turns=1, compactions=0,
+            repetition_loop_events=0, semantic_loop_events=0,
+            usage={"main": dict(input=1, cached=0, cache_write=0, output=1, cost_usd=0.0)},
+        )
+        with self.assertRaises(ValueError):
+            run._raw_metrics(bad)
+
+        for bad_task in ("../escape", "a/b", "a\\b", "CON", "task "):
+            with self.assertRaises(ValueError, msg=f"should reject {bad_task!r}"):
+                run._pilot_output_dir(
+                    argparse.Namespace(stage="A", variant="mehh", tier="standard", task_id=bad_task, trial=1)
+                )
+
+    def test_cmd_freeze_blocks_non_ready_manifest(self):
+        import argparse
+        import json
+        import tempfile
+        import run
+
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "manifest.json"
+            mpath.write_text(json.dumps({"status": "PENDING", "blocked_reasons": []}), encoding="utf-8")
+            rc = run._cmd_freeze(argparse.Namespace(manifest=mpath, stage="A"))
+            self.assertEqual(rc, 2)
+
+    def test_verify_behavioral_flags_no_mcp_equals_extra_value_and_tools_equals(self):
+        import run
+
+        resolved = {"profile": "minimal", "no_mcp": True, "extra_argv": ["--tools=bash", "--custom-flag"]}
+        with self.assertRaises(ValueError):
+            run._verify_behavioral_flags(
+                {
+                    "raw_harness_profile": "minimal",
+                    "behavior_argv": ["--harness-profile", "minimal", "--no-mcp=false", "--tools", "bash", "--custom-flag"],
+                },
+                resolved,
+                "no_mcp_false",
+            )
+        with self.assertRaises(ValueError):
+            run._verify_behavioral_flags(
+                {
+                    "raw_harness_profile": "minimal",
+                    "behavior_argv": ["--harness-profile", "minimal", "--no-mcp", "--tools", "bash", "--model", "--custom-flag"],
+                },
+                resolved,
+                "smuggled_extra",
+            )
+        run._verify_behavioral_flags(
+            {
+                "raw_harness_profile": "minimal",
+                "behavior_argv": ["--harness-profile", "minimal", "--no-mcp", "--tools", "bash", "--custom-flag"],
+            },
+            resolved,
+            "tools_eq_good",
+        )
+
+    def test_pilot_output_dir_validates_tier_and_trial_and_micro_checks_before_spawn(self):
+        import argparse
+        import tempfile
+        from unittest.mock import patch
+        import micro
+        import run
+
+        for bad_tier in ("a/b", "CON", "unknown"):
+            with self.assertRaises(ValueError):
+                run._pilot_output_dir(
+                    argparse.Namespace(stage="A", variant="mehh", tier=bad_tier, task_id="t1", trial=1)
+                )
+        for bad_trial in (0, -1, True, "1"):
+            with self.assertRaises(ValueError):
+                run._pilot_output_dir(
+                    argparse.Namespace(stage="A", variant="mehh", tier="standard", task_id="t1", trial=bad_trial)
+                )
+
+        # Verify micro.run_micro rejects symlink/reparse out_dir BEFORE spawning cargo test.
+        with tempfile.TemporaryDirectory() as td:
+            link_path = Path(td) / "out_link"
+            called = False
+
+            def fake_run(*_a, **_kw):
+                nonlocal called
+                called = True
+                raise AssertionError("cargo test must not run for unsafe out_dir")
+
+            with patch.object(micro, "assert_not_symlink_or_reparse", side_effect=ValueError("unsafe")), \
+                    patch.object(micro.subprocess, "run", fake_run):
+                with self.assertRaises(ValueError):
+                    micro.run_micro(link_path)
+            self.assertFalse(called)
 
 
 if __name__ == "__main__":

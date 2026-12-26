@@ -2082,7 +2082,8 @@ fn current_process_user_sid() -> std::io::Result<String> {
 
 /// Replaces a file's DACL with a protected DACL granting full access only to the current user.
 ///
-/// The caller must hold `WRITE_DAC` permission on `file` (e.g., via [`create_restricted_file`]).
+/// The caller must explicitly open `file` with `WRITE_DAC` permission (not via
+/// [`create_restricted_file`], which omits `WRITE_DAC`).
 pub fn restrict_file_to_current_user(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
 
@@ -2171,9 +2172,10 @@ struct AccessAllowedAceHeader {
 }
 
 /// Atomically creates a new file at `path` restricted exclusively to the current user before any bytes are written.
+/// Explicitly sets the owner to the current token user so elevated Administrator sessions match `verify_private_file_handle`.
 pub fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
     let user_sid = current_process_user_sid()?;
-    let sd = sddl_to_security_descriptor(&format!("D:P(A;;FA;;;{user_sid})"))
+    let sd = sddl_to_security_descriptor(&format!("O:{user_sid}D:P(A;;FA;;;{user_sid})"))
         .ok_or_else(|| std::io::Error::other("Failed to build private file security descriptor"))?;
     let mut sa = SecurityAttributes {
         n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
@@ -2185,7 +2187,7 @@ pub fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_GENERIC_WRITE | WRITE_DAC,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
             0,
             &mut sa,
             CREATE_NEW,
@@ -2198,11 +2200,6 @@ pub fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
     // SAFETY: `raw` was just validated non-null and not `INVALID_HANDLE_VALUE`.
     let file = std::fs::File::from(unsafe { StdOwnedHandle::from_raw_handle(raw.cast()) });
-    if let Err(err) = restrict_file_to_current_user(&file) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(err);
-    }
     Ok(file)
 }
 
@@ -2210,7 +2207,7 @@ pub fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// Does not modify ACLs of existing directories.
 pub fn create_restricted_dir(path: &Path) -> std::io::Result<()> {
     let user_sid = current_process_user_sid()?;
-    let sd = sddl_to_security_descriptor(&format!("D:P(A;OICI;FA;;;{user_sid})")).ok_or_else(|| {
+    let sd = sddl_to_security_descriptor(&format!("O:{user_sid}D:P(A;OICI;FA;;;{user_sid})")).ok_or_else(|| {
         std::io::Error::other("Failed to build private directory security descriptor")
     })?;
     let mut sa = SecurityAttributes {
@@ -2289,7 +2286,7 @@ pub fn open_file_nofollow_read(path: &Path) -> std::io::Result<std::fs::File> {
         CreateFileW(
             wide.as_ptr(),
             GENERIC_READ | READ_CONTROL,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             std::ptr::null_mut(),
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT,
@@ -2491,6 +2488,12 @@ pub fn verify_private_file_handle(file: &std::fs::File) -> std::io::Result<()> {
             "Expected a regular file handle",
         ));
     }
+    if info.n_number_of_links != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing hardlinked spill file",
+        ));
+    }
     let user_sid = current_process_user_sid()?;
     let (owner, dacl, _sd_guard) = inspect_handle_owner_and_dacl(file)?;
     if !owner.eq_ignore_ascii_case(&user_sid) {
@@ -2513,21 +2516,34 @@ pub fn verify_private_file_handle(file: &std::fs::File) -> std::io::Result<()> {
 /// Reads the DACL of `path` formatted as an SDDL string.
 pub fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
     let wide = to_wide_null(path.as_os_str());
-    // SAFETY: `wide` is NUL-terminated UTF-16; opens an existing file with `READ_CONTROL` to inspect its DACL.
+    // SAFETY: `wide` is NUL-terminated UTF-16; opens an existing file with `READ_CONTROL | FILE_READ_ATTRIBUTES`
+    // to refuse reparse points and inspect its DACL.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
     };
     let Some(handle) = RawHandleGuard::new(raw) else {
         return Err(std::io::Error::last_os_error());
     };
+    // SAFETY: `ByHandleFileInformation` is a plain-old-data Win32 C struct where all-zero bits are valid.
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open for `FILE_READ_ATTRIBUTES` and `info` is properly sized.
+    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing reparse point in file_dacl_sddl",
+        ));
+    }
     let mut psd: *mut c_void = std::ptr::null_mut();
     // SAFETY: `handle` is open for `READ_CONTROL`; `psd` receives `LocalAlloc` security descriptor storage.
     let rc = unsafe {

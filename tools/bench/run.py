@@ -12,7 +12,6 @@ import json
 import math
 import os
 import random
-import stat
 import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -27,9 +26,11 @@ from harbor_agent import (
     HarborTrialError,
     REQUIRED_TOKEN_KEYS,
     VALID_CALL_KINDS,
+    assert_not_symlink_or_reparse as _assert_not_symlink_or_reparse,
     build_external_argv,
     build_mehh_argv,
     extract_behavioral_argv,
+    is_symlink_or_reparse as _is_symlink_or_reparse,
     sha256_file,
     total_cost_from_usage,
     validate_sidecar,
@@ -282,6 +283,10 @@ def check_distinct_artifacts(
                     f"Missing binary_digest on candidate Mehh trial for task {cand.get('task_id')!r}"
                 )
             same_bin = ref_bin == cand_bin
+            if "behavior_argv" not in ref or "behavior_argv" not in cand:
+                raise ValueError(
+                    f"Missing behavior_argv on Mehh trial for task {ref.get('task_id')!r}"
+                )
             ref_argv = ref.get("behavior_argv", ())
             cand_argv = cand.get("behavior_argv", ())
             for side_name, argv in (("reference", ref_argv), ("candidate", cand_argv)):
@@ -384,6 +389,20 @@ def bootstrap_paired(
 
 
 _SAFE_STAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_WINDOWS_RESERVED_STEMS = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _is_windows_reserved_name(part: str) -> bool:
+    # Windows strips trailing dots/spaces and treats CON.txt as the CON
+    # device; an NTFS ADS hides behind ':stream' in a component.
+    if ":" in part:
+        return True
+    stem = part.rstrip(" .").split(".", 1)[0].upper()
+    return stem in _WINDOWS_RESERVED_STEMS
 _RAW_FIELDS = (
     "schema_version",
     "task_id",
@@ -406,29 +425,12 @@ _RAW_FIELDS = (
     "usage",
 )
 _REQUIRED_USAGE_KEYS = (*REQUIRED_TOKEN_KEYS, "cost_usd")
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-
-
-def _is_symlink_or_reparse(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    try:
-        st = path.lstat()
-    except FileNotFoundError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attrs = getattr(st, "st_file_attributes", 0)
-    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
-
-
-def _assert_not_symlink_or_reparse(path: Path, label: str) -> None:
-    if _is_symlink_or_reparse(path):
-        raise ValueError(f"Symlink or reparse point not allowed in {label} path: {path}")
 
 
 def _safe_bench_dir(stage: str) -> Path:
     if not isinstance(stage, str) or not _SAFE_STAGE_RE.fullmatch(stage):
+        raise ValueError(f"Invalid benchmark stage name: {stage!r}")
+    if _is_windows_reserved_name(stage):
         raise ValueError(f"Invalid benchmark stage name: {stage!r}")
     bench_root = REPO_ROOT / "target" / "bench"
     target = bench_root / stage
@@ -458,6 +460,9 @@ def _resolve_contained_path(base: Path, raw_path: str, label: str) -> Path:
         if ".." in candidate.parts:
             raise ValueError(f"{label} path must not contain '..': {raw_path!r}")
         rel = candidate
+    for part in rel.parts:
+        if _is_windows_reserved_name(part):
+            raise ValueError(f"{label} path contains a reserved or ADS component: {raw_path!r}")
     cur = base
     for part in rel.parts:
         cur = cur / part
@@ -603,6 +608,14 @@ def gate(
         raise ValueError(
             f"gate() requires all paired rows to share a single tier, got {sorted(tiers, key=str)!r}"
         )
+    # Direct validation: tier must be a non-empty string and every row must
+    # be a well-formed sidecar-shaped trial (valid usage, zero incomplete).
+    tier_val = _require_non_empty(pairs[0][0], "tier", stage)
+    if not isinstance(tier_val, str):
+        raise ValueError(f"{stage} trial has non-string tier: {tier_val!r}")
+    for pair in pairs:
+        for row in pair:
+            validate_sidecar(row)
 
     check_distinct_artifacts(pairs)
     ref_rows = [r for r, _ in pairs]
@@ -668,37 +681,147 @@ def gate(
         ci = verdict['bootstrap_9875'] = bootstrap_paired(
             pairs, seed=seed, resamples=resamples, ci_level=0.9875
         )
-    if verdict['pass'] and (ci['score_ci'][0] <= -score_thr / 100 or ci['cost_ci'] is None
-                            or ci['cost_ci'][1] >= ref_cps * cost_thr / 100):
+    if verdict['pass'] and (
+        ci['score_ci'][0] <= -score_thr / 100
+        or ci['cost_ci'] is None
+        or (ref_cps > 0 and ci['cost_ci'][1] >= ref_cps * cost_thr / 100)
+        or (ref_cps == 0 and ci['cost_ci'][1] > 0)
+    ):
         verdict.update({'status': 'inconclusive', 'pass': False})
     return verdict
 
 
+_KNOWN_BEHAVIOR_FLAGS = {
+    "-p",
+    "--mode",
+    "--harness-profile",
+    "--provider",
+    "--model",
+    "--bench-summary",
+    "--session-id",
+    "--thinking",
+    "--no-mcp",
+}
+_VALUE_TAKING_BEHAVIOR_FLAGS = {
+    "--mode",
+    "--harness-profile",
+    "--provider",
+    "--model",
+    "--bench-summary",
+    "--session-id",
+    "--thinking",
+    "--tools",
+}
+_SINGLE_VALUE_BEHAVIOR_FLAGS = (
+    "--tools",
+    "--harness-profile",
+    "--provider",
+    "--model",
+    "--thinking",
+    "--mode",
+)
+
+
 def _verify_behavioral_flags(row: Mapping[str, Any], resolved: Mapping[str, Any], label: str) -> None:
-    if "raw_harness_profile" in row and row["raw_harness_profile"] != resolved["profile"]:
+    if "raw_harness_profile" not in row:
+        raise ValueError(f"{label} missing required raw_harness_profile")
+    if row["raw_harness_profile"] != resolved["profile"]:
         raise ValueError(
             f"{label} raw_harness_profile mismatch: expected {resolved['profile']!r}, got {row['raw_harness_profile']!r}"
         )
+    if "behavior_argv" not in row:
+        raise ValueError(f"{label} missing required behavior_argv")
     argv = row.get("behavior_argv")
     if argv is None:
-        return
+        raise ValueError(f"{label} missing required behavior_argv")
     if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence) or not all(isinstance(x, str) for x in argv):
         raise ValueError(f"{label} has invalid behavior_argv")
-    if resolved.get("no_mcp") and "--no-mcp" not in argv:
-        raise ValueError(f"{label} missing required '--no-mcp' flag")
+    # Strict flag parser: every flag token must be a known Mehh flag or a
+    # flag the resolved variant itself requires via extra_argv. Consume the
+    # value token of value-taking flags so values like "--no-mcp" cannot be
+    # misparsed as standalone flags.
+    if any(tok.startswith("--no-mcp=") for tok in argv):
+        raise ValueError(f"{label} '--no-mcp' must not carry a value")
+    norm_argv = extract_behavioral_argv(list(argv))
     extra = resolved.get("extra_argv") or []
-    for i in range(0, len(extra), 2):
-        flag = extra[i]
-        if i + 1 < len(extra):
-            val = extra[i + 1]
-            has_pair = any(
-                argv[j] == flag and j + 1 < len(argv) and argv[j + 1] == val
-                for j in range(len(argv))
-            ) or f"{flag}={val}" in argv
-            if not has_pair:
+    norm_extra = extract_behavioral_argv([tok for tok in extra if isinstance(tok, str)])
+    allowed_flags = _KNOWN_BEHAVIOR_FLAGS | {
+        tok.split("=", 1)[0]
+        for tok in norm_extra
+        if tok.startswith("-")
+    }
+    extra_value_flags = {
+        norm_extra[i]
+        for i in range(len(norm_extra) - 1)
+        if norm_extra[i].startswith("-") and not norm_extra[i + 1].startswith("-")
+    }
+    value_flags = _VALUE_TAKING_BEHAVIOR_FLAGS | extra_value_flags
+    flag_values: dict[str, list[str]] = {}
+    bool_flags: set[str] = set()
+    has_no_mcp = False
+    i_tok = 0
+    while i_tok < len(norm_argv):
+        token = norm_argv[i_tok]
+        if token.startswith("-") and token not in ("-", "--"):
+            if "=" in token:
+                flag_name, flag_val = token.split("=", 1)
+                if flag_name not in allowed_flags:
+                    raise ValueError(f"{label} has unknown behavioral flag {token!r}")
+                flag_values.setdefault(flag_name, []).append(flag_val)
+            else:
+                if token not in allowed_flags:
+                    raise ValueError(f"{label} has unknown behavioral flag {token!r}")
+                if token == "--no-mcp":
+                    has_no_mcp = True
+                elif token in value_flags:
+                    if i_tok + 1 >= len(norm_argv):
+                        raise ValueError(f"{label} has dangling {token!r} flag")
+                    flag_values.setdefault(token, []).append(norm_argv[i_tok + 1])
+                    i_tok += 1
+                else:
+                    bool_flags.add(token)
+        else:
+            raise ValueError(f"{label} has unexpected positional behavioral argument {token!r}")
+        i_tok += 1
+    for single_flag in _SINGLE_VALUE_BEHAVIOR_FLAGS:
+        vals = flag_values.get(single_flag, [])
+        if len(vals) > 1:
+            raise ValueError(f"{label} has duplicate {single_flag!r} flags: {vals!r}")
+    tools_vals = flag_values.get("--tools", [])
+    profile_vals = flag_values.get("--harness-profile", [])
+    if len(profile_vals) != 1 or profile_vals[0] != resolved["profile"]:
+        raise ValueError(
+            f"{label} '--harness-profile' mismatch: expected {resolved['profile']!r}, got {profile_vals!r}"
+        )
+    if resolved.get("no_mcp") and not has_no_mcp:
+        raise ValueError(f"{label} missing required '--no-mcp' flag")
+    if not resolved.get("no_mcp") and has_no_mcp:
+        raise ValueError(f"{label} has unexpected '--no-mcp' flag")
+    expected_tools: list[str] = []
+    i_ex = 0
+    while i_ex < len(norm_extra):
+        flag = norm_extra[i_ex]
+        if flag == "--tools" and i_ex + 1 < len(norm_extra):
+            expected_tools.append(norm_extra[i_ex + 1])
+            i_ex += 2
+            continue
+        if flag.startswith("-") and i_ex + 1 < len(norm_extra) and not norm_extra[i_ex + 1].startswith("-"):
+            val = norm_extra[i_ex + 1]
+            if val not in flag_values.get(flag, []):
                 raise ValueError(f"{label} missing required behavioral flag {flag} {val}")
-        elif flag not in argv:
-            raise ValueError(f"{label} missing required behavioral flag {flag}")
+            i_ex += 2
+        elif flag == "--no-mcp":
+            if not has_no_mcp:
+                raise ValueError(f"{label} missing required behavioral flag {flag}")
+            i_ex += 1
+        else:
+            if flag not in bool_flags and flag not in flag_values:
+                raise ValueError(f"{label} missing required behavioral flag {flag}")
+            i_ex += 1
+    if tools_vals != expected_tools:
+        raise ValueError(
+            f"{label} '--tools' mismatch: expected {expected_tools!r}, got {tools_vals!r}"
+        )
 
 
 def _partition_rows_by_cohort(
@@ -850,12 +973,26 @@ def _raw_metrics(raw):
     for k in ('trial', 'exit_status', 'wall_ms', 'turns', 'compactions', 'repetition_loop_events'):
         if k in data and (type(data[k]) is not int or data[k] < 0):
             raise ValueError(f'Invalid trial counter: {k}')
+    if 'trial' in data and data['trial'] < 1:
+        raise ValueError('Invalid trial counter: trial must be >= 1')
     if 'semantic_loop_events' in data and data['semantic_loop_events'] is not None:
         if type(data['semantic_loop_events']) is not int or data['semantic_loop_events'] < 0:
             raise ValueError('Invalid semantic_loop_events counter')
-    for k in ('tier', 'effective_harness_profile'):
-        if k in data and data[k] is not None and (not isinstance(data[k], str) or not data[k].strip()):
+    if 'schema_version' in data and (type(data['schema_version']) is not int or data['schema_version'] != 1):
+        raise ValueError('Invalid schema_version')
+    if 'solved' in data and data['solved'] is not None and type(data['solved']) is not bool:
+        raise ValueError('Invalid solved flag')
+    for k in ('task_id', 'model', 'provider', 'tier', 'build_variant',
+              'raw_harness_profile', 'effective_harness_profile'):
+        if k in data and data[k] is not None and (
+                not isinstance(data[k], str) or not data[k].strip() or len(data[k]) > 256):
             raise ValueError(f'Invalid {k}')
+    if data.get('tier') is not None and data['tier'] not in ('frontier', 'standard', 'compact'):
+        raise ValueError(f"Invalid tier: {data['tier']!r}")
+    if data.get('raw_harness_profile') is not None and data['raw_harness_profile'] not in ('auto', 'minimal', 'guided'):
+        raise ValueError(f"Invalid raw_harness_profile: {data['raw_harness_profile']!r}")
+    if data.get('effective_harness_profile') is not None and data['effective_harness_profile'] not in ('auto', 'minimal', 'guided'):
+        raise ValueError(f"Invalid effective_harness_profile: {data['effective_harness_profile']!r}")
     rss = data.get('peak_rss_mb')
     if rss is not None and (type(rss) not in (float, int) or not math.isfinite(rss) or rss < 0):
         raise ValueError('Invalid peak RSS')
@@ -898,20 +1035,40 @@ def _join_trial(spec, raw, reward, timeout):
         if raw.get('tier') is not None and raw['tier'] != spec['tier']:
             raise ValueError('Sidecar mismatch: tier')
         validate_usage_map(raw['usage'])
-        row.update({k: raw[k] for k in ('schema_version', 'usage', 'exit_status', 'wall_ms', 'peak_rss_mb')})
-        for key in ('effective_harness_profile', 'semantic_loop_events'):
+        row.update({k: raw[k] for k in ('schema_version', 'raw_harness_profile', 'usage', 'exit_status', 'wall_ms', 'peak_rss_mb')})
+        for key in ('effective_harness_profile', 'semantic_loop_events', 'turns', 'compactions', 'repetition_loop_events'):
             if key in raw:
                 row[key] = raw[key]
     return {**row, **score}
 
 
 def _pilot_output_dir(args: argparse.Namespace) -> Path:
+    if args.tier not in (None, "frontier", "standard", "compact"):
+        raise ValueError(f"Invalid pilot tier: {args.tier!r}")
+    if type(args.trial) is not int or args.trial < 1:
+        raise ValueError(f"Invalid pilot trial: {args.trial!r}")
     tier_seg = args.tier or "all"
+    for name, val in (("stage", args.stage), ("variant", args.variant), ("task_id", args.task_id)):
+        s = str(val)
+        if (
+            not s
+            or "/" in s
+            or "\\" in s
+            or ".." in s
+            or s.endswith((".", " "))
+            or _is_windows_reserved_name(s)
+        ):
+            raise ValueError(f"Invalid pilot {name}: {val!r}")
     seg = f"{args.stage}-{args.variant}-{tier_seg}-{args.task_id}-{args.trial}"
+    if _is_windows_reserved_name(seg) or seg.endswith('.'):
+        raise ValueError(f"Invalid pilot directory name: {seg!r}")
     cur = REPO_ROOT
     for part in ("target", "bench", "pilots", seg):
         cur = cur / part
         _assert_not_symlink_or_reparse(cur, "pilot output")
+    pilots_root = (REPO_ROOT / "target" / "bench" / "pilots").resolve()
+    if not cur.resolve().is_relative_to(pilots_root):
+        raise ValueError(f"Pilot output escapes pilots root: {cur}")
     return cur
 
 
@@ -934,9 +1091,12 @@ async def _execute_a(args, manifest):
     trials = out / 'trials.json'
     _assert_not_symlink_or_reparse(journal, 'raw journal')
     _assert_not_symlink_or_reparse(trials, 'trials')
+    _assert_not_symlink_or_reparse(out / 'running.lock', 'running lock')
     with (out / 'running.lock').open('x') as lock:
         try:
             rows = json.loads(trials.read_text(encoding='utf-8')) if trials.exists() else []
+            if rows and not journal.exists():
+                raise ValueError('Missing raw journal for existing trials; refusing to continue')
             if journal.exists() and len(journal.read_bytes().splitlines()) != len(rows):
                 raise ValueError('Interrupted run: reconcile raw evidence before retrying')
             seen = {(r['agent'], r['tier'], *_pair_key(r)) for r in rows}
@@ -998,18 +1158,23 @@ async def _execute_a(args, manifest):
                         if isinstance(raw_clean, Mapping):
                             for key in (
                                 'schema_version',
+                                'raw_harness_profile',
                                 'usage',
                                 'exit_status',
                                 'wall_ms',
                                 'peak_rss_mb',
                                 'effective_harness_profile',
                                 'semantic_loop_events',
+                                'turns',
+                                'compactions',
+                                'repetition_loop_events',
                             ):
                                 if key in raw_clean:
                                     row[key] = raw_clean[key]
                         row = {**row, **score}
                     rows.append(row)
                     pending = out / 'trials.json.tmp'
+                    _assert_not_symlink_or_reparse(pending, 'trials temp')
                     pending.write_text(json.dumps(rows, allow_nan=False), encoding='utf-8')
                     pending.replace(trials)
                     if row['missing_data']:
@@ -1060,9 +1225,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         payload["pilot"] = {"task_id": args.task_id, "trial": args.trial}
         if any("skipped" not in entry for entry in plan):
             payload["output_dir"] = str(_pilot_output_dir(args))
-    if args.execute and manifest.get("status") == "BLOCKED":
+    if args.execute and (manifest.get("status") != "READY" or manifest.get("blocked_reasons")):
         sys.stderr.write(
-            f"BLOCKED: cannot execute stage {args.stage}: {manifest.get('blocked_reasons')}\n"
+            f"BLOCKED: cannot execute stage {args.stage}: status={manifest.get('status')!r} reasons={manifest.get('blocked_reasons')}\n"
         )
         return 2
     print(json.dumps(payload, indent=2))
@@ -1082,8 +1247,23 @@ def perf_gate(
     At 10 turns: no metric (wall or counter) may exceed ref.
     """
     validate_micro_scope_match(ref_payload["raw"], cand_payload["raw"])
-    ref_sum = ref_payload["summary"]
-    cand_sum = cand_payload["summary"]
+
+    def _recomputed_summary(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        # Never trust the recorded summary: recompute it from raw rows and
+        # require the recorded summary to match exactly.
+        raw = payload.get("raw")
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("perf_gate payload missing raw micro rows")
+        try:
+            recomputed = summarize_micro(raw)["summary"]
+        except (KeyError, IndexError, TypeError, ValueError) as err:
+            raise ValueError(f"perf_gate cannot recompute summary from raw: {err}") from err
+        if payload.get("summary") != recomputed:
+            raise ValueError("perf_gate summary does not match recomputed raw summary")
+        return recomputed
+
+    ref_sum = _recomputed_summary(ref_payload)
+    cand_sum = _recomputed_summary(cand_payload)
     reasons: list[str] = []
 
     ref_200 = ref_sum["200"]
@@ -1122,6 +1302,15 @@ def perf_gate(
                 reasons.append(f"200-turn session.{key} regressed from 0 to {cand_v}")
         elif cand_v > 0.50 * ref_v:
             reasons.append(f"200-turn session.{key} {cand_v} > 0.50x {ref_v}")
+
+    for key in ("cow_clones", "explicit_clones", "allocations"):
+        ref_v = float(ref_200["loop"][key])
+        cand_v = float(cand_200["loop"][key])
+        if ref_v == 0:
+            if cand_v > 0:
+                reasons.append(f"200-turn loop.{key} regressed from 0 to {cand_v}")
+        elif cand_v > 0.50 * ref_v:
+            reasons.append(f"200-turn loop.{key} {cand_v} > 0.50x {ref_v}")
 
     for src in ("session", "loop"):
         for key in ("cow_clones", "explicit_clones", "growths", "allocations"):
@@ -1270,7 +1459,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 def _cmd_freeze(args: argparse.Namespace) -> int:
     manifest = load_manifest(args.manifest)
-    if manifest.get("status") == "BLOCKED":
+    if manifest.get("status") != "READY" or manifest.get("blocked_reasons"):
         sys.stderr.write(
             f"BLOCKED: cannot freeze baseline {args.stage}: {manifest.get('blocked_reasons')}\n"
         )
@@ -1284,7 +1473,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
         sys.stderr.write(f"Refusing to overwrite existing baseline: {out_path}\n")
         return 2
     out = _safe_bench_dir('A')
-    if (out / 'running.lock').exists():
+    if os.path.lexists(out / 'running.lock'):
         raise ValueError('Trial execution still active')
     for name in ('micro.json', 'trials.json', 'raw.jsonl'):
         _assert_not_symlink_or_reparse(out / name, name)

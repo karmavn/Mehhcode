@@ -60,8 +60,15 @@ impl CompactionSettings {
                 ..Self::default()
             };
         }
-        let reserve_tokens = DEFAULT_RESERVE_TOKENS.min(cw / 5).max(1024);
-        let keep_recent_tokens = DEFAULT_KEEP_RECENT_TOKENS.min(cw / 4).max(2048);
+        // Floors keep tiny-window budgets usable, but clamp them to a
+        // fraction of the window so they can never meet/exceed it (which
+        // would make should_auto_compact fire on an empty context).
+        let reserve_tokens = DEFAULT_RESERVE_TOKENS.min(cw / 5).max(1024).min(cw / 2);
+        let keep_recent_tokens = DEFAULT_KEEP_RECENT_TOKENS
+            .min(cw / 4)
+            .max(2048)
+            .min((cw / 4).saturating_mul(3))
+            .min(cw.saturating_sub(reserve_tokens));
         Self {
             enabled,
             reserve_tokens,
@@ -994,21 +1001,35 @@ pub(crate) async fn run_summarization_request(
     const INSTR_TRUNC_MARKER: &str = "\n[... custom instructions truncated]";
     const CONV_TRUNC_MARKER: &str = "[... older history truncated for summarization]\n\n";
 
-    fn truncate_head_with_marker(s: &str, max_chars: usize, marker: &str) -> String {
-        if s.chars().count() <= max_chars {
+    fn truncate_head_with_budgets(
+        s: &str,
+        max_chars: usize,
+        max_bytes: usize,
+        marker: &str,
+    ) -> String {
+        if s.chars().count() <= max_chars && s.len() <= max_bytes {
             return s.to_string();
         }
         let marker_chars = marker.chars().count();
-        if max_chars <= marker_chars {
+        let marker_bytes = marker.len();
+        if max_chars <= marker_chars || max_bytes <= marker_bytes {
             return String::new();
         }
-        let keep = max_chars - marker_chars;
-        let end = s.char_indices().nth(keep).map_or(s.len(), |(idx, _)| idx);
+        let keep_chars = max_chars - marker_chars;
+        let keep_bytes = max_bytes - marker_bytes;
+        let mut end = 0usize;
+        for (count, (idx, ch)) in s.char_indices().enumerate() {
+            let next_end = idx + ch.len_utf8();
+            if count >= keep_chars || next_end > keep_bytes {
+                break;
+            }
+            end = next_end;
+        }
         format!("{}{marker}", &s[..end])
     }
 
     let context_window = if model.context_window > 0 {
-        model.context_window as usize
+        usize::try_from(model.context_window).unwrap_or(usize::MAX)
     } else {
         128_000
     };
@@ -1017,77 +1038,110 @@ pub(crate) async fn run_summarization_request(
     } else {
         1024
     };
-    let requested_output = req.max_tokens.filter(|&n| n > 0).unwrap_or(default_output);
+    let raw_requested_output = req.max_tokens.filter(|&n| n > 0).unwrap_or(default_output);
+    let requested_output = if model.max_tokens > 0 {
+        raw_requested_output.min(model.max_tokens)
+    } else {
+        raw_requested_output
+    };
     // Keep room for input on small summary models instead of letting output
     // reservation consume the entire context window.
     let reserved_output_u64 = requested_output.min((context_window / 2).max(1) as u64);
     let reserved_output = reserved_output_u64 as usize;
     let input_budget_tokens = context_window.saturating_sub(reserved_output);
-    // Use 3 chars/token conservatively (token estimator uses 4 chars/token)
-    // and never impose a floor above the summary model's actual input budget.
-    let total_budget_chars = input_budget_tokens.saturating_mul(3);
+    // Reserve a small chat-template/framing margin and cap both chars and UTF-8 bytes
+    // at 3 per token conservatively so CJK/emoji payloads cannot overflow small windows.
+    let framing_margin_tokens = (input_budget_tokens / 10).min(64);
+    let effective_input_tokens = input_budget_tokens.saturating_sub(framing_margin_tokens);
+    let total_budget_chars = effective_input_tokens.saturating_mul(3);
+    let total_budget_bytes = effective_input_tokens.saturating_mul(3);
 
-    let conv_wrapper_chars = if req.wrap_conversation_tag {
-        "<conversation>\n\n</conversation>".chars().count()
+    let conv_wrapper = if req.wrap_conversation_tag {
+        "<conversation>\n\n</conversation>"
     } else {
-        0
+        ""
     };
     let base_overhead_chars = SUMMARIZATION_SYSTEM_PROMPT.chars().count()
         + req.prompt_template.chars().count()
         + 2 // "\n\n" separator before prompt_template
-        + conv_wrapper_chars;
-    if base_overhead_chars > total_budget_chars {
+        + conv_wrapper.chars().count();
+    let base_overhead_bytes = SUMMARIZATION_SYSTEM_PROMPT.len()
+        + req.prompt_template.len()
+        + 2
+        + conv_wrapper.len();
+    if base_overhead_chars > total_budget_chars || base_overhead_bytes > total_budget_bytes {
         return Err(anyhow!(
-            "{} summarization prompt exceeds model context budget ({base_overhead_chars} > {total_budget_chars} chars after reserving {reserved_output} output tokens for window {context_window})",
+            "{} summarization prompt exceeds model context budget ({base_overhead_chars} > {total_budget_chars} chars, {base_overhead_bytes} > {total_budget_bytes} bytes after reserving {reserved_output} output tokens for window {context_window})",
             req.error_prefix
         ));
     }
     let available_chars = total_budget_chars - base_overhead_chars;
+    let available_bytes = total_budget_bytes - base_overhead_bytes;
 
-    let prev_tag_chars = "<previous-summary>\n\n</previous-summary>\n\n".chars().count();
+    let prev_tag = "<previous-summary>\n\n</previous-summary>\n\n";
+    let prev_tag_chars = prev_tag.chars().count();
+    let prev_tag_bytes = prev_tag.len();
     let prev_summary_capped: Option<String> = req.previous_summary.and_then(|prev| {
-        let max_prev_total = available_chars.saturating_mul(2) / 5;
-        let max_prev_chars = max_prev_total.saturating_sub(prev_tag_chars);
-        (max_prev_chars > 0)
-            .then(|| truncate_head_with_marker(prev, max_prev_chars, PREV_TRUNC_MARKER))
+        let max_prev_chars = (available_chars.saturating_mul(2) / 5).saturating_sub(prev_tag_chars);
+        let max_prev_bytes = (available_bytes.saturating_mul(2) / 5).saturating_sub(prev_tag_bytes);
+        (max_prev_chars > 0 && max_prev_bytes > 0)
+            .then(|| truncate_head_with_budgets(prev, max_prev_chars, max_prev_bytes, PREV_TRUNC_MARKER))
             .filter(|s| !s.is_empty())
     });
 
     const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4_000;
     let instr_prefix_chars = req.custom_instructions_prefix.chars().count();
-    let max_instr_total = available_chars / 5;
-    let max_instr_chars = MAX_CUSTOM_INSTRUCTIONS_CHARS.min(max_instr_total.saturating_sub(instr_prefix_chars));
+    let instr_prefix_bytes = req.custom_instructions_prefix.len();
+    let max_instr_chars =
+        MAX_CUSTOM_INSTRUCTIONS_CHARS.min((available_chars / 5).saturating_sub(instr_prefix_chars));
+    let max_instr_bytes = (MAX_CUSTOM_INSTRUCTIONS_CHARS.saturating_mul(3))
+        .min((available_bytes / 5).saturating_sub(instr_prefix_bytes));
     let instructions_capped: Option<String> = req
         .custom_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter(|_| max_instr_chars > 0)
-        .map(|s| truncate_head_with_marker(s, max_instr_chars, INSTR_TRUNC_MARKER))
+        .filter(|_| max_instr_chars > 0 && max_instr_bytes > 0)
+        .map(|s| truncate_head_with_budgets(s, max_instr_chars, max_instr_bytes, INSTR_TRUNC_MARKER))
         .filter(|s| !s.is_empty());
     let instructions_text = instructions_capped.as_deref();
     let prev_wrapper_chars = prev_summary_capped
         .as_ref()
         .map_or(0, |s| prev_tag_chars + s.chars().count());
+    let prev_wrapper_bytes = prev_summary_capped
+        .as_ref()
+        .map_or(0, |s| prev_tag_bytes + s.len());
     let instr_wrapper_chars = instructions_text.map_or(0, |s| instr_prefix_chars + s.chars().count());
+    let instr_wrapper_bytes = instructions_text.map_or(0, |s| instr_prefix_bytes + s.len());
     let fixed_chars = base_overhead_chars + prev_wrapper_chars + instr_wrapper_chars;
+    let fixed_bytes = base_overhead_bytes + prev_wrapper_bytes + instr_wrapper_bytes;
     let conv_budget_chars = total_budget_chars.saturating_sub(fixed_chars);
+    let conv_budget_bytes = total_budget_bytes.saturating_sub(fixed_bytes);
 
     let mut serialized_conv = req.serialized_conv;
-    if serialized_conv.chars().count() > conv_budget_chars {
+    if serialized_conv.chars().count() > conv_budget_chars
+        || serialized_conv.len() > conv_budget_bytes
+    {
         let marker_chars = CONV_TRUNC_MARKER.chars().count();
-        if conv_budget_chars <= marker_chars {
+        let marker_bytes = CONV_TRUNC_MARKER.len();
+        if conv_budget_chars <= marker_chars || conv_budget_bytes <= marker_bytes {
             return Err(anyhow!(
-                "{} summarization conversation budget exhausted ({conv_budget_chars} chars after reserving {reserved_output} output tokens for window {context_window})",
+                "{} summarization conversation budget exhausted ({conv_budget_chars} chars / {conv_budget_bytes} bytes after reserving {reserved_output} output tokens for window {context_window})",
                 req.error_prefix
             ));
         }
         // Keep the newest tail and reserve space for the truncation marker
-        // before slicing so the final payload stays within budget.
-        let keep = conv_budget_chars - marker_chars;
-        if let Some((byte_start, _)) = serialized_conv.char_indices().rev().nth(keep - 1) {
-            let newest = &serialized_conv[byte_start..];
-            serialized_conv = format!("{CONV_TRUNC_MARKER}{newest}");
+        // before slicing so the final payload stays within both char and byte budgets.
+        let keep_chars = conv_budget_chars - marker_chars;
+        let keep_bytes = conv_budget_bytes - marker_bytes;
+        let mut byte_start = serialized_conv.len();
+        for (count, (idx, _ch)) in serialized_conv.char_indices().rev().enumerate() {
+            if count >= keep_chars || serialized_conv.len() - idx > keep_bytes {
+                break;
+            }
+            byte_start = idx;
         }
+        let newest = &serialized_conv[byte_start..];
+        serialized_conv = format!("{CONV_TRUNC_MARKER}{newest}");
     }
 
     let mut user_prompt = String::new();
@@ -1908,6 +1962,29 @@ mod tests {
         assert!(summarized.contains(u2_marker), "u2 kept by the first compaction was dropped");
         assert!(summarized.contains("KEEP_A2_MARKER"), "a2 kept by the first compaction was dropped");
         assert_eq!(second.first_kept_entry_id, "u3");
+    }
+
+    #[test]
+    fn dc_wave3_tiny_window_floors_clamped() {
+        for cw in [1u64, 10, 100, 1_000, 4_000] {
+            let s = CompactionSettings::for_context_window(cw, true);
+            assert!(
+                (s.reserve_tokens as u64) < cw || cw <= 1,
+                "cw={cw} reserve={}",
+                s.reserve_tokens
+            );
+            assert!(
+                (s.keep_recent_tokens as u64) < cw || cw <= 1,
+                "cw={cw} keep={}",
+                s.keep_recent_tokens
+            );
+            assert!(
+                !should_auto_compact(0, cw as usize, &s),
+                "cw={cw} must not auto-compact an empty context"
+            );
+        }
+        let tiny = CompactionSettings::for_context_window(1_000, true);
+        assert!(should_auto_compact(1_000, 1_000, &tiny));
     }
 
     #[test]
@@ -3021,6 +3098,62 @@ mod tests {
             .contains("CustomPrefix model stream failed: CustomPrefix stopped with"));
     }
 
+    #[tokio::test]
+    async fn run_summarization_request_truncates_multibyte_cjk_by_byte_budget() {
+        let mut model = mehh_ai::faux_model();
+        model.context_window = 500;
+        model.max_tokens = 200;
+        let faux = FauxProvider::with_responses(vec![AssistantMessage {
+            content: vec![AssistantContentBlock::Text(mehh_ai::TextContent {
+                text: "summary ok".to_string(),
+                text_signature: None,
+            })],
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-test".to_string(),
+            response_id: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: now_ms(),
+        }]);
+        // 300 CJK chars = 300 chars (would fit 750-char budget), but 900 UTF-8 bytes (> 750-byte budget).
+        let cjk_conv = "中".repeat(300);
+        let _ = run_summarization_request(
+            SummarizationRequest {
+                serialized_conv: cjk_conv,
+                previous_summary: None,
+                prompt_template: "P",
+                wrap_conversation_tag: false,
+                custom_instructions: None,
+                custom_instructions_prefix: "\nCI:\n",
+                read_files: &[],
+                modified_files: &[],
+                summary_preamble: None,
+                empty_summary_error: "empty",
+                error_prefix: "Test",
+                max_tokens: Some(200),
+            },
+            &model,
+            &faux,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("CJK summarization should truncate within byte budget");
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let sent_text = match &reqs[0].context.messages[0] {
+            Message::User(u) => u.content.text(),
+            _ => panic!("expected user prompt"),
+        };
+        assert!(
+            sent_text.contains("[... older history truncated for summarization]"),
+            "multibyte CJK payload must trigger byte-budget truncation: len={} bytes",
+            sent_text.len()
+        );
+    }
+
     #[test]
     fn serialize_conversation_includes_tool_name_error_marker_and_caps_total_args() {
         let mut big_args = serde_json::Map::new();
@@ -3583,5 +3716,18 @@ mod tests {
         let (reads, mods) = collect_read_and_modified_files(&msgs);
         assert_eq!(reads, vec!["ok.rs".to_string()]);
         assert!(mods.is_empty(), "uncompleted/errored mutations must not be recorded: {mods:?}");
+    }
+
+    #[test]
+    fn compaction_settings_tiny_window_keeps_sum_within_window() {
+        for cw in [1u64, 4, 1000, 3000] {
+            let s = CompactionSettings::for_context_window(cw, true);
+            assert!(
+                s.reserve_tokens.saturating_add(s.keep_recent_tokens) <= cw as usize,
+                "cw={cw}: reserve={} + keep={} > cw",
+                s.reserve_tokens,
+                s.keep_recent_tokens
+            );
+        }
     }
 }

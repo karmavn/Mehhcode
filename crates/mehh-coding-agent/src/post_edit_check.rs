@@ -290,7 +290,11 @@ impl TurnModifiedFiles {
         assistant: &mehh_ai::AssistantMessage,
     ) -> (Vec<PathBuf>, bool) {
         let key = assistant_batch_key_for_message(assistant, self.catalog.as_deref());
-        if self.turn_key.as_ref() != Some(&key) {
+        let matches_turn = match self.turn_key.as_ref() {
+            Some(stored) => stored == &key || (stored.0 == key.0 && !self.paths.is_empty() && stored.1.iter().any(|id| assistant.content.iter().any(|b| matches!(b, AssistantContentBlock::ToolCall(tc) if &tc.id == id)))),
+            None => false,
+        };
+        if !matches_turn {
             return (Vec::new(), false);
         }
         let snapshot = (std::mem::take(&mut self.paths), self.cargo_meta_touched);
@@ -952,6 +956,18 @@ pub(crate) fn format_toolchain_outcome(
     }
 }
 
+/// True when `lower` contains `os error <code>` not followed by another
+/// digit, so code 2 does not match errors 20-29 (and 13 does not match 130).
+fn os_error_code_matches(lower: &str, code: u32) -> bool {
+    let needle = format!("os error {code}");
+    lower.match_indices(&needle).any(|(idx, _)| {
+        lower[idx + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+    })
+}
+
 fn classify_shell_outcome(
     res: Result<mehh_tools::core::shell::ShellOutcome, String>,
     timeout_ms: u64,
@@ -995,15 +1011,15 @@ fn classify_shell_outcome(
                 || lower.contains("sandbox")
                 || lower.contains("exec format")
                 || lower.contains("argument list too long")
-                || lower.contains("os error 5")
-                || lower.contains("os error 13");
+                || os_error_code_matches(&lower, 5)
+                || os_error_code_matches(&lower, 13);
             let is_binary_missing = !is_non_missing_error
                 && (lower.contains("program not found")
                     || lower.contains("command not found")
                     || lower.contains("no such file or directory")
                     || lower.contains("cannot find the file")
-                    || lower.contains("os error 2")
-                    || lower.contains("os error 3")
+                    || os_error_code_matches(&lower, 2)
+                    || os_error_code_matches(&lower, 3)
                     || (lower.contains("not found") && !lower.contains("cwd")));
             if is_binary_missing {
                 ToolchainCheckOutcome::NotFound
@@ -1470,12 +1486,7 @@ pub(crate) async fn flush_pending_level1(
     if batch_paths.is_empty() {
         return (None, None);
     }
-    if cancel.is_cancelled()
-        || !level1_enabled(rt)
-        || !rt.trusted
-        || rt.no_approve
-        || child_remaining_ms == Some(0)
-    {
+    if cancel.is_cancelled() || !level1_enabled(rt) || !rt.trusted || rt.no_approve {
         return (None, None);
     }
     let Some(insp) = inspector else {
@@ -1540,12 +1551,7 @@ pub(crate) async fn verify_modified_files_with_outcome(
             let sb_cfg = sandbox_config
                 .map(|sb| mehh_ai::read_recover(sb).clone())
                 .unwrap_or_default();
-            if !cancel.is_cancelled()
-                && level1_enabled(rt)
-                && rt.trusted
-                && !rt.no_approve
-                && child_remaining_ms != Some(0)
-            {
+            if !cancel.is_cancelled() && level1_enabled(rt) && rt.trusted && !rt.no_approve {
                 let (l1_notes, l1_passed) = check_level1_batch(
                     &batch_paths,
                     cargo_meta_touched,
@@ -1591,13 +1597,7 @@ pub(crate) async fn verify_modified_files_with_outcome(
             let sb_cfg = sandbox_config
                 .map(|sb| mehh_ai::read_recover(sb).clone())
                 .unwrap_or_default();
-            if is_last
-                && !cancel.is_cancelled()
-                && level1_enabled(rt)
-                && rt.trusted
-                && !rt.no_approve
-                && child_remaining_ms != Some(0)
-            {
+            if is_last && !cancel.is_cancelled() && level1_enabled(rt) && rt.trusted && !rt.no_approve {
                 let (l1_notes, passed) = check_level1_batch(
                     &batch_paths,
                     cargo_meta_touched,
@@ -2551,6 +2551,29 @@ fn foo<'a>(x: &'a str) -> &'static str {
         )
         .expect("empty Failed output must still be reported");
         assert!(empty_failed.contains("failed") && empty_failed.contains("no output"));
+    }
+
+    #[test]
+    fn dc_wave3_os_error_codes_match_exactly() {
+        for code in [20u32, 23, 29, 30, 39] {
+            let out = classify_shell_outcome(
+                Err(format!("Failed to spawn command: weird (os error {code})")),
+                4_000,
+                false,
+            );
+            assert!(
+                matches!(out, ToolchainCheckOutcome::InfrastructureError(_)),
+                "os error {code} must not be swallowed as NotFound: {out:?}"
+            );
+        }
+        for code in [2u32, 3] {
+            let out = classify_shell_outcome(
+                Err(format!("Failed to spawn command: gone (os error {code})")),
+                4_000,
+                false,
+            );
+            assert_eq!(out, ToolchainCheckOutcome::NotFound, "os error {code}");
+        }
     }
 
     #[test]

@@ -47,11 +47,13 @@ pub(crate) fn build_summary(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "local".to_string());
-    let trial = std::env::var("MEHH_BENCH_TRIAL")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&n| n >= 1)
-        .unwrap_or(1);
+    let trial = match std::env::var("MEHH_BENCH_TRIAL") {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+            Ok(n) if n >= 1 => n,
+            _ => 0, // Invalid value surfaced to runner validator instead of silently coercing to 1
+        },
+        _ => 1,
+    };
 
     let mut usage_map = Map::new();
     for (kind, u) in ledger.snapshot() {

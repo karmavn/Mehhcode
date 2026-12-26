@@ -46,5 +46,5 @@ class BenchAgent(BaseAgent):
         raw = _read_sidecar_json(self.destination)
         if raw is None:
             return
-        if raw.get('exit_status') != code:
+        if type(raw.get('exit_status')) is not int or raw.get('exit_status') != code:
             raise ValueError('Sidecar exit status mismatch')

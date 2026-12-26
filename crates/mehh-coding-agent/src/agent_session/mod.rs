@@ -1909,7 +1909,6 @@ impl AgentSession {
             crate::harness_policy::SessionHarnessPolicy::resolve(profile, &self.model, &filter);
         self.refresh_turn_policy_for_active_model();
         self.rebuild_tool_exposure();
-        self.rebuild_system_prompt();
     }
 
     /// Explicitly updates `auto_verify` from interactive `/settings` UI and refreshes `turn_policy`.

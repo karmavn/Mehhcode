@@ -292,9 +292,10 @@ impl AgentSession {
         }
 
         self.deferred_builtin_tools = deferred_builtins;
-        if refresh_subagent {
-            self.refresh_subagent_tool_only();
-        }
+        // NOTE: subagent refresh must run after `self.tools = eager` below.
+        // Refreshing here would update `self.tools` (old vec) and the source
+        // slots, but the subsequent `self.tools = eager` assignment (built
+        // from pre-refresh clones) would silently restore the stale Arc.
         let mcp_allowed = |name: &str| allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name);
         let mut combined_deferred = Vec::new();
         let mut deferred_seen = std::collections::HashSet::new();
@@ -345,10 +346,12 @@ impl AgentSession {
         }
 
         self.tools = eager;
-        if created_catalog || removed_catalog {
-            // Rebind subagent whenever catalog identity changes (created during
-            // deferred bootstrap or removed on Minimal -> Guided) so it never
-            // holds `None` for an active catalog or a stale discarded handle.
+        if refresh_subagent || created_catalog || removed_catalog {
+            // Refresh after assignment so `self.tools` holds the new Arc.
+            // Catalog identity changes (created during deferred bootstrap or
+            // removed on Minimal -> Guided) also force a rebind so the
+            // subagent never holds `None` for an active catalog or a stale
+            // discarded handle.
             self.refresh_subagent_tool_only();
         }
         self.sync_spill_hint();

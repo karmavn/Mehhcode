@@ -341,7 +341,11 @@ pub fn resolve_global_l1_authority(
         }
         (None, Some(cm)) => resolve_tier_from_spec(registry, global_provider, Some(cm))
             .or_else(|| resolve_tier_from_spec(registry, None, Some(cm))),
-        (None, None) => resolve_tier_from_spec(registry, global_provider, global_model),
+        (None, None) => match global_model.filter(|gm| gm.contains('/')) {
+            Some(gm) => resolve_tier_from_spec(registry, global_provider, Some(gm))
+                .or_else(|| resolve_tier_from_spec(registry, None, Some(gm))),
+            None => resolve_tier_from_spec(registry, global_provider, global_model),
+        },
     };
 
     let worker_spec = cli

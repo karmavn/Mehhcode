@@ -31,7 +31,11 @@ fn code_path(path: &str) -> bool {
     if path
         .components()
         .find(|c| !matches!(c, std::path::Component::CurDir))
-        .is_some_and(|c| c.as_os_str() == "docs")
+        .is_some_and(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("docs"))
+        })
     {
         return false;
     }
@@ -75,16 +79,67 @@ fn code_path(path: &str) -> bool {
     )
 }
 
+fn has_escaping_parent_dir(p: &Path) -> bool {
+    let mut depth: isize = 0;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            std::path::Component::Normal(_) => {
+                depth += 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn code_path_in_cwd(path: &str, cwd: Option<&Path>) -> bool {
     let p = Path::new(path);
     if p.is_absolute() {
         if let Some(cwd) = cwd {
-            if let Ok(rel) = p.strip_prefix(cwd) {
-                if let Some(rel_str) = rel.to_str() {
-                    return code_path(rel_str);
+            // Strip only Windows verbatim (`\\?\` / `\\?\UNC\`), never the drive letter!
+            let normalized = mehh_ai::strip_win_verbatim_path(p);
+            let normalized_cwd = mehh_ai::strip_win_verbatim_path(cwd);
+            #[cfg(windows)]
+            {
+                let norm_str = normalized.to_string_lossy().replace('/', "\\");
+                let cwd_str = normalized_cwd.to_string_lossy().replace('/', "\\");
+                let norm_lower = norm_str.to_ascii_lowercase();
+                let cwd_lower = cwd_str.trim_end_matches('\\').to_ascii_lowercase();
+                let Some(rest) = norm_lower.strip_prefix(&cwd_lower) else {
+                    return false;
+                };
+                if rest.is_empty() {
+                    return false;
                 }
+                let Some(rel_lower) = rest.strip_prefix('\\') else {
+                    return false;
+                };
+                let rel_orig = &norm_str[norm_str.len() - rel_lower.len()..];
+                if has_escaping_parent_dir(Path::new(rel_orig)) {
+                    return false;
+                }
+                return code_path(rel_orig);
+            }
+            #[cfg(not(windows))]
+            {
+                return match normalized.strip_prefix(&normalized_cwd) {
+                    Ok(rel) => {
+                        !has_escaping_parent_dir(rel) && rel.to_str().is_some_and(code_path)
+                    }
+                    Err(_) => false,
+                };
             }
         }
+    }
+    // Reject relative paths that escape above cwd via `..`.
+    if has_escaping_parent_dir(p) {
+        return false;
     }
     code_path(path)
 }
@@ -97,10 +152,29 @@ fn file_stat_within_cwd(cwd: &Path, rel: &str) -> Option<(u64, u64)> {
     {
         return None;
     }
-    let meta = std::fs::symlink_metadata(cwd.join(rel_path)).ok()?;
-    if meta.file_type().is_symlink() {
-        return None;
+    // Reject symlink ancestors as well as a symlink leaf: stat-ing through
+    // a linked directory would escape cwd even though the leaf is regular.
+    let mut current = cwd.to_path_buf();
+    let mut meta = None;
+    for comp in rel_path.components() {
+        if matches!(comp, std::path::Component::CurDir) {
+            continue;
+        }
+        current.push(comp.as_os_str());
+        let m = std::fs::symlink_metadata(&current).ok()?;
+        if m.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (m.file_attributes() & 0x400) != 0 {
+                return None;
+            }
+        }
+        meta = Some(m);
     }
+    let meta = meta?;
     let mtime_ms = meta
         .modified()
         .ok()
@@ -460,6 +534,111 @@ mod tests {
         let d2 = st.finish(&turn, 2).expect("second nudge");
         d2.inject_consumed.unwrap().store(true, Ordering::Release);
         assert!(st.finish(&turn, 2).is_none(), "must stop after max_nudges=2");
+    }
+
+    #[test]
+    fn dc_wave3_code_path_and_stat_guards() {
+        // docs/ check is case-insensitive.
+        assert!(!code_path("Docs/guide.rs"));
+        assert!(!code_path("DOCS/guide.rs"));
+        let cwd = if cfg!(windows) {
+            Path::new(r"C:\repo")
+        } else {
+            Path::new("/repo")
+        };
+        // Absolute paths outside cwd are not workspace code.
+        let outside = if cfg!(windows) {
+            r"C:\elsewhere\guide.rs".to_string()
+        } else {
+            "/elsewhere/guide.rs".to_string()
+        };
+        assert!(
+            !code_path_in_cwd(&outside, Some(cwd)),
+            "outside-cwd absolute path must fail closed"
+        );
+        assert!(
+            !code_path_in_cwd("../outside.rs", Some(cwd)),
+            "relative escape above cwd must fail closed"
+        );
+        let abs_escape = if cfg!(windows) {
+            r"C:\repo\..\outside.rs"
+        } else {
+            "/repo/../outside.rs"
+        };
+        assert!(
+            !code_path_in_cwd(abs_escape, Some(cwd)),
+            "absolute path escaping cwd via `..` must fail closed"
+        );
+        #[cfg(windows)]
+        {
+            assert!(
+                !code_path_in_cwd(r"D:\repo\src\guide.rs", Some(cwd)),
+                "different Windows drive letter must not match C:\\repo"
+            );
+            let lower_in = r"c:\repo\src\guide.rs";
+            assert!(
+                code_path_in_cwd(lower_in, Some(cwd)),
+                "case-insensitive Windows drive/path inside cwd must resolve"
+            );
+            let verbatim = format!(r"\\?\{}", cwd.join("src").join("guide.rs").display());
+            assert!(
+                code_path_in_cwd(&verbatim, Some(cwd)),
+                "verbatim-prefix path inside cwd must resolve: {verbatim}"
+            );
+            let verbatim_docs =
+                format!(r"\\?\{}", cwd.join("docs").join("guide.rs").display());
+            assert!(!code_path_in_cwd(&verbatim_docs, Some(cwd)));
+        }
+
+        // Ancestor symlink components must be rejected, not only the leaf.
+        let dir = crate::TempTestDir::new("dc_wave3_stat_symlink");
+        let root = dir.path();
+        let outside_dir = root.join("outside");
+        let inside = root.join("inside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(outside_dir.join("evil.rs"), "x").unwrap();
+        std::fs::write(inside.join("real.rs"), "x").unwrap();
+        assert!(
+            file_stat_within_cwd(&inside, "real.rs").is_some(),
+            "plain file inside cwd still stats"
+        );
+        // Creating a directory symlink needs privilege on some Windows
+        // setups; fall back to a junction (no privilege needed) and skip
+        // only if neither can be created in this environment.
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside_dir, inside.join("link")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside_dir, inside.join("link"))
+            .or_else(|_| {
+                std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg("link")
+                    .arg(&outside_dir)
+                    .current_dir(&inside)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .and_then(|s| {
+                        if s.success() {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "mklink failed",
+                            ))
+                        }
+                    })
+            })
+            .is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if linked {
+            assert!(
+                file_stat_within_cwd(&inside, "link/evil.rs").is_none(),
+                "ancestor symlink must be rejected"
+            );
+        }
     }
 
     #[test]
