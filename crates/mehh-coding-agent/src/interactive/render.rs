@@ -1,6 +1,22 @@
 use super::*;
 use std::borrow::Cow;
 
+mod dock;
+mod markdown;
+mod transcript;
+
+use dock::render_bottom_modal_or_dock;
+pub(in crate::interactive) use markdown::{
+    hash_assistant_item_from_parts, hash_str_128, hash_theme_name, hash_transcript_item,
+    render_markdown_incremental_parts, IncrementalHasher128,
+};
+#[cfg(test)]
+pub(in crate::interactive) use markdown::{
+    find_safe_markdown_split, find_safe_markdown_split_from, find_safe_markdown_split_with_html,
+    render_markdown_incremental, render_markdown_incremental_streaming, SplitScanResult,
+};
+use transcript::render_transcript_segments;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemSeverity {
     Info,
@@ -550,18 +566,6 @@ pub(super) fn scroll_pill_text(offset: usize, max_scroll: usize, new_lines: usiz
     format!("↑ Paused at {pct}% · +{new_lines} new lines · Ctrl+End to jump")
 }
 
-mod markdown;
-pub(in crate::interactive) use markdown::{
-    hash_assistant_item_from_parts, hash_str_128, hash_theme_name, hash_transcript_item,
-    render_markdown_incremental_parts, IncrementalHasher128,
-};
-#[cfg(test)]
-pub(in crate::interactive) use markdown::{
-    find_safe_markdown_split, find_safe_markdown_split_from, find_safe_markdown_split_with_html,
-    render_markdown_incremental, render_markdown_incremental_streaming, SplitScanResult,
-};
-
-
 fn render_header(
     state: &InteractiveState,
     editor: &Editor,
@@ -959,12 +963,6 @@ fn render_busy_and_queue_lines(
 
     (busy_lines, queue_line)
 }
-
-mod dock;
-use dock::render_bottom_modal_or_dock;
-
-mod transcript;
-use transcript::render_transcript_segments;
 
 struct FrameCompositionInput<'a> {
     state: &'a InteractiveState,

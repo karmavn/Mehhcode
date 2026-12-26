@@ -1819,6 +1819,53 @@ async fn undo_budget_oversized_is_not_aggregate() {
             .expect("cancelled prepare must error");
     assert_eq!(cerr, "Tool execution cancelled");
 
+    // Pre-phase-2 queue-wait cancellation in undo_last_transaction_cancellable aborts without mutating disk.
+    let cancel_store = Arc::new(EditUndoStore::new());
+    let cf = dir.path().join("queued_cancel.txt");
+    std::fs::write(&cf, b"post_data").unwrap();
+    let cf_t = std::fs::canonicalize(&cf).unwrap();
+    assert!(cancel_store.push_transaction(
+        "cancel_under_queue".to_string(),
+        vec![UndoOp::RestoreExisted {
+            queue_key: get_mutation_queue_key(&cf_t),
+            path: cf.clone(),
+            target: cf_t.clone(),
+            pre_bytes: Arc::from(b"pre_data".as_slice()),
+            expected_post_hash: Some(mehh_ai::sha256_bytes(b"post_data")),
+            permissions: None,
+        }],
+    ));
+    let held_token = CancellationToken::new();
+    let held_cancel = held_token.clone();
+    let store_spawn = Arc::clone(&cancel_store);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_tx = Arc::clone(&started);
+    let spawned = with_file_mutation_queue_keys(std::slice::from_ref(&cf_t), |_| async move {
+        let task = tokio::spawn(async move {
+            started_tx.notify_one();
+            store_spawn
+                .undo_last_transaction_cancellable(
+                    &PathPolicy::Unrestricted,
+                    false,
+                    None,
+                    &held_cancel,
+                )
+                .await
+        });
+        started.notified().await;
+        tokio::task::yield_now().await;
+        held_token.cancel();
+        Ok::<_, String>(task)
+    })
+    .await
+    .unwrap();
+    let cancel_err = spawned
+        .await
+        .unwrap()
+        .expect_err("cancelled queued undo must error");
+    assert_eq!(cancel_err, "Tool execution cancelled");
+    assert_eq!(std::fs::read(&cf).unwrap(), b"post_data");
+
     // I/O error (e.g. missing path) returns read failure, never PresentOversized.
     let mut io_budget = SnapshotBudget::new();
     assert_eq!(io_budget.scratch.len(), 65_536);
@@ -2198,6 +2245,42 @@ async fn cleanup_undo_pass_order() {
         .expect("overlapping move+delete must keep restored key");
     assert_eq!(std::fs::read(&shared).unwrap(), b"shared_pre");
     assert!(!moved_dst.exists());
+
+    // 3. Pass 1b case-only RevertMove runs before Pass 2a and rolls back via CaseRenameBack on failure.
+    let case_dir = dir.path().join("case_pass_dir");
+    std::fs::create_dir_all(&case_dir).unwrap();
+    let canon_case_dir = std::fs::canonicalize(&case_dir).unwrap();
+    let case_orig = case_dir.join("case_item.txt");
+    let case_upper = case_dir.join("Case_Item.txt");
+    let case_orig_expected = canon_case_dir.join("case_item.txt");
+    std::fs::write(&case_upper, b"case_post").unwrap();
+    let t_case = std::fs::canonicalize(&case_upper).unwrap();
+    let case_fail_prepared = vec![
+        PreparedUndoOp::RevertMove {
+            from_key: get_mutation_queue_key(&case_orig_expected),
+            to_key: get_mutation_queue_key(&t_case),
+            from_path: case_orig.clone(),
+            to_path: case_upper.clone(),
+            from_expected: case_orig_expected,
+            to_expected: t_case,
+            is_case_only: true,
+            pre_bytes: Arc::from(b"case_pre".as_slice()),
+            prev_from_disk: DiskSnapshot::Absent,
+            prev_to_disk: DiskSnapshot::Present(Arc::new(b"case_post".to_vec())),
+            permissions: None,
+        },
+        PreparedUndoOp::DeleteCreated {
+            queue_key: get_mutation_queue_key(&t_bad),
+            path: bad_del,
+            expected_target: dir.path().join("wrong_target_case.txt"),
+            prev_disk: DiskSnapshot::Present(Arc::new(b"bad_keep".to_vec())),
+        },
+    ];
+    let case_err = execute_transaction_undo_phase2(&case_fail_prepared)
+        .await
+        .expect_err("pass 2a failure after pass 1b case rename must error");
+    assert!(case_err.contains("target changed before delete"), "unexpected: {case_err}");
+    assert_eq!(std::fs::read(&case_upper).unwrap(), b"case_post");
 }
 
 #[tokio::test]

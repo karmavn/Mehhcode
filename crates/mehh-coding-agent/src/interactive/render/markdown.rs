@@ -1,12 +1,12 @@
 use super::*;
 
-pub(in crate::interactive) struct FastHasher128 {
+struct FastHasher128 {
     h1: u64,
     h2: u64,
 }
 
 impl FastHasher128 {
-    pub(in crate::interactive) fn new() -> Self {
+    fn new() -> Self {
         Self {
             h1: 0x243f_6a88_85a3_08d3,
             h2: 0x1319_8a2e_0370_7344,
@@ -38,24 +38,24 @@ impl FastHasher128 {
     }
 
     #[inline]
-    pub(in crate::interactive) fn write_u8(&mut self, b: u8) {
+    fn write_u8(&mut self, b: u8) {
         self.h1 = Self::mix64(self.h1 ^ u64::from(b));
         self.h2 = Self::mix64(self.h2.rotate_left(7) ^ u64::from(b));
     }
 
     #[inline]
-    pub(in crate::interactive) fn write_u64(&mut self, v: u64) {
+    fn write_u64(&mut self, v: u64) {
         self.h1 = Self::mix64(self.h1 ^ v);
         self.h2 = Self::mix64(self.h2.rotate_left(19) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     }
 
     #[inline]
-    pub(in crate::interactive) fn write_str(&mut self, s: &str) {
+    fn write_str(&mut self, s: &str) {
         self.write_u64(s.len() as u64);
         self.absorb(s.as_bytes());
     }
 
-    pub(in crate::interactive) fn finish(self) -> [u8; 16] {
+    fn finish(self) -> [u8; 16] {
         let a = Self::mix64(self.h1 ^ self.h2.rotate_left(29));
         let b = Self::mix64(self.h2 ^ a.rotate_left(31));
         let mut out = [0u8; 16];

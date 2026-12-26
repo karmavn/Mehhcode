@@ -1362,9 +1362,9 @@ fn cleanup_wrap_parity() {
     let _ = ed.handle_editor_key_action("left", &kb);
     assert_eq!(ed.cursor_col, 2);
 
-    // Record exact divergence cases vs wrap_text_with_ansi (whitespace-only tokens > width
-    // and trailing space trimming are intentionally different because cursor chunks must
-    // stay contiguous over [0..total_chars]).
+    // Record exact divergence cases vs wrap_text_with_ansi (whitespace-only tokens > width,
+    // prefix_w >= total_width, and trailing space trimming are intentionally different because
+    // cursor chunks must stay contiguous over [0..total_chars]).
     let ws_line = "a          b";
     let ansi_ws = wrap_text_with_ansi(ws_line, 4);
     let chunk_ws = visual_wrap_chunks(ws_line, 0, 4);
@@ -1373,4 +1373,34 @@ fn cleanup_wrap_parity() {
         chunk_ws.len(),
         "document expected whitespace-drop divergence between wrap_text_with_ansi and visual_wrap_chunks"
     );
+    let long_prefix_ansi = wrap_text_with_ansi("PROMPT>>> alpha beta gamma", 8);
+    let long_prefix_chunks = visual_wrap_chunks("alpha beta gamma", visible_width("PROMPT>>> "), 8);
+    assert_ne!(
+        long_prefix_ansi.len(),
+        long_prefix_chunks.len(),
+        "document expected prefix_w >= total_width divergence between wrap_text_with_ansi and visual_wrap_chunks"
+    );
+
+    // Row parity and vertical navigation across multi-row NFD/CJK/ZWJ inputs at width=12, prefix="> ".
+    for (name, text) in [
+        ("nfd_vi", "Vie\u{0323}\u{0302}t cafe\u{0301} hoa\u{0300}"),
+        ("zwj", "dev \u{1F469}\u{200D}\u{1F4BB} code \u{1F469}\u{200D}\u{1F4BB}"),
+        ("cjk", "\u{6F22}\u{5B57}\u{30C6}\u{30B9}\u{30C8}\u{6587}\u{5B57}\u{5217}"),
+    ] {
+        let chunks = visual_wrap_chunks(text, 2, 12);
+        assert!(chunks.len() >= 2, "{name}: expected >=2 wrapped rows");
+        let chunk_texts: Vec<String> = chunks
+            .iter()
+            .map(|&(s, e, _)| text.chars().skip(s).take(e - s).collect())
+            .collect();
+        let mut nav_ed = Editor::new().with_prefix("> ");
+        nav_ed.set_text(text);
+        let _ = nav_ed.render(12);
+        let end_col = nav_ed.cursor_col;
+        let _ = nav_ed.handle_editor_key_action("up", &kb);
+        assert!(nav_ed.cursor_col < end_col, "{name}: up must move to earlier row");
+        let _ = nav_ed.handle_editor_key_action("down", &kb);
+        assert_eq!(nav_ed.cursor_col, end_col, "{name}: down must return to bottom row");
+        assert!(!chunk_texts.is_empty());
+    }
 }

@@ -971,7 +971,8 @@ fn ui_hotkeys_advertised_in_help_have_handlers_in_events() {
     let events_mod = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/events/mod.rs")).unwrap();
     let events_input = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/events/input.rs")).unwrap();
     let tui_editor = fs::read_to_string(root.join("crates/mehh-tui/src/components/editor.rs")).unwrap();
-    let combined_events = format!("{events_mod}\n{events_input}\n{tui_editor}");
+    let tui_editor_nav = fs::read_to_string(root.join("crates/mehh-tui/src/components/editor/navigation.rs")).unwrap();
+    let combined_events = format!("{events_mod}\n{events_input}\n{tui_editor}\n{tui_editor_nav}");
 
     assert!(commands_mod.contains("TuiAction::CycleModel"), "format_hotkeys must list TuiAction::CycleModel");
     assert!(commands_mod.contains("Alt+M"), "/help Keybindings block must advertise Alt+M");

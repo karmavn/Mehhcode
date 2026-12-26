@@ -1641,7 +1641,7 @@ async fn cleanup_index_modes() {
     assert!(fake.queries.lock().unwrap().is_empty());
     assert_eq!(page_calls.load(Ordering::SeqCst), 0);
 
-    // 7. Strict external engine in LocalOnly returns unknown engines error.
+    // 7. Strict and non-strict external bangs in LocalOnly never hit external engines.
     let (s, fake, _) = make_searcher();
     let mut req = SearchRequest::new(query("!fake rust", &s.registry));
     req.mode = Some(SearchMode::LocalOnly);
@@ -1653,6 +1653,18 @@ async fn cleanup_index_modes() {
             .is_some_and(|e| e.contains("unknown engines:")),
         "unexpected strict error: {:?}",
         resp.error
+    );
+    assert!(fake.queries.lock().unwrap().is_empty());
+
+    let mut req_non_strict = SearchRequest::new(query("!fake rust", &s.registry));
+    req_non_strict.mode = Some(SearchMode::LocalOnly);
+    req_non_strict.strict_engines = false;
+    let resp_non_strict = s.search(req_non_strict).await;
+    assert_eq!(resp_non_strict.search_mode, Some(SearchMode::LocalOnly));
+    assert_eq!(resp_non_strict.fallback_used, Some(false));
+    assert_eq!(
+        resp_non_strict.error.as_deref(),
+        Some("no engine selected for this request")
     );
     assert!(fake.queries.lock().unwrap().is_empty());
 

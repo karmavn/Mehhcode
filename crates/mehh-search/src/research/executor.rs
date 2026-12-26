@@ -1263,22 +1263,32 @@ mod tests {
         )));
         assert!(searcher.is_local_only());
 
-        let options = ResearchOptions {
-            question: "rust local only test".to_string(),
-            queries: None,
-            max_sources: 5,
-            max_queries: 2,
-            depth: 2,
-            timeout: Duration::from_secs(5),
-            max_requests: 5,
-            tokenizer: crate::budget::PayloadTokenizer::Cl100kBase,
-            max_tokens: None,
-            include_evidence: false,
-        };
-        let report = execute(&searcher, &options, CancelToken::never(), EventSink::none()).await;
+        for depth in [2u8, 3u8] {
+            let options = ResearchOptions {
+                question: "rust local only test".to_string(),
+                queries: None,
+                max_sources: 5,
+                max_queries: 2,
+                depth,
+                timeout: Duration::from_secs(5),
+                max_requests: 5,
+                tokenizer: crate::budget::PayloadTokenizer::Cl100kBase,
+                max_tokens: None,
+                include_evidence: false,
+            };
+            let report = execute(&searcher, &options, CancelToken::never(), EventSink::none()).await;
+            assert!(report.sources.is_empty(), "depth={depth}");
+            assert_eq!(
+                page_hits.load(Ordering::SeqCst),
+                0,
+                "local_only must not fetch pages or sitemaps (depth={depth})"
+            );
+            assert_eq!(
+                llm_hits.load(Ordering::SeqCst),
+                0,
+                "local_only must not call LLM (depth={depth})"
+            );
+        }
         llm_server.abort();
-        assert!(report.sources.is_empty());
-        assert_eq!(page_hits.load(Ordering::SeqCst), 0, "local_only must not fetch pages or sitemaps");
-        assert_eq!(llm_hits.load(Ordering::SeqCst), 0, "local_only must not call LLM");
     }
 }

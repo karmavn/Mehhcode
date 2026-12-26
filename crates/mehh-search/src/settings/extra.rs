@@ -15,13 +15,7 @@ pub(crate) fn opt_i64(table: &toml::Table, key: &str) -> Option<i64> {
 pub(crate) fn opt_f64(table: &toml::Table, key: &str) -> Option<f64> {
     table
         .get(key)
-        .and_then(|value| value.as_float())
-        .or_else(|| {
-            table
-                .get(key)
-                .and_then(|value| value.as_integer())
-                .map(|value| value as f64)
-        })
+        .and_then(|value| value.as_float().or_else(|| value.as_integer().map(|v| v as f64)))
 }
 
 pub(crate) fn opt_str_list(table: &toml::Table, key: &str) -> Vec<String> {

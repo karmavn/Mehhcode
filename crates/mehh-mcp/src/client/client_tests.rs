@@ -1953,20 +1953,47 @@ async fn cleanup_timeout_notifications() {
 async fn cleanup_client_teardown() {
     use std::sync::atomic::AtomicUsize;
 
-    // 1. Clean EOF after a transport error notifies close listener exactly once,
-    //    clears pending/progress, and delivers the final transport error.
+    // 1. Real reader loop transport error followed by clean EOF notifies error + close listener
+    //    exactly once, clears pending/progress, and delivers the final transport error.
     struct ErrThenEofTransport {
+        req_sent: Arc<tokio::sync::Notify>,
+        trigger_err: Arc<tokio::sync::Notify>,
+        init_tx: tokio::sync::mpsc::UnboundedSender<JsonRpcMessage>,
+        init_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<JsonRpcMessage>>,
         step: AtomicUsize,
         closed: AtomicBool,
     }
     #[async_trait]
     impl McpTransport for ErrThenEofTransport {
-        async fn send(&self, _msg: JsonRpcMessage) -> anyhow::Result<()> {
+        async fn send(&self, msg: JsonRpcMessage) -> anyhow::Result<()> {
+            if let JsonRpcMessage::Request(req) = msg {
+                if req.method == "initialize" {
+                    let resp = JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "serverInfo": { "name": "err-eof", "version": "1" }
+                        }),
+                    );
+                    let _ = self.init_tx.send(JsonRpcMessage::Response(resp));
+                } else {
+                    self.req_sent.notify_one();
+                }
+            }
             Ok(())
         }
         async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+            let mut rx = self.init_rx.lock().await;
+            if let Ok(msg) = rx.try_recv() {
+                return Some(Ok(msg));
+            }
+            drop(rx);
             match self.step.fetch_add(1, Ordering::SeqCst) {
-                0 => Some(Err(anyhow::anyhow!("boom-io"))),
+                0 => {
+                    self.trigger_err.notified().await;
+                    Some(Err(anyhow::anyhow!("boom-io")))
+                }
                 _ => None,
             }
         }
@@ -1976,38 +2003,24 @@ async fn cleanup_client_teardown() {
         }
     }
 
+    let (init_tx, init_rx) = tokio::sync::mpsc::unbounded_channel();
+    let req_sent = Arc::new(tokio::sync::Notify::new());
+    let trigger_err = Arc::new(tokio::sync::Notify::new());
     let tr = Arc::new(ErrThenEofTransport {
+        req_sent: req_sent.clone(),
+        trigger_err: trigger_err.clone(),
+        init_tx,
+        init_rx: tokio::sync::Mutex::new(init_rx),
         step: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
     });
+    let client = Arc::new(
+        McpClient::connect_with_roots_and_timeout(tr.clone(), Vec::new(), Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
     let close_calls = Arc::new(AtomicUsize::new(0));
     let err_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (pending_tx, pending_rx) = oneshot::channel();
-    let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(4);
-    let client = McpClient {
-        transport: tr.clone(),
-        pending_requests: Arc::new(std::sync::Mutex::new(HashMap::from([(
-            "1".to_string(),
-            pending_tx,
-        )]))),
-        progress_senders: Arc::new(std::sync::Mutex::new(HashMap::from([(
-            "1".to_string(),
-            prog_tx,
-        )]))),
-        incoming_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        incoming_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        request_handlers: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        notification_listeners: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        error_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
-        close_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
-        is_closed: Arc::new(AtomicBool::new(false)),
-        server_protocol_version: Arc::new(RwLock::new(None)),
-        server_info: Arc::new(RwLock::new(None)),
-        server_capabilities: Arc::new(RwLock::new(None)),
-        roots: Arc::new(Vec::new()),
-        reader_task: Mutex::new(None),
-        writer_task: Mutex::new(None),
-    };
     let cc = close_calls.clone();
     client.on_close(Arc::new(move || {
         cc.fetch_add(1, Ordering::SeqCst);
@@ -2016,16 +2029,42 @@ async fn cleanup_client_teardown() {
     client.on_error(Arc::new(move |msg| {
         ec.lock().unwrap().push(msg);
     }));
-    // Spawn reader loop via connect_with_roots_and_timeout? Test close twice directly here,
-    // and verify real reader loop EOF via InMemoryTransport below.
-    client.close().await.unwrap();
-    client.close().await.unwrap();
+
+    let client_req = client.clone();
+    let inflight = tokio::spawn(async move {
+        let opts = McpRequestOptions {
+            timeout: Some(Duration::from_secs(2)),
+            on_progress: Some(Arc::new(|_| {})),
+            ..Default::default()
+        };
+        client_req.request_with_options("tools/list", None, opts).await
+    });
+    req_sent.notified().await;
+    trigger_err.notify_one();
+
+    let inflight_err = inflight.await.unwrap().unwrap_err();
+    assert!(
+        inflight_err.to_string().contains("boom-io"),
+        "unexpected inflight error: {inflight_err}"
+    );
+    for _ in 0..20 {
+        if close_calls.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        err_calls.lock().unwrap().as_slice(),
+        &["MCP transport error: boom-io".to_string()]
+    );
     assert_eq!(close_calls.load(Ordering::SeqCst), 1, "close listener must fire once");
     assert!(lock_std(&client.pending_requests).is_empty());
     assert!(lock_std(&client.progress_senders).is_empty());
-    assert!(pending_rx.await.unwrap().is_err());
+    client.close().await.unwrap();
+    client.close().await.unwrap();
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1, "subsequent close() must not re-fire");
 
-    // 2. Real reader EOF after transport error via connect_with_roots_and_timeout.
+    // 2. Real reader clean EOF via InMemoryTransport + double close idempotency.
     let (ctr, str_tr) = crate::transport::InMemoryTransport::pair();
     let srv = tokio::spawn(async move {
         if let Some(Ok(JsonRpcMessage::Request(req))) = str_tr.recv().await {
@@ -2049,15 +2088,49 @@ async fn cleanup_client_teardown() {
         ecc.fetch_add(1, Ordering::SeqCst);
     }));
     let _ = srv.await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..20 {
+        if eof_close_calls.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(eof_close_calls.load(Ordering::SeqCst), 1);
     connected.close().await.unwrap();
     assert_eq!(eof_close_calls.load(Ordering::SeqCst), 1);
 
     // 3. Drop outside any tokio runtime must not panic.
-    let client_for_thread = Arc::try_unwrap(Arc::new(client)).ok().unwrap();
+    let (drop_tr, _drop_srv) = crate::transport::InMemoryTransport::pair();
+    let drop_client = McpClient::connect_with_roots_and_timeout(
+        Arc::new(drop_tr),
+        Vec::new(),
+        Duration::from_millis(50),
+    )
+    .await
+    .err();
+    let _ = drop_client;
+    let dummy_tr = Arc::new(SlowSendTransport {
+        closed: Arc::new(AtomicBool::new(false)),
+    });
+    let orphan_client = McpClient {
+        transport: dummy_tr,
+        pending_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        progress_senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        incoming_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        incoming_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        request_handlers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        notification_listeners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        error_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+        close_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+        is_closed: Arc::new(AtomicBool::new(false)),
+        server_protocol_version: Arc::new(RwLock::new(None)),
+        server_info: Arc::new(RwLock::new(None)),
+        server_capabilities: Arc::new(RwLock::new(None)),
+        roots: Arc::new(Vec::new()),
+        reader_task: Mutex::new(None),
+        writer_task: Mutex::new(None),
+    };
     std::thread::spawn(move || {
-        drop(client_for_thread);
+        drop(orphan_client);
     })
     .join()
     .expect("Drop outside runtime must not panic");

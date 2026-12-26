@@ -13937,6 +13937,12 @@ async fn cleanup_input_approval_sequence() {
     assert!(reply2_rx.try_recv().is_err());
 
     // Mouse click before first frame and < 250ms must not approve request 2.
+    state.click_regions.lock().unwrap().push(super::state::ClickRegion {
+        row: 2,
+        col_start: 0,
+        col_end: 10,
+        action: super::state::ClickAction::ApproveToolChoice("allow_once".to_string()),
+    });
     let mut wheel = WheelScrollAccelerator::new(mehh_tui::WheelScrollLines::Auto, false);
     let click = crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -13944,6 +13950,20 @@ async fn cleanup_input_approval_sequence() {
         row: 2,
         modifiers: crossterm::event::KeyModifiers::NONE,
     };
+    let _ = super::events::handle_mouse_event_with_mcp(
+        click,
+        &mut session,
+        &mut state,
+        &mut editor,
+        &mut wheel,
+        &kb,
+        &agent_tx,
+        None,
+    )
+    .await;
+    assert!(reply2_rx.try_recv().is_err());
+
+    state.approval_first_rendered_at = Some(std::time::Instant::now());
     let _ = super::events::handle_mouse_event_with_mcp(
         click,
         &mut session,

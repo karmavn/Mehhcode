@@ -1186,16 +1186,29 @@ async fn cleanup_resource_projection() {
                         .as_ref()
                         .and_then(|p| p.get("cursor"))
                         .and_then(|v| v.as_str());
-                    JsonRpcResponse::success(
-                        req.id,
-                        serde_json::json!({
-                            "resources": [
-                                { "uri": format!("file:///{mode}.txt"), "name": mode, "cursorSeen": cursor_seen },
-                                { "uri": "ui://hidden-app/panel", "name": "hidden" }
-                            ],
-                            "nextCursor": if mode == "a" { serde_json::json!("c2") } else { serde_json::Value::Null }
-                        }),
-                    )
+                    if req.method == "resources/templates/list" {
+                        JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "resourceTemplates": [
+                                    { "uriTemplate": format!("file:///{mode}/{{id}}"), "name": format!("{mode}-tmpl"), "cursorSeen": cursor_seen },
+                                    { "uriTemplate": "ui://hidden-app/{id}", "name": "hidden-tmpl" }
+                                ],
+                                "nextCursor": if mode == "a" { serde_json::json!("tc2") } else { serde_json::Value::Null }
+                            }),
+                        )
+                    } else {
+                        JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "resources": [
+                                    { "uri": format!("file:///{mode}.txt"), "name": mode, "cursorSeen": cursor_seen },
+                                    { "uri": "ui://hidden-app/panel", "name": "hidden" }
+                                ],
+                                "nextCursor": if mode == "a" { serde_json::json!("c2") } else { serde_json::Value::Null }
+                            }),
+                        )
+                    }
                 };
                 let _ = server_tr.send(JsonRpcMessage::Response(resp)).await;
             }
@@ -1247,6 +1260,20 @@ async fn cleanup_resource_projection() {
     assert_eq!(fd["errors"].as_array().unwrap().len(), 1);
     assert_eq!(fd["errors"][0]["server"], "srv_b");
     assert_eq!(fd["resources"].as_array().unwrap().len(), 2);
+
+    // 3b. Resource templates fan-out: srv_a succeeds (nextCursors.srv_a = "tc2"), srv_b reports error, ui:// hidden.
+    let tmpl_tool = ListMcpResourceTemplatesTool::new(reg.clone());
+    let tmpl_fan = tmpl_tool
+        .execute("r3b", serde_json::Map::new(), cancel.clone(), None)
+        .await
+        .unwrap();
+    let tfd = tmpl_fan.details.unwrap();
+    assert!(tfd.get("nextCursor").is_none());
+    assert_eq!(tfd["nextCursors"]["srv_a"], "tc2");
+    assert!(tfd["nextCursors"].get("srv_n").is_none());
+    assert_eq!(tfd["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(tfd["errors"][0]["server"], "srv_b");
+    assert_eq!(tfd["resourceTemplates"].as_array().unwrap().len(), 2);
 
     // 4. Cancelled token fails closed immediately.
     let cancelled = tokio_util::sync::CancellationToken::new();

@@ -83,7 +83,7 @@ fn collect_crate_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn is_pure_test_module(rel: &str) -> bool {
-    rel.ends_with("/tests.rs") || rel.contains("/tests/")
+    rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs") || rel.contains("/tests/")
 }
 
 fn is_ident_byte(b: u8) -> bool {
