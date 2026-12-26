@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "stage": "4",
+  "status": "insufficient_evidence",
+  "note": "Recorded debug binary measurements and independent local traces without TUI/sandbox code changes. Phase 0-2 Terminal-Bench failure taxonomy and live provider cache-miss telemetry are absent while manifest.json is BLOCKED.",
+  "failures": [],
+  "traces": {
+    "sources": [
+      "measure.ps1 (debug target/debug/mehh.exe, 7 runs, closed stdin; host/user stripped)",
+      "headless --mode json stdout flush timing (7 runs, closed stdin)",
+      "cargo test -p mehh-coding-agent --lib cleanup_measure_frame_render -- --ignored --nocapture",
+      "cargo test -p mehh-tui --lib cleanup_measure_editor_render -- --ignored --nocapture"
+    ],
+    "binary_bytes": 101374464,
+    "tokio_cli_startup_ms": {
+      "version_median_ms": 17.79,
+      "list_models_median_ms": 41.96,
+      "faux_prompt_median_ms": 30.24
+    },
+    "json_flush": {
+      "mode_json_median_ms": 28.5,
+      "samples_ms": [139.91, 28.5, 38.18, 28.01, 27.25, 27.63, 29.21]
+    },
+    "viewport_render_us": {
+      "frame_1000_cold_100x30": { "median_us": 28513.40, "p95_us": 55354.40 },
+      "frame_1000_hot_100x30": { "median_us": 376.55, "p95_us": 4587.00 },
+      "frame_10000_cold_100x30": { "median_us": 251116.55, "p95_us": 312706.40 },
+      "frame_10000_hot_100x30": { "median_us": 2894.75, "p95_us": 3160.10 },
+      "editor_10k_mixed_w80": { "median_us": 21098.75, "p95_us": 24969.90 }
+    }
+  },
+  "measurements": {
+    "measure_ps1": {
+      "binary_bytes": 101374464,
+      "version_ms_median": 17.79,
+      "list_models_ms_median": 41.96,
+      "faux_prompt_ms_median": 30.24,
+      "sha_version": "7b8e8f93183acda8a320cf22b68cdd91dd3a69862c2e40380066d655404c5f9",
+      "sha_list_models": "76b10aca46b2fb7eaaeca9b22080a447c0a8a8bedc2790bdfc659bea03150b86",
+      "sha_faux_prompt": "50b627142e68d71d345949179b5d6bd1eddb0d0bd0e03a37ff1db8b3639c168a",
+      "runs": 7
+    }
+  }
+}

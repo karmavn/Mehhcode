@@ -49,6 +49,12 @@ Use a trusted manifest and audited task directories. Harbor must be installed in
 - On Windows, sample `PeakWorkingSetSize` via `harbor_agent.windows_peak_rss_mb(pid)` before closing the process handle.
 - Never treat `exit_status == 0` as `solved == true`; `solved` comes solely from the external verifier reward. Any missing or non-zero `incomplete_calls` blocks compare/freeze.
 
+## Phase 3 Final Holdout & Phase 4 Profiling Contracts
+
+- **Single-shot Holdout Authorization (`3-final`):** `run.py run --stage 3-final --suite holdout --variant bundle --verdicts <path> --receipt <custodian-path>` invokes `authorize_final(verdicts, seal_digest, receipt)` before touching holdout data. The receipt must reside outside the repository checkout, is opened atomically with `O_CREAT | O_EXCL`, and remains preserved on disk across interruptions to block replays even across changed output directories. `run.py compare --stage 3-final --against C` verifies matching `3-bundle` dev/harbor binary digests alongside `3-final` holdout pairs.
+- **Build Selector Hygiene:** Every Phase 3 upgrade (`verify`, `loop`, `map`, `handoff`) explicitly checks `MEHH_BENCH_VARIANT` (`"verify" | "bundle"`, `"loop" | "bundle"`, `"map" | "bundle"`, `"handoff" | "bundle"`) and gates `"bundle"` through `MEHH_BENCH_BUNDLE_MECHANISMS` (`mehh_tools::bundle_mechanism_selected`). Rejected mechanisms are never compiled into or enabled in the final bundle, and runtime environments strip both selector variables.
+- **Phase 4 Evidence Thresholds (`profile --stage 4`):** `profile_decision(failures, traces)` enables PTY research (`evaluate_pty`) strictly when attributed single-cause `detached_stdin`/`daemon_killed` failures exceed 5% of Terminal-Bench Phase 0–2 failures (`denominator > 0`, no mixed causes), and enables `CacheWarmer` (`evaluate_cache_warmer`) strictly when measured net cache-miss benefit minus idle warm-up cost is positive (`> 0`). Missing evidence records `insufficient_evidence`.
+
 ## Gemini 4 `models.json` Tier Entries (OpenAI-compatible)
 
 When configuring Gemini 4 via an OpenAI-compatible provider entry in `models.json`, set `tier` explicitly (tiers below are assigned by pricing class, **not** benchmark evidence):

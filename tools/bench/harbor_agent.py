@@ -29,27 +29,40 @@ def sha256_file(path: Path) -> str:
 def clean_build_env(
     base_env: Mapping[str, str] | None = None,
     build_variant: str | None = None,
+    bundle_mechanisms: Sequence[str] | None = None,
 ) -> dict[str, str]:
-    """Removes inherited MEHH_BENCH_VARIANT and sets it only when explicitly requested.
+    """Removes inherited selector env vars and sets only explicitly approved build config.
 
-    MEHH_BENCH_VARIANT is a build-time selector read via option_env! in Rust.
-    It must only ever be set for `cargo build`, never at trial runtime.
+    MEHH_BENCH_VARIANT and MEHH_BENCH_BUNDLE_MECHANISMS are build-time selectors
+    read via option_env! in Rust. They must only ever be set for `cargo build`,
+    never at trial runtime.
     """
     env = dict(os.environ if base_env is None else base_env)
     env.pop("MEHH_BENCH_VARIANT", None)
+    env.pop("MEHH_BENCH_BUNDLE_MECHANISMS", None)
+    if build_variant == "bundle":
+        if bundle_mechanisms is None or isinstance(bundle_mechanisms, (str, bytes)):
+            raise ValueError("build_variant='bundle' requires finalized bundle_mechanisms sequence")
+        mechs = [str(m).strip() for m in bundle_mechanisms if str(m).strip()]
+        if not mechs:
+            raise ValueError("build_variant='bundle' requires at least one approved mechanism")
+        env["MEHH_BENCH_BUNDLE_MECHANISMS"] = ",".join(mechs)
+    elif bundle_mechanisms is not None:
+        raise ValueError(f"bundle_mechanisms is only valid for build_variant='bundle', got {build_variant!r}")
     if build_variant is not None:
         env["MEHH_BENCH_VARIANT"] = build_variant
     return env
 
 
 def clean_runtime_env(env: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Strips the build-time variant selector from any runtime environment.
+    """Strips build-time variant selectors from any runtime environment.
 
     The compiled binary's variant is fixed at build time; a runtime value
     must never be able to masquerade as a different build.
     """
     out = dict(env) if env else {}
     out.pop("MEHH_BENCH_VARIANT", None)
+    out.pop("MEHH_BENCH_BUNDLE_MECHANISMS", None)
     return out
 
 

@@ -815,6 +815,191 @@ class RunnerTests(unittest.TestCase):
                     micro.run_micro(link_path)
             self.assertFalse(called)
 
+    def test_final_once(self):
+        import tempfile
+        from run import PHASE3_MECHANISMS, authorize_final, select_bundle_mechanisms
+
+        digest = "sha256:" + "d" * 64
+        bin_dev = "sha256:" + "1" * 64
+        bin_other = "sha256:" + "2" * 64
+
+        def make_verdicts(*, loop_status="pass", loop_pass=True, drop_compact=False, harbor_digest=bin_dev):
+            mechs = {}
+            for m in PHASE3_MECHANISMS:
+                is_loop = m == "loop"
+                cell_ok = {"pass": True, "status": "pass"}
+                cell = {"pass": loop_pass, "status": loop_status} if is_loop else cell_ok
+                dev_tiers = {"standard": dict(cell_ok)}
+                harbor_tiers = {"standard": dict(cell_ok)}
+                if not (is_loop and drop_compact):
+                    dev_tiers["compact"] = dict(cell)
+                    harbor_tiers["compact"] = dict(cell)
+                mechs[m] = {"dev": dev_tiers, "harbor": harbor_tiers}
+            return {
+                "seal_digest": digest,
+                "bundle_mechanisms": list(PHASE3_MECHANISMS),
+                "mechanisms": mechs,
+                "bundle_artifacts": {
+                    "dev": {"standard": bin_dev, "compact": bin_dev},
+                    "harbor": {"standard": harbor_digest, "compact": bin_dev},
+                },
+            }
+
+        passed = make_verdicts()
+        incomplete = make_verdicts()
+        del incomplete["mechanisms"]["handoff"]
+        missing_tier = make_verdicts(drop_compact=True)
+        bad_harbor_digest = make_verdicts(harbor_digest=bin_other)
+        inconclusive_loop = make_verdicts(loop_status="inconclusive", loop_pass=False)
+
+        rejected_bundle = select_bundle_mechanisms(inconclusive_loop)
+        self.assertNotIn("loop", rejected_bundle)
+        self.assertEqual(rejected_bundle, ["verify", "map", "handoff"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "holdout.receipt.json"
+            self.assertRaises(PermissionError, authorize_final, incomplete, digest, receipt)
+            self.assertFalse(receipt.exists())
+
+            self.assertRaises(PermissionError, authorize_final, missing_tier, digest, receipt)
+            self.assertRaises(PermissionError, authorize_final, bad_harbor_digest, digest, receipt)
+            self.assertRaises(
+                PermissionError,
+                authorize_final,
+                make_verdicts(),
+                "sha256:" + "e" * 64,
+                receipt,
+            )
+
+            # Inconclusive/failed mechanism must not be bundled if pre-built bundle disagrees,
+            # and missing bundle_mechanisms must never silently authorize.
+            mismatched_bundle = {
+                **inconclusive_loop,
+                "bundle_mechanisms": ["verify", "loop", "map", "handoff"],
+            }
+            self.assertRaises(PermissionError, authorize_final, mismatched_bundle, digest, receipt)
+            no_mechs = dict(passed)
+            del no_mechs["bundle_mechanisms"]
+            self.assertRaises(PermissionError, authorize_final, no_mechs, digest, receipt)
+            self.assertFalse(receipt.exists())
+
+            # Symlink ancestor under custodian dir must raise PermissionError before mkdir.
+            bad_cust_link = Path(tmp) / "cust_link"
+            nested_receipt = bad_cust_link / "sub" / "holdout.receipt.json"
+            from unittest.mock import patch
+            real_lstat = Path.lstat
+            def fake_lstat(p_self):
+                if p_self == bad_cust_link:
+                    from types import SimpleNamespace
+                    return SimpleNamespace(st_mode=0o120000, st_file_attributes=0)
+                return real_lstat(p_self)
+            with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda s: s == bad_cust_link), \
+                    patch.object(Path, "lstat", autospec=True, side_effect=fake_lstat):
+                self.assertRaises(PermissionError, authorize_final, passed, digest, nested_receipt)
+            self.assertFalse(bad_cust_link.exists())
+
+            # Receipt inside repo checkout must be rejected.
+            repo_receipt = BENCH_DIR / "receipt_inside_repo.json"
+            self.assertRaises(PermissionError, authorize_final, passed, digest, repo_receipt)
+
+            # Single-shot open succeeds once, preserves receipt even across partial/used replays.
+            used_receipt = Path(tmp) / "used.receipt.json"
+            authorize_final(passed, digest, used_receipt)
+            self.assertTrue(used_receipt.is_file())
+            self.assertRaises(FileExistsError, authorize_final, passed, digest, used_receipt)
+
+        # Verify harbor_agent env helpers require & isolate MEHH_BENCH_BUNDLE_MECHANISMS for bundle builds.
+        import harbor_agent
+        with self.assertRaises(ValueError):
+            harbor_agent.clean_build_env({}, build_variant="bundle")
+        with self.assertRaises(ValueError):
+            harbor_agent.clean_build_env({}, build_variant="verify", bundle_mechanisms=["verify"])
+        b_env = harbor_agent.clean_build_env(
+            {"MEHH_BENCH_VARIANT": "loop", "MEHH_BENCH_BUNDLE_MECHANISMS": "loop"},
+            build_variant="bundle",
+            bundle_mechanisms=["verify", "map", "handoff"],
+        )
+        self.assertEqual(b_env["MEHH_BENCH_VARIANT"], "bundle")
+        self.assertEqual(b_env["MEHH_BENCH_BUNDLE_MECHANISMS"], "verify,map,handoff")
+        r_env = harbor_agent.clean_runtime_env(b_env)
+        self.assertNotIn("MEHH_BENCH_VARIANT", r_env)
+        self.assertNotIn("MEHH_BENCH_BUNDLE_MECHANISMS", r_env)
+
+        # Verify all 5 Phase 3 Rust selectors explicitly whitelist ("bundle") AND check bundle_mechanism_selected.
+        root = BENCH_DIR.parent.parent
+        expected_selectors = [
+            ("crates/mehh-coding-agent/src/verification_state.rs", "verify"),
+            ("crates/mehh-coding-agent/src/tool_inspection.rs", "loop"),
+            ("crates/mehh-tools/src/analyze.rs", "map"),
+            ("crates/mehh-coding-agent/src/verification_state.rs", "handoff"),
+            ("crates/mehh-cli/src/bench_summary.rs", "MEHH_BENCH_VARIANT"),
+        ]
+        for rel_path, needle in expected_selectors:
+            src = (root / rel_path).read_text(encoding="utf-8")
+            self.assertIn(needle, src, f"{rel_path} missing selector {needle!r}")
+            if needle != "MEHH_BENCH_VARIANT":
+                self.assertIn(f'Some("{needle}" | "bundle")', src, f"{rel_path} must gate explicitly")
+                self.assertIn(f'bundle_mechanism_selected("{needle}")', src, f"{rel_path} must enforce allowlist")
+        lib_src = (root / "crates/mehh-tools/src/lib.rs").read_text(encoding="utf-8")
+        self.assertIn("MEHH_BENCH_BUNDLE_MECHANISMS", lib_src)
+        self.assertIn("None => false", lib_src)
+        sum_src = (root / "crates/mehh-cli/src/bench_summary.rs").read_text(encoding="utf-8")
+        self.assertIn("MEHH_BENCH_BUNDLE_MECHANISMS", sum_src)
+
+    def test_profile_threshold(self):
+        from run import profile_decision
+
+        def make_tb_failures(total: int, exclusive: int, *, mixed: int = 0):
+            rows = []
+            for i in range(total):
+                if i < exclusive:
+                    causes = ["detached_stdin"] if i % 2 == 0 else ["daemon_killed"]
+                elif i < exclusive + mixed:
+                    causes = ["detached_stdin", "verifier_failed"]
+                else:
+                    causes = ["verifier_failed"]
+                rows.append({"suite": "terminal_bench", "phase": "2", "causes": causes, "attributed": True})
+            return rows
+
+        good_trace = {"cache_warmer": {"avoided_miss_cost": 1.5, "idle_warmup_cost": 0.4}, "sources": ["trace.json"]}
+        at_5_percent = profile_decision(make_tb_failures(100, 5), good_trace)
+        at_6_percent = profile_decision(make_tb_failures(100, 6), good_trace)
+        mixed_cause = profile_decision(make_tb_failures(100, 4, mixed=6), good_trace)
+        no_evidence = profile_decision([], {})
+
+        self.assertFalse(at_5_percent["evaluate_pty"])
+        self.assertTrue(at_6_percent["evaluate_pty"])
+        self.assertFalse(mixed_cause["evaluate_pty"])
+        self.assertFalse(no_evidence["evaluate_cache_warmer"])
+        self.assertEqual(no_evidence["status"], "insufficient_evidence")
+
+        # Additional edge cases: missing attribution, wrong suite/phase, zero net cache benefit.
+        missing_attr = profile_decision(
+            [{"suite": "terminal_bench", "phase": "1", "causes": []}],
+            good_trace,
+        )
+        self.assertFalse(missing_attr["evaluate_pty"])
+        self.assertEqual(missing_attr["pty"]["status"], "insufficient_evidence")
+
+        wrong_suite_phase = profile_decision(
+            [
+                {"suite": "swe_bench_verified", "phase": "2", "causes": ["detached_stdin"]},
+                {"suite": "terminal_bench", "phase": "3", "causes": ["detached_stdin"]},
+            ],
+            good_trace,
+        )
+        self.assertEqual(wrong_suite_phase["denominator"], 0)
+        self.assertFalse(wrong_suite_phase["evaluate_pty"])
+
+        zero_benefit = profile_decision(
+            make_tb_failures(100, 10),
+            {"cache_warmer": {"avoided_miss_cost": 0.5, "idle_warmup_cost": 0.5}},
+        )
+        self.assertFalse(zero_benefit["evaluate_cache_warmer"])
+        self.assertEqual(zero_benefit["cache_warmer"]["net_benefit"], 0.0)
+        with self.assertRaises(ValueError):
+            profile_decision(["corrupted_row"], good_trace)
+
 
 if __name__ == "__main__":
     unittest.main()

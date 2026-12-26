@@ -773,3 +773,170 @@ class ExecutionTests(unittest.TestCase):
             rows = json.loads((out / 'trials.json').read_text(encoding='utf-8'))
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0]['missing_data'])
+
+    def test_final_holdout_replay_compare_and_profile_cli(self):
+        base_trial = test_bench.RunnerTests()._trial
+        digest = 'sha256:' + 'f' * 64
+        bin_c = 'sha256:' + 'c' * 64
+        bin_b = 'sha256:' + 'b' * 64
+
+        def make_verdicts():
+            cell_ok = {'pass': True, 'status': 'pass'}
+            mechs = {
+                m: {
+                    'dev': {'standard': dict(cell_ok), 'compact': dict(cell_ok)},
+                    'harbor': {'standard': dict(cell_ok), 'compact': dict(cell_ok)},
+                }
+                for m in run.PHASE3_MECHANISMS
+            }
+            return {
+                'seal_digest': digest,
+                'bundle_mechanisms': list(run.PHASE3_MECHANISMS),
+                'mechanisms': mechs,
+                'bundle_artifacts': {
+                    'dev': {'standard': bin_b, 'compact': bin_b},
+                    'harbor': {'standard': bin_b, 'compact': bin_b},
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmp_checkout, \
+                tempfile.TemporaryDirectory() as tmp_custodian, \
+                patch.object(run, 'REPO_ROOT', Path(tmp_checkout)):
+            root = Path(tmp_checkout) / 'target' / 'bench'
+            for d in ('C', '3-bundle', '3-final'):
+                (root / d).mkdir(parents=True)
+            mpath = Path(tmp_checkout) / 'manifest.json'
+            vpath = Path(tmp_checkout) / 'verdicts.json'
+            vpath.write_text(json.dumps(make_verdicts()), encoding='utf-8')
+            receipt = Path(tmp_custodian) / 'final.receipt.json'
+
+            # 0. BLOCKED manifest or invalid tier must NOT burn the custodian receipt.
+            mpath.write_text(json.dumps({
+                'status': 'BLOCKED',
+                'blocked_reasons': ['missing live baseline'],
+                'seed': 1,
+                'regression_thresholds': {'score_pp': 1, 'cost_per_solved_pct': 5},
+                'holdout': {'count': 2, 'rounds': 3, 'digest': digest},
+            }), encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                rc_blocked = run.main([
+                    'run', '--stage', '3-final', '--suite', 'holdout', '--variant', 'bundle',
+                    '--tier', 'standard', '--manifest', str(mpath),
+                    '--verdicts', str(vpath), '--receipt', str(receipt),
+                ])
+            self.assertEqual(rc_blocked, 2)
+            self.assertFalse(receipt.exists())
+
+            mpath.write_text(json.dumps({
+                'status': 'READY',
+                'seed': 1,
+                'regression_thresholds': {'score_pp': 1, 'cost_per_solved_pct': 5},
+                'holdout': {'count': 2, 'rounds': 3, 'digest': digest},
+            }), encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                rc_bad_tier = run.main([
+                    'run', '--stage', '3-final', '--suite', 'holdout', '--variant', 'bundle',
+                    '--tier', 'frontier', '--manifest', str(mpath),
+                    '--verdicts', str(vpath), '--receipt', str(receipt),
+                ])
+            self.assertEqual(rc_bad_tier, 2)
+            self.assertFalse(receipt.exists())
+
+            # 1. Dry-run holdout consumes custodian receipt once; changing pilot output dir cannot replay.
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = run.main([
+                    'run', '--stage', '3-final', '--suite', 'holdout', '--variant', 'bundle',
+                    '--tier', 'standard', '--manifest', str(mpath),
+                    '--verdicts', str(vpath), '--receipt', str(receipt),
+                    '--task-id', 'h1', '--trial', '1',
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(receipt.is_file())
+            with redirect_stderr(io.StringIO()):
+                rc_replay = run.main([
+                    'run', '--stage', '3-final', '--suite', 'holdout', '--variant', 'bundle',
+                    '--tier', 'standard', '--manifest', str(mpath),
+                    '--verdicts', str(vpath), '--receipt', str(receipt),
+                    '--task-id', 'h1_replay_dir', '--trial', '1',
+                ])
+            self.assertNotEqual(rc_replay, 0)
+
+            # 2. compare --stage 3-final --against C requires 3-bundle dev/harbor + matching digest + holdout.
+            c_rows = []
+            b_dev_harbor = []
+            b_holdout = []
+            for suite, tids in (('dev', ['d1']), ('terminal_bench', ['tb1']), ('swe_bench_verified', ['sw1']), ('holdout', ['h1', 'h2'])):
+                for tid in tids:
+                    for i in (1, 2, 3):
+                        c_rows.append(base_trial(suite=suite, task_id=tid, trial=i, cost_usd=1.0, binary_digest=bin_c, build_variant=None))
+                        row_b = base_trial(suite=suite, task_id=tid, trial=i, variant='bundle', cost_usd=0.8, binary_digest=bin_b, build_variant='bundle')
+                        if suite == 'holdout':
+                            b_holdout.append(row_b)
+                        else:
+                            b_dev_harbor.append(row_b)
+            (root / 'C' / 'trials.json').write_text(json.dumps(c_rows), encoding='utf-8')
+            (root / '3-bundle' / 'trials.json').write_text(json.dumps(b_dev_harbor), encoding='utf-8')
+            (root / '3-final' / 'trials.json').write_text(json.dumps(b_holdout), encoding='utf-8')
+
+            out_cmp = io.StringIO()
+            with redirect_stdout(out_cmp):
+                rc_cmp = run.main(['compare', '--stage', '3-final', '--against', 'C', '--manifest', str(mpath)])
+            self.assertEqual(rc_cmp, 0)
+            cmp_payload = json.loads(out_cmp.getvalue())
+            suites_compared = {c['cohort_key'][2] for c in cmp_payload['cohorts']}
+            self.assertEqual(suites_compared, {'dev', 'terminal_bench', 'swe_bench_verified', 'holdout'})
+
+            # Mismatched binary digest on ONLY the first row (not last) must fail.
+            first_row_bad = [dict(b_dev_harbor[0], binary_digest='sha256:' + '9' * 64), *b_dev_harbor[1:]]
+            (root / '3-bundle' / 'trials.json').write_text(json.dumps(first_row_bad), encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                rc_bad = run.main(['compare', '--stage', '3-final', '--against', 'C', '--manifest', str(mpath)])
+            self.assertEqual(rc_bad, 2)
+            (root / '3-bundle' / 'trials.json').write_text(json.dumps(b_dev_harbor), encoding='utf-8')
+
+            # Swapped C holdout digest relative to C dev/harbor must fail.
+            c_swapped_ho = [
+                dict(r, binary_digest='sha256:' + '8' * 64) if r['suite'] == 'holdout' else r
+                for r in c_rows
+            ]
+            (root / 'C' / 'trials.json').write_text(json.dumps(c_swapped_ho), encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                rc_cho = run.main(['compare', '--stage', '3-final', '--against', 'C', '--manifest', str(mpath)])
+            self.assertEqual(rc_cho, 2)
+            (root / 'C' / 'trials.json').write_text(json.dumps(c_rows), encoding='utf-8')
+
+            # Unexpected suite inside 3-final/trials.json must fail.
+            (root / '3-final' / 'trials.json').write_text(json.dumps(b_holdout + [b_dev_harbor[0]]), encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                rc_mix = run.main(['compare', '--stage', '3-final', '--against', 'C', '--manifest', str(mpath)])
+            self.assertEqual(rc_mix, 2)
+            (root / '3-final' / 'trials.json').write_text(json.dumps(b_holdout), encoding='utf-8')
+
+            # Compact tier missing holdout while standard has all 4 suites must fail.
+            compact_dev = [base_trial(tier='compact', suite=s, task_id='c1', trial=i, cost_usd=1.0, binary_digest=bin_c, build_variant=None)
+                           for s in ('dev', 'terminal_bench', 'swe_bench_verified') for i in (1, 2, 3)]
+            compact_b = [base_trial(tier='compact', suite=s, task_id='c1', trial=i, variant='bundle', cost_usd=0.8, binary_digest=bin_b, build_variant='bundle')
+                         for s in ('dev', 'terminal_bench', 'swe_bench_verified') for i in (1, 2, 3)]
+            (root / 'C' / 'trials.json').write_text(json.dumps(c_rows + compact_dev), encoding='utf-8')
+            (root / '3-bundle' / 'trials.json').write_text(json.dumps(b_dev_harbor + compact_b), encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                rc_pt = run.main(['compare', '--stage', '3-final', '--against', 'C', '--manifest', str(mpath)])
+            self.assertEqual(rc_pt, 2)
+
+            # 3. profile --stage 4 reports insufficient_evidence without Phase 0-2 taxonomy/cache trace,
+            #    and rejects explicit missing --baseline path.
+            with redirect_stderr(io.StringIO()):
+                rc_missing_base = run.main(['profile', '--stage', '4', '--baseline', str(Path(tmp_checkout) / 'missing-profile.json')])
+            self.assertEqual(rc_missing_base, 2)
+            prof_file = Path(tmp_checkout) / '4-profile.json'
+            prof_file.write_text(json.dumps({'failures': [], 'traces': {'sources': ['measure.ps1']}}), encoding='utf-8')
+            out_prof = io.StringIO()
+            with redirect_stdout(out_prof):
+                rc_prof = run.main(['profile', '--stage', '4', '--baseline', str(prof_file)])
+            self.assertEqual(rc_prof, 0)
+            prof_report = json.loads(out_prof.getvalue())
+            self.assertEqual(prof_report['status'], 'insufficient_evidence')
+            self.assertFalse(prof_report['evaluate_pty'])
+            self.assertFalse(prof_report['evaluate_cache_warmer'])
+            self.assertEqual(prof_report['denominator'], 0)

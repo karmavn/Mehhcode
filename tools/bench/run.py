@@ -41,6 +41,14 @@ from harbor_agent import (
 from micro import summarize_micro, validate_micro_scope_match
 
 VALID_PHASE3_IDS = ("verify", "loop", "map", "handoff", "bundle")
+PHASE3_MECHANISMS = ("verify", "loop", "map", "handoff")
+REQUIRED_FINAL_MATRIX = (
+    ("dev", "standard"),
+    ("dev", "compact"),
+    ("harbor", "standard"),
+    ("harbor", "compact"),
+)
+_SHA256_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 PAIR_KEY_FIELDS = (
     "suite",
     "task_id",
@@ -193,6 +201,253 @@ def check_holdout_access(stage: str, reader: Callable[[], Any]) -> Any:
             f"Holdout package is sealed and cannot be read during stage {stage!r}"
         )
     return reader()
+
+
+def _extract_phase3_mechanism_entries(
+    verdicts: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    if not isinstance(verdicts, Mapping):
+        raise PermissionError("Phase 3 verdicts must be a mapping")
+    raw_mechs = verdicts.get("mechanisms")
+    if isinstance(raw_mechs, Mapping):
+        return raw_mechs
+    return verdicts
+
+
+def _mechanism_cell_passed(cell: Any) -> bool:
+    if not isinstance(cell, Mapping):
+        raise PermissionError(f"Malformed mechanism cohort verdict: {cell!r}")
+    status = cell.get("status")
+    if status == "inconclusive":
+        return False
+    return bool(cell.get("pass")) and status in (None, "pass")
+
+
+def select_bundle_mechanisms(verdicts: Mapping[str, Any]) -> list[str]:
+    """Selects Phase 3 mechanisms that strictly passed dev & harbor on standard & compact tiers.
+
+    Missing mechanisms or missing suite/tier pairs raise PermissionError (incomplete evidence).
+    Inconclusive or failing verdicts exclude that mechanism from the bundle.
+    """
+    mechs = _extract_phase3_mechanism_entries(verdicts)
+    accepted: list[str] = []
+    for mech in PHASE3_MECHANISMS:
+        if mech not in mechs or not isinstance(mechs[mech], Mapping):
+            raise PermissionError(f"Incomplete Phase 3 verdicts: missing mechanism {mech!r}")
+        entry = mechs[mech]
+        mech_ok = True
+        for suite, tier in REQUIRED_FINAL_MATRIX:
+            suite_block = entry.get(suite)
+            if not isinstance(suite_block, Mapping) or tier not in suite_block:
+                raise PermissionError(
+                    f"Incomplete Phase 3 evidence for {mech!r}: missing {suite}/{tier}"
+                )
+            if not _mechanism_cell_passed(suite_block[tier]):
+                mech_ok = False
+        if mech_ok:
+            accepted.append(mech)
+    return accepted
+
+
+def authorize_final(verdicts: Mapping[str, Any], seal_digest: str, receipt: Path) -> None:
+    """Authorizes single-shot opening of the sealed holdout package for stage `3-final`.
+
+    Verifies that all Phase 3 mechanisms have complete dev+harbor standard+compact verdicts,
+    at least one mechanism passed for the bundle, `3-bundle` dev/harbor binary digests match,
+    the seal digest matches, and atomically claims `receipt` outside the repo checkout.
+    Raises PermissionError on incomplete/mismatched evidence and FileExistsError on replay.
+    """
+    if not isinstance(seal_digest, str) or not _SHA256_RE.fullmatch(seal_digest):
+        raise PermissionError(f"Invalid holdout seal digest: {seal_digest!r}")
+    recorded_seal = verdicts.get("seal_digest") if isinstance(verdicts, Mapping) else None
+    if recorded_seal is not None and recorded_seal != seal_digest:
+        raise PermissionError(
+            f"Holdout seal digest mismatch: expected {seal_digest!r}, got {recorded_seal!r}"
+        )
+    if recorded_seal is None:
+        raise PermissionError("Missing 'seal_digest' in Phase 3 verdicts")
+
+    accepted = select_bundle_mechanisms(verdicts)
+    if not accepted:
+        raise PermissionError("No Phase 3 mechanisms qualified for final holdout bundle")
+
+    if "bundle_mechanisms" not in verdicts or isinstance(verdicts["bundle_mechanisms"], (str, bytes)) or not isinstance(verdicts["bundle_mechanisms"], Sequence):
+        raise PermissionError("Missing or malformed 'bundle_mechanisms' in Phase 3 verdicts")
+    built_list = list(verdicts["bundle_mechanisms"])
+    if built_list != accepted:
+        raise PermissionError(
+            f"Pre-built bundle mechanisms {built_list!r} do not match accepted {accepted!r}"
+        )
+
+    bundle_artifacts = verdicts.get("bundle_artifacts")
+    if not isinstance(bundle_artifacts, Mapping):
+        raise PermissionError("Missing 'bundle_artifacts' digests for dev and harbor 3-bundle")
+    seen_digests: dict[str, dict[str, str]] = {}
+    for suite in ("dev", "harbor"):
+        suite_arts = bundle_artifacts.get(suite)
+        if not isinstance(suite_arts, Mapping):
+            raise PermissionError(f"Missing 3-bundle artifact digest for suite {suite!r}")
+        for tier in ("standard", "compact"):
+            d = suite_arts.get(tier)
+            if not isinstance(d, str) or not _SHA256_RE.fullmatch(d):
+                raise PermissionError(f"Invalid 3-bundle binary digest for {suite}/{tier}: {d!r}")
+            seen_digests.setdefault(tier, {})[suite] = d
+    for tier, suite_map in seen_digests.items():
+        if len(set(suite_map.values())) != 1:
+            raise PermissionError(
+                f"3-bundle binary digest mismatch between dev and harbor for {tier}: {suite_map!r}"
+            )
+    expected_holdout = verdicts.get("holdout_artifacts")
+    if isinstance(expected_holdout, Mapping):
+        for tier in ("standard", "compact"):
+            hd = expected_holdout.get(tier)
+            if hd != seen_digests[tier]["dev"]:
+                raise PermissionError(
+                    f"Holdout 3-bundle binary digest mismatch for {tier}: expected {seen_digests[tier]['dev']!r}, got {hd!r}"
+                )
+
+    resolved_receipt = receipt.resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if resolved_receipt == repo_resolved or resolved_receipt.is_relative_to(repo_resolved):
+        raise PermissionError(
+            f"Final holdout receipt must reside outside repository checkout: {receipt}"
+        )
+    try:
+        for ancestor in (receipt, *receipt.parents):
+            if ancestor.parent == ancestor:
+                break
+            if ancestor in (Path("/var"), Path("/tmp"), Path("/private")):
+                continue
+            _assert_not_symlink_or_reparse(ancestor, "receipt")
+    except ValueError as err:
+        raise PermissionError(str(err)) from err
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "stage": "3-final",
+        "seal_digest": seal_digest,
+        "accepted_mechanisms": accepted,
+        "bundle_digests": {tier: m["dev"] for tier, m in seen_digests.items()},
+        "status": "authorized",
+        "authorized_at_epoch_s": int(time.time()),
+    }
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(receipt, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        stream.flush()
+
+
+def profile_decision(
+    failures: Sequence[Mapping[str, Any]],
+    traces: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluates Phase 4 profiling thresholds strictly from attributed failure and trace data."""
+    tb_failures: list[Mapping[str, Any]] = []
+    unattributed_tb = 0
+    exclusive_pty = 0
+    for row in failures:
+        if not isinstance(row, Mapping):
+            raise ValueError(f"Failure taxonomy entry must be a JSON object, got {type(row).__name__}")
+        suite = str(row.get("suite") or "").strip().lower().replace("-", "_")
+        phase = str(row.get("phase") or "").strip().upper()
+        if suite != "terminal_bench" or phase not in ("0", "1", "1A", "1B", "2", "A", "B", "C"):
+            continue
+        tb_failures.append(row)
+        raw_causes = row.get("causes")
+        if raw_causes is None and row.get("cause") is not None:
+            raw_causes = [row.get("cause")]
+        if (
+            row.get("attributed") is False
+            or not isinstance(raw_causes, Sequence)
+            or isinstance(raw_causes, (str, bytes))
+        ):
+            unattributed_tb += 1
+            continue
+        causes = {str(c).strip() for c in raw_causes if str(c).strip()}
+        if not causes:
+            unattributed_tb += 1
+            continue
+        if len(causes) == 1 and next(iter(causes)) in ("detached_stdin", "daemon_killed"):
+            exclusive_pty += 1
+
+    denom = len(tb_failures)
+    if denom == 0 or unattributed_tb > 0:
+        evaluate_pty = False
+        pty_status = "insufficient_evidence"
+        pty_ratio: float | None = None
+        pty_reason = (
+            "zero Terminal-Bench Phase 0-2 failures"
+            if denom == 0
+            else f"{unattributed_tb} failure(s) missing cause attribution"
+        )
+    else:
+        pty_ratio = exclusive_pty / denom
+        evaluate_pty = pty_ratio > 0.05
+        pty_status = "decided"
+        pty_reason = (
+            f"exclusive_pty {exclusive_pty}/{denom} ({pty_ratio:.4f}) > 0.05"
+            if evaluate_pty
+            else f"exclusive_pty {exclusive_pty}/{denom} ({pty_ratio:.4f}) <= 0.05"
+        )
+
+    cache_info = traces.get("cache_warmer") if isinstance(traces, Mapping) else None
+    if not isinstance(cache_info, Mapping):
+        evaluate_cache_warmer = False
+        cache_status = "insufficient_evidence"
+        net_benefit: float | None = None
+        cache_reason = "missing measured cache miss vs idle warm-up trace"
+    else:
+        avoided = cache_info.get("avoided_miss_cost")
+        warmup = cache_info.get("idle_warmup_cost")
+        valid_nums = all(
+            type(v) in (int, float) and math.isfinite(float(v)) and float(v) >= 0.0
+            for v in (avoided, warmup)
+        )
+        if not valid_nums:
+            evaluate_cache_warmer = False
+            cache_status = "insufficient_evidence"
+            net_benefit = None
+            cache_reason = "missing or invalid cache miss / idle warm-up cost"
+        else:
+            net_benefit = float(avoided) - float(warmup)
+            evaluate_cache_warmer = net_benefit > 0.0
+            cache_status = "decided"
+            cache_reason = (
+                f"net_benefit={net_benefit:.6f} > 0"
+                if evaluate_cache_warmer
+                else f"net_benefit={net_benefit:.6f} <= 0"
+            )
+
+    sources = traces.get("sources") if isinstance(traces, Mapping) else None
+    trace_sources = list(sources) if isinstance(sources, list) else []
+    overall_status = (
+        "decided"
+        if (pty_status == "decided" and cache_status == "decided")
+        else "insufficient_evidence"
+    )
+    return {
+        "status": overall_status,
+        "evaluate_pty": evaluate_pty,
+        "evaluate_cache_warmer": evaluate_cache_warmer,
+        "denominator": denom,
+        "numerator_exclusive_pty": exclusive_pty,
+        "pty_ratio": pty_ratio,
+        "trace_sources": trace_sources,
+        "pty": {
+            "status": pty_status,
+            "numerator": exclusive_pty,
+            "denominator": denom,
+            "ratio": pty_ratio,
+            "threshold": 0.05,
+            "reason": pty_reason,
+        },
+        "cache_warmer": {
+            "status": cache_status,
+            "net_benefit": net_benefit,
+            "reason": cache_reason,
+        },
+    }
 
 
 def _require_non_empty(row: Mapping[str, Any], field: str, label: str) -> Any:
@@ -413,6 +668,7 @@ _RAW_FIELDS = (
     "provider",
     "tier",
     "build_variant",
+    "bundle_mechanisms",
     "raw_harness_profile",
     "effective_harness_profile",
     "solved",
@@ -505,6 +761,7 @@ _RAW_STR_KEYS = (
     "provider",
     "tier",
     "build_variant",
+    "bundle_mechanisms",
     "raw_harness_profile",
     "effective_harness_profile",
 )
@@ -965,7 +1222,7 @@ def _raw_metrics(raw):
     if not isinstance(raw, Mapping):
         raise ValueError('Invalid raw trial object')
     fields = ('schema_version', 'task_id', 'trial', 'model', 'provider', 'tier', 'build_variant',
-              'raw_harness_profile', 'effective_harness_profile', 'solved', 'exit_status',
+              'bundle_mechanisms', 'raw_harness_profile', 'effective_harness_profile', 'solved', 'exit_status',
               'incomplete_calls', 'wall_ms', 'peak_rss_mb', 'turns', 'compactions',
               'repetition_loop_events', 'semantic_loop_events')
     data = {k: raw[k] for k in fields if k in raw}
@@ -984,7 +1241,7 @@ def _raw_metrics(raw):
         raise ValueError('Invalid schema_version')
     if 'solved' in data and data['solved'] is not None and type(data['solved']) is not bool:
         raise ValueError('Invalid solved flag')
-    for k in ('task_id', 'model', 'provider', 'tier', 'build_variant',
+    for k in ('task_id', 'model', 'provider', 'tier', 'build_variant', 'bundle_mechanisms',
               'raw_harness_profile', 'effective_harness_profile'):
         if k in data and data[k] is not None and (
                 not isinstance(data[k], str) or not data[k].strip() or len(data[k]) > 256):
@@ -1273,11 +1530,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
         payload["pilot"] = {"task_id": args.task_id, "trial": args.trial}
         if any("skipped" not in entry for entry in plan):
             payload["output_dir"] = str(_pilot_output_dir(args))
+
     if args.execute and (manifest.get("status") != "READY" or manifest.get("blocked_reasons")):
         sys.stderr.write(
             f"BLOCKED: cannot execute stage {args.stage}: status={manifest.get('status')!r} reasons={manifest.get('blocked_reasons')}\n"
         )
         return 2
+    if args.stage == "3-final" and args.suite == "holdout":
+        if manifest.get("status") != "READY" or manifest.get("blocked_reasons"):
+            sys.stderr.write(
+                f"BLOCKED: cannot authorize stage 3-final holdout: status={manifest.get('status')!r} reasons={manifest.get('blocked_reasons')}\n"
+            )
+            return 2
+        if args.receipt is None or args.verdicts is None:
+            raise ValueError("Stage '3-final' holdout requires --verdicts and external --receipt")
+        _assert_not_symlink_or_reparse(args.verdicts, "verdicts")
+        verdicts_data = json.loads(args.verdicts.read_text(encoding="utf-8"))
+        seal_digest = str(((manifest.get("holdout") or {}).get("digest")) or "")
+        authorize_final(verdicts_data, seal_digest, args.receipt)
     print(json.dumps(payload, indent=2))
     if args.execute:
         return asyncio.run(_execute_a(args, manifest))
@@ -1452,10 +1722,102 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             raise ValueError(f"Reference trials must be a JSON list of objects: {ref_path}")
         if not isinstance(cand_rows, list) or not all(isinstance(r, dict) for r in cand_rows):
             raise ValueError(f"Candidate trials must be a JSON list of objects: {cand_path}")
+        if args.stage == "3-final":
+            if args.against != "C":
+                raise ValueError("Stage '3-final' must compare against stage 'C'")
+            bundle_dir = _safe_bench_dir("3-bundle")
+            bundle_trials_path = bundle_dir / "trials.json"
+            _assert_not_symlink_or_reparse(bundle_trials_path, "3-bundle trials")
+            if not bundle_trials_path.is_file():
+                sys.stderr.write(f"Missing locked 3-bundle trials for stage 3-final compare: {bundle_trials_path}\n")
+                return 2
+            bundle_rows = json.loads(bundle_trials_path.read_text(encoding="utf-8"))
+            if not isinstance(bundle_rows, list) or not all(isinstance(r, dict) for r in bundle_rows):
+                raise ValueError(f"3-bundle trials must be a JSON list of objects: {bundle_trials_path}")
+            # Require strict suite segregation and uniform matching binary digests per tier across ALL rows.
+            allowed_bundle_suites = {"dev", "terminal_bench", "swe_bench_verified"}
+            if not cand_rows or any(r.get("suite") != "holdout" for r in cand_rows):
+                bad_suites = sorted({str(r.get("suite")) for r in cand_rows if r.get("suite") != "holdout"})
+                sys.stderr.write(f"Stage 3-final trials must contain only 'holdout' rows, got {bad_suites!r}\n")
+                return 2
+            if not bundle_rows or any(r.get("suite") not in allowed_bundle_suites for r in bundle_rows):
+                bad_suites = sorted({str(r.get("suite")) for r in bundle_rows if r.get("suite") not in allowed_bundle_suites})
+                sys.stderr.write(f"Stage 3-bundle trials must contain only dev/harbor suites, got {bad_suites!r}\n")
+                return 2
+
+            def _collect_tier_digests(rows: Sequence[Mapping[str, Any]], variant_name: str, suites: set[str] | None = None) -> dict[str, set[str]]:
+                out_map: dict[str, set[str]] = {}
+                for row in rows:
+                    if row.get("agent") != "mehh" or row.get("variant") != variant_name:
+                        continue
+                    if suites is not None and row.get("suite") not in suites:
+                        continue
+                    tier_val = row.get("tier")
+                    digest_val = row.get("binary_digest")
+                    if not isinstance(tier_val, str) or not tier_val.strip():
+                        raise ValueError(f"Missing tier on {variant_name} row")
+                    if not isinstance(digest_val, str) or not digest_val.strip():
+                        raise ValueError(f"Missing binary_digest on {variant_name}/{tier_val} row")
+                    out_map.setdefault(tier_val, set()).add(digest_val)
+                return out_map
+
+            final_digests = _collect_tier_digests(cand_rows, "bundle", {"holdout"})
+            bundle_digests = _collect_tier_digests(bundle_rows, "bundle", allowed_bundle_suites)
+            if (
+                not final_digests
+                or set(final_digests.keys()) != set(bundle_digests.keys())
+                or any(len(dset) != 1 for dset in final_digests.values())
+                or any(len(dset) != 1 for dset in bundle_digests.values())
+                or final_digests != bundle_digests
+            ):
+                sys.stderr.write(
+                    f"Binary digest mismatch between 3-bundle {bundle_digests!r} and 3-final {final_digests!r}\n"
+                )
+                return 2
+
+            # Verify Baseline-C uses a single identical binary digest across holdout and dev/harbor per tier.
+            c_dev_harbor_digests = _collect_tier_digests(ref_rows, "mehh", allowed_bundle_suites)
+            c_holdout_digests = _collect_tier_digests(ref_rows, "mehh", {"holdout"})
+            for tier_key in final_digests:
+                dh_set = c_dev_harbor_digests.get(tier_key, set())
+                ho_set = c_holdout_digests.get(tier_key, set())
+                if len(dh_set) != 1 or len(ho_set) != 1 or dh_set != ho_set:
+                    sys.stderr.write(
+                        f"Baseline-C binary digest mismatch for tier {tier_key!r}: dev/harbor={dh_set!r} holdout={ho_set!r}\n"
+                    )
+                    return 2
+
+            for tier_key in final_digests:
+                tier_bundle_suites = {
+                    r.get("suite")
+                    for r in bundle_rows
+                    if r.get("agent") == "mehh" and r.get("variant") == "bundle" and r.get("tier") == tier_key
+                }
+                if tier_bundle_suites != allowed_bundle_suites:
+                    sys.stderr.write(
+                        f"Incomplete 3-bundle suites for tier {tier_key!r}: got {sorted(tier_bundle_suites)!r}\n"
+                    )
+                    return 2
+
+            ref_rows = [r for r in ref_rows if r.get("suite") in ({"holdout"} | allowed_bundle_suites)]
+            cand_rows = list(cand_rows) + list(bundle_rows)
         cohort = 'guided' if args.against == '1A' else 'default'
         guided_tiers = args.stage.startswith('3-')
         ref_groups = _partition_rows_by_cohort(ref_rows, args.against, cohort, guided_tiers)
         cand_groups = _partition_rows_by_cohort(cand_rows, args.stage, cohort, guided_tiers)
+        if args.stage == "3-final":
+            req_suites = {"holdout", "dev", "terminal_bench", "swe_bench_verified"}
+            cand_tiers = {k[1] for k in cand_groups}
+            if not cand_tiers:
+                sys.stderr.write("No eligible candidate cohorts for 3-final compare\n")
+                return 2
+            for tier_key in sorted(cand_tiers):
+                tier_suites = {k[2] for k in cand_groups if k[1] == tier_key}
+                if tier_suites != req_suites:
+                    sys.stderr.write(
+                        f"Stage 3-final compare tier {tier_key!r} requires all 4 suites, got {sorted(tier_suites)!r}\n"
+                    )
+                    return 2
         if args.stage == "C":
             core4_groups = _partition_frontier_ablation(cand_rows, "minimal-core4")
             bash_groups = _partition_frontier_ablation(cand_rows, "minimal-bash")
@@ -1561,6 +1923,48 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_profile(args: argparse.Namespace) -> int:
+    if args.stage != "4":
+        raise ValueError(f"Unsupported profile stage: {args.stage!r}")
+    explicit_baseline = args.baseline is not None
+    baseline_path = args.baseline if explicit_baseline else (BENCH_DIR / "baselines/4-profile.json")
+    _assert_not_symlink_or_reparse(baseline_path, "profile baseline")
+    if explicit_baseline and not baseline_path.is_file():
+        raise FileNotFoundError(f"Missing profile baseline file: {baseline_path}")
+    baseline_data: dict[str, Any] = {}
+    if baseline_path.is_file():
+        loaded = json.loads(baseline_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Profile baseline must be a JSON object: {baseline_path}")
+        baseline_data = loaded
+
+    if args.traces is not None:
+        _assert_not_symlink_or_reparse(args.traces, "traces")
+        traces = json.loads(args.traces.read_text(encoding="utf-8"))
+    else:
+        traces = baseline_data.get("traces", {})
+    if not isinstance(traces, Mapping):
+        raise ValueError("Traces payload must be a JSON object")
+
+    if args.failures is not None:
+        _assert_not_symlink_or_reparse(args.failures, "failures")
+        failures = json.loads(args.failures.read_text(encoding="utf-8"))
+    else:
+        failures = baseline_data.get("failures", [])
+    if not isinstance(failures, list):
+        raise ValueError("Failures taxonomy payload must be a JSON list")
+
+    decision = profile_decision(failures, traces)
+    report = {
+        "schema_version": 1,
+        "stage": "4",
+        **decision,
+        "measurements": baseline_data.get("measurements", {}),
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1574,6 +1978,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--task-id")
     p_run.add_argument("--trial", type=int)
     p_run.add_argument("--manifest", type=Path, default=BENCH_DIR / "manifest.json")
+    p_run.add_argument("--verdicts", type=Path)
+    p_run.add_argument("--receipt", type=Path)
     p_run.add_argument("--execute", action="store_true")
 
     p_cmp = sub.add_parser("compare")
@@ -1585,9 +1991,20 @@ def main(argv: list[str] | None = None) -> int:
     p_frz.add_argument("--stage", required=True)
     p_frz.add_argument("--manifest", type=Path, default=BENCH_DIR / "manifest.json")
 
+    p_prof = sub.add_parser("profile")
+    p_prof.add_argument("--stage", required=True)
+    p_prof.add_argument("--baseline", type=Path)
+    p_prof.add_argument("--traces", type=Path)
+    p_prof.add_argument("--failures", type=Path)
+
     args = parser.parse_args(argv)
     try:
-        return {'run': _cmd_run, 'compare': _cmd_compare, 'freeze': _cmd_freeze}[args.command](args)
+        return {
+            "run": _cmd_run,
+            "compare": _cmd_compare,
+            "freeze": _cmd_freeze,
+            "profile": _cmd_profile,
+        }[args.command](args)
     except (ValueError, KeyError, TypeError, OSError, ImportError) as err:
         sys.stderr.write(f'Invalid {args.command}: {err}\n')
         return 2
