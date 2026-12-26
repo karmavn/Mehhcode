@@ -48,9 +48,10 @@ use tasks::{
 use tasks::spawn_oauth_login;
 
 pub(super) use input::{
-    handle_interactive_paste_with_tx, handle_mouse_event_with_mcp,
+    handle_mouse_event_with_mcp,
     handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
-    is_undo_slash_command, queue_busy_submission, scrub_sensitive_submission,
+    is_undo_slash_command, prepare_editor_input, process_paste_after_drain,
+    queue_busy_submission, scrub_sensitive_submission, PasteDispatch,
 };
 #[cfg(test)]
 pub(in crate::interactive) use input::append_prompt_history;
@@ -1244,20 +1245,8 @@ async fn run_interactive_mode_inner(
                             &mut background_busy,
                         )
                         .await;
-                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
-                        let mut warmed_ac = false;
-                        if std::mem::take(&mut state.file_completion_warmed)
-                            && state.selector.is_none()
-                            && !state.has_tool_approval()
-                        {
-                            update_autocomplete_for_state(
-                                &mut editor,
-                                session,
-                                &mut state,
-                                Some(&agent_tx),
-                            );
-                            warmed_ac = true;
-                        }
+                        let (restored_draft, warmed_ac) =
+                            prepare_editor_input(&mut state, &mut editor, session, &agent_tx);
                         if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
                             render_and_mark_approval(
                                 &mut state,
@@ -1356,47 +1345,36 @@ async fn run_interactive_mode_inner(
                             &mut background_busy,
                         )
                         .await;
-                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
-                        if std::mem::take(&mut state.file_completion_warmed)
-                            && state.selector.is_none()
-                            && !state.has_tool_approval()
-                        {
-                            update_autocomplete_for_state(
-                                &mut editor,
-                                session,
-                                &mut state,
-                                Some(&agent_tx),
-                            );
-                        }
-                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
-                            render_and_mark_approval(
-                                &mut state,
-                                &mut editor,
-                                &mut last_editor_theme_gen,
-                                session,
-                                &mut terminal,
-                                &mut renderer,
-                            );
-                            continue 'outer;
-                        }
-                        if handle_interactive_paste_with_tx(
+                        match process_paste_after_drain(
                             &pasted,
                             session,
                             &mut state,
                             &mut editor,
-                            Some(&agent_tx),
-                        ) || drained_any
-                            || restored_draft
-                            || reconnected
-                        {
-                            render_and_mark_approval(
-                                &mut state,
-                                &mut editor,
-                                &mut last_editor_theme_gen,
-                                session,
-                                &mut terminal,
-                                &mut renderer,
-                            );
+                            &agent_tx,
+                            drained_any || reconnected,
+                        ) {
+                            PasteDispatch::RenderApprovalGuard => {
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+                            PasteDispatch::Redraw => {
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                            }
+                            PasteDispatch::Noop => {}
                         }
                     }
                     Event::Key(key_event) => {
@@ -1413,20 +1391,8 @@ async fn run_interactive_mode_inner(
                             &mut background_busy,
                         )
                         .await;
-                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
-                        let mut warmed_ac = false;
-                        if std::mem::take(&mut state.file_completion_warmed)
-                            && state.selector.is_none()
-                            && !state.has_tool_approval()
-                        {
-                            update_autocomplete_for_state(
-                                &mut editor,
-                                session,
-                                &mut state,
-                                Some(&agent_tx),
-                            );
-                            warmed_ac = true;
-                        }
+                        let (restored_draft, warmed_ac) =
+                            prepare_editor_input(&mut state, &mut editor, session, &agent_tx);
                         // Zero-frame approval guard: if a new approval request arrived during signal
                         // drain (including back-to-back approvals), render it first and drop this keypress.
                         if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {

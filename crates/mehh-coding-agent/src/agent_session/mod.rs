@@ -3415,7 +3415,6 @@ impl AgentSession {
         }
         self.clear_subagent_api_key_cache();
         self.refresh_turn_policy_for_active_model();
-        self.refresh_subagent_tool();
     }
 
     /// Returns a reference to the active session manager.

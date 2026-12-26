@@ -347,11 +347,10 @@ impl AgentSession {
 
         self.tools = eager;
         if refresh_subagent || created_catalog || removed_catalog {
-            // Refresh after assignment so `self.tools` holds the new Arc.
-            // Catalog identity changes (created during deferred bootstrap or
-            // removed on Minimal -> Guided) also force a rebind so the
-            // subagent never holds `None` for an active catalog or a stale
-            // discarded handle.
+            // Rebind subagent after assigning `self.tools` so all four pools
+            // (`eager_builtin_source`, `deferred_builtin_tools`, `tools`,
+            // `deferred_catalog`) agree on the refreshed Arc, and whenever
+            // catalog identity changes during deferred bootstrap or mode switch.
             self.refresh_subagent_tool_only();
         }
         self.sync_spill_hint();

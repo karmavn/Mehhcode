@@ -13668,3 +13668,365 @@ async fn launch_foreground_turn_forwards_pending_images_and_restores_on_prep_fai
     .await;
     assert!(state.pending_restore_images.is_empty());
 }
+
+#[test]
+#[ignore]
+fn cleanup_measure_frame_render() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn report(case: &str, mut samples_us: Vec<f64>, rows: usize) {
+        samples_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = (samples_us[9] + samples_us[10]) / 2.0;
+        let p95 = samples_us[18];
+        println!(
+            "CLEANUP_MEASURE frame case={case} rows={rows} median_us={median:.2} p95_us={p95:.2} samples={samples_us:?}"
+        );
+    }
+
+    let build_state = |count: usize, settings: &Settings| {
+        let mut state = InteractiveState::new(Vec::new(), settings);
+        state.connected_provider_count = 1;
+        for i in 0..count {
+            match i % 4 {
+                0 => state.push_item(TranscriptItem::User(format!("Question #{i} about cleanup"))),
+                1 => state.push_item(TranscriptItem::Assistant {
+                    thinking: String::new(),
+                    text: format!(
+                        "Answer #{i} with **bold**, `code_{i}`, and [link](https://example.test/{i})."
+                    ),
+                }),
+                2 => state.push_item(TranscriptItem::ToolCall {
+                    id: format!("tc_{i}"),
+                    name: "read".to_string(),
+                    status: "completed".to_string(),
+                    is_error: false,
+                    args_summary: format!("src/file_{i}.rs"),
+                    output_preview: vec![format!("ok {i}")],
+                    diff: None,
+                    duration_ms: Some(3),
+                }),
+                _ => state.push_item(TranscriptItem::System(format!("System #{i}"))),
+            }
+        }
+        state
+    };
+
+    let session = make_test_session_in(PathBuf::from("cleanup-bench-cwd"));
+    let editor = Editor::new().with_prefix("> ");
+
+    for count in [1_000usize, 10_000usize] {
+        let state = build_state(count, &session.settings);
+
+        // Cold cache: clear transcript_cache before every sample.
+        for _ in 0..3 {
+            state.transcript_cache.lock().unwrap().clear();
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            black_box(frame.len());
+        }
+        let mut cold_samples = Vec::with_capacity(20);
+        let mut rows = 0usize;
+        for _ in 0..20 {
+            state.transcript_cache.lock().unwrap().clear();
+            let start = Instant::now();
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+            rows = black_box(frame.len());
+            cold_samples.push(elapsed);
+        }
+        report(&format!("{count}_cold_100x30"), cold_samples, rows);
+
+        // Hot cache: keep transcript_cache populated across calls.
+        for _ in 0..3 {
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            black_box(frame.len());
+        }
+        let mut hot_samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let start = Instant::now();
+            let frame = render_interactive_frame(black_box(&state), &editor, &session, 100, 30);
+            let elapsed = start.elapsed().as_secs_f64() * 1_000_000.0;
+            rows = black_box(frame.len());
+            hot_samples.push(elapsed);
+        }
+        report(&format!("{count}_hot_100x30"), hot_samples, rows);
+    }
+}
+
+#[test]
+fn cleanup_paste_warm_redraw() {
+    let dir = crate::TempTestDir::new("cleanup_paste_warm");
+    let target = dir.path().join("note.txt");
+    std::fs::write(&target, "hello").unwrap();
+
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Warmed completion + no-op paste must request a redraw when frame changes.
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+    let mut editor = Editor::new().with_prefix("> ");
+    editor.set_text("/mo");
+    let before = render_interactive_frame(&state, &editor, &session, 80, 24);
+    state.file_completion_warmed = true;
+    let outcome = super::events::process_paste_after_drain(
+        "",
+        &session,
+        &mut state,
+        &mut editor,
+        &tx,
+        false,
+    );
+    assert!(!state.file_completion_warmed);
+    let after = render_interactive_frame(&state, &editor, &session, 80, 24);
+    assert_ne!(before, after, "warmed autocomplete should change rendered frame");
+    assert_eq!(
+        outcome,
+        super::events::PasteDispatch::Redraw,
+        "paste after warmed autocomplete must trigger redraw even without editing text"
+    );
+
+    // 2. Selector open must not invoke autocomplete on warmed completion.
+    let mut sel_state = InteractiveState::new(Vec::new(), &session.settings);
+    sel_state.open_modal(Selector {
+        kind: SelectorKind::Model,
+        list: SelectList::new(vec![SelectItem::new("a", "A")], 5),
+        settings_list: None,
+    });
+    sel_state.file_completion_warmed = true;
+    let mut sel_editor = Editor::new().with_prefix("> ");
+    sel_editor.set_text("/mo");
+    let sel_outcome = super::events::process_paste_after_drain(
+        "",
+        &session,
+        &mut sel_state,
+        &mut sel_editor,
+        &tx,
+        false,
+    );
+    assert!(!sel_state.file_completion_warmed);
+    assert!(sel_editor.autocomplete.is_none());
+    assert_eq!(sel_outcome, super::events::PasteDispatch::Noop);
+
+    // 3. Pending unrendered approval must not invoke autocomplete and must render guard.
+    let mut app_state = InteractiveState::new(Vec::new(), &session.settings);
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    app_state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".to_string(),
+        args: serde_json::Map::new(),
+        reason: "check".to_string(),
+        preview: None,
+        reply_tx,
+    });
+    app_state.file_completion_warmed = true;
+    let mut app_editor = Editor::new().with_prefix("> ");
+    app_editor.set_text("/mo");
+    let app_outcome = super::events::process_paste_after_drain(
+        "",
+        &session,
+        &mut app_state,
+        &mut app_editor,
+        &tx,
+        false,
+    );
+    assert!(!app_state.file_completion_warmed);
+    assert!(app_editor.autocomplete.is_none());
+    assert_eq!(app_outcome, super::events::PasteDispatch::RenderApprovalGuard);
+}
+
+#[tokio::test]
+async fn cleanup_input_approval_sequence() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new().with_prefix("> ");
+    editor.set_text("user draft");
+    let kb = Keybindings::default_bindings();
+    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let (reply1_tx, mut reply1_rx) = tokio::sync::oneshot::channel();
+    let (reply2_tx, mut reply2_rx) = tokio::sync::oneshot::channel();
+
+    // Send first approval via the real signal channel (approvals are serialized by ToolInspectionManager).
+    agent_tx
+        .send(AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+            tool_name: "bash".to_string(),
+            args: serde_json::Map::new(),
+            reason: "first approval".to_string(),
+            preview: Some("echo 1".to_string()),
+            reply_tx: reply1_tx,
+        })))
+        .unwrap();
+
+    // Drain first approval.
+    let _ = super::events::drain_agent_signals_report_async(
+        &mut agent_rx,
+        &mut session,
+        &mut state,
+        &agent_tx,
+        None,
+        &mut false,
+        &mut false,
+    )
+    .await;
+    assert!(state.has_tool_approval());
+    assert!(state.approval_first_rendered_at.is_none());
+
+    // Paste before first frame must trigger RenderApprovalGuard and leave draft intact.
+    let paste_out = super::events::process_paste_after_drain(
+        "should not paste",
+        &session,
+        &mut state,
+        &mut editor,
+        &agent_tx,
+        false,
+    );
+    assert_eq!(paste_out, super::events::PasteDispatch::RenderApprovalGuard);
+    assert_eq!(editor.text(), "user draft");
+    assert!(reply1_rx.try_recv().is_err());
+
+    // Key before first frame and < 250ms must be ignored.
+    assert!(!super::events::handle_tool_approval_key("y", &kb, &mut session, &mut state).await);
+    state.approval_first_rendered_at = Some(std::time::Instant::now());
+    assert!(!super::events::handle_tool_approval_key("y", &kb, &mut session, &mut state).await);
+    assert!(reply1_rx.try_recv().is_err());
+
+    // After >= 250ms, approve request 1 explicitly.
+    state.approval_first_rendered_at =
+        Some(std::time::Instant::now() - Duration::from_millis(300));
+    assert!(super::events::handle_tool_approval_key("y", &kb, &mut session, &mut state).await);
+    assert_eq!(reply1_rx.try_recv().ok(), Some(true));
+    assert!(reply2_rx.try_recv().is_err());
+    assert!(!state.has_tool_approval());
+
+    // Enqueue second approval back-to-back and drain it.
+    agent_tx
+        .send(AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+            tool_name: "bash".to_string(),
+            args: serde_json::Map::new(),
+            reason: "second approval".to_string(),
+            preview: Some("echo 2".to_string()),
+            reply_tx: reply2_tx,
+        })))
+        .unwrap();
+    let _ = super::events::drain_agent_signals_report_async(
+        &mut agent_rx,
+        &mut session,
+        &mut state,
+        &agent_tx,
+        None,
+        &mut false,
+        &mut false,
+    )
+    .await;
+    assert!(state.has_tool_approval());
+    assert!(
+        state.approval_first_rendered_at.is_none(),
+        "second approval must reset render timestamp"
+    );
+    assert_eq!(
+        super::events::process_paste_after_drain(
+            "ignored",
+            &session,
+            &mut state,
+            &mut editor,
+            &agent_tx,
+            false,
+        ),
+        super::events::PasteDispatch::RenderApprovalGuard
+    );
+    assert_eq!(editor.text(), "user draft");
+    assert!(reply2_rx.try_recv().is_err());
+
+    // Mouse click before first frame and < 250ms must not approve request 2.
+    let mut wheel = WheelScrollAccelerator::new(mehh_tui::WheelScrollLines::Auto, false);
+    let click = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 2,
+        row: 2,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    let _ = super::events::handle_mouse_event_with_mcp(
+        click,
+        &mut session,
+        &mut state,
+        &mut editor,
+        &mut wheel,
+        &kb,
+        &agent_tx,
+        None,
+    )
+    .await;
+    assert!(reply2_rx.try_recv().is_err());
+
+    // Approve/deny second request explicitly after >= 250ms.
+    state.approval_first_rendered_at =
+        Some(std::time::Instant::now() - Duration::from_millis(300));
+    assert!(super::events::handle_tool_approval_key("n", &kb, &mut session, &mut state).await);
+    assert_eq!(reply2_rx.try_recv().ok(), Some(false));
+    assert_eq!(editor.text(), "user draft");
+}
+
+#[test]
+fn cleanup_frame_cache_parity() {
+    let session = make_test_session();
+    let mut editor = Editor::new().with_prefix("> ");
+    editor.set_text("hello Vie\u{0323}\u{0302}t");
+
+    let assert_cached_eq_fresh =
+        |state: &InteractiveState, editor: &Editor, w: usize, h: usize, label: &str| {
+            let cached = render_interactive_frame(state, editor, &session, w, h);
+            let cached_regions = state.click_regions.lock().unwrap().clone();
+            state.transcript_cache.lock().unwrap().clear();
+            let fresh = render_interactive_frame(state, editor, &session, w, h);
+            let fresh_regions = state.click_regions.lock().unwrap().clone();
+            assert_eq!(cached, fresh, "{label}: cached frame diverged from fresh");
+            assert_eq!(
+                cached_regions, fresh_regions,
+                "{label}: click regions diverged"
+            );
+            assert!(cached.len() <= h, "{label}: frame exceeded height {h}");
+        };
+
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+    state.connected_provider_count = 1;
+    state.push_item(TranscriptItem::User("Check frame cache parity".to_string()));
+    state.push_item(TranscriptItem::Assistant {
+        thinking: "Thinking\nline 2".to_string(),
+        text: "```rust\nfn unclosed() { let s = \"Vie\u{0323}\u{0302}t\";".to_string(),
+    });
+    // Populate cache once.
+    let _ = render_interactive_frame(&state, &editor, &session, 60, 20);
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "unclosed_md_60x20");
+    // Resize down to 12 and 15 rows.
+    assert_cached_eq_fresh(&state, &editor, 60, 12, "resize_60x12");
+    assert_cached_eq_fresh(&state, &editor, 80, 15, "resize_80x15");
+    // Theme change invalidates cached theme generation.
+    state.theme = Theme::light();
+    state.theme_generation = state.theme_generation.wrapping_add(1);
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "theme_change");
+    // Mid-stream UTF-8 edit on assistant text.
+    let last_idx = state.items.len() - 1;
+    if let Some(TranscriptItem::Assistant { text, .. }) = state.item_mut(last_idx) {
+        text.push_str("\n}\n```\nTi\u{1EBF}p tu\u{0323}c");
+    }
+    state.bump_item_revision(last_idx);
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "mid_stream_utf8");
+    // Scroll anchor active.
+    state.scroll_offset = 2;
+    assert_cached_eq_fresh(&state, &editor, 60, 15, "scroll_anchor");
+    // Pending approval at compact 60x12 and 60x20.
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".to_string(),
+        args: serde_json::Map::new(),
+        reason: "Approve check".to_string(),
+        preview: Some("cargo test".to_string()),
+        reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![SelectItem::new("allow_once", "Allow once")], 4),
+        settings_list: None,
+    });
+    assert_cached_eq_fresh(&state, &editor, 60, 20, "approval_60x20");
+    assert_cached_eq_fresh(&state, &editor, 60, 12, "approval_60x12");
+}

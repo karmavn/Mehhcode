@@ -937,7 +937,9 @@ fn strip_non_code_and_cfg_test(src: &str) -> String {
 }
 
 fn is_pure_test_module_path(norm_path: &str) -> bool {
-    norm_path.ends_with("/tests.rs") || norm_path.contains("/tests/")
+    norm_path.ends_with("/tests.rs")
+        || norm_path.ends_with("_tests.rs")
+        || norm_path.contains("/tests/")
 }
 
 fn contains_token_bounded(haystack: &str, needle: &str, forbid_colon_prefix: bool) -> bool {
@@ -2199,27 +2201,36 @@ fn pure_test_module_files_are_gated_by_cfg_test() {
     let root = workspace_root();
     let mut ungated = Vec::new();
     for (rel, abs) in collect_crate_production_rs_files(&root) {
-        if !rel.ends_with("/tests.rs") {
+        if !rel.ends_with("/tests.rs") && !rel.ends_with("_tests.rs") {
             continue;
         }
+        let Some(mod_stem) = abs.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+            continue;
+        };
         let Some(parent_dir) = abs.parent() else {
             continue;
         };
-        let parent_mod = ["mod.rs", "lib.rs"]
+        let sibling_mod = parent_dir.file_name().and_then(|name| {
+            parent_dir
+                .parent()
+                .map(|gp| gp.join(format!("{}.rs", name.to_string_lossy())))
+        });
+        let parent_mod = [parent_dir.join("mod.rs"), parent_dir.join("lib.rs")]
             .into_iter()
-            .map(|name| parent_dir.join(name))
+            .chain(sibling_mod)
             .find(|p| p.is_file());
         let Some(parent_path) = parent_mod else {
-            ungated.push(format!("{rel}: missing parent mod.rs or lib.rs"));
+            ungated.push(format!("{rel}: missing parent mod.rs, lib.rs, or sibling .rs"));
             continue;
         };
         let parent_src = fs::read_to_string(&parent_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", parent_path.display()));
         let stripped = strip_non_code_and_cfg_test(&parent_src);
         let compact: String = stripped.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if compact.contains("modtests;") {
+        let needle = format!("mod{mod_stem};");
+        if compact.contains(&needle) {
             ungated.push(format!(
-                "{rel}: parent `{}` declares `mod tests;` without `#[cfg(test)]`",
+                "{rel}: parent `{}` declares `mod {mod_stem};` without `#[cfg(test)]`",
                 parent_path.display()
             ));
         }

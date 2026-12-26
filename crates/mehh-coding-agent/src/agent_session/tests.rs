@@ -10755,3 +10755,89 @@ async fn pending_prompt_snapshot_cancel_preserves_verification_state() {
         "cancelled PendingPromptSnapshot::finish must preserve prior verification state"
     );
 }
+
+#[test]
+fn cleanup_rebuild_subagent_slots_agree() {
+    use crate::harness_policy::ToolExposure;
+
+    fn find_sub(slice: &[Arc<dyn AgentTool>]) -> Option<&Arc<dyn AgentTool>> {
+        slice.iter().find(|t| t.name() == "subagent")
+    }
+    let assert_slots_agree = |session: &AgentSession, label: &str, expect_present: bool| {
+        let in_source = find_sub(&session.eager_builtin_source);
+        let in_deferred = find_sub(&session.deferred_builtin_tools);
+        let in_tools = find_sub(&session.tools);
+        let in_catalog = session.deferred_catalog.as_ref().and_then(|cat| {
+            let (found, _) = cat.lookup_by_names(&["subagent".to_string()]);
+            found.into_iter().next()
+        });
+        if !expect_present {
+            assert!(in_source.is_none(), "{label}: source must omit subagent");
+            assert!(in_deferred.is_none(), "{label}: deferred must omit subagent");
+            assert!(in_tools.is_none(), "{label}: tools must omit subagent");
+            assert!(in_catalog.is_none(), "{label}: catalog must omit subagent");
+            return;
+        }
+        let expected = in_source
+            .unwrap_or_else(|| panic!("{label}: source must hold subagent"));
+        if let Some(actual) = in_deferred {
+            assert!(
+                Arc::ptr_eq(expected, actual),
+                "{label}: deferred_builtin_tools disagrees with eager_builtin_source"
+            );
+        }
+        if let Some(actual) = in_tools {
+            assert!(
+                Arc::ptr_eq(expected, actual),
+                "{label}: tools disagrees with eager_builtin_source"
+            );
+        }
+        if let Some(actual) = in_catalog.as_ref() {
+            assert!(
+                Arc::ptr_eq(expected, actual),
+                "{label}: deferred_catalog disagrees with eager_builtin_source"
+            );
+        }
+        assert!(
+            in_tools.is_some() || in_catalog.is_some(),
+            "{label}: subagent must be reachable via tools or deferred_catalog"
+        );
+    };
+
+    let dir = crate::TempTestDir::new("cleanup_rebuild_slots");
+    for exposure in [
+        ToolExposure::Full,
+        ToolExposure::Core4WithDeferred,
+        ToolExposure::ExactAllowlist,
+    ] {
+        for refresh in [false, true] {
+            let label = format!("{exposure:?}_refresh_{refresh}");
+            let mut session = AgentSession::new_with_options(
+                dir.path().to_path_buf(),
+                faux_model(),
+                Arc::new(FauxProvider::new()),
+                SessionManager::in_memory(dir.path()),
+                Settings::default(),
+                false,
+                SessionInitOptions {
+                    skip_default_tools: false,
+                    skip_skills: true,
+                    skip_prompt_templates: true,
+                    no_context_files: true,
+                    ..SessionInitOptions::default()
+                },
+            );
+            session.session_policy.tool_exposure = exposure;
+            if exposure == ToolExposure::ExactAllowlist {
+                session.set_tools(vec![Arc::new(MockTool {
+                    name: "read".to_string(),
+                })]);
+                session.session_policy.tool_exposure = exposure;
+            }
+            // Pre-build catalog state once for Core4WithDeferred so refresh=true hits steady state.
+            session.rebuild_tool_exposure_inner(false);
+            session.rebuild_tool_exposure_inner(refresh);
+            assert_slots_agree(&session, &label, exposure != ToolExposure::ExactAllowlist);
+        }
+    }
+}

@@ -435,7 +435,7 @@ pub(crate) enum RollbackStep {
     RestoreFile {
         req: PathBuf,
         expected_target: PathBuf,
-        bytes: Vec<u8>,
+        bytes: std::sync::Arc<Vec<u8>>,
         permissions: Option<std::fs::Permissions>,
     },
     RemoveCreatedFile {
@@ -447,7 +447,7 @@ pub(crate) enum RollbackStep {
         from_expected: PathBuf,
         to_req: PathBuf,
         to_expected: PathBuf,
-        bytes: Vec<u8>,
+        bytes: std::sync::Arc<Vec<u8>>,
     },
     RemoveEmptyDir(PathBuf),
     UnrestorableOversized(PathBuf),
@@ -948,7 +948,7 @@ mod tests {
         assert!(run_rollback(vec![RollbackStep::RestoreFile {
             req: rb_file.clone(),
             expected_target: rb_exp,
-            bytes: b"restored".to_vec(),
+            bytes: std::sync::Arc::new(b"restored".to_vec()),
             permissions: Some(ro_perms),
         }])
         .await
