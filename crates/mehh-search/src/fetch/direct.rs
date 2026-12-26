@@ -292,38 +292,14 @@ pub(crate) fn public_client(
     public_client_with_resolver(outgoing, overrides, Arc::new(SystemResolver))
 }
 
-#[cfg(test)]
 fn public_client_with_resolver(
     outgoing: &crate::settings::Outgoing,
     overrides: &[(String, SocketAddr)],
     resolver: Arc<dyn Resolve>,
 ) -> Result<(reqwest::Client, bool), String> {
-    public_client_with_redirects(outgoing, overrides, resolver, true)
-}
-
-fn public_client_with_redirects(
-    outgoing: &crate::settings::Outgoing,
-    overrides: &[(String, SocketAddr)],
-    resolver: Arc<dyn Resolve>,
-    automatic_redirects: bool,
-) -> Result<(reqwest::Client, bool), String> {
-    let checked_redirects = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if is_fetchable(attempt.url()) {
-            attempt.follow()
-        } else {
-            attempt.error("redirect to a non-public address")
-        }
-    });
-    let redirects = if automatic_redirects {
-        checked_redirects
-    } else {
-        reqwest::redirect::Policy::none()
-    };
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .redirect(redirects)
+        .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(PublicResolver(resolver)))
         .timeout(FETCH_TIMEOUT)
         .connect_timeout(Duration::from_secs(4))
@@ -719,7 +695,7 @@ impl PageReader {
         overrides: &[(String, SocketAddr)],
     ) -> Result<Self, String> {
         let (page_client, proxy_blocked) =
-            public_client_with_redirects(outgoing, overrides, Arc::new(SystemResolver), false)?;
+            public_client_with_resolver(outgoing, overrides, Arc::new(SystemResolver))?;
         Ok(Self {
             page_client,
             proxy_blocked,
@@ -2725,11 +2701,10 @@ mod tests {
         let _guard = PROXY_ENV_LOCK.lock().unwrap();
         let prev = std::env::var_os("HTTP_PROXY");
         unsafe { std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9999") };
-        let res = public_client_with_redirects(
+        let res = public_client_with_resolver(
             &crate::settings::Outgoing::default(),
             &[],
             Arc::new(SystemResolver),
-            false,
         );
         match prev {
             Some(val) => unsafe { std::env::set_var("HTTP_PROXY", val) },
