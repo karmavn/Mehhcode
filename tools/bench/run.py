@@ -13,6 +13,8 @@ import math
 import os
 import random
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -742,9 +744,9 @@ def _verify_behavioral_flags(row: Mapping[str, Any], resolved: Mapping[str, Any]
     # misparsed as standalone flags.
     if any(tok.startswith("--no-mcp=") for tok in argv):
         raise ValueError(f"{label} '--no-mcp' must not carry a value")
-    norm_argv = extract_behavioral_argv(list(argv))
+    norm_argv = extract_behavioral_argv(list(argv), strip_argv0=False)
     extra = resolved.get("extra_argv") or []
-    norm_extra = extract_behavioral_argv([tok for tok in extra if isinstance(tok, str)])
+    norm_extra = extract_behavioral_argv([tok for tok in extra if isinstance(tok, str)], strip_argv0=False)
     allowed_flags = _KNOWN_BEHAVIOR_FLAGS | {
         tok.split("=", 1)[0]
         for tok in norm_extra
@@ -1072,6 +1074,37 @@ def _pilot_output_dir(args: argparse.Namespace) -> Path:
     return cur
 
 
+def _write_text_atomic(target: Path, content: str, label: str) -> None:
+    _assert_not_symlink_or_reparse(target.parent, f"{label} dir")
+    _assert_not_symlink_or_reparse(target, label)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+        _assert_not_symlink_or_reparse(tmp_path, f"{label} temp")
+        for attempt in range(12):
+            try:
+                os.replace(tmp_path, target)
+                tmp_path = None
+                return
+            except PermissionError:
+                if attempt == 11:
+                    raise
+                time.sleep(min(0.05, 0.005 * (attempt + 1)))
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 async def _execute_a(args, manifest):
     if args.stage != 'A' or args.suite == 'holdout' or args.cohort != 'default':
         raise ValueError('Only Baseline-A dev and Harbor trials are enabled')
@@ -1093,6 +1126,8 @@ async def _execute_a(args, manifest):
     _assert_not_symlink_or_reparse(trials, 'trials')
     _assert_not_symlink_or_reparse(out / 'running.lock', 'running lock')
     with (out / 'running.lock').open('x') as lock:
+        rows: list[dict[str, Any]] = []
+        trials_dirty = False
         try:
             rows = json.loads(trials.read_text(encoding='utf-8')) if trials.exists() else []
             if rows and not journal.exists():
@@ -1104,6 +1139,8 @@ async def _execute_a(args, manifest):
                 raise ValueError('Refusing to rerun existing trials')
             if any(r['manifest_digest'] != jobs[0][1]['manifest_digest'] for r in rows):
                 raise ValueError('Manifest changed between runs')
+            last_flush = time.monotonic()
+            pending_flush_rows = 0
             with journal.open('a', encoding='utf-8') as stream:
                 for folder, spec in jobs:
                     harbor_err: ValueError | None = None
@@ -1125,8 +1162,6 @@ async def _execute_a(args, manifest):
                     )
                     if harbor_err is not None:
                         evidence['harbor_error'] = str(harbor_err)
-                    stream.write(json.dumps(evidence, allow_nan=False) + '\n')
-                    stream.flush()
                     if harbor_err is not None:
                         join_err: ValueError | None = harbor_err
                         row = None
@@ -1172,17 +1207,30 @@ async def _execute_a(args, manifest):
                                 if key in raw_clean:
                                     row[key] = raw_clean[key]
                         row = {**row, **score}
+                    stream.write(json.dumps(evidence, allow_nan=False) + '\n')
+                    stream.flush()
                     rows.append(row)
-                    pending = out / 'trials.json.tmp'
-                    _assert_not_symlink_or_reparse(pending, 'trials temp')
-                    pending.write_text(json.dumps(rows, allow_nan=False), encoding='utf-8')
-                    pending.replace(trials)
+                    trials_dirty = True
+                    pending_flush_rows += 1
+                    now_mono = time.monotonic()
+                    if row['missing_data'] or pending_flush_rows >= 50 or (now_mono - last_flush) >= 1.0:
+                        _write_text_atomic(trials, json.dumps(rows, allow_nan=False), 'trials')
+                        trials_dirty = False
+                        pending_flush_rows = 0
+                        last_flush = now_mono
                     if row['missing_data']:
                         break
+            if trials_dirty:
+                _write_text_atomic(trials, json.dumps(rows, allow_nan=False), 'trials')
+                trials_dirty = False
             return 2 if rows[-1]['missing_data'] else 0
         finally:
-            lock.close()
-            (out / 'running.lock').unlink(missing_ok=True)
+            try:
+                if trials_dirty:
+                    _write_text_atomic(trials, json.dumps(rows, allow_nan=False), 'trials')
+            finally:
+                lock.close()
+                (out / 'running.lock').unlink(missing_ok=True)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:

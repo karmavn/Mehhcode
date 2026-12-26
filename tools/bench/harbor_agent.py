@@ -108,10 +108,10 @@ def build_external_argv(
     return argv
 
 
-def extract_behavioral_argv(argv: Sequence[str]) -> list[str]:
-    """Drops executable path (argv[0]), per-trial sidecar path, and trial ID flags."""
+def extract_behavioral_argv(argv: Sequence[str], *, strip_argv0: bool = True) -> list[str]:
+    """Drops executable path (argv[0] when strip_argv0=True), per-trial sidecar path, and trial ID flags."""
     tokens = list(argv)
-    if tokens and not tokens[0].startswith("-"):
+    if strip_argv0 and tokens and not tokens[0].startswith("-"):
         tokens = tokens[1:]
     out: list[str] = []
     skip_next = False

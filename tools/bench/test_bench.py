@@ -681,6 +681,7 @@ class RunnerTests(unittest.TestCase):
         run._verify_behavioral_flags(good, resolved, "good")
 
         for bad_argv in (
+            ["unexpected-positional", "--harness-profile", "minimal", "--no-mcp"],
             ["--no-mcp", "--model", "claude-sonnet-5-5"],
             ["--harness-profile", "minimal", "--model", "--no-mcp"],
             ["--harness-profile", "minimal", "--no-mcp", "--model", "a", "--model", "b"],
@@ -691,6 +692,30 @@ class RunnerTests(unittest.TestCase):
                     resolved,
                     "bad",
                 )
+
+        # Transient PermissionError (Windows WinError 5) during atomic replace must retry cleanly.
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "trials.json"
+            real_replace = os.replace
+            attempts = 0
+
+            def flaky_replace(src, dst):
+                nonlocal attempts
+                attempts += 1
+                if attempts <= 2:
+                    raise PermissionError("simulated WinError 5")
+                return real_replace(src, dst)
+
+            with patch.object(run.os, "replace", side_effect=flaky_replace), \
+                    patch.object(run.time, "sleep"):
+                run._write_text_atomic(target, '{"ok": true}', "trials")
+            self.assertEqual(attempts, 3)
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}')
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["trials.json"])
 
     def test_raw_metrics_rejects_unknown_raw_harness_profile_and_pilot_traversal(self):
         import argparse
