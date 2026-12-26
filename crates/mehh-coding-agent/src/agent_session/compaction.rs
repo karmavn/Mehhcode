@@ -879,12 +879,15 @@ impl AgentSession {
             self.active_cancel.clone(),
             self.active_cancel_gen.clone(),
         );
-        let summary = crate::compaction::compact_with_provider(
+        let handoff_sections = self.compaction_handoff_options();
+        let summary = crate::compaction::compact_with_provider_with_handoff(
             &prep,
             &sum_model,
             sum_provider.as_ref(),
             sum_api_key.as_deref(),
             custom_instructions,
+            handoff_sections.as_deref(),
+            handoff_sections.is_some(),
             cancel,
         )
         .await?;

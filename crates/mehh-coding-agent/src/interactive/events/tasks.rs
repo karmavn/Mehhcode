@@ -138,6 +138,7 @@ struct SummarizationTargetSnapshot {
     estimated_input_tokens: usize,
     auth_file: Option<PathBuf>,
     models_file: Option<PathBuf>,
+    handoff_sections: Option<String>,
 }
 
 impl SummarizationTargetSnapshot {
@@ -176,6 +177,7 @@ impl SummarizationTargetSnapshot {
             &lead_existing_key,
             has_explicit_key,
         );
+        let handoff_sections = session.compaction_handoff_options();
         Self {
             lead_model,
             lead_provider,
@@ -186,6 +188,7 @@ impl SummarizationTargetSnapshot {
             estimated_input_tokens,
             auth_file,
             models_file,
+            handoff_sections,
         }
     }
 
@@ -461,6 +464,7 @@ pub(in crate::interactive) fn start_turn_preparation(
         .filter(|a| !a.is_same_provider)
         .map(|a| (a.model.provider.clone(), a.model.api.clone()));
     let proactive_prep = session.prepare_proactive_compaction();
+    let summarization_handoff = session.compaction_handoff_options();
     let moim_cache = session.moim_file_cache();
     let moim_trusted = session.trusted;
     let tx = agent_tx.clone();
@@ -748,12 +752,15 @@ pub(in crate::interactive) fn start_turn_preparation(
                     Arc::clone(&provider),
                     effective_lead_key.map(str::to_string),
                 ));
-                match crate::compaction::compact_with_provider(
+                let handoff_sections = summarization_handoff.as_deref();
+                match crate::compaction::compact_with_provider_with_handoff(
                     &prep,
                     &sum_model,
                     sum_provider.as_ref(),
                     sum_key.as_deref(),
                     None,
+                    handoff_sections,
+                    handoff_sections.is_some(),
                     cancel.clone(),
                 )
                 .await
@@ -831,17 +838,20 @@ pub(in crate::interactive) fn start_overflow_compaction(
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
+            let handoff_sections = target_snapshot.handoff_sections.clone();
             let (model, provider, effective_key, refreshed_pair, revoked_providers) =
                 match target_snapshot.resolve(&cancel).await {
                     Ok(v) => v,
                     Err(e) => return (Err(e), None, Vec::new()),
                 };
-            let compact_res = crate::compaction::compact_with_provider(
+            let compact_res = crate::compaction::compact_with_provider_with_handoff(
                 &prep,
                 &model,
                 provider.as_ref(),
                 effective_key.as_deref(),
                 None,
+                handoff_sections.as_deref(),
+                handoff_sections.is_some(),
                 cancel.clone(),
             )
             .await
@@ -896,17 +906,20 @@ pub(in crate::interactive) fn start_manual_compaction(
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
+            let handoff_sections = target_snapshot.handoff_sections.clone();
             let (model, provider, effective_key, refreshed_pair, revoked_providers) =
                 match target_snapshot.resolve(&cancel).await {
                     Ok(v) => v,
                     Err(e) => return (Err(e), None, Vec::new()),
                 };
-            let compact_res = crate::compaction::compact_with_provider(
+            let compact_res = crate::compaction::compact_with_provider_with_handoff(
                 &prep,
                 &model,
                 provider.as_ref(),
                 effective_key.as_deref(),
                 custom_instructions.as_deref(),
+                handoff_sections.as_deref(),
+                handoff_sections.is_some(),
                 cancel.clone(),
             )
             .await

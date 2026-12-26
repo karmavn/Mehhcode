@@ -282,6 +282,7 @@ pub async fn generate_branch_summary(
             wrap_conversation_tag: true,
             custom_instructions,
             custom_instructions_prefix: "\n\nAdditional focus: ",
+            verified_task_state: None,
             read_files: &prep.read_files,
             modified_files: &prep.modified_files,
             summary_preamble: Some(BRANCH_SUMMARY_PREAMBLE),

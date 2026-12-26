@@ -2132,3 +2132,195 @@ async fn dc_child_hooks_unwrap_deferred_call_and_fail_closed() {
         .await;
     assert!(blocked_res.block);
 }
+
+#[tokio::test]
+async fn dc_child_deferred_mutation_hooks_denied_malformed_and_allowed_apply_patch() {
+    use mehh_agent::BeforeToolCallContext;
+
+    let dir = crate::TempTestDir::new("dc_child_def_mut");
+    std::fs::write(dir.path().join("bad.json"), "{ invalid json").unwrap();
+
+    let patch_tool = mehh_tools::create_coding_tools(dir.path().to_path_buf())
+        .into_iter()
+        .find(|t| t.name() == "apply_patch")
+        .expect("apply_patch tool");
+    let catalog = Arc::new(crate::tool_search::DeferredToolCatalog::new(vec![patch_tool]));
+    let insp = Arc::new(ToolInspectionManager::new_with_store(
+        crate::tool_inspection::PermissionMode::Auto,
+        dir.path().to_path_buf(),
+        crate::permissions::PermissionStore::default(),
+    ));
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        None,
+        Vec::new(),
+        0,
+    )
+    .with_inspection_manager(insp.clone())
+    .with_deferred_catalog(Some(catalog))
+    .with_auto_verify(crate::post_edit_check::AutoVerifyRuntime {
+        trusted: true,
+        no_approve: false,
+        harness_profile: crate::settings::HarnessProfile::Auto,
+        auto_verify: None,
+        l1_ceiling: crate::harness_policy::L1SubprocessCeiling::DeniedByAutoFrontierCeiling,
+        verify_timeouts: Default::default(),
+    })
+    .with_trusted(true);
+
+    let mut base_cfg = mehh_agent::AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+    sub.wire_child_hooks_for_test(&mut base_cfg);
+    let before = base_cfg.before_tool_call.expect("child before_tool_call");
+    let after = base_cfg.after_tool_call.expect("child after_tool_call");
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // 1a. Malformed inner schema for deferred apply_patch (`patch` must be string) -> blocked & no verification.
+    let bad_schema_args = json!({
+        "name": "apply_patch",
+        "arguments": { "patch": 123 }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let bad_schema_call =
+        mehh_ai::faux_tool_call("tc_bad_schema", "call_deferred_tool", Value::Object(bad_schema_args.clone()));
+    let bad_schema_res = before(
+        BeforeToolCallContext {
+            assistant_message: faux_assistant_message(""),
+            tool_call: bad_schema_call.clone(),
+            args: bad_schema_args.clone(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(bad_schema_res.block, "malformed deferred apply_patch schema must block");
+
+    // 1b. Parse error (`arguments_error`) on call_deferred_tool -> fail closed.
+    let mut parse_err_call =
+        mehh_ai::faux_tool_call("tc_parse_err", "call_deferred_tool", json!({}));
+    parse_err_call.arguments_error = Some("invalid json".to_string());
+    let parse_err_res = before(
+        BeforeToolCallContext {
+            assistant_message: faux_assistant_message(""),
+            tool_call: parse_err_call.clone(),
+            args: serde_json::Map::new(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(parse_err_res.block, "arguments_error must fail closed");
+
+    let valid_patch = "*** Begin Patch\n*** Update File: bad.json\n@@\n-{}\n+{ invalid json\n*** End Patch";
+    let valid_args = json!({
+        "name": "apply_patch",
+        "arguments": { "patch": valid_patch }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let valid_call =
+        mehh_ai::faux_tool_call("tc_patch", "call_deferred_tool", Value::Object(valid_args.clone()));
+    let mut batch_assistant = faux_assistant_message("");
+    batch_assistant.content = vec![mehh_ai::AssistantContentBlock::ToolCall(valid_call.clone())];
+
+    // 2. Denied deferred mutation under Chat mode, and failed (is_error=true) execution skips L0 verify.
+    insp.set_mode(crate::tool_inspection::PermissionMode::Chat).await;
+    let denied_res = before(
+        BeforeToolCallContext {
+            assistant_message: batch_assistant.clone(),
+            tool_call: valid_call.clone(),
+            args: valid_args.clone(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(denied_res.block, "Chat mode must deny deferred apply_patch");
+
+    insp.set_mode(crate::tool_inspection::PermissionMode::Auto).await;
+    let mut err_result = AgentToolResult::text("patch failed");
+    err_result.details = Some(json!({ "files": [{ "op": "update", "path": "bad.json" }] }));
+    let errored_after = after(
+        mehh_agent::AfterToolCallContext {
+            assistant_message: batch_assistant.clone(),
+            tool_call: valid_call.clone(),
+            args: valid_args.clone(),
+            result: err_result,
+            is_error: true,
+            duration_ms: Some(1),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(
+        errored_after.content.is_none(),
+        "errored deferred apply_patch must not attach post_edit_check: {:?}",
+        errored_after.content
+    );
+
+    // 3. Allowed deferred apply_patch triggers real L0 post-edit check in child after_tool_call.
+    let allowed_res = before(
+        BeforeToolCallContext {
+            assistant_message: batch_assistant.clone(),
+            tool_call: valid_call.clone(),
+            args: valid_args.clone(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(!allowed_res.block, "Auto mode must allow valid deferred apply_patch");
+
+    let mut ok_result = AgentToolResult::text("patched");
+    ok_result.details = Some(json!({ "files": [{ "op": "update", "path": "bad.json" }] }));
+    let after_res = after(
+        mehh_agent::AfterToolCallContext {
+            assistant_message: batch_assistant,
+            tool_call: valid_call,
+            args: valid_args,
+            result: ok_result,
+            is_error: false,
+            duration_ms: Some(1),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        },
+        cancel,
+    )
+    .await;
+    let note_text: String = after_res
+        .content
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|b| match b {
+            mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        note_text.contains("[auto-verify]") && note_text.contains("JSON syntax error"),
+        "allowed deferred apply_patch must trigger L0 check in child hook, got: {note_text:?}"
+    );
+}

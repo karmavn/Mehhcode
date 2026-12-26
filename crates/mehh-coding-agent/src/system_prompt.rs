@@ -243,9 +243,17 @@ fn build_system_prompt_with_context_slice(
         );
     }
     if tool_names.contains(&"analyze") {
-        rules.push(
-            "Prefer `analyze` (`repo_map`, `symbols`, or `focus`) to inspect structure or symbol definitions before reading entire large files",
-        );
+        if harness_profile == crate::settings::HarnessProfile::Guided
+            && mehh_tools::analyze::repo_map_query_enabled()
+        {
+            rules.push(
+                "Prefer `analyze` (`repo_map` with `query`, `symbols`, or `focus`) to locate relevant modules or inspect symbol definitions before reading entire large files",
+            );
+        } else {
+            rules.push(
+                "Prefer `analyze` (`repo_map`, `symbols`, or `focus`) to inspect structure or symbol definitions before reading entire large files",
+            );
+        }
     }
     match (has_web_search, has_web_fetch, has_web_research) {
         (true, true, true) => rules.push(
@@ -891,5 +899,46 @@ mod tests {
         assert!(is_default_preamble(
             bash_only.lines().next().unwrap_or_default()
         ));
+    }
+
+    #[test]
+    fn dc_prompt_map_query_hint_tracks_guided_and_variant_only() {
+        let guided_with_analyze = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["analyze", "read"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Guided,
+        );
+        let guided_without_analyze = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["read"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Guided,
+        );
+        assert!(!guided_without_analyze.contains("with `query`"));
+        let minimal_with_analyze = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["analyze", "read"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Minimal,
+        );
+        assert!(!minimal_with_analyze.contains("with `query`"));
+        if mehh_tools::analyze::repo_map_query_enabled() {
+            assert!(guided_with_analyze.contains("`repo_map` with `query`"));
+        } else {
+            assert!(!guided_with_analyze.contains("with `query`"));
+        }
     }
 }

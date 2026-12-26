@@ -931,6 +931,43 @@ pub enum ToolchainCheckOutcome {
     InfrastructureError(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum L1Outcome {
+    Passed,
+    Failed,
+    NotFound,
+    Skipped,
+    TimedOut,
+    Cancelled,
+    InfrastructureError,
+}
+
+impl L1Outcome {
+    pub(crate) fn as_label(self) -> &'static str {
+        match self {
+            Self::Passed => "Passed",
+            Self::Failed => "Failed",
+            Self::NotFound => "NotFound",
+            Self::Skipped => "Skipped",
+            Self::TimedOut => "TimedOut",
+            Self::Cancelled => "Cancelled",
+            Self::InfrastructureError => "InfrastructureError",
+        }
+    }
+}
+
+fn is_level1_supported_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "rs" | "py" | "ts" | "tsx" | "mts" | "cts" | "go"
+    ) || is_skipped_cargo_meta_file(path)
+}
+
 pub(crate) fn format_toolchain_outcome(
     label: &str,
     outcome: &ToolchainCheckOutcome,
@@ -1147,7 +1184,7 @@ async fn find_nearest_tsc_script(canon_file_in_cwd: &Path, cwd: &Path) -> Option
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn check_level1_batch(
+async fn check_level1_batch_with_status(
     paths: &[PathBuf],
     cargo_meta_touched: bool,
     cwd: &Path,
@@ -1159,15 +1196,34 @@ async fn check_level1_batch(
     cancel: &CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
-) -> (Vec<String>, Option<bool>) {
+) -> (Vec<String>, Option<bool>, Option<L1Outcome>) {
     if cancel.is_cancelled() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, Some(L1Outcome::Cancelled));
     }
     let skip_all_cargo = cargo_meta_touched || paths.iter().any(|p| is_skipped_cargo_meta_file(p));
     let mut diagnostics = Vec::new();
     let mut saw_check = false;
     let mut all_passed = true;
+    let mut saw_passed = false;
+    let mut saw_failed = false;
+    let mut saw_timed_out = false;
+    let mut saw_cancelled = false;
+    let mut saw_infra = false;
+    let mut saw_not_found = false;
+    let mut saw_skipped = skip_all_cargo
+        && paths
+            .iter()
+            .any(|p| is_skipped_cargo_meta_file(p) || p.extension().is_some_and(|e| e == "rs"));
     let mut record_outcome = |outcome: &ToolchainCheckOutcome| {
+        match outcome {
+            ToolchainCheckOutcome::Passed => saw_passed = true,
+            ToolchainCheckOutcome::Failed(_) => saw_failed = true,
+            ToolchainCheckOutcome::TimedOut(_) => saw_timed_out = true,
+            ToolchainCheckOutcome::Cancelled => saw_cancelled = true,
+            ToolchainCheckOutcome::NotFound => saw_not_found = true,
+            ToolchainCheckOutcome::Skipped => saw_skipped = true,
+            ToolchainCheckOutcome::InfrastructureError(_) => saw_infra = true,
+        }
         if !matches!(outcome, ToolchainCheckOutcome::Skipped | ToolchainCheckOutcome::NotFound) {
             saw_check = true;
             if !matches!(outcome, ToolchainCheckOutcome::Passed) {
@@ -1182,7 +1238,7 @@ async fn check_level1_batch(
 
     for path in paths {
         if cancel.is_cancelled() {
-            return (diagnostics, None);
+            return (diagnostics, None, Some(L1Outcome::Cancelled));
         }
         let Some(canon_path) = canonical_path_within_cwd(path, cwd).await else {
             continue;
@@ -1463,14 +1519,64 @@ async fn check_level1_batch(
     } else {
         None
     };
+    let l1_outcome = if saw_failed {
+        Some(L1Outcome::Failed)
+    } else if saw_timed_out {
+        Some(L1Outcome::TimedOut)
+    } else if saw_cancelled || cancel.is_cancelled() {
+        Some(L1Outcome::Cancelled)
+    } else if saw_infra {
+        Some(L1Outcome::InfrastructureError)
+    } else if saw_passed {
+        Some(L1Outcome::Passed)
+    } else if saw_not_found {
+        Some(L1Outcome::NotFound)
+    } else if saw_skipped {
+        Some(L1Outcome::Skipped)
+    } else if noted_deadline {
+        Some(L1Outcome::TimedOut)
+    } else if paths.iter().any(|p| is_level1_supported_path(p)) {
+        Some(L1Outcome::Skipped)
+    } else {
+        None
+    };
+    (diagnostics, l1_passed, l1_outcome)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn check_level1_batch(
+    paths: &[PathBuf],
+    cargo_meta_touched: bool,
+    cwd: &Path,
+    rt: AutoVerifyRuntime,
+    mode: PermissionMode,
+    sandbox_cfg: &SandboxConfig,
+    is_last_in_batch: bool,
+    inspector: Option<&ToolInspectionManager>,
+    cancel: &CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    child_remaining_ms: Option<u64>,
+) -> (Vec<String>, Option<bool>) {
+    let (diagnostics, l1_passed, _) = check_level1_batch_with_status(
+        paths,
+        cargo_meta_touched,
+        cwd,
+        rt,
+        mode,
+        sandbox_cfg,
+        is_last_in_batch,
+        inspector,
+        cancel,
+        proxy_pool,
+        child_remaining_ms,
+    )
+    .await;
     (diagnostics, l1_passed)
 }
 
-/// Flushes any pending succeeded mutations for `assistant` at `finish_turn` when an
-/// earlier mutation succeeded and a later mutation failed validation or was blocked before
-/// `after_tool_call`. Takes and clears under lock before awaiting.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn flush_pending_level1(
+pub(crate) async fn flush_pending_level1_with_status(
     assistant: &mehh_ai::AssistantMessage,
     cwd: &Path,
     rt: AutoVerifyRuntime,
@@ -1480,23 +1586,30 @@ pub(crate) async fn flush_pending_level1(
     cancel: &CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
-) -> (Option<String>, Option<bool>) {
+) -> (Option<String>, Option<bool>, Option<L1Outcome>) {
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).take_pending_for_turn(assistant);
     if batch_paths.is_empty() {
-        return (None, None);
+        return (None, None, None);
     }
-    if cancel.is_cancelled() || !level1_enabled(rt) || !rt.trusted || rt.no_approve {
-        return (None, None);
+    if cancel.is_cancelled() {
+        return (None, None, Some(L1Outcome::Cancelled));
+    }
+    if !level1_enabled(rt) || !rt.trusted || rt.no_approve {
+        let skipped = batch_paths
+            .iter()
+            .any(|p| is_level1_supported_path(p))
+            .then_some(L1Outcome::Skipped);
+        return (None, None, skipped);
     }
     let Some(insp) = inspector else {
-        return (None, None);
+        return (None, None, None);
     };
     let mode = insp.current_permission_mode();
     let sb_cfg = sandbox_config
         .map(|sb| mehh_ai::read_recover(sb).clone())
         .unwrap_or_default();
-    let (l1_notes, l1_passed) = check_level1_batch(
+    let (l1_notes, l1_passed, l1_outcome) = check_level1_batch_with_status(
         &batch_paths,
         cargo_meta_touched,
         cwd,
@@ -1510,13 +1623,44 @@ pub(crate) async fn flush_pending_level1(
         child_remaining_ms,
     )
     .await;
-    ((!l1_notes.is_empty()).then(|| l1_notes.join("\n")), l1_passed)
+    ((!l1_notes.is_empty()).then(|| l1_notes.join("\n")), l1_passed, l1_outcome)
+}
+
+/// Flushes any pending succeeded mutations for `assistant` at `finish_turn` when an
+/// earlier mutation succeeded and a later mutation failed validation or was blocked before
+/// `after_tool_call`. Takes and clears under lock before awaiting.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn flush_pending_level1(
+    assistant: &mehh_ai::AssistantMessage,
+    cwd: &Path,
+    rt: AutoVerifyRuntime,
+    sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+    inspector: Option<&ToolInspectionManager>,
+    turn_modified: &std::sync::Mutex<TurnModifiedFiles>,
+    cancel: &CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    child_remaining_ms: Option<u64>,
+) -> (Option<String>, Option<bool>) {
+    let (note, passed, _) = flush_pending_level1_with_status(
+        assistant,
+        cwd,
+        rt,
+        sandbox_config,
+        inspector,
+        turn_modified,
+        cancel,
+        proxy_pool,
+        child_remaining_ms,
+    )
+    .await;
+    (note, passed)
 }
 
 /// Runs Level 0 syntax checks on the current file-mutation tool call and (when gated)
 /// Level 1 sandboxed toolchain checks on the completed batch.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn verify_modified_files_with_outcome(
+pub(crate) async fn verify_modified_files_with_status(
     after_ctx: &AfterToolCallContext,
     cwd: &Path,
     rt: AutoVerifyRuntime,
@@ -1527,32 +1671,35 @@ pub(crate) async fn verify_modified_files_with_outcome(
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     catalog: Option<&crate::tool_search::DeferredToolCatalog>,
     child_remaining_ms: Option<u64>,
-) -> (Option<String>, Option<bool>) {
+) -> (Option<String>, Option<bool>, Option<L1Outcome>) {
     if !matches!(
         after_ctx.tool_call.name.as_str(),
         "write" | "edit" | "apply_patch"
     ) {
-        return (None, None);
+        return (None, None, None);
     }
 
     let is_last = is_last_file_mutation_in_batch(after_ctx, catalog);
     if after_ctx.is_error {
         if !is_last {
-            return (None, None);
+            return (None, None, None);
         }
         let (batch_paths, cargo_meta_touched) =
             mehh_ai::lock_recover(turn_modified).take_batch_on_last_error(after_ctx);
         if batch_paths.is_empty() {
-            return (None, None);
+            return (None, None, None);
         }
         let mut notes = Vec::new();
+        let mut l1_outcome = None;
         if let Some(insp) = inspector {
             let mode = insp.current_permission_mode();
             let sb_cfg = sandbox_config
                 .map(|sb| mehh_ai::read_recover(sb).clone())
                 .unwrap_or_default();
-            if !cancel.is_cancelled() && level1_enabled(rt) && rt.trusted && !rt.no_approve {
-                let (l1_notes, l1_passed) = check_level1_batch(
+            if cancel.is_cancelled() {
+                l1_outcome = Some(L1Outcome::Cancelled);
+            } else if level1_enabled(rt) && rt.trusted && !rt.no_approve {
+                let (l1_notes, l1_passed, status) = check_level1_batch_with_status(
                     &batch_paths,
                     cargo_meta_touched,
                     cwd,
@@ -1570,17 +1717,24 @@ pub(crate) async fn verify_modified_files_with_outcome(
                 return (
                     (!notes.is_empty()).then(|| notes.join("\n")),
                     l1_passed,
+                    status,
                 );
+            } else if batch_paths.iter().any(|p| is_level1_supported_path(p)) {
+                l1_outcome = Some(L1Outcome::Skipped);
             }
         }
-        return ((!notes.is_empty()).then(|| notes.join("\n")), None);
+        return (
+            (!notes.is_empty()).then(|| notes.join("\n")),
+            None,
+            l1_outcome,
+        );
     }
 
     let current_paths = extract_current_paths(after_ctx, cwd);
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).record_succeeded(after_ctx, &current_paths, is_last);
     if current_paths.is_empty() && (!is_last || batch_paths.is_empty()) {
-        return (None, None);
+        return (None, None, None);
     }
 
     let mut notes = Vec::new();
@@ -1591,34 +1745,72 @@ pub(crate) async fn verify_modified_files_with_outcome(
     }
 
     let mut l1_passed = None;
+    let mut l1_outcome = None;
     if !batch_paths.is_empty() {
         if let Some(insp) = inspector {
             let mode = insp.current_permission_mode();
             let sb_cfg = sandbox_config
                 .map(|sb| mehh_ai::read_recover(sb).clone())
                 .unwrap_or_default();
-            if is_last && !cancel.is_cancelled() && level1_enabled(rt) && rt.trusted && !rt.no_approve {
-                let (l1_notes, passed) = check_level1_batch(
-                    &batch_paths,
-                    cargo_meta_touched,
-                    cwd,
-                    rt,
-                    mode,
-                    &sb_cfg,
-                    is_last,
-                    Some(insp),
-                    &cancel,
-                    proxy_pool,
-                    child_remaining_ms,
-                )
-                .await;
-                l1_passed = passed;
-                notes.extend(l1_notes);
+            if is_last {
+                if cancel.is_cancelled() {
+                    l1_outcome = Some(L1Outcome::Cancelled);
+                } else if level1_enabled(rt) && rt.trusted && !rt.no_approve {
+                    let (l1_notes, passed, status) = check_level1_batch_with_status(
+                        &batch_paths,
+                        cargo_meta_touched,
+                        cwd,
+                        rt,
+                        mode,
+                        &sb_cfg,
+                        is_last,
+                        Some(insp),
+                        &cancel,
+                        proxy_pool,
+                        child_remaining_ms,
+                    )
+                    .await;
+                    l1_passed = passed;
+                    l1_outcome = status;
+                    notes.extend(l1_notes);
+                } else if batch_paths.iter().any(|p| is_level1_supported_path(p)) {
+                    l1_outcome = Some(L1Outcome::Skipped);
+                }
             }
         }
     }
 
-    ((!notes.is_empty()).then(|| notes.join("\n")), l1_passed)
+    ((!notes.is_empty()).then(|| notes.join("\n")), l1_passed, l1_outcome)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_modified_files_with_outcome(
+    after_ctx: &AfterToolCallContext,
+    cwd: &Path,
+    rt: AutoVerifyRuntime,
+    sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+    inspector: Option<&ToolInspectionManager>,
+    turn_modified: &std::sync::Mutex<TurnModifiedFiles>,
+    cancel: CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    catalog: Option<&crate::tool_search::DeferredToolCatalog>,
+    child_remaining_ms: Option<u64>,
+) -> (Option<String>, Option<bool>) {
+    let (note, l1_passed, _) = verify_modified_files_with_status(
+        after_ctx,
+        cwd,
+        rt,
+        sandbox_config,
+        inspector,
+        turn_modified,
+        cancel,
+        proxy_pool,
+        catalog,
+        child_remaining_ms,
+    )
+    .await;
+    (note, l1_passed)
 }
 
 #[cfg(test)]

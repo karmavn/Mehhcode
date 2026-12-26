@@ -324,6 +324,260 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages."#;
 
+/// Guided fresh-summary prompt with Task 18 state headings (`## Rejected Hypotheses`, `## Verification Status`).
+pub const SUMMARIZATION_PROMPT_GUIDED: &str = r#"The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+## Rejected Hypotheses
+- [Approaches tried repeatedly and rejected, without raw commands or secrets; or "Unknown"]
+
+## Verification Status
+- [Distinguish Level 1 toolchain checks vs direct test runs vs unverified edits; use "Unknown" when unverified]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+/// Guided update-summary prompt with Task 18 state headings.
+pub const UPDATE_SUMMARIZATION_PROMPT_GUIDED: &str = r#"The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+## Rejected Hypotheses
+- [Carry forward and deduplicate rejected hypotheses; or "Unknown"]
+
+## Verification Status
+- [Update Level 1 toolchain checks vs direct test runs; use "Unknown" when unverified]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+pub(crate) fn summarization_prompt_template(
+    is_update: bool,
+    include_handoff_headings: bool,
+) -> &'static str {
+    match (is_update, include_handoff_headings) {
+        (false, false) => SUMMARIZATION_PROMPT,
+        (true, false) => UPDATE_SUMMARIZATION_PROMPT,
+        (false, true) => SUMMARIZATION_PROMPT_GUIDED,
+        (true, true) => UPDATE_SUMMARIZATION_PROMPT_GUIDED,
+    }
+}
+
+fn split_compaction_file_trailer(summary: &str) -> (&str, &str) {
+    let mut earliest: Option<usize> = None;
+    for needle in [
+        "\n\n<read-files>\n",
+        "\n\n<modified-files>\n",
+        "<read-files>\n",
+        "<modified-files>\n",
+    ] {
+        if let Some(pos) = summary.find(needle) {
+            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+        }
+    }
+    match earliest {
+        Some(pos) => (&summary[..pos], &summary[pos..]),
+        None => (summary, ""),
+    }
+}
+
+fn strip_and_collect_handoff_heading(body: &str, heading: &str) -> (String, Vec<String>) {
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut collected: Vec<String> = Vec::new();
+    let mut skipping = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == heading {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if trimmed.starts_with("## ") || trimmed.starts_with("<read-files>") || trimmed.starts_with("<modified-files>") {
+                skipping = false;
+                kept_lines.push(line);
+            } else if !trimmed.is_empty() {
+                collected.push(trimmed.to_string());
+            }
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    (kept_lines.join("\n").trim_end().to_string(), collected)
+}
+
+fn split_authoritative_handoff_sections(handoff_sections: &str) -> (Vec<String>, Option<String>) {
+    let mut rej_items = Vec::new();
+    let mut verify_block = String::new();
+    let mut cur = "";
+    for line in handoff_sections.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## Rejected Hypotheses" {
+            cur = "rej";
+            continue;
+        }
+        if trimmed == "## Verification Status" {
+            cur = "ver";
+            verify_block.push_str("## Verification Status");
+            continue;
+        }
+        if cur == "rej" {
+            if !trimmed.is_empty() {
+                rej_items.push(trimmed.to_string());
+            }
+        } else if cur == "ver" {
+            if !verify_block.is_empty() {
+                verify_block.push('\n');
+            }
+            verify_block.push_str(line);
+        }
+    }
+    let verify_opt = (!verify_block.trim().is_empty()).then(|| verify_block.trim_end().to_string());
+    (rej_items, verify_opt)
+}
+
+fn clean_hypothesis_bullet(raw: &str) -> Option<String> {
+    let inner = raw
+        .trim()
+        .trim_start_matches('-')
+        .trim_start_matches('*')
+        .trim();
+    if matches!(
+        inner.to_ascii_lowercase().as_str(),
+        "" | "unknown" | "(none)" | "none" | "none recorded" | "n/a"
+    ) {
+        return None;
+    }
+    let single_line: String = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = mehh_sandbox::redact_secrets(&single_line).0;
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(320);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = trimmed[..end].trim();
+    (!clipped.is_empty()).then(|| clipped.to_string())
+}
+
+fn ensure_summary_handoff_sections(
+    summary: String,
+    handoff_sections: Option<&str>,
+) -> String {
+    let Some(sections) = handoff_sections.map(str::trim).filter(|s| !s.is_empty()) else {
+        return summary;
+    };
+    let (body_raw, trailer) = split_compaction_file_trailer(&summary);
+    let (body_no_rej, llm_rej) =
+        strip_and_collect_handoff_heading(body_raw, "## Rejected Hypotheses");
+    let (body_clean, _llm_ver) =
+        strip_and_collect_handoff_heading(&body_no_rej, "## Verification Status");
+
+    let (auth_rej, auth_ver) = split_authoritative_handoff_sections(sections);
+    let mut merged_rej: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in auth_rej.into_iter().chain(llm_rej) {
+        let Some(clean) = clean_hypothesis_bullet(&raw) else {
+            continue;
+        };
+        if seen.insert(clean.clone()) {
+            merged_rej.push(clean);
+        }
+    }
+    if merged_rej.is_empty() {
+        merged_rej.push("Unknown".to_string());
+    }
+    const MAX_SECTION_BYTES: usize = 4096;
+    let mut rej_section = "## Rejected Hypotheses".to_string();
+    for item in merged_rej {
+        let line = format!("\n- {item}");
+        if rej_section.len().saturating_add(line.len()) <= MAX_SECTION_BYTES {
+            rej_section.push_str(&line);
+        } else {
+            break;
+        }
+    }
+
+    let mut out = body_clean;
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&rej_section);
+    if let Some(ver_sec) = auth_ver {
+        out.push_str("\n\n");
+        out.push_str(&ver_sec);
+    }
+    if !trailer.is_empty() {
+        if trailer.starts_with("\n\n") {
+            out.push_str(trailer);
+        } else {
+            out.push_str("\n\n");
+            out.push_str(trailer.trim_start_matches('\n'));
+        }
+    }
+    out
+}
+
 struct ByteCountWriter(usize);
 
 impl std::io::Write for ByteCountWriter {
@@ -977,6 +1231,7 @@ pub(crate) struct SummarizationRequest<'a> {
     pub wrap_conversation_tag: bool,
     pub custom_instructions: Option<&'a str>,
     pub custom_instructions_prefix: &'a str,
+    pub verified_task_state: Option<&'a str>,
     pub read_files: &'a [String],
     pub modified_files: &'a [String],
     pub summary_preamble: Option<&'a str>,
@@ -1112,8 +1367,28 @@ pub(crate) async fn run_summarization_request(
         .map_or(0, |s| prev_tag_bytes + s.len());
     let instr_wrapper_chars = instructions_text.map_or(0, |s| instr_prefix_chars + s.chars().count());
     let instr_wrapper_bytes = instructions_text.map_or(0, |s| instr_prefix_bytes + s.len());
-    let fixed_chars = base_overhead_chars + prev_wrapper_chars + instr_wrapper_chars;
-    let fixed_bytes = base_overhead_bytes + prev_wrapper_bytes + instr_wrapper_bytes;
+    const STATE_PREFIX: &str = "\n\n<verified-task-state>\n";
+    const STATE_SUFFIX: &str = "\n</verified-task-state>";
+    const STATE_TRUNC_MARKER: &str = "\n[... task state truncated]";
+    let state_tag_chars = STATE_PREFIX.chars().count() + STATE_SUFFIX.chars().count();
+    let state_tag_bytes = STATE_PREFIX.len() + STATE_SUFFIX.len();
+    let max_state_chars = (available_chars / 5).saturating_sub(state_tag_chars);
+    let max_state_bytes = (available_bytes / 5).saturating_sub(state_tag_bytes);
+    let state_capped: Option<String> = req
+        .verified_task_state
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|_| max_state_chars > 0 && max_state_bytes > 0)
+        .map(|s| truncate_head_with_budgets(s, max_state_chars, max_state_bytes, STATE_TRUNC_MARKER))
+        .filter(|s| !s.is_empty());
+    let state_wrapper_chars = state_capped
+        .as_ref()
+        .map_or(0, |s| state_tag_chars + s.chars().count());
+    let state_wrapper_bytes = state_capped
+        .as_ref()
+        .map_or(0, |s| state_tag_bytes + s.len());
+    let fixed_chars = base_overhead_chars + prev_wrapper_chars + instr_wrapper_chars + state_wrapper_chars;
+    let fixed_bytes = base_overhead_bytes + prev_wrapper_bytes + instr_wrapper_bytes + state_wrapper_bytes;
     let conv_budget_chars = total_budget_chars.saturating_sub(fixed_chars);
     let conv_budget_bytes = total_budget_bytes.saturating_sub(fixed_bytes);
 
@@ -1164,6 +1439,11 @@ pub(crate) async fn run_summarization_request(
     if let Some(ci) = instructions_text {
         user_prompt.push_str(req.custom_instructions_prefix);
         user_prompt.push_str(ci);
+    }
+    if let Some(st) = state_capped.as_deref() {
+        user_prompt.push_str(STATE_PREFIX);
+        user_prompt.push_str(st);
+        user_prompt.push_str(STATE_SUFFIX);
     }
 
     let context = Context {
@@ -1230,20 +1510,44 @@ pub async fn compact_with_provider(
     custom_instructions: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<String> {
+    compact_with_provider_with_handoff(
+        prep,
+        model,
+        provider,
+        api_key,
+        custom_instructions,
+        None,
+        false,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn compact_with_provider_with_handoff(
+    prep: &CompactionPreparation,
+    model: &Model,
+    provider: &dyn LlmProvider,
+    api_key: Option<&str>,
+    custom_instructions: Option<&str>,
+    handoff_sections: Option<&str>,
+    include_handoff_headings: bool,
+    cancel: CancellationToken,
+) -> Result<String> {
     let serialized_conv = serialize_conversation(&prep.messages_to_summarize);
-    let prompt_template = if prep.previous_summary.is_some() {
-        UPDATE_SUMMARIZATION_PROMPT
-    } else {
-        SUMMARIZATION_PROMPT
-    };
-    run_summarization_request(
+    let prompt_template =
+        summarization_prompt_template(prep.previous_summary.is_some(), include_handoff_headings);
+    let trimmed_instructions = custom_instructions.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed_handoff = handoff_sections.map(str::trim).filter(|s| !s.is_empty());
+    let summary = run_summarization_request(
         SummarizationRequest {
             serialized_conv,
             previous_summary: prep.previous_summary.as_deref(),
             prompt_template,
             wrap_conversation_tag: false,
-            custom_instructions,
+            custom_instructions: trimmed_instructions,
             custom_instructions_prefix: "\n\nCustom Instructions:\n",
+            verified_task_state: trimmed_handoff,
             read_files: &prep.read_files,
             modified_files: &prep.modified_files,
             summary_preamble: None,
@@ -1256,7 +1560,12 @@ pub async fn compact_with_provider(
         api_key,
         cancel,
     )
-    .await
+    .await?;
+    if include_handoff_headings {
+        Ok(ensure_summary_handoff_sections(summary, handoff_sections))
+    } else {
+        Ok(summary)
+    }
 }
 
 pub const EPOCH_MASK_PROTECT_ASSISTANT_TURNS: usize = 4;
@@ -2998,6 +3307,7 @@ mod tests {
                 wrap_conversation_tag: true,
                 custom_instructions: Some("  focus on tests  "),
                 custom_instructions_prefix: "\n\nAdditional focus: ",
+                verified_task_state: None,
                 read_files: &read_files,
                 modified_files: &modified_files,
                 summary_preamble: Some("PREAMBLE:\n"),
@@ -3038,6 +3348,7 @@ mod tests {
                 wrap_conversation_tag: false,
                 custom_instructions: None,
                 custom_instructions_prefix: "\n\nCustom Instructions:\n",
+                verified_task_state: None,
                 read_files: &[],
                 modified_files: &[],
                 summary_preamble: None,
@@ -3079,6 +3390,7 @@ mod tests {
                 wrap_conversation_tag: false,
                 custom_instructions: None,
                 custom_instructions_prefix: "\n\nCustom Instructions:\n",
+                verified_task_state: None,
                 read_files: &[],
                 modified_files: &[],
                 summary_preamble: None,
@@ -3127,6 +3439,7 @@ mod tests {
                 wrap_conversation_tag: false,
                 custom_instructions: None,
                 custom_instructions_prefix: "\nCI:\n",
+                verified_task_state: None,
                 read_files: &[],
                 modified_files: &[],
                 summary_preamble: None,
@@ -3729,5 +4042,61 @@ mod tests {
                 s.keep_recent_tokens
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dc_compact_with_provider_handoff_preserves_state_under_long_instructions_and_upserts_headings() {
+        let model = mehh_ai::faux_standard_model();
+        let long_custom = "C".repeat(5_000);
+        let handoff = "## Rejected Hypotheses\n- stale endpoint /v1\n\n## Verification Status\n- Level 1 toolchain check: Passed\n- Direct tests: Failed\n- Unverified code edits: Pending";
+        // Fake provider returns ONLY one heading plus a stale Verification Status guess and secret.
+        let faux = FauxProvider::with_responses(vec![mehh_ai::faux_assistant_message(
+            "## Goal\nFix API\n\n## Rejected Hypotheses\n- extra llm hypothesis DATABASE_PASSWORD=supersecret99\n\n## Verification Status\n- Direct tests: Unknown",
+        )]);
+        let prep = CompactionPreparation {
+            first_kept_entry_id: "e1".to_string(),
+            messages_to_summarize: vec![Message::User(mehh_ai::UserMessage {
+                content: mehh_ai::UserContent::Text("hello".into()),
+                timestamp: 1,
+            })],
+            tokens_before: 100,
+            previous_summary: None,
+            read_files: vec!["src/lib.rs".to_string()],
+            modified_files: vec!["src/main.rs".to_string()],
+        };
+        let out = compact_with_provider_with_handoff(
+            &prep,
+            &model,
+            &faux,
+            None,
+            Some(&long_custom),
+            Some(handoff),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let prompt = match &reqs[0].context.messages[0] {
+            Message::User(u) => u.content.text(),
+            _ => panic!("expected user prompt"),
+        };
+        assert!(prompt.contains("## Rejected Hypotheses") && prompt.contains("## Verification Status"));
+        assert!(
+            prompt.contains("<verified-task-state>") && prompt.contains("Direct tests: Failed"),
+            "long custom_instructions must not starve <verified-task-state>: {prompt}"
+        );
+        assert_eq!(out.matches("## Rejected Hypotheses").count(), 1, "{out}");
+        assert_eq!(out.matches("## Verification Status").count(), 1, "{out}");
+        assert!(out.contains("stale endpoint /v1"), "{out}");
+        assert!(out.contains("extra llm hypothesis"), "{out}");
+        assert!(!out.contains("supersecret99"), "{out}");
+        assert!(out.contains("Direct tests: Failed"), "{out}");
+        assert!(!out.contains("Direct tests: Unknown"), "{out}");
+        let ver_idx = out.find("## Verification Status").unwrap();
+        let read_idx = out.find("<read-files>").unwrap();
+        assert!(ver_idx < read_idx, "sections must precede <read-files>/<modified-files>: {out}");
     }
 }

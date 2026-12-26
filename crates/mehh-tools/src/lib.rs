@@ -1,6 +1,7 @@
 pub mod analyze;
 pub mod apply_patch;
 pub mod bash;
+pub mod bm25;
 pub mod core;
 pub mod edit;
 pub mod file_mutation_queue;
@@ -37,6 +38,40 @@ pub use web::{
     WebResearchTool, WebRuntime, WebSearchTool,
 };
 pub use write::WriteTool;
+
+/// Evaluates whether a Phase 3 mechanism is enabled given explicit build selector
+/// and finalized bundle mechanism list (`MEHH_BENCH_BUNDLE_MECHANISMS`).
+///
+/// When `MEHH_BENCH_VARIANT` is `"bundle"`, only mechanisms explicitly listed in
+/// `MEHH_BENCH_BUNDLE_MECHANISMS` are enabled so rejected mechanisms can never be
+/// activated implicitly.
+pub fn bundle_mechanism_selected_from(
+    variant: Option<&str>,
+    bundle_mechanisms: Option<&str>,
+    mechanism: &str,
+) -> bool {
+    match variant {
+        Some("bundle") => match bundle_mechanisms {
+            Some(list) => list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|item| item == mechanism),
+            None => false,
+        },
+        _ => true,
+    }
+}
+
+/// Returns true unless building `MEHH_BENCH_VARIANT="bundle"` without `mechanism`
+/// in `MEHH_BENCH_BUNDLE_MECHANISMS`.
+pub fn bundle_mechanism_selected(mechanism: &str) -> bool {
+    bundle_mechanism_selected_from(
+        option_env!("MEHH_BENCH_VARIANT"),
+        option_env!("MEHH_BENCH_BUNDLE_MECHANISMS"),
+        mechanism,
+    )
+}
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -1315,5 +1350,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(wf_err.contains("not allowed"), "{wf_err}");
+    }
+
+    #[test]
+    fn dc_bundle_mechanism_allowlist() {
+        assert!(!bundle_mechanism_selected_from(
+            Some("bundle"),
+            None,
+            "verify"
+        ));
+        assert!(!bundle_mechanism_selected_from(
+            Some("bundle"),
+            Some(""),
+            "loop"
+        ));
+        assert!(bundle_mechanism_selected_from(
+            Some("bundle"),
+            Some("verify, map, handoff"),
+            "verify"
+        ));
+        assert!(bundle_mechanism_selected_from(
+            Some("bundle"),
+            Some("verify, map, handoff"),
+            "handoff"
+        ));
+        assert!(!bundle_mechanism_selected_from(
+            Some("bundle"),
+            Some("verify, map, handoff"),
+            "loop"
+        ));
+        assert!(bundle_mechanism_selected_from(Some("loop"), None, "loop"));
     }
 }

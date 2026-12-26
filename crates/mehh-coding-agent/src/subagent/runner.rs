@@ -1010,25 +1010,26 @@ impl SubagentTool {
                             });
                         if let Some(rt) = finish_auto_verify {
                             let rt_eff = runtime_with_policy(rt, current_p);
-                            let (flush_note, l1_passed) = crate::post_edit_check::flush_pending_level1(
-                                &turn_ctx.assistant_message,
-                                &cwd,
-                                rt_eff,
-                                sb.as_ref(),
-                                insp.as_deref(),
-                                &turn_modified,
-                                &cancel,
-                                pool.as_ref(),
-                                rem_ms,
-                            )
-                            .await;
+                            let (flush_note, l1_passed, l1_status) =
+                                crate::post_edit_check::flush_pending_level1_with_status(
+                                    &turn_ctx.assistant_message,
+                                    &cwd,
+                                    rt_eff,
+                                    sb.as_ref(),
+                                    insp.as_deref(),
+                                    &turn_modified,
+                                    &cancel,
+                                    pool.as_ref(),
+                                    rem_ms,
+                                )
+                                .await;
                             if let Some(note) = flush_note {
                                 warnings
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .push(note);
                             }
-                            mehh_ai::lock_recover(&gate).record_l1_outcome(l1_passed);
+                            mehh_ai::lock_recover(&gate).record_l1_status(l1_passed, l1_status);
                         }
                         if rescued_to_lead && !cancel.is_cancelled() && rem_ms != Some(0) {
                             // Give Lead a fresh semantic window so it does not abort on its first matching failure.
@@ -1100,11 +1101,7 @@ impl SubagentTool {
                         }
                     }
                     let mut after_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
-                    if coding
-                        && crate::verification_state::enabled(
-                            mehh_ai::lock_recover(&after_turn_policy).completion_gate,
-                        )
-                    {
+                    if coding {
                         crate::verification_state::observe_after_tool_call(
                             &gate,
                             &after_ctx,
@@ -1134,20 +1131,21 @@ impl SubagentTool {
                                     dl.saturating_duration_since(tokio::time::Instant::now())
                                         .as_millis() as u64
                                 });
-                            let (verify_note, l1_passed) = crate::post_edit_check::verify_modified_files_with_outcome(
-                                &after_ctx,
-                                &verify_cwd,
-                                rt_eff,
-                                sb.as_ref(),
-                                verify_insp.as_deref(),
-                                &turn_modified,
-                                cancel,
-                                verify_proxy_pool.as_ref(),
-                                after_deferred_catalog.as_deref(),
-                                rem_ms,
-                            )
-                            .await;
-                            mehh_ai::lock_recover(&gate).record_l1_outcome(l1_passed);
+                            let (verify_note, l1_passed, l1_status) =
+                                crate::post_edit_check::verify_modified_files_with_status(
+                                    &after_ctx,
+                                    &verify_cwd,
+                                    rt_eff,
+                                    sb.as_ref(),
+                                    verify_insp.as_deref(),
+                                    &turn_modified,
+                                    cancel,
+                                    verify_proxy_pool.as_ref(),
+                                    after_deferred_catalog.as_deref(),
+                                    rem_ms,
+                                )
+                                .await;
+                            mehh_ai::lock_recover(&gate).record_l1_status(l1_passed, l1_status);
                             if let Some(note) = verify_note {
                                 crate::post_edit_check::append_verification_note_to_content(
                                     &mut after_ctx.result.content,
@@ -2234,11 +2232,7 @@ mod tests {
 
 #[cfg(test)]
 impl SubagentTool {
-    pub(super) async fn run_before_hook_for_test(
-        &self,
-        base_config: &mut AgentLoopConfig,
-        before_ctx: mehh_agent::BeforeToolCallContext,
-    ) -> mehh_agent::BeforeToolCallResult {
+    pub(super) fn wire_child_hooks_for_test(&self, base_config: &mut AgentLoopConfig) {
         let identity = ChildRunIdentity {
             agent_id: "child_test",
             mode: "coding",
@@ -2268,6 +2262,14 @@ impl SubagentTool {
             &child_semantic,
             crate::verification_state::VerificationState::default(),
         );
+    }
+
+    pub(super) async fn run_before_hook_for_test(
+        &self,
+        base_config: &mut AgentLoopConfig,
+        before_ctx: mehh_agent::BeforeToolCallContext,
+    ) -> mehh_agent::BeforeToolCallResult {
+        self.wire_child_hooks_for_test(base_config);
         let hook = base_config.before_tool_call.clone().expect("before hook");
         hook(before_ctx, CancellationToken::new()).await
     }

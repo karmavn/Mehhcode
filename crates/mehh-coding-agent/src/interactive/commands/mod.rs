@@ -901,7 +901,17 @@ Keybindings:
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let seed = collect_handoff_seed_async(&session.cwd, session.trusted, note).await;
+            let task_sections = session
+                .trusted
+                .then(|| session.compaction_handoff_options())
+                .flatten();
+            let seed = collect_handoff_seed_async(
+                &session.cwd,
+                session.trusted,
+                note,
+                task_sections,
+            )
+            .await;
             match session.session_mut().new_child_session() {
                 Ok(()) => {
                     finish_interactive_session_switch(session, state).await;
@@ -2074,10 +2084,11 @@ fn read_handoff_file_bounded(cwd: &std::path::Path, rel: &str, max_bytes: usize,
     (!clean.is_empty()).then(|| clean.to_string())
 }
 
-async fn collect_handoff_seed_async(
+pub(in crate::interactive) async fn collect_handoff_seed_async(
     cwd: &std::path::Path,
     trusted: bool,
     note: Option<String>,
+    task_sections: Option<String>,
 ) -> String {
     let mut sections = Vec::new();
     sections.push("# Session Handoff".to_string());
@@ -2091,6 +2102,10 @@ async fn collect_handoff_seed_async(
                 .to_string(),
         );
         return sections.join("\n\n");
+    }
+
+    if let Some(ts) = task_sections.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        sections.push(ts);
     }
 
     let cwd_owned = cwd.to_path_buf();

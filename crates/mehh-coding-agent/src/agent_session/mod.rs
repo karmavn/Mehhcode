@@ -834,7 +834,7 @@ pub struct AgentSession {
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pub(crate) pending_warnings: Vec<String>,
     finish_verify_warnings: Arc<std::sync::Mutex<Vec<String>>>,
-    verification: Arc<Mutex<crate::verification_state::VerificationState>>,
+    pub(crate) verification: Arc<Mutex<crate::verification_state::VerificationState>>,
     /// Sliding-window semantic failure tracker (Task 16). Observed passively for
     /// both profiles; intervenes only under Guided `SemanticNudge`.
     semantic_anti_loop: Arc<Mutex<crate::tool_inspection::SemanticAntiLoop>>,
@@ -2283,6 +2283,23 @@ impl AgentSession {
     /// Returns the session's shared transactional edit undo store.
     pub fn undo_store(&self) -> Arc<mehh_tools::EditUndoStore> {
         self.undo_store.clone()
+    }
+
+    pub(crate) fn latest_compaction_summary_on_active_branch(&self) -> Option<String> {
+        let active = self.session.active_path_entries();
+        crate::session::find_compaction_window(&active)
+            .map(|(_, summary, _)| summary.to_string())
+    }
+
+    pub(crate) fn handoff_sections_snapshot(&self) -> String {
+        let last_summary = self.latest_compaction_summary_on_active_branch();
+        mehh_ai::lock_recover(&self.verification).handoff_sections(last_summary.as_deref())
+    }
+
+    pub(crate) fn compaction_handoff_options(&self) -> Option<String> {
+        (crate::verification_state::handoff_sync_enabled()
+            && self.session_policy.profile != crate::settings::HarnessProfile::Minimal)
+            .then(|| self.handoff_sections_snapshot())
     }
 
     pub(crate) fn moim_file_cache(&self) -> Arc<Mutex<crate::todo::MoimFileCache>> {

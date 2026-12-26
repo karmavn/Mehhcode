@@ -1,9 +1,10 @@
 //! Prompt-scoped verification evidence. No file contents or commands are retained.
 use crate::harness_policy::CompletionGatePolicy;
+use crate::post_edit_check::L1Outcome;
 use mehh_agent::types::{AfterToolCallContext, AgentTurnContext, FinishTurnDecision, TurnAction};
 use mehh_ai::{AssistantContentBlock, Message, StopReason, UserContent, UserMessage};
 use mehh_execpolicy::{classify_verification, is_shell_tool, ShellDialect, VerificationClass};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,9 +12,26 @@ use std::time::{Duration, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 const GIT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HANDOFF_SECTION_BYTES: usize = 4096;
+const MAX_HYPOTHESES: usize = 8;
 
 /// Snapshot of workspace-relative dirty code files: path -> `(size, mtime_ms)`.
 type GitDirtySnapshot = BTreeMap<String, Option<(u64, u64)>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestRunOutcome {
+    Passed,
+    Failed,
+}
+
+impl TestRunOutcome {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Passed => "Passed",
+            Self::Failed => "Failed",
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct VerificationState {
@@ -23,6 +41,10 @@ pub(crate) struct VerificationState {
     /// Typed outcome of the most recent Level-1 toolchain check batch.
     /// Never inferred from tool output text, and never clears `dirty`.
     pub(crate) l1_passed: Option<bool>,
+    pub(crate) l1_outcome: Option<L1Outcome>,
+    pub(crate) test_outcome: Option<TestRunOutcome>,
+    pub(crate) unverified_edits_since_test: bool,
+    rejected_hypotheses: Vec<String>,
     git_baseline: Option<GitDirtySnapshot>,
 }
 
@@ -289,6 +311,142 @@ impl VerificationState {
         }
     }
 
+    pub(crate) fn record_l1_status(&mut self, passed: Option<bool>, outcome: Option<L1Outcome>) {
+        self.record_l1_outcome(passed);
+        if let Some(status) = outcome {
+            self.l1_outcome = Some(status);
+        }
+    }
+
+    pub(crate) fn record_rejected_hypotheses(&mut self, hypotheses: Vec<String>) {
+        for raw in hypotheses {
+            let Some(clean) = sanitize_handoff_bullet(&raw) else {
+                continue;
+            };
+            if self.rejected_hypotheses.iter().any(|existing| existing == &clean) {
+                continue;
+            }
+            if self.rejected_hypotheses.len() >= MAX_HYPOTHESES {
+                self.rejected_hypotheses.remove(0);
+            }
+            self.rejected_hypotheses.push(clean);
+        }
+    }
+
+    pub(crate) fn reset_from_prompt_snapshot(&mut self, snap: VerificationState) {
+        let preserved_l1 = self.l1_outcome;
+        let preserved_test = self.test_outcome;
+        let preserved_unverified = self.unverified_edits_since_test;
+        let preserved_hypotheses = std::mem::take(&mut self.rejected_hypotheses);
+        *self = snap;
+        self.l1_outcome = preserved_l1;
+        self.test_outcome = preserved_test;
+        self.unverified_edits_since_test = preserved_unverified;
+        self.rejected_hypotheses = preserved_hypotheses;
+    }
+
+    fn mark_unverified_code_edit(&mut self) {
+        self.dirty = true;
+        self.unverified_edits_since_test = true;
+        self.l1_passed = None;
+        self.l1_outcome = None;
+        self.test_outcome = None;
+    }
+
+    pub(crate) fn handoff_sections(&self, last_summary: Option<&str>) -> String {
+        let prev_rejected = last_summary
+            .and_then(|s| extract_markdown_section(s, "## Rejected Hypotheses"))
+            .unwrap_or_default();
+        let prev_verify = last_summary
+            .and_then(|s| extract_markdown_section(s, "## Verification Status"))
+            .unwrap_or_default();
+
+        let mut hypotheses: Vec<String> = Vec::new();
+        let mut seen_hypotheses: HashSet<String> = HashSet::new();
+        for raw in prev_rejected.into_iter().chain(self.rejected_hypotheses.iter().cloned()) {
+            let Some(clean) = sanitize_handoff_bullet(&raw) else {
+                continue;
+            };
+            if is_placeholder_item(&clean) {
+                continue;
+            }
+            if seen_hypotheses.insert(clean.clone()) {
+                hypotheses.push(clean);
+            }
+        }
+        if hypotheses.is_empty() {
+            hypotheses.push("Unknown".to_string());
+        }
+
+        let mut prev_l1: Option<String> = None;
+        let mut prev_test: Option<String> = None;
+        let mut prev_edits: Option<String> = None;
+        let mut extra_verify: Vec<String> = Vec::new();
+        let mut seen_extra: HashSet<String> = HashSet::new();
+        for raw in prev_verify {
+            let Some(clean) = sanitize_handoff_bullet(&raw) else {
+                continue;
+            };
+            if is_placeholder_item(&clean) {
+                continue;
+            }
+            if let Some(val) = clean.strip_prefix("Level 1 toolchain check:") {
+                let v = val.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
+                    prev_l1 = Some(v.to_string());
+                }
+            } else if let Some(val) = clean.strip_prefix("Direct tests:") {
+                let v = val.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
+                    prev_test = Some(v.to_string());
+                }
+            } else if let Some(val) = clean.strip_prefix("Unverified code edits:") {
+                let v = val.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
+                    prev_edits = Some(v.to_string());
+                }
+            } else if seen_extra.insert(clean.clone()) {
+                extra_verify.push(clean);
+            }
+        }
+
+        let has_pending_edits = self.dirty || self.unverified_edits_since_test;
+        let l1_label = if let Some(st) = self.l1_outcome {
+            st.as_label().to_string()
+        } else if !has_pending_edits {
+            prev_l1.unwrap_or_else(|| "Unknown".to_string())
+        } else {
+            "Unknown".to_string()
+        };
+
+        let test_label = if let Some(st) = self.test_outcome {
+            st.as_label().to_string()
+        } else if !has_pending_edits {
+            prev_test.unwrap_or_else(|| "Unknown".to_string())
+        } else {
+            "Unknown".to_string()
+        };
+
+        let edits_label = if has_pending_edits {
+            "Pending".to_string()
+        } else if self.test_outcome == Some(TestRunOutcome::Passed) {
+            "None".to_string()
+        } else {
+            prev_edits.unwrap_or_else(|| "Unknown".to_string())
+        };
+
+        let mut verify_items = vec![
+            format!("Level 1 toolchain check: {l1_label}"),
+            format!("Direct tests: {test_label}"),
+            format!("Unverified code edits: {edits_label}"),
+        ];
+        verify_items.extend(extra_verify);
+
+        let rej_block = format_bounded_section("## Rejected Hypotheses", &hypotheses);
+        let ver_block = format_bounded_section("## Verification Status", &verify_items);
+        format!("{rej_block}\n\n{ver_block}")
+    }
+
     #[cfg(test)]
     pub(crate) fn set_git_baseline(&mut self, snapshot: Option<GitDirtySnapshot>) {
         self.git_baseline = snapshot;
@@ -313,8 +471,7 @@ impl VerificationState {
                 .any(|(path, stat)| baseline.get(path) != Some(stat))
                 || baseline.keys().any(|path| !current.contains_key(path));
             if changed {
-                self.dirty = true;
-                self.l1_passed = None;
+                self.mark_unverified_code_edit();
             }
             self.git_baseline = Some(current);
         }
@@ -327,6 +484,15 @@ impl VerificationState {
 
     pub(crate) fn observe_in_cwd(&mut self, ctx: &AfterToolCallContext, cwd: Option<&Path>) {
         if ctx.is_error || ctx.result.is_error == Some(true) {
+            if is_shell_tool(&ctx.tool_call.name) {
+                if let Some(command) = ctx.args.get("command").and_then(|c| c.as_str()) {
+                    if classify_verification(command, ShellDialect::for_tool(&ctx.tool_call.name))
+                        == VerificationClass::DirectVerification
+                    {
+                        self.test_outcome = Some(TestRunOutcome::Failed);
+                    }
+                }
+            }
             return;
         }
         let is_code_path = |p: &str| code_path_in_cwd(p, cwd);
@@ -338,8 +504,7 @@ impl VerificationState {
                     .and_then(|p| p.as_str())
                     .is_some_and(is_code_path)
                 {
-                    self.dirty = true;
-                    self.l1_passed = None;
+                    self.mark_unverified_code_edit();
                 }
             }
             "undo_edit" => {
@@ -355,8 +520,7 @@ impl VerificationState {
                     .and_then(|d| d["files"].as_array())
                     .is_some_and(|files| files.iter().filter_map(|f| f.as_str()).any(is_code_path));
                 if arg_hit || details_hit {
-                    self.dirty = true;
-                    self.l1_passed = None;
+                    self.mark_unverified_code_edit();
                 }
             }
             "apply_patch" => {
@@ -372,8 +536,7 @@ impl VerificationState {
                         })
                     })
                 {
-                    self.dirty = true;
-                    self.l1_passed = None;
+                    self.mark_unverified_code_edit();
                 }
             }
             name if is_shell_tool(name) => {
@@ -382,6 +545,8 @@ impl VerificationState {
                         == VerificationClass::DirectVerification
                     {
                         self.dirty = false;
+                        self.unverified_edits_since_test = false;
+                        self.test_outcome = Some(TestRunOutcome::Passed);
                     }
                 }
             }
@@ -463,8 +628,8 @@ pub(crate) async fn observe_after_tool_call(
         } else if !cancel.is_cancelled() {
             // Fail closed on snapshot failure after a shell command.
             if !direct_pass {
+                st.mark_unverified_code_edit();
                 st.dirty = true;
-                st.l1_passed = None;
             } else {
                 // Do not retain a stale pre-edit baseline after a direct pass.
                 st.git_baseline = None;
@@ -475,7 +640,97 @@ pub(crate) async fn observe_after_tool_call(
 
 pub(crate) fn enabled(policy: CompletionGatePolicy) -> bool {
     matches!(option_env!("MEHH_BENCH_VARIANT"), Some("verify" | "bundle"))
+        && mehh_tools::bundle_mechanism_selected("verify")
         && matches!(policy, CompletionGatePolicy::SoftNudge { max_nudges: 1.. })
+}
+
+pub(crate) fn handoff_sync_enabled() -> bool {
+    matches!(option_env!("MEHH_BENCH_VARIANT"), Some("handoff" | "bundle"))
+        && mehh_tools::bundle_mechanism_selected("handoff")
+}
+
+fn is_placeholder_item(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "unknown" | "(none)" | "none" | "none recorded" | "- unknown" | "n/a"
+    )
+}
+
+fn sanitize_handoff_bullet(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .trim_start_matches('-')
+        .trim_start_matches('*')
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let single_line: String = stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let redacted = mehh_sandbox::redact_secrets(&single_line).0;
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(320);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = trimmed[..end].trim();
+    (!clipped.is_empty()).then(|| clipped.to_string())
+}
+
+fn extract_markdown_section(summary: &str, heading: &str) -> Option<Vec<String>> {
+    let mut lines = summary.lines();
+    let mut found = false;
+    for line in &mut lines {
+        if line.trim() == heading {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut items = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ")
+            || trimmed.starts_with("<read-files>")
+            || trimmed.starts_with("<modified-files>")
+        {
+            break;
+        }
+        if !trimmed.is_empty() {
+            items.push(trimmed.to_string());
+        }
+    }
+    Some(items)
+}
+
+fn format_bounded_section(heading: &str, items: &[String]) -> String {
+    let mut out = heading.to_string();
+    for item in items {
+        let bullet = format!("\n- {item}");
+        if out.len().saturating_add(bullet.len()) <= MAX_HANDOFF_SECTION_BYTES {
+            out.push_str(&bullet);
+        } else {
+            let rem = MAX_HANDOFF_SECTION_BYTES.saturating_sub(out.len());
+            if rem > 8 {
+                let mut end = rem.min(bullet.len());
+                while end > 0 && !bullet.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 3 {
+                    out.push_str(&bullet[..end]);
+                }
+            }
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -799,5 +1054,187 @@ mod tests {
             assert!(!st.dirty, "cancelled snapshot must not spuriously dirty");
             assert_eq!(st.l1_passed, Some(true));
         }
+    }
+
+    #[test]
+    fn dc_handoff_offline_sections_determinism_typed_outcomes_and_caps() {
+        use crate::post_edit_check::L1Outcome;
+        use crate::tool_inspection::{SemanticAction, SemanticAntiLoop};
+
+        // 1. Empty state -> deterministic, uses Unknown, distinguishes L1 vs Direct tests.
+        let empty = VerificationState::default();
+        let first = empty.handoff_sections(None);
+        let second = empty.handoff_sections(None);
+        assert_eq!(first, second);
+        assert!(first.contains("## Rejected Hypotheses"));
+        assert!(first.contains("## Verification Status"));
+        assert!(first.contains("Level 1 toolchain check: Unknown"));
+        assert!(first.contains("Direct tests: Unknown"));
+        assert!(first.contains("Unverified code edits: Unknown"));
+
+        // 2. Distinction between Passed / NotFound / Skipped, plus direct test failure after L1 pass,
+        //    even when Task 15 completion gate is OFF (`enabled == false` in default builds).
+        let mut state = VerificationState::default();
+        state.record_l1_status(Some(true), Some(L1Outcome::Passed));
+        let args: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({ "command": "cargo test" })
+                .as_object()
+                .unwrap()
+                .clone();
+        let failed_shell = AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::faux_tool_call(
+                "sh_test",
+                "bash",
+                serde_json::Value::Object(args.clone()),
+            ),
+            args,
+            result: mehh_agent::AgentToolResult::text("1 failed"),
+            is_error: true,
+            duration_ms: None,
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        state.observe(&failed_shell);
+        let after_test_fail = state.handoff_sections(None);
+        assert!(after_test_fail.contains("Level 1 toolchain check: Passed"), "{after_test_fail}");
+        assert!(after_test_fail.contains("Direct tests: Failed"), "{after_test_fail}");
+
+        state.record_l1_status(None, Some(L1Outcome::NotFound));
+        assert!(state.handoff_sections(None).contains("Level 1 toolchain check: NotFound"));
+        state.record_l1_status(None, Some(L1Outcome::Skipped));
+        assert!(state.handoff_sections(None).contains("Level 1 toolchain check: Skipped"));
+
+        // 3. Bounded Task 16 failure signals: single shell error does NOT become hypothesis,
+        //    repeated failure (warn_at=3) DOES, secrets (including non-sk env/cloud/PEM/Bearer)
+        //    are redacted BEFORE signature lowercasing, and repeated counts don't burn multiple slots.
+        let mut anti = SemanticAntiLoop::new(24, 3, 5);
+        let secret_cases = [
+            ("non_sk_env", "DATABASE_PASSWORD=rawsecretvalue99 fail", "rawsecretvalue99"),
+            ("aws_key", "error AWS AKIAIOSFODNN7EXAMPLE fail", "AKIAIOSFODNN7EXAMPLE"),
+            ("gcp_key", "error GCP AIzaSyDummyGoogleApiKeyValue1234567890 fail", "AIzaSyDummyGoogleApiKeyValue1234567890"),
+            ("jwt", "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sigvalue123 fail", "sigvalue123"),
+            ("pem", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtoken", "MIIEowIBAAKCAQEAtoken"),
+            ("bearer", "Authorization: Bearer AbCdEfGhIjKlMnOpQrStUvWxYz", "AbCdEfGhIjKlMnOpQrStUvWxYz"),
+        ];
+        assert_eq!(
+            anti.observe("bash", "single error DATABASE_PASSWORD=singleonly123", true, false),
+            SemanticAction::None
+        );
+        assert!(anti.repeated_failure_hypotheses().is_empty());
+        for (_, msg, _) in secret_cases {
+            for _ in 0..3 {
+                anti.observe("bash", msg, true, false);
+            }
+        }
+        // Extra repetition does not add duplicate hypothesis slot.
+        anti.observe("bash", secret_cases[0].1, true, false);
+        let hyps = anti.repeated_failure_hypotheses();
+        assert_eq!(hyps.len(), secret_cases.len(), "hyps={hyps:?}");
+        let joined_hyps = hyps.join("\n");
+        assert!(joined_hyps.contains("[redacted:"), "expected redaction markers: {joined_hyps}");
+        for (label, _, raw_secret) in secret_cases {
+            assert!(
+                !joined_hyps.to_ascii_lowercase().contains(&raw_secret.to_ascii_lowercase()),
+                "secret {label} leaked in hypothesis: {joined_hyps}"
+            );
+        }
+        state.record_rejected_hypotheses(hyps);
+
+        // 3b. Cross-prompt unverified edit & snapshot failure clear stale Verified/Passed carry-over.
+        let edit_ctx = AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::faux_tool_call("e1", "edit", serde_json::json!({ "path": "src/lib.rs" })),
+            args: serde_json::json!({ "path": "src/lib.rs" }).as_object().unwrap().clone(),
+            result: mehh_agent::AgentToolResult::text("edited"),
+            is_error: false,
+            duration_ms: None,
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let mut edit_state = VerificationState::default();
+        edit_state.observe(&edit_ctx);
+        // Simulate new external prompt before running tests (`dirty` resets, edit marker stays).
+        edit_state.reset_from_prompt_snapshot(VerificationState::default());
+        let prior_passed = "## Goal\nDone\n\n## Verification Status\n- Level 1 toolchain check: Passed\n- Direct tests: Passed\n- Unverified code edits: None\n";
+        let after_cross_prompt = edit_state.handoff_sections(Some(prior_passed));
+        assert!(after_cross_prompt.contains("Direct tests: Unknown"), "{after_cross_prompt}");
+        assert!(after_cross_prompt.contains("Unverified code edits: Pending"), "{after_cross_prompt}");
+        assert!(after_cross_prompt.contains("Level 1 toolchain check: Unknown"), "{after_cross_prompt}");
+
+        let mut fail_snap = VerificationState::default();
+        fail_snap.set_git_baseline(Some(GitDirtySnapshot::new()));
+        fail_snap.record_l1_status(Some(true), Some(L1Outcome::Passed));
+        fail_snap.test_outcome = Some(TestRunOutcome::Passed);
+        let snap_mutex = std::sync::Mutex::new(fail_snap);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let non_git_dir = crate::TempTestDir::new("dc_handoff_snap_fail");
+        let shell_args: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({ "command": "echo touched" })
+                .as_object()
+                .unwrap()
+                .clone();
+        let shell_touched_ctx = AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::faux_tool_call(
+                "sh_snap_fail",
+                "bash",
+                serde_json::Value::Object(shell_args.clone()),
+            ),
+            args: shell_args,
+            result: mehh_agent::AgentToolResult::text("ok"),
+            is_error: false,
+            duration_ms: None,
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![]),
+                tools: None,
+            },
+        };
+        rt.block_on(observe_after_tool_call(
+            &snap_mutex,
+            &shell_touched_ctx,
+            non_git_dir.path(),
+            true,
+            &CancellationToken::new(),
+        ));
+        {
+            let st = mehh_ai::lock_recover(&snap_mutex);
+            assert!(st.dirty);
+            assert!(st.unverified_edits_since_test);
+            assert!(st.l1_outcome.is_none());
+            assert!(st.test_outcome.is_none());
+            let snap_sec = st.handoff_sections(None);
+            assert!(snap_sec.contains("Unverified code edits: Pending"), "{snap_sec}");
+            assert!(snap_sec.contains("Direct tests: Unknown"), "{snap_sec}");
+        }
+
+        // 4. Carry over and deduplicate from previous summary, cap <= 4096 bytes per section.
+        let giant_item = "H".repeat(500);
+        let mut big_hyps = vec![
+            state.rejected_hypotheses[0].clone(),
+            "tried cached client with stale port".to_string(),
+        ];
+        for i in 0..20 {
+            big_hyps.push(format!("hypothesis-{i}-{giant_item}"));
+        }
+        state.record_rejected_hypotheses(big_hyps);
+        let prev_summary = "## Goal\nFix bug\n\n## Rejected Hypotheses\n- tried cached client with stale port\n- secret=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n\n## Verification Status\n- Level 1 toolchain check: Passed\n- Direct tests: Passed\n";
+        let merged = state.handoff_sections(Some(prev_summary));
+        assert!(!merged.contains("sk-proj-abcdefghijklmnopqrstuvwxyz123456"));
+        let count_dup = merged.matches("tried cached client with stale port").count();
+        assert_eq!(count_dup, 1, "must deduplicate carried hypotheses: {merged}");
+        let (rej_part, ver_part) = merged
+            .split_once("\n\n## Verification Status")
+            .expect("both sections present");
+        let ver_full = format!("## Verification Status{ver_part}");
+        assert!(rej_part.len() <= MAX_HANDOFF_SECTION_BYTES, "rej_len={}", rej_part.len());
+        assert!(ver_full.len() <= MAX_HANDOFF_SECTION_BYTES, "ver_len={}", ver_full.len());
     }
 }

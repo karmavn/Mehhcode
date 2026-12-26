@@ -2442,5 +2442,162 @@ mod tests {
             assert_eq!(row["trial"], expected, "MEHH_BENCH_TRIAL={raw:?}");
         }
     }
+
+    #[test]
+    fn dc_child_cli_filter_matrix_five_modes_two_profiles() {
+        use std::collections::BTreeSet;
+        use mehh_coding_agent::{
+            HarnessProfile, PromptStyle, SessionHarnessPolicy, SubagentTool, ToolExposure,
+        };
+
+        let temp_dir = make_temp_dir("dc_cli_filter_matrix");
+        let modes = ["research", "coding", "review", "planner", "evaluator"];
+        let profiles = [HarnessProfile::Minimal, HarnessProfile::Guided];
+        let policy_for = |profile: HarnessProfile| SessionHarnessPolicy {
+            profile,
+            tool_exposure: if profile == HarnessProfile::Minimal {
+                ToolExposure::Core4WithDeferred
+            } else {
+                ToolExposure::Full
+            },
+            prompt_style: if profile == HarnessProfile::Minimal {
+                PromptStyle::DescriptiveMinimal
+            } else {
+                PromptStyle::GuidedRules
+            },
+        };
+        let tool_names = |tools: &[Arc<dyn mehh_agent::AgentTool>]| -> BTreeSet<String> {
+            tools.iter().map(|t| t.name().to_string()).collect()
+        };
+
+        let resolve_case = |argv: &[&str]| -> (BTreeSet<String>, Option<SubagentTool>, Vec<Arc<dyn mehh_agent::AgentTool>>) {
+            let args = CliArgs::try_parse_from(argv).unwrap();
+            let parent = resolve_cli_tools(&args, temp_dir.clone()).unwrap();
+            let parent_names = tool_names(&parent);
+            let mut session = AgentSession::new(
+                temp_dir.clone(),
+                faux::faux_model(),
+                Arc::new(faux::FauxProvider::new()),
+                SessionManager::in_memory(&temp_dir),
+                Settings::default(),
+            );
+            session.set_tools(parent);
+            configure_cli_subagent(&args, &temp_dir, &mut session).unwrap();
+            let child_pool = session
+                .subagent_child_tools()
+                .map(|s| s.to_vec())
+                .unwrap_or_default();
+            let sub = SubagentTool::new(
+                temp_dir.clone(),
+                faux::faux_model(),
+                Arc::new(faux::FauxProvider::new()),
+                None,
+                child_pool.clone(),
+                0,
+            );
+            let attached_child = session.subagent_child_tools().map(|_| sub);
+            (parent_names, attached_child, child_pool)
+        };
+
+        // 1. `--tools` include filter across 5 modes x 2 profiles
+        let (inc_parent, inc_sub_opt, _) =
+            resolve_case(&["mehh", "--tools", "read,edit,grep"]);
+        assert_eq!(
+            inc_parent,
+            BTreeSet::from(["edit".to_string(), "grep".to_string(), "read".to_string()])
+        );
+        let inc_sub = inc_sub_opt.expect("include filter configures child pool");
+        for mode in modes {
+            for profile in profiles {
+                let names = tool_names(&inc_sub.tools_for_policy(mode, &policy_for(profile)));
+                let expected: BTreeSet<&str> = match (mode, profile) {
+                    ("coding", HarnessProfile::Minimal) => ["edit", "read"].into_iter().collect(),
+                    ("coding", HarnessProfile::Guided) => ["edit", "grep", "read"].into_iter().collect(),
+                    ("evaluator", HarnessProfile::Minimal) => ["read"].into_iter().collect(),
+                    ("evaluator", HarnessProfile::Guided) => ["grep", "read"].into_iter().collect(),
+                    ("research" | "review" | "planner", _) => ["grep", "read"].into_iter().collect(),
+                    _ => unreachable!(),
+                };
+                let actual_refs: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+                assert_eq!(actual_refs, expected, "include filter mode={mode} profile={profile:?}");
+            }
+        }
+
+        // 2. `--exclude-tools` filter across 5 modes x 2 profiles
+        let excluded = ["write", "bash", "powershell", "undo_edit"];
+        let (exc_parent, exc_sub_opt, _) =
+            resolve_case(&["mehh", "--exclude-tools", "write,bash,powershell"]);
+        for name in ["write", "bash", "powershell"] {
+            assert!(!exc_parent.contains(name), "parent must exclude {name}");
+        }
+        let exc_sub = exc_sub_opt.expect("exclude filter configures child pool");
+        for mode in modes {
+            for profile in profiles {
+                let names = tool_names(&exc_sub.tools_for_policy(mode, &policy_for(profile)));
+                for name in excluded {
+                    assert!(
+                        !names.contains(name),
+                        "exclude filter mode={mode} profile={profile:?} leaked {name}: {names:?}"
+                    );
+                }
+                assert!(names.contains("read"), "mode={mode} profile={profile:?} keeps read");
+                match (mode, profile) {
+                    ("coding", HarnessProfile::Minimal) => {
+                        let actual: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+                        assert_eq!(actual, BTreeSet::from(["edit", "read"]));
+                    }
+                    ("coding", HarnessProfile::Guided) => {
+                        assert!(names.contains("edit"));
+                        assert!(names.contains("apply_patch"));
+                        assert!(names.contains("grep"));
+                    }
+                    ("evaluator", HarnessProfile::Minimal) => {
+                        let actual: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+                        assert_eq!(actual, BTreeSet::from(["read"]));
+                    }
+                    ("evaluator", HarnessProfile::Guided) => {
+                        assert!(names.contains("grep") && names.contains("find") && names.contains("ls"));
+                        assert!(!names.contains("edit") && !names.contains("apply_patch"));
+                    }
+                    ("research" | "review" | "planner", HarnessProfile::Minimal) => {
+                        let actual: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+                        assert_eq!(actual, BTreeSet::from(["find", "grep", "ls", "read"]));
+                    }
+                    ("research" | "review" | "planner", HarnessProfile::Guided) => {
+                        assert!(names.contains("grep") && names.contains("web_search"));
+                        assert!(!names.contains("edit") && !names.contains("apply_patch"));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // 3 & 4. `--no-builtin-tools` and `--no-tools` yield zero tools across 5 modes x 2 profiles
+        for flag in ["--no-builtin-tools", "--no-tools"] {
+            let (parent, _sub_opt, pool) = resolve_case(&["mehh", flag]);
+            assert!(parent.is_empty(), "{flag} must leave parent builtins empty: {parent:?}");
+            assert!(pool.is_empty(), "{flag} must leave child pool empty");
+            let empty_sub = SubagentTool::new(
+                temp_dir.clone(),
+                faux::faux_model(),
+                Arc::new(faux::FauxProvider::new()),
+                None,
+                pool,
+                0,
+            );
+            for mode in modes {
+                for profile in profiles {
+                    let resolved = empty_sub.tools_for_policy(mode, &policy_for(profile));
+                    assert!(
+                        resolved.is_empty(),
+                        "{flag} mode={mode} profile={profile:?} must stay empty: {:?}",
+                        tool_names(&resolved)
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }
 

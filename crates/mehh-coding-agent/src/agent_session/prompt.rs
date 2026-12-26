@@ -371,7 +371,7 @@ impl PendingPromptSnapshot {
             crate::verification_state::VerificationState::default()
         };
         if !cancel.is_cancelled() {
-            *mehh_ai::lock_recover(&self.verification) = snap;
+            mehh_ai::lock_recover(&self.verification).reset_from_prompt_snapshot(snap);
         }
     }
 }
@@ -760,22 +760,23 @@ impl AgentSession {
                     );
                     rescued_to_lead = was_worker && !mgr.should_use_worker();
                 }
-                let (flush_note, l1_passed) = crate::post_edit_check::flush_pending_level1(
-                    &turn_ctx.assistant_message,
-                    &cwd,
-                    finish_auto_verify,
-                    Some(&sb),
-                    Some(&insp),
-                    &turn_modified,
-                    &cancel,
-                    Some(&pool),
-                    None,
-                )
-                .await;
+                let (flush_note, l1_passed, l1_status) =
+                    crate::post_edit_check::flush_pending_level1_with_status(
+                        &turn_ctx.assistant_message,
+                        &cwd,
+                        finish_auto_verify,
+                        Some(&sb),
+                        Some(&insp),
+                        &turn_modified,
+                        &cancel,
+                        Some(&pool),
+                        None,
+                    )
+                    .await;
                 if let Some(note) = flush_note {
                     mehh_ai::lock_recover(&warnings).push(note);
                 }
-                mehh_ai::lock_recover(&gate).record_l1_outcome(l1_passed);
+                mehh_ai::lock_recover(&gate).record_l1_status(l1_passed, l1_status);
                 if rescued_to_lead && !cancel.is_cancelled() {
                     // Give Lead a fresh semantic window so it does not abort on its first matching failure.
                     mehh_ai::lock_recover(&semantic).reset();
@@ -857,16 +858,14 @@ impl AgentSession {
                     }
                 }
                 let mut owned_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
-                if crate::verification_state::enabled(mehh_ai::lock_recover(&after_turn_policy).completion_gate) {
-                    crate::verification_state::observe_after_tool_call(
-                        &gate,
-                        &owned_ctx,
-                        &after_cwd,
-                        after_trusted,
-                        &cancel,
-                    )
-                    .await;
-                }
+                crate::verification_state::observe_after_tool_call(
+                    &gate,
+                    &owned_ctx,
+                    &after_cwd,
+                    after_trusted,
+                    &cancel,
+                )
+                .await;
                 if !owned_ctx.is_error
                     && matches!(
                         owned_ctx.tool_call.name.as_str(),
@@ -901,20 +900,21 @@ impl AgentSession {
                 ) {
                     let current_policy = *mehh_ai::lock_recover(&after_turn_policy);
                     let after_auto_verify = runtime_from_policy(current_policy);
-                    let (verify_note, l1_passed) = crate::post_edit_check::verify_modified_files_with_outcome(
-                        &owned_ctx,
-                        &after_cwd,
-                        after_auto_verify,
-                        Some(&after_sb),
-                        Some(&after_inspection),
-                        &after_turn_modified,
-                        cancel,
-                        Some(&after_proxy_pool),
-                        after_deferred_catalog.as_deref(),
-                        None,
-                    )
-                    .await;
-                    mehh_ai::lock_recover(&gate).record_l1_outcome(l1_passed);
+                    let (verify_note, l1_passed, l1_status) =
+                        crate::post_edit_check::verify_modified_files_with_status(
+                            &owned_ctx,
+                            &after_cwd,
+                            after_auto_verify,
+                            Some(&after_sb),
+                            Some(&after_inspection),
+                            &after_turn_modified,
+                            cancel,
+                            Some(&after_proxy_pool),
+                            after_deferred_catalog.as_deref(),
+                            None,
+                        )
+                        .await;
+                    mehh_ai::lock_recover(&gate).record_l1_status(l1_passed, l1_status);
                     if let Some(note) = verify_note {
                         crate::post_edit_check::append_verification_note_to_content(
                             &mut owned_ctx.result.content,
@@ -943,6 +943,10 @@ impl AgentSession {
                         after_ledger.as_deref(),
                         policy.anti_loop,
                     );
+                }
+                let repeated = mehh_ai::lock_recover(&after_semantic).repeated_failure_hypotheses();
+                if !repeated.is_empty() {
+                    mehh_ai::lock_recover(&gate).record_rejected_hypotheses(repeated);
                 }
                 outcome
             })

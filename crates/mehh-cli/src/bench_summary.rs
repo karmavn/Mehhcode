@@ -74,6 +74,7 @@ pub(crate) fn build_summary(
         .or(settings.harness_profile)
         .map(|p| p.as_str());
     let build_variant = option_env!("MEHH_BENCH_VARIANT");
+    let bundle_mechanisms = option_env!("MEHH_BENCH_BUNDLE_MECHANISMS");
 
     json!({
         "schema_version": 1,
@@ -95,6 +96,7 @@ pub(crate) fn build_summary(
         "peak_rss_mb": linux_peak_rss_mb(),
         "incomplete_calls": ledger.incomplete_calls(),
         "build_variant": build_variant,
+        "bundle_mechanisms": bundle_mechanisms,
     })
 }
 

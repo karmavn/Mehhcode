@@ -634,14 +634,245 @@ fn extract_symbols_for_file(path: &Path, content: &str) -> Vec<SymbolSpan> {
     extract_symbols_from_lines(path, &lines)
 }
 
-fn analyze_repo_map(
+pub fn repo_map_query_enabled() -> bool {
+    matches!(option_env!("MEHH_BENCH_VARIANT"), Some("map" | "bundle"))
+        && crate::bundle_mechanism_selected("map")
+}
+
+fn analyze_description(include_query: bool) -> &'static str {
+    if include_query {
+        "High-level structural code analyzer with zero external dependencies. Supports 'symbols' (class/function/trait signatures and line spans), 'structure' (directory tree, file counts, and extension distribution), 'focus' (extract implementation of a specific symbol), and 'repo_map' (compact multi-file workspace symbol map with optional relevance 'query')."
+    } else {
+        "High-level structural code analyzer with zero external dependencies. Supports 'symbols' (class/function/trait signatures and line spans), 'structure' (directory tree, file counts, and extension distribution), 'focus' (extract implementation of a specific symbol), and 'repo_map' (compact multi-file workspace symbol map)."
+    }
+}
+
+fn analyze_parameters(include_query: bool) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "path".to_string(),
+        json!({
+            "type": "string",
+            "description": "Path to the file or directory to analyze (relative or absolute)"
+        }),
+    );
+    properties.insert(
+        "mode".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["symbols", "structure", "focus", "repo_map"],
+            "description": "Analysis mode: 'symbols', 'structure', 'focus', or 'repo_map'"
+        }),
+    );
+    properties.insert(
+        "symbol".to_string(),
+        json!({
+            "type": "string",
+            "description": "Symbol name to focus on (required when mode is 'focus')"
+        }),
+    );
+    properties.insert(
+        "focus".to_string(),
+        json!({
+            "type": "string",
+            "description": "Alias for 'symbol'"
+        }),
+    );
+    properties.insert(
+        "depth".to_string(),
+        json!({
+            "type": "integer",
+            "description": "Maximum tree depth for 'structure' mode (1-5, default 2)"
+        }),
+    );
+    if include_query {
+        properties.insert(
+            "query".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional relevance query for 'repo_map' mode to prioritize matching files and symbols"
+            }),
+        );
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": ["path"]
+    })
+}
+
+fn analyze_input_examples(include_query: bool) -> Vec<serde_json::Value> {
+    let mut examples = vec![
+        json!({ "path": "src/main.rs", "mode": "symbols" }),
+        json!({ "path": "src/lib.rs", "mode": "focus", "symbol": "parse_config" }),
+    ];
+    if include_query {
+        examples.push(json!({
+            "path": ".",
+            "mode": "repo_map",
+            "query": "resolve_worker_model"
+        }));
+    }
+    examples
+}
+
+fn clip_utf8_at_or_before(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn exact_symbol_match(symbol_name: &str, raw_query: &str, raw_words: &[&str]) -> bool {
+    symbol_name == raw_query
+        || symbol_name.eq_ignore_ascii_case(raw_query)
+        || raw_words
+            .iter()
+            .any(|w| *w == symbol_name || w.eq_ignore_ascii_case(symbol_name))
+}
+
+fn is_test_stem_part(stem_lower: &str) -> Option<String> {
+    if let Some(rest) = stem_lower.strip_prefix("test_") {
+        return (!rest.is_empty()).then(|| rest.to_string());
+    }
+    if let Some(rest) = stem_lower.strip_prefix("tests_") {
+        return (!rest.is_empty()).then(|| rest.to_string());
+    }
+    if let Some(rest) = stem_lower.strip_prefix("spec_") {
+        return (!rest.is_empty()).then(|| rest.to_string());
+    }
+    for suffix in ["_tests", "_test", ".tests", ".test", "_spec", ".spec"] {
+        if let Some(rest) = stem_lower.strip_suffix(suffix) {
+            return (!rest.is_empty()).then(|| rest.to_string());
+        }
+    }
+    None
+}
+
+fn repo_map_file_stem(rel: &str) -> (Option<String>, bool) {
+    let norm = rel.replace('\\', "/");
+    let p = Path::new(&norm);
+    let in_test_dir = p.parent().is_some_and(|parent| {
+        parent.components().any(|c| {
+            c.as_os_str().to_str().is_some_and(|seg| {
+                matches!(
+                    seg.to_ascii_lowercase().as_str(),
+                    "tests" | "test" | "__tests__" | "__test__" | "spec" | "specs"
+                )
+            })
+        })
+    });
+    let raw_stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (base_stem, name_is_test) = if matches!(raw_stem.as_str(), "test" | "tests" | "spec") {
+        (String::new(), true)
+    } else if let Some(stripped) = is_test_stem_part(&raw_stem) {
+        (stripped, true)
+    } else {
+        (raw_stem, false)
+    };
+    let is_test = in_test_dir || name_is_test;
+    let resolved_stem = if base_stem.is_empty() || matches!(base_stem.as_str(), "mod" | "lib" | "index") {
+        let mut dir = p.parent();
+        let mut found = None;
+        while let Some(par) = dir {
+            if let Some(name) = par.file_name().and_then(|s| s.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "" | "src" | "tests" | "test" | "__tests__" | "__test__" | "spec" | "specs"
+                ) {
+                    found = Some(lower);
+                    break;
+                }
+            }
+            dir = par.parent();
+        }
+        found
+    } else {
+        Some(base_stem)
+    };
+    (resolved_stem, is_test)
+}
+
+fn format_repo_map_line(
+    rel: &str,
+    syms: &[SymbolSpan],
+    query_ctx: Option<(&str, &[&str], &[String])>,
+) -> String {
+    let ordered: Vec<&SymbolSpan> = if let Some((raw_q, raw_words, q_tokens)) = query_ctx {
+        let query_set: std::collections::HashSet<&str> =
+            q_tokens.iter().map(String::as_str).collect();
+        let mut scored: Vec<(u8, usize, usize, &SymbolSpan)> = syms
+            .iter()
+            .enumerate()
+            .map(|(idx, sym)| {
+                let exact = exact_symbol_match(&sym.name, raw_q, raw_words);
+                let hits = crate::bm25::tokenize_terms(&sym.name)
+                    .into_iter()
+                    .filter(|t| query_set.contains(t.as_str()))
+                    .count();
+                let tier = if exact {
+                    2
+                } else if hits > 0 {
+                    1
+                } else {
+                    0
+                };
+                (tier, hits, idx, sym)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        scored.into_iter().map(|(_, _, _, s)| s).collect()
+    } else {
+        syms.iter().collect()
+    };
+
+    let sym_list: Vec<String> = ordered
+        .iter()
+        .take(12)
+        .map(|s| format!("{} {}", s.kind, s.name))
+        .collect();
+    let extra = if syms.len() > 12 {
+        format!(" (+{})", syms.len() - 12)
+    } else {
+        String::new()
+    };
+    format!("{rel}: {}{extra}\n", sym_list.join(", "))
+}
+
+pub fn analyze_repo_map(
     cwd: &Path,
     dir_path: &Path,
+    query: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
+    use std::cmp::Ordering;
+    use std::collections::HashSet;
+
     const MAX_REPO_MAP_BYTES: usize = 6_000;
     const REPO_MAP_TRUNCATED_FOOTER: &str = "\n... [repo_map truncated at 6000 byte cap]\n";
     let explicit_protected = context::path_targets_protected_credential(cwd, dir_path);
+
+    let trimmed_query = query.map(str::trim).unwrap_or("");
+    let query_tokens = if trimmed_query.is_empty() {
+        Vec::new()
+    } else {
+        crate::bm25::tokenize_terms(trimmed_query)
+    };
+    let raw_words: Vec<&str> = trimmed_query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_useful_query = !query_tokens.is_empty();
 
     let is_supported_src = |p: &Path| -> bool {
         matches!(
@@ -710,49 +941,171 @@ fn analyze_repo_map(
 
     let mut out = format!("Repo Map ({}):\n", dir_path.display());
     let cap_budget = MAX_REPO_MAP_BYTES.saturating_sub(REPO_MAP_TRUNCATED_FOOTER.len());
+    if out.len() > cap_budget {
+        out = clip_utf8_at_or_before(&out, cap_budget.saturating_sub(1)).to_string();
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(REPO_MAP_TRUNCATED_FOOTER.trim_start_matches('\n'));
+        return Ok(out);
+    }
+
     let mut truncated = false;
     let mut mapped_files = 0usize;
 
-    for (rel, abs) in &candidates {
-        if cancel.is_cancelled() {
-            return Err("Tool execution cancelled".to_string());
-        }
-        let Ok(meta) = std::fs::metadata(abs) else {
-            continue;
-        };
+    let read_syms = |abs: &Path| -> Option<(std::time::SystemTime, Vec<SymbolSpan>)> {
+        let meta = std::fs::metadata(abs).ok()?;
         if meta.len() > MAX_ANALYZE_FILE_BYTES {
-            continue;
+            return None;
         }
-        let Ok(bytes) = std::fs::read(abs) else {
-            continue;
-        };
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let bytes = std::fs::read(abs).ok()?;
         if bytes.contains(&0) {
-            continue;
+            return None;
         }
-        let Ok(content) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
+        let content = std::str::from_utf8(&bytes).ok()?;
         let syms = extract_symbols_for_file(abs, content);
         if syms.is_empty() {
-            continue;
+            return None;
         }
-        let sym_list: Vec<String> = syms
+        Some((mtime, syms))
+    };
+
+    let mut append_line = |out: &mut String, line: &str| -> bool {
+        if out.len().saturating_add(line.len()) <= cap_budget {
+            out.push_str(line);
+            mapped_files += 1;
+            return true;
+        }
+        if mapped_files == 0 && out.len() < cap_budget {
+            let rem = cap_budget.saturating_sub(out.len()).saturating_sub(1);
+            let clipped = clip_utf8_at_or_before(line, rem);
+            if !clipped.is_empty() {
+                out.push_str(clipped);
+                out.push('\n');
+                mapped_files += 1;
+            }
+        }
+        truncated = true;
+        false
+    };
+
+    if !has_useful_query {
+        for (rel, abs) in &candidates {
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+            let Some((_mtime, syms)) = read_syms(abs) else {
+                continue;
+            };
+            let line = format_repo_map_line(rel, &syms, None);
+            if !append_line(&mut out, &line) {
+                break;
+            }
+        }
+    } else {
+        struct RankedCandidate {
+            rel: String,
+            mtime: std::time::SystemTime,
+            syms: Vec<SymbolSpan>,
+            stem: Option<String>,
+            is_test: bool,
+            exact: bool,
+        }
+
+        let mut entries: Vec<RankedCandidate> = Vec::new();
+        let mut docs: Vec<String> = Vec::new();
+        for (rel, abs) in &candidates {
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+            let Some((mtime, syms)) = read_syms(abs) else {
+                continue;
+            };
+            let (stem, is_test) = repo_map_file_stem(rel);
+            let exact = syms
+                .iter()
+                .any(|s| exact_symbol_match(&s.name, trimmed_query, &raw_words));
+            let sym_text: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+            docs.push(format!("{rel} {}", sym_text.join(" ")));
+            entries.push(RankedCandidate {
+                rel: rel.clone(),
+                mtime,
+                syms,
+                stem,
+                is_test,
+                exact,
+            });
+        }
+
+        let bm25_scores = crate::bm25::Bm25Index::from_texts(&docs).score_query_tokens(&query_tokens);
+        let mut matched_source_stems: HashSet<String> = HashSet::new();
+        for (idx, item) in entries.iter().enumerate() {
+            if !item.is_test && (item.exact || bm25_scores[idx] > 0.0) {
+                if let Some(ref stem) = item.stem {
+                    matched_source_stems.insert(stem.clone());
+                }
+            }
+        }
+
+        let mut recent = vec![false; entries.len()];
+        if let (Some(min_t), Some(max_t)) = (
+            entries.iter().map(|e| e.mtime).min(),
+            entries.iter().map(|e| e.mtime).max(),
+        ) {
+            if max_t > min_t {
+                let top_k = entries.len().div_ceil(10).max(1);
+                let mut by_mtime: Vec<usize> = (0..entries.len()).collect();
+                by_mtime.sort_by(|&a, &b| {
+                    entries[b]
+                        .mtime
+                        .cmp(&entries[a].mtime)
+                        .then_with(|| entries[a].rel.cmp(&entries[b].rel))
+                });
+                for idx in by_mtime.into_iter().take(top_k) {
+                    if entries[idx].mtime > min_t {
+                        recent[idx] = true;
+                    }
+                }
+            }
+        }
+
+        let mut order: Vec<(f64, usize)> = entries
             .iter()
-            .take(12)
-            .map(|s| format!("{} {}", s.kind, s.name))
+            .enumerate()
+            .map(|(idx, item)| {
+                let mut score = bm25_scores[idx];
+                if item.exact {
+                    score += 8.0;
+                }
+                if item.is_test
+                    && item
+                        .stem
+                        .as_ref()
+                        .is_some_and(|st| matched_source_stems.contains(st))
+                {
+                    score += 2.0;
+                }
+                if recent[idx] {
+                    score += 1.0;
+                }
+                (score, idx)
+            })
             .collect();
-        let extra = if syms.len() > 12 {
-            format!(" (+{})", syms.len() - 12)
-        } else {
-            String::new()
-        };
-        let line = format!("{rel}: {}{extra}\n", sym_list.join(", "));
-        if out.len().saturating_add(line.len()) > cap_budget {
-            truncated = true;
-            break;
+        order.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| entries[a.1].rel.cmp(&entries[b.1].rel))
+        });
+
+        let query_ctx = Some((trimmed_query, raw_words.as_slice(), query_tokens.as_slice()));
+        for (_, idx) in order {
+            let item = &entries[idx];
+            let line = format_repo_map_line(&item.rel, &item.syms, query_ctx);
+            if !append_line(&mut out, &line) {
+                break;
+            }
         }
-        out.push_str(&line);
-        mapped_files += 1;
     }
 
     if mapped_files == 0 && !truncated {
@@ -1017,37 +1370,11 @@ impl AgentTool for AnalyzeTool {
     }
 
     fn description(&self) -> &str {
-        "High-level structural code analyzer with zero external dependencies. Supports 'symbols' (class/function/trait signatures and line spans), 'structure' (directory tree, file counts, and extension distribution), 'focus' (extract implementation of a specific symbol), and 'repo_map' (compact multi-file workspace symbol map)."
+        analyze_description(repo_map_query_enabled())
     }
 
     fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Path to the file or directory to analyze (relative or absolute)"
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["symbols", "structure", "focus", "repo_map"],
-                    "description": "Analysis mode: 'symbols', 'structure', 'focus', or 'repo_map'"
-                },
-                "symbol": {
-                    "type": "string",
-                    "description": "Symbol name to focus on (required when mode is 'focus')"
-                },
-                "focus": {
-                    "type": "string",
-                    "description": "Alias for 'symbol'"
-                },
-                "depth": {
-                    "type": "integer",
-                    "description": "Maximum tree depth for 'structure' mode (1-5, default 2)"
-                }
-            },
-            "required": ["path"]
-        })
+        analyze_parameters(repo_map_query_enabled())
     }
 
     fn execution_mode(&self) -> ToolExecutionMode {
@@ -1055,10 +1382,7 @@ impl AgentTool for AnalyzeTool {
     }
 
     fn input_examples(&self) -> Vec<serde_json::Value> {
-        vec![
-            json!({ "path": "src/main.rs", "mode": "symbols" }),
-            json!({ "path": "src/lib.rs", "mode": "focus", "symbol": "parse_config" }),
-        ]
+        analyze_input_examples(repo_map_query_enabled())
     }
 
     fn is_read_only(&self) -> Option<bool> {
@@ -1173,10 +1497,20 @@ impl AgentTool for AnalyzeTool {
                 }
                 let cwd = self.cwd.clone();
                 let path = resolved_path.clone();
+                let query = repo_map_query_enabled()
+                    .then(|| {
+                        arguments
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .flatten();
                 let token = cancellation_token.clone();
-                tokio::task::spawn_blocking(move || analyze_repo_map(&cwd, &path, &token))
-                    .await
-                    .map_err(|e| format!("Analyze task failed: {e}"))??
+                tokio::task::spawn_blocking(move || {
+                    analyze_repo_map(&cwd, &path, query.as_deref(), &token)
+                })
+                .await
+                .map_err(|e| format!("Analyze task failed: {e}"))??
             }
             unknown => {
                 return Err(format!(
@@ -1476,5 +1810,184 @@ mod tests {
             "description should document repo_map mode: {}",
             tool.description()
         );
+    }
+
+    #[tokio::test]
+    async fn dc_map_query() {
+        let dir = crate::TempTestDir::new("dc_map_query");
+        let src = dir.path().join("src");
+        let tests_dir = dir.path().join("tests");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&tests_dir).unwrap();
+
+        // Fill >6000 bytes ahead of z_target_dispatch.rs so baseline no-query truncates before reaching it.
+        for i in 0..45 {
+            let mut body = String::new();
+            for j in 0..10 {
+                body.push_str(&format!("pub fn filler_mod_{i:02}_fn_{j}() {{}}\n"));
+            }
+            std::fs::write(src.join(format!("a_filler_{i:02}.rs")), body).unwrap();
+        }
+        let mut target_src = String::new();
+        for i in 0..14 {
+            target_src.push_str(&format!("pub fn helper_setup_{i:02}() {{}}\n"));
+        }
+        target_src.push_str("pub fn resolve_worker_model() {}\n");
+        target_src.push_str("pub fn trailing_helper() {}\n");
+        std::fs::write(src.join("z_target_dispatch.rs"), target_src).unwrap();
+        // Sibling test sharing stem without mentioning `resolve_worker_model` must still receive +2 proximity.
+        std::fs::write(
+            tests_dir.join("z_target_dispatch_tests.rs"),
+            "pub fn check_routing_smoke() {}\n",
+        )
+        .unwrap();
+        // Hidden credential file must still be excluded.
+        std::fs::write(dir.path().join(".env"), "fn resolve_worker_model_secret() {}\n").unwrap();
+
+        let cancel = CancellationToken::new();
+        let no_query = analyze_repo_map(dir.path(), dir.path(), None, &cancel).unwrap();
+        let blank_query = analyze_repo_map(dir.path(), dir.path(), Some("   ---   "), &cancel).unwrap();
+        assert_eq!(no_query, blank_query);
+        assert!(no_query.len() <= 6_000);
+        assert!(
+            !no_query.contains("resolve_worker_model"),
+            "fixture must exceed 6KB without query so baseline drops target"
+        );
+
+        let ranked =
+            analyze_repo_map(dir.path(), dir.path(), Some("resolve_worker_model"), &cancel)
+                .unwrap();
+        assert!(ranked.contains("resolve_worker_model"), "ranked: {ranked}");
+        assert!(
+            ranked.contains("z_target_dispatch_tests.rs"),
+            "matching stem test file must stay near target in ranked output: {ranked}"
+        );
+        assert!(!ranked.contains("\n... (+"), "{ranked}");
+        assert!(!ranked.contains("resolve_worker_model_secret"), "{ranked}");
+        assert!(ranked.len() <= 6_000, "rankedlen={}", ranked.len());
+
+        // Tie-break by ascending path when scores match, and +1 mtime boost in newest 10%.
+        let tie_dir = crate::TempTestDir::new("dc_map_tie_mtime");
+        std::fs::create_dir_all(tie_dir.path().join("src")).unwrap();
+        let alpha_path = tie_dir.path().join("src/a_tie.rs");
+        let zulu_path = tie_dir.path().join("src/z_tie.rs");
+        std::fs::write(&alpha_path, "pub fn shared_token_handler() {}\n").unwrap();
+        std::fs::write(&zulu_path, "pub fn shared_token_handler() {}\n").unwrap();
+        for i in 0..10 {
+            std::fs::write(
+                tie_dir.path().join(format!("src/other_{i:02}.rs")),
+                "pub fn unrelated_item() {}\n",
+            )
+            .unwrap();
+        }
+        let tie_out =
+            analyze_repo_map(tie_dir.path(), tie_dir.path(), Some("shared_token_handler"), &cancel)
+                .unwrap();
+        assert!(
+            tie_out.find("src/a_tie.rs").unwrap() < tie_out.find("src/z_tie.rs").unwrap(),
+            "equal scores must sort path ascending: {tie_out}"
+        );
+        // Make z_tie.rs significantly newer so it enters the top 10% mtime bucket (+1).
+        let newer_time = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&zulu_path)
+            .unwrap()
+            .set_modified(newer_time)
+            .unwrap();
+        let recent_out =
+            analyze_repo_map(tie_dir.path(), tie_dir.path(), Some("shared_token_handler"), &cancel)
+                .unwrap();
+        assert!(
+            recent_out.find("src/z_tie.rs").unwrap() < recent_out.find("src/a_tie.rs").unwrap(),
+            "top-10% mtime must boost z_tie.rs above a_tie.rs: {recent_out}"
+        );
+
+        // Multi-byte UTF-8 path & 6000-byte ceiling must never split UTF-8 or exceed 6000 bytes.
+        assert_eq!(clip_utf8_at_or_before("aáé", 2), "a");
+        let utf8_dir = crate::TempTestDir::new("dc_map_utf8");
+        let seg = "áéíóú_".repeat(10);
+        let nested = utf8_dir.path().join(&seg);
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut utf8_src = String::from("pub fn target_utf8_sym() {}\n");
+        for i in 0..12 {
+            utf8_src.push_str(&format!("pub fn sym_{i:02}_{}() {{}}\n", "x".repeat(40)));
+        }
+        for f_idx in 0..10 {
+            std::fs::write(nested.join(format!("{seg}_{f_idx}.rs")), &utf8_src).unwrap();
+        }
+        let utf8_out =
+            analyze_repo_map(utf8_dir.path(), utf8_dir.path(), Some("target_utf8_sym"), &cancel)
+                .unwrap();
+        assert!(utf8_out.len() <= 6_000, "utf8 len={}", utf8_out.len());
+        assert!(utf8_out.contains("target_utf8_sym") && utf8_out.contains("á"), "{utf8_out}");
+
+        // Cancel stops execution cleanly.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(analyze_repo_map(dir.path(), dir.path(), Some("resolve"), &cancelled).is_err());
+
+        // Schema contract check: `query` string property exposed when enabled and hidden on non-map baseline.
+        let schema_on = analyze_parameters(true);
+        assert_eq!(schema_on["properties"]["query"]["type"], "string");
+        assert_eq!(schema_on["required"], json!(["path"]));
+        let examples_on = analyze_input_examples(true);
+        assert!(examples_on
+            .iter()
+            .any(|e| e.get("mode") == Some(&json!("repo_map")) && e.get("query") == Some(&json!("resolve_worker_model"))));
+
+        let tool = AnalyzeTool::new(dir.path().to_path_buf());
+        let params = tool.parameters();
+        if repo_map_query_enabled() {
+            assert_eq!(params["properties"]["query"]["type"], "string");
+            let exec_res = tool
+                .execute(
+                    "tc_q",
+                    json!({ "path": ".", "mode": "repo_map", "query": "resolve_worker_model" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let exec_txt = match &exec_res.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            };
+            assert!(exec_txt.contains("resolve_worker_model"), "{exec_txt}");
+        } else {
+            assert!(params["properties"].get("query").is_none());
+            let no_q_res = tool
+                .execute(
+                    "tc_no_q",
+                    json!({ "path": ".", "mode": "repo_map" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ignored_q_res = tool
+                .execute(
+                    "tc_ign_q",
+                    json!({ "path": ".", "mode": "repo_map", "query": "resolve_worker_model" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let txt = |res: mehh_agent::AgentToolResult| match &res.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            };
+            assert_eq!(txt(ignored_q_res), txt(no_q_res));
+        }
     }
 }

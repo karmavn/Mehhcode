@@ -10542,6 +10542,7 @@ async fn dc_semantic_wired_lead_worker_rescue_once() {
         lw.worker_model = Some(worker_model.clone());
         lw.worker_provider = Some(Arc::new(FauxProvider::new()));
         lw.lead_turns = 0;
+        lw.sticky = false;
         lw.rescue_turns = 2;
     }
     {
@@ -10640,6 +10641,7 @@ async fn dc_semantic_same_model_lead_worker_rescue_switches_call_kind() {
         lw.worker_model = Some(shared_model.clone());
         lw.worker_provider = Some(worker_provider);
         lw.lead_turns = 0;
+        lw.sticky = false;
         lw.rescue_turns = 2;
     }
     {
@@ -10933,4 +10935,419 @@ fn cleanup_rebuild_subagent_slots_agree() {
             assert_slots_agree(&session, &label, exposure != ToolExposure::ExactAllowlist);
         }
     }
+}
+
+#[tokio::test]
+async fn dc_parent_deferred_mutation_hooks_denied_malformed_and_allowed_apply_patch() {
+    use crate::harness_policy::ToolExposure;
+
+    let dir = crate::TempTestDir::new("dc_parent_def_mut");
+    std::fs::write(dir.path().join("bad.json"), "{ invalid json").unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_frontier_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Auto),
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            ..Settings::default()
+        },
+        true,
+    );
+    assert_eq!(session.session_policy().tool_exposure, ToolExposure::Core4WithDeferred);
+    assert!(!session.tools().iter().any(|t| t.name() == "apply_patch"));
+    assert!(session.tools().iter().any(|t| t.name() == "call_deferred_tool"));
+
+    let (_u, _h, cfg) = session.prepare_prompt("go");
+    let before = cfg.before_tool_call.expect("parent before_tool_call");
+    let after = cfg.after_tool_call.expect("parent after_tool_call");
+    let cancel = CancellationToken::new();
+
+    // 1a. Malformed inner schema for deferred apply_patch (`patch` wrong type) -> fail closed.
+    let bad_schema_args = serde_json::json!({
+        "name": "apply_patch",
+        "arguments": { "patch": 123 }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let bad_schema_call = mehh_ai::faux_tool_call(
+        "p_bad_schema",
+        "call_deferred_tool",
+        serde_json::Value::Object(bad_schema_args.clone()),
+    );
+    let bad_schema_res = before(
+        mehh_agent::BeforeToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: bad_schema_call,
+            args: bad_schema_args,
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: Some(session.tools().to_vec()),
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(bad_schema_res.block, "malformed deferred schema must block");
+
+    // 1b. Parse error (`arguments_error`) on call_deferred_tool -> fail closed.
+    let mut parse_err_call =
+        mehh_ai::faux_tool_call("p_parse_err", "call_deferred_tool", serde_json::json!({}));
+    parse_err_call.arguments_error = Some("invalid json".to_string());
+    let parse_err_res = before(
+        mehh_agent::BeforeToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: parse_err_call,
+            args: serde_json::Map::new(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: Some(session.tools().to_vec()),
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(parse_err_res.block, "arguments_error must block");
+
+    let valid_patch = "*** Begin Patch\n*** Update File: bad.json\n@@\n-{}\n+{ invalid json\n*** End Patch";
+    let valid_args = serde_json::json!({
+        "name": "apply_patch",
+        "arguments": { "patch": valid_patch }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let valid_call = mehh_ai::faux_tool_call(
+        "p_patch",
+        "call_deferred_tool",
+        serde_json::Value::Object(valid_args.clone()),
+    );
+    let mut batch_assistant = mehh_ai::faux_assistant_message("");
+    batch_assistant.content = vec![mehh_ai::AssistantContentBlock::ToolCall(valid_call.clone())];
+
+    // 2. Chat mode denies deferred apply_patch, and errored (is_error=true) skips post_edit_check.
+    session
+        .set_permission_mode(crate::tool_inspection::PermissionMode::Chat)
+        .await;
+    let denied_res = before(
+        mehh_agent::BeforeToolCallContext {
+            assistant_message: batch_assistant.clone(),
+            tool_call: valid_call.clone(),
+            args: valid_args.clone(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: Some(session.tools().to_vec()),
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(denied_res.block, "Chat mode must deny deferred apply_patch");
+
+    session
+        .set_permission_mode(crate::tool_inspection::PermissionMode::Auto)
+        .await;
+    let mut err_result = mehh_agent::AgentToolResult::text("failed");
+    err_result.details = Some(serde_json::json!({ "files": [{ "op": "update", "path": "bad.json" }] }));
+    let err_after = after(
+        mehh_agent::AfterToolCallContext {
+            assistant_message: batch_assistant.clone(),
+            tool_call: valid_call.clone(),
+            args: valid_args.clone(),
+            result: err_result,
+            is_error: true,
+            duration_ms: Some(1),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: Some(session.tools().to_vec()),
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(
+        err_after.content.is_none(),
+        "errored deferred apply_patch must skip post_edit_check: {:?}",
+        err_after.content
+    );
+
+    // 3. Allowed deferred apply_patch triggers real L0 post-edit check in parent after_tool_call.
+    let allowed_res = before(
+        mehh_agent::BeforeToolCallContext {
+            assistant_message: batch_assistant.clone(),
+            tool_call: valid_call.clone(),
+            args: valid_args.clone(),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: Some(session.tools().to_vec()),
+            },
+        },
+        cancel.clone(),
+    )
+    .await;
+    assert!(!allowed_res.block, "Auto mode must allow valid deferred apply_patch");
+
+    let mut ok_result = mehh_agent::AgentToolResult::text("patched");
+    ok_result.details = Some(serde_json::json!({ "files": [{ "op": "update", "path": "bad.json" }] }));
+    let ok_after = after(
+        mehh_agent::AfterToolCallContext {
+            assistant_message: batch_assistant,
+            tool_call: valid_call,
+            args: valid_args,
+            result: ok_result,
+            is_error: false,
+            duration_ms: Some(1),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: Some(session.tools().to_vec()),
+            },
+        },
+        cancel,
+    )
+    .await;
+    let note_text: String = ok_after
+        .content
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|b| match b {
+            mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        note_text.contains("[auto-verify]") && note_text.contains("JSON syntax error"),
+        "allowed deferred apply_patch must trigger L0 check in parent hook, got: {note_text:?}"
+    );
+}
+
+#[tokio::test]
+async fn dc_policy_real_l1_subprocess_role_switch_and_reload() {
+    use crate::harness_policy::{L1SubprocessCeiling, PostEditVerifyLevel};
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("dc_real_l1_reload");
+    let home_dir = dir.path().join("home");
+    let workspace = dir.path().join("workspace");
+    let global_settings = home_dir.join(".mehh").join("agent").join("settings.json");
+    let project_settings = workspace.join(".mehh").join("settings.json");
+    std::fs::create_dir_all(global_settings.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+    let _home = crate::HomeGuard::enter(&home_dir, &_env_lock);
+
+    // Global sets Auto + Frontier main (DeniedByAutoFrontierCeiling) and Standard worker (Allowed);
+    // project tries to escalate main to Guided + autoVerify: true (blocked by GlobalL1Authority).
+    std::fs::write(
+        &global_settings,
+        serde_json::json!({
+            "harnessProfile": "auto",
+            "defaultProvider": "anthropic",
+            "defaultModel": "claude-opus-5-5",
+            "workerModel": "claude-sonnet-5-5",
+            "permissionMode": "auto"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &project_settings,
+        serde_json::json!({
+            "harnessProfile": "guided",
+            "autoVerify": true,
+            "defaultModel": "claude-sonnet-5-5"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Balanced delimiters (`:` missing `()`), so L0 reports nothing and ONLY real python L1 catches SyntaxError.
+    let target_py = workspace.join("target.py");
+    std::fs::write(&target_py, "def broken:\n    return 1\n").unwrap();
+
+    let lead_model = mehh_ai::faux_frontier_model();
+    let worker_model = mehh_ai::faux_standard_model();
+    let mut session = AgentSession::new_with_trust(
+        workspace.clone(),
+        lead_model.clone(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&workspace),
+        Settings::default(),
+        true,
+    );
+    session.reload().unwrap();
+
+    let make_write_ctx = |id: &str, path: &std::path::Path, total_writes_in_turn: usize| {
+        let mut tc = mehh_ai::faux_tool_call(
+            id,
+            "write",
+            serde_json::json!({ "path": path.to_string_lossy() }),
+        );
+        let mut assistant = mehh_ai::faux_assistant_message("");
+        assistant.timestamp = 42;
+        assistant.content = (0..total_writes_in_turn)
+            .map(|i| {
+                let mut call = tc.clone();
+                if i > 0 {
+                    call.id = format!("{id}_follow_{i}");
+                }
+                mehh_ai::AssistantContentBlock::ToolCall(call)
+            })
+            .collect();
+        tc.id = id.to_string();
+        let args = tc.arguments.clone();
+        mehh_agent::AfterToolCallContext {
+            assistant_message: assistant,
+            tool_call: tc,
+            args,
+            result: mehh_agent::AgentToolResult::text("wrote"),
+            is_error: false,
+            duration_ms: Some(1),
+            context: mehh_agent::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        }
+    };
+
+    // 1. Lead before reload(): DeniedByAutoFrontierCeiling -> zero L1 subprocess spawned.
+    let auth_before = session.global_l1_authority().expect("global authority resolved on reload");
+    assert_eq!(
+        crate::harness_policy::effective_role_l1_ceiling(&auth_before, false),
+        L1SubprocessCeiling::DeniedByAutoFrontierCeiling
+    );
+    assert_eq!(
+        crate::harness_policy::effective_role_l1_ceiling(&auth_before, true),
+        L1SubprocessCeiling::Allowed
+    );
+    let lead_policy = session.compute_turn_policy_for_role(&lead_model, false);
+    assert_eq!(lead_policy.post_edit_verify, PostEditVerifyLevel::L0Only);
+    let lead_rt = session.auto_verify_runtime_from_policy(lead_policy);
+    assert!(!crate::post_edit_check::level1_enabled(lead_rt));
+    let tm_lead = std::sync::Mutex::new(crate::post_edit_check::TurnModifiedFiles::default());
+    let (lead_note, lead_passed) = crate::post_edit_check::verify_modified_files_with_outcome(
+        &make_write_ctx("w_lead_pre", &target_py, 1),
+        &workspace,
+        lead_rt,
+        Some(&session.sandbox_config),
+        Some(&session.inspection_manager),
+        &tm_lead,
+        CancellationToken::new(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!((lead_note.as_deref(), lead_passed), (None, None));
+
+    // 2. Role switch -> Worker: Allowed -> real python L1 subprocess spawns and fails on SyntaxError.
+    let worker_policy = session.compute_turn_policy_for_role(&worker_model, true);
+    assert_eq!(worker_policy.post_edit_verify, PostEditVerifyLevel::L0L1);
+    let worker_rt = session.auto_verify_runtime_from_policy(worker_policy);
+    assert_eq!(worker_rt.l1_ceiling, L1SubprocessCeiling::Allowed);
+    let tm_worker = std::sync::Mutex::new(crate::post_edit_check::TurnModifiedFiles::default());
+    let (worker_note, worker_passed) = crate::post_edit_check::verify_modified_files_with_outcome(
+        &make_write_ctx("w_worker", &target_py, 1),
+        &workspace,
+        worker_rt,
+        Some(&session.sandbox_config),
+        Some(&session.inspection_manager),
+        &tm_worker,
+        CancellationToken::new(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(worker_passed, Some(false));
+    let worker_note_str = worker_note.expect("worker L1 must report python SyntaxError");
+    assert!(
+        worker_note_str.contains("python ast check failed")
+            && worker_note_str.contains("SyntaxError"),
+        "expected python ast SyntaxError from worker L1, got: {worker_note_str:?}"
+    );
+
+    // 3. reload() with global harnessProfile=guided -> Lead transitions CeilingDenied -> Allowed.
+    std::fs::write(
+        &global_settings,
+        serde_json::json!({
+            "harnessProfile": "guided",
+            "autoVerify": true,
+            "defaultProvider": "anthropic",
+            "defaultModel": "claude-opus-5-5",
+            "workerModel": "claude-sonnet-5-5",
+            "permissionMode": "auto"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    session.reload().unwrap();
+
+    let auth_after = session.global_l1_authority().expect("global authority resolved after reload");
+    assert_eq!(
+        crate::harness_policy::effective_role_l1_ceiling(&auth_after, false),
+        L1SubprocessCeiling::Allowed
+    );
+    let lead_after_policy = session.compute_turn_policy_for_role(&lead_model, false);
+    assert_eq!(lead_after_policy.post_edit_verify, PostEditVerifyLevel::L0L1);
+    let lead_after_rt = session.auto_verify_runtime_from_policy(lead_after_policy);
+    assert!(crate::post_edit_check::level1_enabled(lead_after_rt));
+
+    // Fix syntax and prove Lead L1 subprocess runs end-to-end and passes (Some(true)).
+    std::fs::write(&target_py, "def ok():\n    return 1\n").unwrap();
+    let tm_lead_ok = std::sync::Mutex::new(crate::post_edit_check::TurnModifiedFiles::default());
+    let (ok_note, ok_passed) = crate::post_edit_check::verify_modified_files_with_outcome(
+        &make_write_ctx("w_lead_ok", &target_py, 1),
+        &workspace,
+        lead_after_rt,
+        Some(&session.sandbox_config),
+        Some(&session.inspection_manager),
+        &tm_lead_ok,
+        CancellationToken::new(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!((ok_note, ok_passed), (None, Some(true)));
+
+    // Also prove flush_pending_level1 spawns real L1 after reload() when a second mutation fails early.
+    let bad2_py = workspace.join("bad2.py");
+    std::fs::write(&bad2_py, "def still_broken:\n    pass\n").unwrap();
+    let pending_ctx = make_write_ctx("w_flush_1", &bad2_py, 2);
+    let tm_flush = std::sync::Mutex::new(crate::post_edit_check::TurnModifiedFiles::default());
+    let (mid_note, mid_passed) = crate::post_edit_check::verify_modified_files_with_outcome(
+        &pending_ctx,
+        &workspace,
+        lead_after_rt,
+        Some(&session.sandbox_config),
+        Some(&session.inspection_manager),
+        &tm_flush,
+        CancellationToken::new(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!((mid_note, mid_passed), (None, None), "non-last mutation defers L1");
+    let (flush_note, flush_passed) = crate::post_edit_check::flush_pending_level1(
+        &pending_ctx.assistant_message,
+        &workspace,
+        lead_after_rt,
+        Some(&session.sandbox_config),
+        Some(&session.inspection_manager),
+        &tm_flush,
+        &CancellationToken::new(),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(flush_passed, Some(false));
+    let flush_str = flush_note.expect("flush_pending_level1 must report python SyntaxError");
+    assert!(
+        flush_str.contains("python ast check failed") && flush_str.contains("SyntaxError"),
+        "expected flushed L1 SyntaxError, got: {flush_str:?}"
+    );
 }

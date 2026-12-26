@@ -2495,6 +2495,11 @@ fn normalize_failure_signature(output: &str) -> String {
         owned = cleaned;
         text = &owned;
     }
+    // Redact secrets BEFORE path cleaning or lowercasing: `redact_secrets`
+    // depends on uppercase env keys, case-sensitive key prefixes (`AKIA`,
+    // `AIza`, `eyJ`), PEM headers, and mixed-case token entropy.
+    let redacted_raw = mehh_sandbox::redact_secrets(text).0;
+    let text: &str = &redacted_raw;
     // Collapse path-like tokens (including Windows drive prefixes like `C:\...`
     // and bare known-extension filenames with `:line[:col]`) to `<path>`, and
     // strip `:line[:col]` only after those tokens or standalone `line`.
@@ -2691,6 +2696,44 @@ impl SemanticAntiLoop {
         pending
     }
 
+    /// Returns bounded normalized failure summaries that reached `warn_at` in the
+    /// current sliding window, redacted and capped without raw tool outputs.
+    pub fn repeated_failure_hypotheses(&self) -> Vec<String> {
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut order: Vec<&str> = Vec::new();
+        for entry in &self.recent {
+            let c = counts.entry(entry.as_str()).or_insert(0);
+            if *c == 0 {
+                order.push(entry.as_str());
+            }
+            *c += 1;
+        }
+        let mut out = Vec::new();
+        for sig in order {
+            let count = counts[sig];
+            if count < self.warn_at {
+                continue;
+            }
+            let (family, detail) = sig.split_once("::").unwrap_or((sig, ""));
+            let redacted = mehh_sandbox::redact_secrets(detail).0;
+            let trimmed = redacted.trim();
+            let mut end = trimmed.len().min(120);
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            let snippet = &trimmed[..end];
+            if snippet.is_empty() {
+                out.push(format!("{family} failed repeatedly"));
+            } else {
+                out.push(format!("{family} failed repeatedly: {snippet}"));
+            }
+            if out.len() >= 8 {
+                break;
+            }
+        }
+        out
+    }
+
     /// Observes one tool outcome. `family` is the tool name; `direct_pass` marks a
     /// successful DirectVerification run which resets the window.
     pub fn observe(&mut self, family: &str, output: &str, failed: bool, direct_pass: bool) -> SemanticAction {
@@ -2733,6 +2776,7 @@ impl SemanticAntiLoop {
 /// never leak semantic warnings, terminations, or lead-worker rescue into other builds.
 pub fn semantic_nudge_enabled(policy: crate::harness_policy::AntiLoopPolicy) -> bool {
     matches!(option_env!("MEHH_BENCH_VARIANT"), Some("loop" | "bundle"))
+        && mehh_tools::bundle_mechanism_selected("loop")
         && matches!(policy, crate::harness_policy::AntiLoopPolicy::SemanticNudge { .. })
 }
 

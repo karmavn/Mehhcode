@@ -14050,3 +14050,238 @@ fn cleanup_frame_cache_parity() {
     assert_cached_eq_fresh(&state, &editor, 60, 20, "approval_60x20");
     assert_cached_eq_fresh(&state, &editor, 60, 12, "approval_60x12");
 }
+
+#[tokio::test]
+async fn dc_handoff_offline() {
+    use crate::compaction::{
+        SUMMARIZATION_PROMPT, SUMMARIZATION_PROMPT_GUIDED, UPDATE_SUMMARIZATION_PROMPT,
+        UPDATE_SUMMARIZATION_PROMPT_GUIDED,
+    };
+    use crate::post_edit_check::L1Outcome;
+    use crate::session::SessionEntryKind;
+
+    // 1. Compare fresh & update summarization prompts between Minimal (legacy) and Guided (Task 18).
+    assert!(!SUMMARIZATION_PROMPT.contains("## Rejected Hypotheses"));
+    assert!(!SUMMARIZATION_PROMPT.contains("## Verification Status"));
+    assert!(!UPDATE_SUMMARIZATION_PROMPT.contains("## Rejected Hypotheses"));
+    assert!(!UPDATE_SUMMARIZATION_PROMPT.contains("## Verification Status"));
+    assert!(SUMMARIZATION_PROMPT_GUIDED.contains("## Rejected Hypotheses"));
+    assert!(SUMMARIZATION_PROMPT_GUIDED.contains("## Verification Status"));
+    assert!(UPDATE_SUMMARIZATION_PROMPT_GUIDED.contains("## Rejected Hypotheses"));
+    assert!(UPDATE_SUMMARIZATION_PROMPT_GUIDED.contains("## Verification Status"));
+
+    // 2. Branching active-path isolation, deterministic sections, `/handoff` zero LLM calls,
+    //    untrusted secret isolation, and switch cleanup.
+    let dir = crate::TempTestDir::new("dc_handoff_offline_int");
+    let mehh_dir = dir.path().join(".mehh");
+    std::fs::create_dir_all(&mehh_dir).unwrap();
+    let secret = "sk-proj-TOPSECRET1234567890ABCDEF";
+    std::fs::write(dir.path().join("MOIM.md"), format!("# MOIM\n{secret}\n")).unwrap();
+
+    let untrusted = super::commands::collect_handoff_seed_async(
+        dir.path(),
+        false,
+        Some("manual note".to_string()),
+        Some(format!("## Rejected Hypotheses\n- {secret}")),
+    )
+    .await;
+    assert!(!untrusted.contains(secret), "untrusted seed leaked secret: {untrusted}");
+    assert!(untrusted.contains("untrusted"), "{untrusted}");
+
+    let provider = Arc::new(mehh_ai::FauxProvider::new());
+    let mut model = mehh_ai::faux_standard_model();
+    model.context_window = 24_000;
+    model.max_tokens = 2_000;
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        provider.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        true,
+    );
+
+    // Build a two-branch session tree: sibling stale branch vs active branch compaction.
+    let root_id = session
+        .session_mut()
+        .append_entry(SessionEntryKind::Message {
+            message: Message::User(mehh_ai::UserMessage {
+                content: mehh_ai::UserContent::Text("root user".into()),
+                timestamp: 1,
+            }),
+        })
+        .unwrap();
+    let _stale_branch_comp = session
+        .session_mut()
+        .append_entry(SessionEntryKind::Compaction {
+            summary: "## Goal\nOld\n\n## Rejected Hypotheses\n- stale branch hypothesis\n\n## Verification Status\n- Direct tests: Passed".to_string(),
+            first_kept_entry_id: root_id.clone(),
+            tokens_before: 100,
+        })
+        .unwrap();
+    session.session_mut().branch_from(&root_id).unwrap();
+    let u_active = session
+        .session_mut()
+        .append_entry(SessionEntryKind::Message {
+            message: Message::User(mehh_ai::UserMessage {
+                content: mehh_ai::UserContent::Text("active branch work ".repeat(400)),
+                timestamp: 2,
+            }),
+        })
+        .unwrap();
+    let _a_active = session
+        .session_mut()
+        .append_entry(SessionEntryKind::Message {
+            message: Message::Assistant(mehh_ai::faux_assistant_message(
+                &"assistant active work ".repeat(500),
+            )),
+        })
+        .unwrap();
+    let _active_comp = session
+        .session_mut()
+        .append_entry(SessionEntryKind::Compaction {
+            summary: "## Goal\nActive\n\n## Rejected Hypotheses\n- active branch hypothesis\n\n## Verification Status\n- Level 1 toolchain check: Passed".to_string(),
+            first_kept_entry_id: u_active.clone(),
+            tokens_before: 500,
+        })
+        .unwrap();
+    // Append additional large turns after compaction so all three compaction paths have work.
+    for t in 0..4 {
+        let _ = session
+            .session_mut()
+            .append_entry(SessionEntryKind::Message {
+                message: Message::User(mehh_ai::UserMessage {
+                    content: mehh_ai::UserContent::Text(format!("turn {t} {}", "u".repeat(6_000))),
+                    timestamp: 10 + t,
+                }),
+            })
+            .unwrap();
+        let _ = session
+            .session_mut()
+            .append_entry(SessionEntryKind::Message {
+                message: Message::Assistant(mehh_ai::faux_assistant_message(
+                    &format!("resp {t} {}", "a".repeat(6_000)),
+                )),
+            })
+            .unwrap();
+    }
+
+    {
+        let mut st = mehh_ai::lock_recover(&session.verification);
+        st.record_l1_status(Some(true), Some(L1Outcome::Passed));
+        st.test_outcome = Some(crate::verification_state::TestRunOutcome::Failed);
+        st.record_rejected_hypotheses(vec!["wrong cache key in session_search".to_string()]);
+    }
+    let first = session.handoff_sections_snapshot();
+    let second = session.handoff_sections_snapshot();
+    assert_eq!(first, second);
+    assert!(first.contains("## Rejected Hypotheses"));
+    assert!(first.contains("## Verification Status"));
+    assert!(first.contains("active branch hypothesis"), "{first}");
+    assert!(!first.contains("stale branch hypothesis"), "{first}");
+    assert!(first.contains("Level 1 toolchain check: Passed"), "{first}");
+    assert!(first.contains("Direct tests: Failed"), "{first}");
+
+    // Minimal profile keeps compaction_handoff_options() disabled.
+    let minimal_sess = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_frontier_model(),
+        provider.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    assert!(minimal_sess.compaction_handoff_options().is_none());
+
+    // Exercise all three tasks.rs compaction paths (manual, overflow, proactive).
+    for _ in 0..3 {
+        provider.add_response(mehh_ai::faux_assistant_message("## Goal\nCompacted summary\n\n## Rejected Hypotheses\n- active branch hypothesis\n\n## Verification Status\n- Direct tests: Failed"));
+    }
+    let prep = session.prepare_overflow_compaction().expect("prep for compaction");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _hm = super::events::start_manual_compaction(&session, 1, prep.clone(), None, None, &tx);
+    let _manual_sig = rx.recv().await.expect("manual signal");
+    let _ho = super::events::start_overflow_compaction(&session, prep, Vec::new(), false, None, &tx);
+    let _overflow_sig = rx.recv().await.expect("overflow signal");
+    let _hp = super::events::start_turn_preparation(
+        &session,
+        2,
+        "next".to_string(),
+        "next".to_string(),
+        false,
+        dir.path().to_path_buf(),
+        None,
+        None,
+        Vec::new(),
+        &tx,
+    );
+    let _prep_sig = rx.recv().await.expect("proactive prep signal");
+
+    let comp_reqs = provider.recorded_requests();
+    assert_eq!(comp_reqs.len(), 3, "expected 3 compaction provider calls");
+    for req in &comp_reqs {
+        let prompt_txt = match &req.context.messages[0] {
+            Message::User(u) => match &u.content {
+                mehh_ai::UserContent::Text(t) => t.as_str(),
+                _ => "",
+            },
+            _ => "",
+        };
+        if crate::verification_state::handoff_sync_enabled() {
+            assert!(
+                prompt_txt.contains("<verified-task-state>")
+                    && prompt_txt.contains("## Rejected Hypotheses")
+                    && prompt_txt.contains("## Verification Status"),
+                "compaction call missing verified task state: {prompt_txt}"
+            );
+        } else {
+            assert!(
+                !prompt_txt.contains("<verified-task-state>"),
+                "non-handoff build must not inject verified-task-state in compaction call"
+            );
+        }
+    }
+
+    // Now test `/handoff` offline: must make ZERO provider calls and reset old state on child.
+    let before_handoff_calls = provider.recorded_requests().len();
+    let mut state = make_test_state();
+    let outcome = super::commands::handle_slash_command(
+        "/handoff continue fixing test",
+        &mut session,
+        &mut state,
+        None,
+    )
+    .await;
+    assert!(matches!(outcome, SlashCommandOutcome::Handled));
+    let after_handoff_calls = provider.recorded_requests().len();
+    assert_eq!(after_handoff_calls - before_handoff_calls, 0, "provider_calls during /handoff must be 0");
+
+    let child_entries = session.session.active_path_entries();
+    assert_eq!(child_entries.len(), 1);
+    let seed_text = match &child_entries[0].kind {
+        SessionEntryKind::CustomMessage {
+            custom_type,
+            content: mehh_ai::UserContent::Text(t),
+            ..
+        } => {
+            assert_eq!(custom_type, "handoff_seed");
+            t.clone()
+        }
+        other => panic!("expected handoff_seed CustomMessage, got {other:?}"),
+    };
+    if crate::verification_state::handoff_sync_enabled() {
+        assert!(seed_text.contains("## Rejected Hypotheses"), "{seed_text}");
+        assert!(seed_text.contains("## Verification Status"), "{seed_text}");
+        assert!(seed_text.contains("Direct tests: Failed"), "{seed_text}");
+    } else {
+        assert!(!seed_text.contains("Direct tests: Failed"), "{seed_text}");
+    }
+    // Session switch must NOT reuse parent's live VerificationState beyond explicit seed.
+    let post_switch_snap = session.handoff_sections_snapshot();
+    assert!(post_switch_snap.contains("Level 1 toolchain check: Unknown"), "{post_switch_snap}");
+    assert!(post_switch_snap.contains("Direct tests: Unknown"), "{post_switch_snap}");
+    assert!(!post_switch_snap.contains("wrong cache key"), "{post_switch_snap}");
+}
