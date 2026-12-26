@@ -2205,12 +2205,17 @@ fn pure_test_module_files_are_gated_by_cfg_test() {
         let Some(parent_dir) = abs.parent() else {
             continue;
         };
-        let parent_mod = ["mod.rs", "lib.rs"]
+        let sibling_mod = parent_dir.file_name().and_then(|name| {
+            parent_dir
+                .parent()
+                .map(|gp| gp.join(format!("{}.rs", name.to_string_lossy())))
+        });
+        let parent_mod = [parent_dir.join("mod.rs"), parent_dir.join("lib.rs")]
             .into_iter()
-            .map(|name| parent_dir.join(name))
+            .chain(sibling_mod)
             .find(|p| p.is_file());
         let Some(parent_path) = parent_mod else {
-            ungated.push(format!("{rel}: missing parent mod.rs or lib.rs"));
+            ungated.push(format!("{rel}: missing parent mod.rs, lib.rs, or sibling .rs"));
             continue;
         };
         let parent_src = fs::read_to_string(&parent_path)
