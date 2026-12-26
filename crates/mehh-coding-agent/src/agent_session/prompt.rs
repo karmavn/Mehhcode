@@ -492,7 +492,7 @@ impl AgentSession {
         config.max_turns = Some(DEFAULT_MAX_AGENT_TURNS);
         config.stream_options.api_key = self.api_key.clone();
         let usage_ledger = self.usage_ledger_snapshot();
-        {
+        let initial_using_worker = {
             let mgr = mehh_ai::lock_recover(&self.lead_worker);
             if mgr.should_use_worker() {
                 config.model = mgr.active_model();
@@ -502,14 +502,16 @@ impl AgentSession {
                     crate::usage_ledger::CallKind::Worker,
                 );
                 config.stream_options.api_key = mgr.active_api_key();
+                true
             } else {
                 config.provider = crate::usage_ledger::maybe_meter_provider(
                     config.provider,
                     usage_ledger.as_ref(),
                     crate::usage_ledger::CallKind::Main,
                 );
+                false
             }
-        }
+        };
         let (effective_reasoning, send_explicit_off) = normalize_thinking_for_model(
             &config.model,
             self.thinking_level,
@@ -552,6 +554,8 @@ impl AgentSession {
 
             Box::pin(async move {
                 let tool_call_id = before_ctx.tool_call.id.clone();
+                let mut deferred_target: Option<(String, serde_json::Map<String, serde_json::Value>)> =
+                    None;
                 let (tool_name, inspect_args, is_read_only, origin) =
                     if before_ctx.tool_call.name == "call_deferred_tool" {
                         if before_ctx.tool_call.arguments_error.is_some() {
@@ -582,10 +586,7 @@ impl AgentSession {
                         match unwrapped {
                             Ok(target) => {
                                 let ro = target.tool.is_safe_for_auto_approve(&target.args);
-                                mehh_ai::lock_recover(&before_deferred_targets).insert(
-                                    tool_call_id.clone(),
-                                    (target.name.clone(), target.args.clone()),
-                                );
+                                deferred_target = Some((target.name.clone(), target.args.clone()));
                                 (
                                     target.name,
                                     target.args,
@@ -650,9 +651,17 @@ impl AgentSession {
                         &inspect_args,
                         "",
                     );
-                } else if tool_name == "context_prune" {
-                    mehh_ai::lock_recover(&before_prune_state)
-                        .refresh_live_from_messages(&before_ctx.context.messages);
+                } else {
+                    if !cancel.is_cancelled() {
+                        if let Some(target) = deferred_target {
+                            mehh_ai::lock_recover(&before_deferred_targets)
+                                .insert(tool_call_id.clone(), target);
+                        }
+                    }
+                    if tool_name == "context_prune" {
+                        mehh_ai::lock_recover(&before_prune_state)
+                            .refresh_live_from_messages(&before_ctx.context.messages);
+                    }
                 }
                 res
             })
@@ -1365,6 +1374,8 @@ impl AgentSession {
             .unwrap_or_default();
         let turn_merged_auto_verify = self.settings.auto_verify;
         let turn_global_auth = self.global_l1_authority;
+        let last_turn_was_worker =
+            Arc::new(std::sync::atomic::AtomicBool::new(initial_using_worker));
         config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
             let lead_worker = lead_worker_turn.clone();
             let lead_provider = lead_provider.clone();
@@ -1374,6 +1385,7 @@ impl AgentSession {
             let turn_key_inflight = turn_key_inflight.clone();
             let turn_usage_ledger = turn_usage_ledger.clone();
             let turn_policy_handle = Arc::clone(&turn_policy_handle);
+            let last_turn_was_worker = Arc::clone(&last_turn_was_worker);
             Box::pin(async move {
                 let stop_reason = turn_ctx.assistant_message.stop_reason;
                 if stop_reason == mehh_ai::StopReason::PauseTurn {
@@ -1396,7 +1408,8 @@ impl AgentSession {
                     // finish_turn already recorded any semantic-break outcome
                     // for this turn (exactly once). Never record it again here;
                     // only record the ordinary outcome when finish_turn did not.
-                    let prev_using_worker = mgr.should_use_worker();
+                    let prev_using_worker =
+                        last_turn_was_worker.load(std::sync::atomic::Ordering::Acquire);
                     let already_recorded = mgr.semantic_outcome_recorded(turn_ctx.turn_index);
                     let is_repetition_break = is_empty_assistant || repetition_detected;
                     if !already_recorded {
@@ -1407,6 +1420,8 @@ impl AgentSession {
                     let active_provider = mgr.active_provider();
                     let current_key = mgr.active_api_key();
                     let next_using_worker = mgr.should_use_worker();
+                    last_turn_was_worker
+                        .store(next_using_worker, std::sync::atomic::Ordering::Release);
                     let switched = active_model.id != turn_ctx.assistant_message.model
                         || active_model.provider != turn_ctx.assistant_message.provider
                         || prev_using_worker != next_using_worker;

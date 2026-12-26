@@ -737,8 +737,14 @@ mod tests {
 
     #[tokio::test]
     async fn save_skill_validates_slug_frontmatter_sets_dirty_and_handles_missing_dirs() {
+        let env_lock = crate::ENV_MUTEX.lock().await;
         let dir = crate::TempTestDir::new("mem_skill_skill");
-        let (tool, _, skills_dirty) = make_tool(dir.path(), true, SandboxPolicy::WorkspaceWrite);
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &env_lock);
+        let (tool, _, skills_dirty) = make_tool(&ws, true, SandboxPolicy::WorkspaceWrite);
 
         // Bad slug rejected
         let mut bad_slug = Map::new();
@@ -773,7 +779,7 @@ mod tests {
             .expect("save_skill");
 
         assert!(skills_dirty.load(Ordering::Acquire));
-        let skills = crate::skills::load_skills_with_trust(dir.path(), true);
+        let skills = crate::skills::load_skills_with_trust(&ws, true);
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "verify-build");
         assert_eq!(skills[0].description, "Run fast build verification");

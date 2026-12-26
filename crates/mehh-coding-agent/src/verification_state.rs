@@ -136,6 +136,7 @@ fn code_path_in_cwd(path: &str, cwd: Option<&Path>) -> bool {
                 };
             }
         }
+        return false;
     }
     // Reject relative paths that escape above cwd via `..`.
     if has_escaping_parent_dir(p) {

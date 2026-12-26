@@ -2385,11 +2385,12 @@ fn scan_line_col_suffix(bytes: &[u8], pos: usize) -> Option<usize> {
 /// no pipelines/chaining/masking operators (`|`, `||`, `;`, `&&`, standalone `&`),
 /// newlines, command substitutions (`$(`), or backticks outside single quotes, and
 /// no unclosed quotes. Stderr/stdout redirects (`2>&1`, `>&2`, `&>`) are allowed.
-fn is_single_unmasked_shell_command(cmd: &str) -> bool {
+fn is_single_unmasked_shell_command(cmd: &str, dialect: mehh_execpolicy::ShellDialect) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
     }
+    let is_ps = dialect == mehh_execpolicy::ShellDialect::PowerShell;
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -2403,11 +2404,21 @@ fn is_single_unmasked_shell_command(cmd: &str) -> bool {
             i += 1;
             continue;
         }
-        if in_double && b == b'\\' && i + 1 < bytes.len() {
-            if matches!(bytes[i + 1], b'\\' | b'"' | b'$' | b'`') {
+        if is_ps {
+            if b == b'`' {
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
                 i += 2;
                 continue;
             }
+        } else if in_double
+            && b == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'\\' | b'"' | b'$' | b'`')
+        {
+            i += 2;
+            continue;
         }
         match b {
             b'\'' if !in_double => in_single = true,
@@ -2417,7 +2428,7 @@ fn is_single_unmasked_shell_command(cmd: &str) -> bool {
             b'|' | b';' if !in_double => return false,
             b'&' if !in_double => {
                 let prev_gt = i > 0 && bytes[i - 1] == b'>';
-                let next_gt = i + 1 < bytes.len() && bytes[i + 1] == b'>';
+                let next_gt = !is_ps && i + 1 < bytes.len() && bytes[i + 1] == b'>';
                 if !prev_gt && !next_gt {
                     return false;
                 }
@@ -2957,7 +2968,10 @@ fn apply_semantic_anti_loop_inner(
         let allow_family_reset = !is_ver_family
             && cmd_opt.is_some_and(|cmd| {
                 verification_class != Some(mehh_execpolicy::VerificationClass::PipedVerification)
-                    && is_single_unmasked_shell_command(cmd)
+                    && is_single_unmasked_shell_command(
+                        cmd,
+                        mehh_execpolicy::ShellDialect::for_tool(&ctx.tool_call.name),
+                    )
                     && !cmd.split_ascii_whitespace().any(|w| is_probe_word(&family, w))
             });
         if !allow_family_reset {
@@ -8455,14 +8469,18 @@ mod tests {
         assert!(fresh_outcome.content.is_none(), "direct pass must reset failure count");
 
         // Quoted shell metacharacters are still a single unmasked command.
-        assert!(is_single_unmasked_shell_command("echo \"a | b; c && d\""));
-        assert!(is_single_unmasked_shell_command("echo 'a || $(b) `c`'"));
-        assert!(is_single_unmasked_shell_command("cargo build 2>&1"));
-        assert!(!is_single_unmasked_shell_command("cargo test | tail"));
-        assert!(!is_single_unmasked_shell_command("cargo test || true"));
-        assert!(!is_single_unmasked_shell_command("cargo test\ntrue"));
-        assert!(!is_single_unmasked_shell_command("echo \"$(true)\""));
-        assert!(!is_single_unmasked_shell_command("cargo test &"));
+        assert!(is_single_unmasked_shell_command("echo \"a | b; c && d\"", mehh_execpolicy::ShellDialect::Posix));
+        assert!(is_single_unmasked_shell_command("echo 'a || $(b) `c`'", mehh_execpolicy::ShellDialect::Posix));
+        assert!(is_single_unmasked_shell_command("cargo build 2>&1", mehh_execpolicy::ShellDialect::Posix));
+        assert!(!is_single_unmasked_shell_command("cargo test | tail", mehh_execpolicy::ShellDialect::Posix));
+        assert!(!is_single_unmasked_shell_command("cargo test || true", mehh_execpolicy::ShellDialect::Posix));
+        assert!(!is_single_unmasked_shell_command("cargo test\ntrue", mehh_execpolicy::ShellDialect::Posix));
+        assert!(!is_single_unmasked_shell_command("echo \"$(true)\"", mehh_execpolicy::ShellDialect::Posix));
+        assert!(!is_single_unmasked_shell_command("cargo test &", mehh_execpolicy::ShellDialect::Posix));
+        assert!(is_single_unmasked_shell_command(r#"Get-Content "C:\dir\""#, mehh_execpolicy::ShellDialect::PowerShell));
+        assert!(!is_single_unmasked_shell_command(r#"mytool "C:\a\" ; true # ""#, mehh_execpolicy::ShellDialect::PowerShell));
+        assert!(is_single_unmasked_shell_command("Write-Host \"a`\" && b\"", mehh_execpolicy::ShellDialect::PowerShell));
+        assert!(!is_single_unmasked_shell_command("Write-Host $(whoami)", mehh_execpolicy::ShellDialect::PowerShell));
     }
 
     #[test]

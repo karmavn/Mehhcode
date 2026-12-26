@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -30,6 +31,17 @@ const SUBAGENT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Shorter grace for an explicit kill: the caller wants the child stopped
 /// now, so cleanup is best-effort before the loop future is dropped.
 const SUBAGENT_KILL_GRACE: Duration = Duration::from_millis(500);
+
+struct ChildPrepareNextTurnArgs<'a> {
+    budget: usize,
+    mode: &'a str,
+    lead_worker: Option<&'a Arc<Mutex<LeadWorkerManager>>>,
+    switch_auth_err: &'a Arc<Mutex<Option<String>>>,
+    child_cancel: &'a CancellationToken,
+    turn_policy: &'a Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
+    semantic: &'a ChildSemanticTracker,
+    initial_is_worker: bool,
+}
 
 /// Chooses a mode-appropriate default thinking level for subagents on reasoning models.
 pub(super) fn default_subagent_reasoning(
@@ -1206,6 +1218,10 @@ impl SubagentTool {
                 let before_deferred_targets = Arc::clone(&deferred_targets_map);
                 Box::pin(async move {
                     let tool_call_id = before_ctx.tool_call.id.clone();
+                    let mut deferred_target: Option<(
+                        String,
+                        serde_json::Map<String, serde_json::Value>,
+                    )> = None;
                     let (tool_name, inspect_args, is_read_only) =
                         if before_ctx.tool_call.name == "call_deferred_tool" {
                             if before_ctx.tool_call.arguments_error.is_some() {
@@ -1243,10 +1259,8 @@ impl SubagentTool {
                             match crate::tool_search::unwrap_deferred_call_target(cat, &before_ctx.args) {
                                 Ok(unwrapped) => {
                                     let ro = unwrapped.tool.is_safe_for_auto_approve(&unwrapped.args);
-                                    mehh_ai::lock_recover(&before_deferred_targets).insert(
-                                        tool_call_id.clone(),
-                                        (unwrapped.name.clone(), unwrapped.args.clone()),
-                                    );
+                                    deferred_target =
+                                        Some((unwrapped.name.clone(), unwrapped.args.clone()));
                                     (unwrapped.name, unwrapped.args, ro)
                                 }
                                 Err(reason) => {
@@ -1332,6 +1346,11 @@ impl SubagentTool {
                                 &before_prefix,
                             ));
                         }
+                    } else if !cancel.is_cancelled() {
+                        if let Some(target) = deferred_target {
+                            mehh_ai::lock_recover(&before_deferred_targets)
+                                .insert(tool_call_id.clone(), target);
+                        }
                     }
                     res
                 })
@@ -1409,29 +1428,25 @@ impl SubagentTool {
 
     fn build_prepare_next_turn_hook(
         &self,
-        budget: usize,
-        mode: &str,
-        lead_worker: Option<&Arc<Mutex<LeadWorkerManager>>>,
-        switch_auth_err: &Arc<Mutex<Option<String>>>,
-        child_cancel: &CancellationToken,
-        turn_policy: &Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
-        semantic: &ChildSemanticTracker,
+        args: ChildPrepareNextTurnArgs<'_>,
     ) -> mehh_agent::PrepareNextTurnHook {
-        let semantic_hook = Arc::clone(semantic);
-        let lw_hook = lead_worker.cloned();
+        let budget = args.budget;
+        let semantic_hook = Arc::clone(args.semantic);
+        let lw_hook = args.lead_worker.cloned();
         let api_key_cache_hook = self.api_key_cache.clone();
         let api_key_inflight_hook = self.api_key_inflight.clone();
         let auth_file_hook = self.auth_file.clone();
         let models_file_hook = self.models_file.clone();
-        let switch_auth_err_hook = switch_auth_err.clone();
-        let hook_cancel = child_cancel.clone();
-        let mode_for_hook = mode.to_string();
+        let switch_auth_err_hook = args.switch_auth_err.clone();
+        let hook_cancel = args.child_cancel.clone();
+        let mode_for_hook = args.mode.to_string();
         let usage_ledger_hook = self.usage_ledger.clone();
-        let turn_policy_hook = Arc::clone(turn_policy);
+        let turn_policy_hook = Arc::clone(args.turn_policy);
         let raw_profile_hook = self.harness_profile.unwrap_or_default();
         let auto_verify_hook = self.auto_verify;
         let l1_authority_hook = self.l1_authority;
         let merged_auto_verify_hook = self.merged_auto_verify;
+        let last_turn_was_worker = Arc::new(AtomicBool::new(args.initial_is_worker));
         Arc::new(move |turn_ctx, _cancel| {
             let lw_hook = lw_hook.clone();
             let api_key_cache_hook = api_key_cache_hook.clone();
@@ -1444,6 +1459,7 @@ impl SubagentTool {
             let usage_ledger_hook = usage_ledger_hook.clone();
             let turn_policy_hook = Arc::clone(&turn_policy_hook);
             let semantic_hook = Arc::clone(&semantic_hook);
+            let last_turn_was_worker = Arc::clone(&last_turn_was_worker);
             Box::pin(async move {
                 if turn_ctx.assistant_message.stop_reason == StopReason::PauseTurn {
                     return None;
@@ -1493,15 +1509,19 @@ impl SubagentTool {
                             );
                         }
                         if m.is_active() {
+                            let prev_is_worker = last_turn_was_worker.load(Ordering::Acquire);
+                            let next_is_worker = m.should_use_worker();
+                            last_turn_was_worker.store(next_is_worker, Ordering::Release);
                             let next_model = m.active_model();
                             if next_model.id != turn_ctx.assistant_message.model
                                 || next_model.provider != turn_ctx.assistant_message.provider
+                                || prev_is_worker != next_is_worker
                             {
                                 Some((
                                     next_model,
                                     m.active_provider(),
                                     m.active_api_key(),
-                                    m.should_use_worker(),
+                                    next_is_worker,
                                 ))
                             } else {
                                 None
@@ -1576,6 +1596,11 @@ impl SubagentTool {
         let mut history: Vec<Message> = Vec::new();
         let mut turns_used = 0usize;
         let switch_auth_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let mut current_is_worker = ctx.lead_worker.is_some_and(|lw| {
+            lw.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .should_use_worker()
+        });
 
         loop {
             let remaining = ctx
@@ -1590,13 +1615,16 @@ impl SubagentTool {
             // Soft landing (steer to finalize two turns before the cap)
             // plus per-turn Lead/Worker routing for this attempt.
             config.prepare_next_turn = Some(self.build_prepare_next_turn_hook(
-                attempt_budget,
-                ctx.mode,
-                ctx.lead_worker,
-                &switch_auth_err,
-                ctx.child_cancel,
-                ctx.turn_policy,
-                ctx.semantic,
+                ChildPrepareNextTurnArgs {
+                    budget: attempt_budget,
+                    mode: ctx.mode,
+                    lead_worker: ctx.lead_worker,
+                    switch_auth_err: &switch_auth_err,
+                    child_cancel: ctx.child_cancel,
+                    turn_policy: ctx.turn_policy,
+                    semantic: ctx.semantic,
+                    initial_is_worker: current_is_worker,
+                },
             ));
 
             if let Some(lw) = ctx.lead_worker {
@@ -1675,6 +1703,7 @@ impl SubagentTool {
                             }
                         };
                         if let Some(target) = rescue_target {
+                            let rescued_is_worker = target.3;
                             self.apply_lead_worker_target(
                                 target,
                                 ctx.mode,
@@ -1683,6 +1712,7 @@ impl SubagentTool {
                                 ctx.turn_policy,
                             )
                             .await?;
+                            current_is_worker = rescued_is_worker;
                             rescued = true;
                         }
                     }

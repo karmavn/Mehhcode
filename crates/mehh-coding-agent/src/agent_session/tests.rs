@@ -383,17 +383,22 @@ async fn prompt_content_forwards_user_blocks_with_image_to_agent_loop() {
     let _ = std::fs::remove_dir_all(temp_dir);
 }
 
-#[test]
-fn test_agent_session_reload_picks_up_new_skill_and_prompt_template_from_disk() {
+#[tokio::test]
+async fn test_agent_session_reload_picks_up_new_skill_and_prompt_template_from_disk() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
     let temp_dir =
         std::env::temp_dir().join(format!("agent_session_reload_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let home = temp_dir.join("home");
+    let ws = temp_dir.join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
 
     let mut session = AgentSession::new_with_trust(
-        temp_dir.clone(),
+        ws.clone(),
         faux_model(),
         Arc::new(mehh_ai::FauxProvider::default()),
-        SessionManager::in_memory(&temp_dir),
+        SessionManager::in_memory(&ws),
         Settings::default(),
         true,
     );
@@ -402,7 +407,7 @@ fn test_agent_session_reload_picks_up_new_skill_and_prompt_template_from_disk() 
     assert!(session.prompt_templates.is_empty());
 
     // Create a new skill on disk
-    let skill_dir = temp_dir.join(".agents").join("skills").join("calc");
+    let skill_dir = ws.join(".agents").join("skills").join("calc");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
         skill_dir.join("SKILL.md"),
@@ -411,7 +416,7 @@ fn test_agent_session_reload_picks_up_new_skill_and_prompt_template_from_disk() 
     .unwrap();
 
     // Create a prompt template on disk
-    let template_dir = temp_dir.join(".mehh").join("prompts");
+    let template_dir = ws.join(".mehh").join("prompts");
     std::fs::create_dir_all(&template_dir).unwrap();
     std::fs::write(template_dir.join("review.md"), "Please review this code.").unwrap();
 
@@ -423,6 +428,7 @@ fn test_agent_session_reload_picks_up_new_skill_and_prompt_template_from_disk() 
     assert_eq!(session.prompt_templates[0].name, "review");
     assert!(session.system_prompt.contains("calc"));
 
+    drop(_home_guard);
     let _ = std::fs::remove_dir_all(temp_dir);
 }
 
@@ -6012,13 +6018,19 @@ async fn summarization_target_prefers_worker_when_context_fits_and_falls_back_wh
 async fn proactive_pruning_truncates_old_large_tool_results_but_protects_last_4_messages() {
     use mehh_ai::{ToolCall, ToolResultContentBlock, ToolResultMessage};
 
+    let _env_lock = crate::ENV_MUTEX.lock().await;
     let dir = crate::TempTestDir::new("proactive_prune_old_results");
-    let session_path = dir.path().join("session.jsonl");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+    let session_path = ws.join("session.jsonl");
     let mut model = faux_model();
     // reserve_tokens = (24_000 / 5) = 4_800 -> proactive threshold = 19_200 tokens.
     model.context_window = 24_000;
 
-    let mut sm = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    let mut sm = SessionManager::open_file(&session_path, &ws).unwrap();
     let mk_tc = |id: &str| {
         let mut ast = mehh_ai::faux_assistant_message("call");
         ast.content.push(mehh_ai::AssistantContentBlock::ToolCall(ToolCall {
@@ -6133,7 +6145,7 @@ async fn proactive_pruning_truncates_old_large_tool_results_but_protects_last_4_
         mehh_ai::faux_assistant_message("Should not run LLM compaction if pruning suffices"),
     ]));
     let mut session = AgentSession::new_with_trust(
-        dir.path().to_path_buf(),
+        ws,
         model,
         faux.clone(),
         sm,
@@ -10601,6 +10613,87 @@ async fn dc_semantic_wired_lead_worker_rescue_once() {
         let lw = mehh_ai::lock_recover(&session.lead_worker);
         assert_eq!(lw.current_turn_in_prompt, 1);
     }
+}
+
+#[tokio::test]
+async fn dc_semantic_same_model_lead_worker_rescue_switches_call_kind() {
+    let dir = crate::TempTestDir::new("dc_sem_same_model_rescue");
+    let shared_model = mehh_ai::faux_standard_model();
+    let lead_provider = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("lead rescued"),
+    ]));
+    let worker_provider = Arc::new(FauxProvider::new());
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        shared_model.clone(),
+        lead_provider.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        true,
+    );
+    let ledger = session.enable_bench_meter();
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(shared_model.clone());
+        lw.worker_provider = Some(worker_provider);
+        lw.lead_turns = 0;
+        lw.rescue_turns = 2;
+    }
+    {
+        let mut anti = mehh_ai::lock_recover(&session.semantic_anti_loop);
+        for _ in 0..5 {
+            anti.observe("bash", "error: same failure", true, false);
+        }
+        assert!(anti.break_pending());
+    }
+
+    let (_u, _h, cfg) = session.prepare_prompt("go");
+    let active_policy = *mehh_ai::lock_recover(&session.turn_policy);
+    if !crate::tool_inspection::semantic_nudge_enabled(active_policy.anti_loop) {
+        return;
+    }
+    let finish_hook = cfg.finish_turn.expect("finish_turn hook");
+    let next_hook = cfg.prepare_next_turn.expect("prepare_next_turn hook");
+
+    let mut worker_ast = mehh_ai::AssistantMessage::empty_for_model(&shared_model);
+    worker_ast.stop_reason = mehh_ai::StopReason::ToolUse;
+    worker_ast
+        .content
+        .push(mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+            text: "worker failing".into(),
+            text_signature: None,
+        }));
+    let turn_ctx = mehh_agent::AgentTurnContext {
+        turn_index: 1,
+        messages: Arc::new(Vec::new()),
+        assistant_message: worker_ast,
+        tool_results: Vec::new(),
+    };
+    let decision = finish_hook(turn_ctx.clone(), CancellationToken::new()).await;
+    assert!(decision.is_some());
+    assert!(!mehh_ai::lock_recover(&session.lead_worker).should_use_worker());
+
+    let update = next_hook(turn_ctx, CancellationToken::new())
+        .await
+        .expect("same-model rescue from worker to lead must return provider update");
+    let next_provider = update.provider.expect("updated provider");
+    let ctx = mehh_ai::Context::default();
+    let mut stream = next_provider.stream(
+        &shared_model,
+        &ctx,
+        &mehh_ai::StreamOptions::default(),
+        CancellationToken::new(),
+    );
+    while stream.next().await.is_some() {}
+    let snap = ledger.snapshot();
+    assert!(
+        snap.contains_key(&crate::usage_ledger::CallKind::Main),
+        "rescued same-model turn must meter under CallKind::Main, got {snap:?}"
+    );
+    assert!(!snap.contains_key(&crate::usage_ledger::CallKind::Worker));
 }
 
 #[tokio::test]

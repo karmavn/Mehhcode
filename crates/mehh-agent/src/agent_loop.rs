@@ -271,9 +271,11 @@ pub async fn run_agent_loop(
             push_msg(make_mut_current(&mut current_messages), prompt.clone());
             push_msg(&mut new_messages, prompt);
         }
-        emit(AgentEvent::AgentEnd {
-            messages: clone_new_for_agent_end(&new_messages),
-        });
+        if on_event.is_some() {
+            emit(AgentEvent::AgentEnd {
+                messages: clone_new_for_agent_end(&new_messages),
+            });
+        }
         return new_messages;
     }
 
@@ -382,6 +384,7 @@ pub async fn run_agent_loop(
             let mut pending_gate_consumed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> =
                 None;
             let mut drained_user_messages: Vec<(PendingSource, Message)> = Vec::new();
+            let mut drained_emit_messages: Vec<Message> = Vec::new();
             let drained_new_len = new_messages.len();
             if !pending_messages.is_empty() {
                 let msgs_mut = make_mut_current(&mut current_messages);
@@ -393,12 +396,7 @@ pub async fn run_agent_loop(
                         }
                         PendingSource::Steering | PendingSource::FollowUp => false,
                     };
-                    emit(AgentEvent::MessageStart {
-                        message: msg.clone(),
-                    });
-                    emit(AgentEvent::MessageEnd {
-                        message: msg.clone(),
-                    });
+                    drained_emit_messages.push(msg.clone());
                     push_msg(msgs_mut, msg.clone());
                     if !is_gate {
                         push_msg(&mut new_messages, msg.clone());
@@ -499,6 +497,12 @@ pub async fn run_agent_loop(
                 );
                 break 'outer;
             }
+            for msg in drained_emit_messages {
+                emit(AgentEvent::MessageStart {
+                    message: msg.clone(),
+                });
+                emit(AgentEvent::MessageEnd { message: msg });
+            }
             drained_user_messages.clear();
             if let Some(flag) = pending_gate_consumed.take() {
                 flag.store(true, std::sync::atomic::Ordering::Release);
@@ -541,9 +545,11 @@ pub async fn run_agent_loop(
                     message: assistant_message,
                     tool_results: Vec::new(),
                 });
-                emit(AgentEvent::AgentEnd {
-                    messages: clone_new_for_agent_end(&new_messages),
-                });
+                if on_event.is_some() {
+                    emit(AgentEvent::AgentEnd {
+                        messages: clone_new_for_agent_end(&new_messages),
+                    });
+                }
                 return new_messages;
             }
 
@@ -601,9 +607,11 @@ pub async fn run_agent_loop(
                             message: error_msg,
                             tool_results,
                         });
-                        emit(AgentEvent::AgentEnd {
-                            messages: clone_new_for_agent_end(&new_messages),
-                        });
+                        if on_event.is_some() {
+                            emit(AgentEvent::AgentEnd {
+                                messages: clone_new_for_agent_end(&new_messages),
+                            });
+                        }
                         return new_messages;
                     }
 
@@ -663,9 +671,11 @@ pub async fn run_agent_loop(
                         message: error_msg,
                         tool_results,
                     });
-                    emit(AgentEvent::AgentEnd {
-                        messages: clone_new_for_agent_end(&new_messages),
-                    });
+                    if on_event.is_some() {
+                        emit(AgentEvent::AgentEnd {
+                            messages: clone_new_for_agent_end(&new_messages),
+                        });
+                    }
                     return new_messages;
                 }
                 has_more_tool_calls = true;
@@ -2510,6 +2520,16 @@ mod tests {
                     *gate_events.lock().unwrap(),
                     vec!["TurnStart", "MessageStart", "MessageEnd"],
                     "gate turn event sequence"
+                );
+            } else if matches!(case, "cancel_transform" | "cancel_prepare") {
+                assert!(
+                    !gate_events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|ev| *ev == "MessageStart" || *ev == "MessageEnd"),
+                    "cancelled pre-stream hook must not emit drained pending message events ({case}): {:?}",
+                    *gate_events.lock().unwrap()
                 );
             }
             let expected_assistant_turns = if matches!(
