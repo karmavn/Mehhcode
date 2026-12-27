@@ -167,6 +167,9 @@ async fn write_temp_exclusive(temp_path: &Path, bytes: &[u8]) -> Result<(), Stri
     file.flush()
         .await
         .map_err(|e| format!("Failed to flush temporary file: {e}"))?;
+    file.sync_all()
+        .await
+        .map_err(|e| format!("Failed to sync temporary file: {e}"))?;
     Ok(())
 }
 

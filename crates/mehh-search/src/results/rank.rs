@@ -12,6 +12,7 @@ use crate::query::{
     Freshness, QueryUnderstanding, RankingHints, SearchIntent, contains_concept, query_language,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
@@ -254,7 +255,8 @@ fn spam_penalty(result: &SearchResult) -> f64 {
 
 /// Weighted contributions before duplicate consolidation. The page factor
 /// discounts the first six terms, including adjustments to text coverage.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ScoreBreakdown {
     /// Engine weights fused with the result's position in each engine.
     pub position: f64,

@@ -615,6 +615,17 @@ fn a_named_specialised_source_is_asked_without_its_name() {
     let (_, routed_request) = searcher_with_crates.site_routes(&request, &[]).unwrap();
     assert_eq!(routed_request.query.query_text(), "serde");
 
+    let github = FakeEngine::build("github", &[crate::categories::REPOSITORIES], 1, false);
+    let searcher_with_github = searcher_for_routes(github);
+    let request = SearchRequest::new(query(
+        "tokio-rs tokio github",
+        &searcher_with_github.registry,
+    ));
+    let (routed, routed_request) = searcher_with_github.site_routes(&request, &[]).unwrap();
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].name(), "github");
+    assert_eq!(routed_request.query.query_text(), "tokio-rs tokio");
+
     let request = SearchRequest::new(query("steam engine history", &searcher.registry));
     assert!(searcher.site_routes(&request, &selected).is_none());
     let request = SearchRequest::new(query("arxiv", &searcher.registry));

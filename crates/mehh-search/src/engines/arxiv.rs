@@ -143,10 +143,6 @@ fn canonical_abs_url(id: &str) -> String {
     format!("https://arxiv.org/abs/{paper}")
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 #[derive(Default)]
 struct AtomEntry {
     title: String,

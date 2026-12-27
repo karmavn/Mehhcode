@@ -145,10 +145,6 @@ fn most_common(values: impl Iterator<Item = String>) -> Option<String> {
     ranked.into_iter().next().map(|(value, _)| value)
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

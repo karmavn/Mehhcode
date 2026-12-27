@@ -281,7 +281,7 @@ fn populate_walk_cache(cwd: &Path) -> Arc<Vec<CachedWalkEntry>> {
 /// Non-blocking `@file` completion lookup from the in-memory cache.
 /// Returns `(Some(matches), is_stale)` when cached, or `(None, true)` on a cold cache
 /// without touching the filesystem so callers on the UI loop never block.
-pub(crate) fn complete_file_paths_cached_only(
+pub fn complete_file_paths_cached_only(
     cwd: &Path,
     prefix: &str,
     limit: usize,
@@ -313,7 +313,7 @@ pub(crate) fn complete_file_paths_cached_only(
 }
 
 /// Spawns a deduplicated `spawn_blocking` workspace walk to warm `complete_file_paths` caches.
-pub(crate) fn spawn_warm_file_paths_cache<F>(cwd: PathBuf, on_done: F)
+pub fn spawn_warm_file_paths_cache<F>(cwd: PathBuf, on_done: F)
 where
     F: FnOnce() + Send + 'static,
 {

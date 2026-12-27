@@ -133,12 +133,12 @@ impl Searcher {
         selected: &[EngineHandle],
     ) -> Option<(Vec<EngineHandle>, SearchRequest)> {
         const ROUTABLE: &[&str] = &[
-            "it",
-            "repos",
-            "packages",
-            "q&a",
-            "science",
-            "scientific publications",
+            crate::categories::IT,
+            crate::categories::REPOSITORIES,
+            crate::categories::PACKAGES,
+            crate::categories::QA,
+            crate::categories::SCIENCE,
+            crate::categories::SCIENTIFIC_PUBLICATIONS,
         ];
         const MAX_ROUTED: usize = 2;
         if !request.is_general_search() {

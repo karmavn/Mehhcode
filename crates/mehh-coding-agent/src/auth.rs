@@ -225,10 +225,29 @@ fn resolve_stored_api_key(
         return Some(k);
     }
     let env_map = env?;
-    let primary_var = env_api_key_name(&provider.trim().to_ascii_lowercase());
+    let trimmed_provider = provider.trim();
+    if trimmed_provider.is_empty() {
+        return None;
+    }
+    let p = trimmed_provider.to_ascii_lowercase();
+    let primary_var = env_api_key_name(&p);
+    if primary_var != "API_KEY" {
+        if let Some(v) = env_map
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(primary_var))
+            .and_then(|(_, v)| non_empty_trimmed_key(Some(v.as_str())))
+        {
+            return Some(v);
+        }
+    }
+    let provider_prefix = format!("{}_", p.replace('-', "_").to_ascii_uppercase());
+    if provider_prefix == "_" {
+        return None;
+    }
+    let dynamic_api_key_var = format!("{provider_prefix}API_KEY");
     if let Some(v) = env_map
         .iter()
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case(primary_var))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(&dynamic_api_key_var))
         .and_then(|(_, v)| non_empty_trimmed_key(Some(v.as_str())))
     {
         return Some(v);
@@ -238,7 +257,11 @@ fn resolve_stored_api_key(
         .filter_map(|(k, v)| {
             let k_trim = k.trim();
             let v_trim = v.trim();
-            if k_trim.is_empty() || v_trim.is_empty() || !is_key_like_env_name(k_trim) {
+            if k_trim.is_empty()
+                || v_trim.is_empty()
+                || !is_key_like_env_name(k_trim)
+                || !k_trim.to_ascii_uppercase().starts_with(&provider_prefix)
+            {
                 None
             } else {
                 Some((k_trim, v_trim))
@@ -566,7 +589,7 @@ pub async fn remove_credential_async(
 
 /// Extracts an active API key or non-expired OAuth access token from a stored credential,
 /// falling back to the credential's `env` map when `key` is absent.
-pub(crate) fn extract_credential_api_key(
+pub fn extract_credential_api_key(
     cred: &StoredCredential,
     provider: &str,
     now_ms_val: i64,
@@ -1826,6 +1849,13 @@ mod tests {
             resolve_stored_api_key("custom", None, Some(&non_key_env)),
             None,
             "non-key env vars like BASE_URL/ENDPOINT/REGION must never be returned as API keys"
+        );
+
+        non_key_env.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-wrong".to_string());
+        assert_eq!(
+            resolve_stored_api_key("zai", None, Some(&non_key_env)),
+            None,
+            "env fallback must never pick another provider's key by alphabetical order"
         );
 
         non_key_env.insert("CUSTOM_API_KEY".to_string(), "sk-custom-ok".to_string());

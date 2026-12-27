@@ -9,13 +9,15 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
 use crate::evidence::{SourceDocument, UnionFind, bounded_documents};
 
 /// Why a group of sources was clustered together.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterReason {
     SameDomain,
@@ -25,7 +27,8 @@ pub enum ClusterReason {
 }
 
 /// One cluster of non-independent sources.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SourceCluster {
     pub cluster_id: usize,
     pub canonical_host: String,
@@ -34,7 +37,8 @@ pub struct SourceCluster {
 }
 
 /// Result of [`evaluate_independence`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct IndependenceReport {
     /// Sources analyzed, at most [`crate::evidence::MAX_DOCUMENTS`].
     pub total_sources: usize,

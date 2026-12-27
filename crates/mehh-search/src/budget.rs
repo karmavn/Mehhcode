@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Exact token counting and bounded payload checks shared by HTTP and MCP.
 
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PAYLOAD_TOKENS: usize = 64_000;
 
 /// A bundled BPE encoding used for exact payload budgets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum Tokenizer {
     #[serde(rename = "cl100k_base")]
     Cl100kBase,
@@ -88,7 +90,8 @@ fn clean_cut(text: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct TokenBudgetInfo {
     pub tokenizer: Tokenizer,
     pub max_tokens: usize,

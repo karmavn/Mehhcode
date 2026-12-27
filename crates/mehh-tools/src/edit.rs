@@ -15,7 +15,6 @@ use crate::core::text::{
     looks_like_echoed_anchors, normalize_crlf_cow, parse_line_anchor, split_bom,
     split_lines_with_offsets, LineSpan, MatchedReplacement,
 };
-pub use crate::core::text::normalize_for_fuzzy_match;
 use crate::undo_edit::{EditUndoStore, UNDO_UNAVAILABLE_WARNING};
 
 const MAX_DIFF_BYTES: usize = 64 * 1024;

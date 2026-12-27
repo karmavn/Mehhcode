@@ -19,6 +19,7 @@ pub mod stream;
 
 use std::time::Duration;
 
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,8 @@ pub const MIN_TOKENS: usize = 256;
 pub const MAX_TOKENS: usize = 64_000;
 
 /// How far a research run got.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ResearchStatus {
     #[default]
@@ -52,7 +54,8 @@ pub enum ResearchStatus {
 }
 
 /// One source gathered during research.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ResearchSource {
     pub url: String,
     pub title: String,
@@ -76,7 +79,8 @@ pub struct ResearchSource {
 }
 
 /// What a run spent against its budgets.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BudgetUsage {
     pub elapsed_ms: u64,
     /// Searches, page reads, site maps and LLM calls started. Internal engine
@@ -90,7 +94,8 @@ pub struct BudgetUsage {
 }
 
 /// The result of a research run.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ResearchReport {
     pub question: String,
     /// Sub-queries that were searched, follow-ups included.
@@ -134,7 +139,8 @@ pub struct ResearchReport {
 }
 
 /// Wire format of a streamed run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum StreamFormat {
     Sse,
@@ -152,7 +158,8 @@ impl StreamFormat {
 }
 
 /// A research request as callers send it; omitted limits use the settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct ResearchRequest {
     pub question: String,

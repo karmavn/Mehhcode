@@ -1,6 +1,8 @@
 # Dọn 11 file Rust: giảm code thừa, giữ hợp đồng của Mehhcode
 
-Ngày: 2026-12-25. Bản B sau review, chờ duyệt. [Kế hoạch triển khai](../plans/2026-12-25-rust-cleanup-balanced.md) là bản dự thảo để duyệt cùng thiết kế, chưa cho phép sửa source.
+> **Trạng thái:** Đã hoàn tất và merge vào `main` tại commit `2f168d1` (`merge: integrate 2026-12-25-rust-cleanup-balanced`). Tài liệu này được giữ làm hồ sơ thiết kế lịch sử; về sau phần TUI trong `mehh-coding-agent/src/interactive/` đã được tách thành crate `crates/mehh-interactive/`.
+
+Ngày: 2026-12-25. Bản B sau review. [Kế hoạch triển khai](../plans/2026-12-25-rust-cleanup-balanced.md) ghi nhận các bước đã thực thi và merge tại `2f168d1`.
 
 ## Mục tiêu và giới hạn
 

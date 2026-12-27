@@ -652,6 +652,10 @@ fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> String {
 }
 
 /// Unwrap the `url=` parameter of a redirect link (Bing News apiclick).
+pub fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
 pub fn unwrap_url_parameter(link: &str) -> String {
     let Some(index) = link.find("url=") else {
         return link.to_string();

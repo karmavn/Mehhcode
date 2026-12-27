@@ -1,5 +1,7 @@
 # Optimize Report (Rust CLI workspace only)
 
+> **Historical snapshot (2026-12-04):** Measured prior to the `pre-prune` trim and crate split. Since that snapshot, QuickJS codemode, non-target providers (keeping `anthropic`, `openai`, `openai_responses`, `faux`), and MCP HTTP transport were removed (see [SCOPE.md](SCOPE.md)), and `mehh-coding-agent/src/interactive/` + test helpers were split out into `mehh-interactive` and `mehh-test-support` (now 12 workspace crates total). Historical counts and latency numbers below describe the `2026-12-04` tree as measured.
+
 Scope confirmed with the user: the Rust CLI workspace (`crates/*`), not `landing/`. Mode: full audit + safe fixes.
 
 ## Summary

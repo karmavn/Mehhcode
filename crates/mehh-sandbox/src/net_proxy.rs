@@ -1237,13 +1237,21 @@ async fn resolve_and_validate_target(
                     "domain not in sandbox allowlist".to_string(),
                 ));
             }
-            if is_connect
-                && !policy.allowed_connect_ports.is_empty()
-                && !policy.allowed_connect_ports.contains(&port)
-            {
-                return Err(ResolveTargetError::PolicyBlocked(format!(
-                    "CONNECT port {port} is blocked by sandbox policy"
-                )));
+            if !policy.allowed_connect_ports.is_empty() {
+                let port_allowed = if is_connect {
+                    policy.allowed_connect_ports.contains(&port)
+                } else {
+                    // Plain HTTP allows port 80 by default even when `allowed_connect_ports`
+                    // defaults to `[443]`, plus any explicitly allowlisted port, while
+                    // blocking arbitrary non-HTTP ports via `Host` or absolute URLs.
+                    port == 80 || policy.allowed_connect_ports.contains(&port)
+                };
+                if !port_allowed {
+                    let kind = if is_connect { "CONNECT" } else { "HTTP" };
+                    return Err(ResolveTargetError::PolicyBlocked(format!(
+                        "{kind} port {port} is blocked by sandbox policy"
+                    )));
+                }
             }
         }
         NetworkMode::Full => {}
@@ -2000,5 +2008,53 @@ mod tests {
         drop(allow_lease);
         drop(deny_lease);
         drop(upstream);
+    }
+
+    #[tokio::test]
+    async fn plain_http_enforces_port_allowlist() {
+        use tokio::io::AsyncReadExt;
+
+        let proxy = SandboxNetworkProxy::start_tcp(ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["example.invalid".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = proxy.bind_addr().unwrap();
+
+        for req in [
+            "GET http://example.invalid:22/ HTTP/1.1\r\nHost: example.invalid:22\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.invalid:8080\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.contains("403 Forbidden"),
+                "non-allowlisted plain HTTP port must be blocked: {text}"
+            );
+            assert!(
+                text.contains("port") && text.contains("blocked by sandbox policy"),
+                "expected port policy reason, got: {text}"
+            );
+        }
+        assert_eq!(proxy.take_blocked_attempts().len(), 2);
+
+        // Standard plain HTTP port 80 proceeds past policy check to DNS (502/504, not 403).
+        let mut ok_client = TcpStream::connect(addr).await.unwrap();
+        ok_client
+            .write_all(b"GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
+            .await
+            .unwrap();
+        let mut ok_resp = Vec::new();
+        ok_client.read_to_end(&mut ok_resp).await.unwrap();
+        let ok_text = String::from_utf8_lossy(&ok_resp);
+        assert!(
+            ok_text.starts_with("HTTP/1.1 502") || ok_text.starts_with("HTTP/1.1 504"),
+            "port 80 on allowlisted domain must pass port check: {ok_text}"
+        );
     }
 }

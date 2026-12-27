@@ -114,10 +114,6 @@ impl Engine for Openstreetmap {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// Nominatim's name, falling back to the first part of display_name.
 fn place_title(item: &serde_json::Value) -> String {
     let name = json_str(item, "name");

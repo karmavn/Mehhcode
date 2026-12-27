@@ -271,7 +271,7 @@ pub async fn remove_discovered_provider_models_async(
 /// Adds or updates a custom OpenAI-compatible provider (e.g., Ollama / vLLM / proxy) in `models.json`.
 /// Validates custom provider IDs against empty values, reserved selector IDs,
 /// and path-traversal segments (`.`, `..`, leading/trailing `.`).
-pub(crate) fn is_valid_custom_provider_id(id: &str) -> bool {
+pub fn is_valid_custom_provider_id(id: &str) -> bool {
     !id.is_empty()
         && id != "__custom__"
         && !id.starts_with("__action:")
@@ -708,11 +708,12 @@ impl ModelRegistry {
 
             let validated_explicit_base = match explicit_base {
                 Some(raw_url) => {
+                    let safe_url = mehh_ai::http_safety::sanitize_url_for_error(raw_url);
                     let parsed = mehh_ai::http_safety::normalize_and_validate_http_url(raw_url)
                         .map_err(|err| {
                             anyhow::anyhow!(
                                 "Invalid baseUrl '{}' for provider '{}' in '{}': {err}",
-                                raw_url,
+                                safe_url,
                                 provider_trimmed,
                                 path.display()
                             )
@@ -724,7 +725,7 @@ impl ModelRegistry {
                     .map_err(|err| {
                         anyhow::anyhow!(
                             "Unsafe baseUrl '{}' for provider '{}' in '{}': {err}",
-                            raw_url,
+                            safe_url,
                             provider_trimmed,
                             path.display()
                         )
@@ -1778,9 +1779,10 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
+            let err = ModelRegistry::load_with_path(&path).unwrap_err();
             assert!(
-                ModelRegistry::load_with_path(&path).is_err(),
-                "must reject unsafe/malformed baseUrl '{bad_url}'"
+                !err.to_string().contains("user:pass"),
+                "error for '{bad_url}' must not leak embedded credentials: {err}"
             );
         }
 

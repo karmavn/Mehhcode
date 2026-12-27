@@ -121,10 +121,6 @@ impl Engine for Photon {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 fn number(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Number(number) => number.to_string(),

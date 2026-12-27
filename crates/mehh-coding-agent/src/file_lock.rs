@@ -173,7 +173,7 @@ pub(crate) fn acquire_file_lock(path: &Path) -> anyhow::Result<SyncFileLockGuard
 }
 
 /// Runs `f` while holding an exclusive in-process + OS file lock on `<path>.lock`.
-pub(crate) fn with_file_lock<T>(
+pub fn with_file_lock<T>(
     path: &Path,
     f: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {

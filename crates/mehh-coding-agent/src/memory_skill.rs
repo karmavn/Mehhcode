@@ -254,48 +254,51 @@ fn execute_save_memory(
     action: SaveMemoryAction,
 ) -> Result<String, String> {
     let target_file = prepare_safe_target_file(cwd, &[".mehh"], "MOIM.md")?;
-    let existing = read_existing_moim(&target_file)?;
-    let (preamble, mut sections) = parse_moim_sections(&existing);
+    crate::file_lock::with_file_lock(&target_file, || {
+        let existing = read_existing_moim(&target_file).map_err(anyhow::Error::msg)?;
+        let (preamble, mut sections) = parse_moim_sections(&existing);
 
-    let verb = match action {
-        SaveMemoryAction::Upsert { content, evidence } => {
-            let entry = format!("{content}\n\n_Evidence: {evidence}_");
-            if let Some((_, existing_body)) = sections
-                .iter_mut()
-                .find(|(h, _)| h.trim().eq_ignore_ascii_case(section))
-            {
-                *existing_body = entry;
-                "updated"
-            } else {
-                sections.push((section.to_string(), entry));
-                "added"
+        let verb = match action {
+            SaveMemoryAction::Upsert { content, evidence } => {
+                let entry = format!("{content}\n\n_Evidence: {evidence}_");
+                if let Some((_, existing_body)) = sections
+                    .iter_mut()
+                    .find(|(h, _)| h.trim().eq_ignore_ascii_case(section))
+                {
+                    *existing_body = entry;
+                    "updated"
+                } else {
+                    sections.push((section.to_string(), entry));
+                    "added"
+                }
             }
-        }
-        SaveMemoryAction::Delete => {
-            let prev_len = sections.len();
-            sections.retain(|(h, _)| !h.trim().eq_ignore_ascii_case(section));
-            if sections.len() == prev_len {
-                return Err(format!("Section '{section}' not found in MOIM.md"));
+            SaveMemoryAction::Delete => {
+                let prev_len = sections.len();
+                sections.retain(|(h, _)| !h.trim().eq_ignore_ascii_case(section));
+                if sections.len() == prev_len {
+                    anyhow::bail!("Section '{section}' not found in MOIM.md");
+                }
+                "deleted"
             }
-            "deleted"
-        }
-    };
+        };
 
-    let rendered = render_moim(&preamble, &sections);
-    if rendered.len() > MAX_MOIM_BYTES {
-        return Err(format!(
-            "MOIM.md would be {} bytes, exceeding MAX_MOIM_BYTES ({MAX_MOIM_BYTES}). Use action='delete' to prune obsolete sections before saving.",
+        let rendered = render_moim(&preamble, &sections);
+        if rendered.len() > MAX_MOIM_BYTES {
+            anyhow::bail!(
+                "MOIM.md would be {} bytes, exceeding MAX_MOIM_BYTES ({MAX_MOIM_BYTES}). Use action='delete' to prune obsolete sections before saving.",
+                rendered.len()
+            );
+        }
+
+        crate::settings::write_file_atomic(&target_file, rendered.as_bytes(), false)
+            .map_err(|e| anyhow::anyhow!("Failed writing MOIM.md: {e}"))?;
+
+        Ok(format!(
+            "Memory section '{section}' {verb} in .mehh/MOIM.md ({} bytes / {MAX_MOIM_BYTES} max).",
             rendered.len()
-        ));
-    }
-
-    crate::settings::write_file_atomic(&target_file, rendered.as_bytes(), false)
-        .map_err(|e| format!("Failed writing MOIM.md: {e}"))?;
-
-    Ok(format!(
-        "Memory section '{section}' {verb} in .mehh/MOIM.md ({} bytes / {MAX_MOIM_BYTES} max).",
-        rendered.len()
-    ))
+        ))
+    })
+    .map_err(|e| format!("{e:#}"))
 }
 
 fn execute_save_skill(
@@ -816,5 +819,41 @@ mod tests {
             .expect("global save_skill must succeed under DangerFullAccess");
         assert!(home.join(".mehh/agent/skills/global-helper/SKILL.md").is_file());
         assert!(dirty_full.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn concurrent_save_memory_preserves_all_sections_under_file_lock() {
+        let dir = crate::TempTestDir::new("mem_skill_concurrent");
+        let ws = dir.path().to_path_buf();
+        std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+
+        let n = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let ws_i = ws.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                execute_save_memory(
+                    &ws_i,
+                    &format!("Section {i}"),
+                    SaveMemoryAction::Upsert {
+                        content: format!("Rule {i}"),
+                        evidence: format!("file_{i}.rs:1"),
+                    },
+                )
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let body = std::fs::read_to_string(ws.join(".mehh").join("MOIM.md")).unwrap();
+        for i in 0..n {
+            assert!(
+                body.contains(&format!("## Section {i}")),
+                "lost concurrent MOIM section {i} in:\n{body}"
+            );
+        }
     }
 }

@@ -577,42 +577,6 @@ async fn read_text_streaming(
 }
 
 #[cfg(test)]
-async fn read_reader_bounded<R: tokio::io::AsyncRead + Unpin>(
-    reader: R,
-    max_bytes: u64,
-    path_str: &str,
-    is_image: bool,
-) -> Result<Vec<u8>, String> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    reader
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| {
-            if is_image {
-                format!("Failed to read image file {}: {}", path_str, e)
-            } else {
-                format!("Failed to read {}: {}", path_str, e)
-            }
-        })?;
-    if buf.len() as u64 > max_bytes {
-        return Err(if is_image {
-            format!(
-                "Image file {} is too large (exceeds {} byte limit)",
-                path_str, max_bytes
-            )
-        } else {
-            format!(
-                "File {} is too large (exceeds {} byte limit)",
-                path_str, max_bytes
-            )
-        });
-    }
-    Ok(buf)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -694,17 +658,6 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert_eq!(txt, "");
-
-        let data = b"virtual-proc-content";
-        let ok = read_reader_bounded(&data[..], 64, "/proc/mock", false)
-            .await
-            .unwrap();
-        assert_eq!(ok, data);
-
-        let err = read_reader_bounded(&data[..], 5, "/proc/mock", false)
-            .await
-            .unwrap_err();
-        assert!(err.contains("too large"), "got: {err}");
     }
 
     #[tokio::test]

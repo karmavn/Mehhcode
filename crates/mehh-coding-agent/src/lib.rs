@@ -10,9 +10,8 @@ pub mod compaction;
 pub mod context_prune;
 pub mod file_args;
 pub mod file_complete;
-pub(crate) mod file_lock;
+pub mod file_lock;
 pub mod harness_policy;
-pub mod interactive;
 pub mod lead_worker;
 pub mod load_skill;
 pub mod mcp_manager;
@@ -35,14 +34,13 @@ pub mod tool_inspection;
 pub mod tool_search;
 pub mod trust;
 pub mod usage_ledger;
-mod verification_state;
+pub mod verification_state;
 
 pub use agent_session::*;
 pub use audit::*;
 pub use auth::*;
 #[cfg(unix)]
 pub use mehh_sandbox::run_linux_uds_bridge;
-pub use mehh_tui::suggest_closest;
 pub use mehh_sandbox::{register_sandbox_bridge_exe, SANDBOX_BRIDGE_FLAG};
 pub use mehh_sandbox::{
     normalize_domain_pattern, probe_status_for_sandbox_config,
@@ -56,7 +54,6 @@ pub use context_prune::*;
 pub use file_args::*;
 pub use file_complete::*;
 pub use harness_policy::*;
-pub use interactive::*;
 pub use lead_worker::*;
 pub use load_skill::*;
 pub use mcp_manager::*;
@@ -87,99 +84,7 @@ pub(crate) use mehh_ai::user_home_dir;
 
 /// Serializes tests that mutate process-global environment variables.
 #[cfg(test)]
-pub(crate) static ENV_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-#[cfg(test)]
-pub(crate) struct TempTestDir(std::path::PathBuf);
-
-#[cfg(test)]
-impl TempTestDir {
-    pub(crate) fn new(prefix: &str) -> Self {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "mehh_ca_test_{prefix}_{}_{}",
-            std::process::id(),
-            id
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// RAII guard redirecting `USERPROFILE` and `HOME` (and clearing `HOMEDRIVE`/`HOMEPATH`)
-/// for tests holding [`ENV_MUTEX`].
-#[cfg(test)]
-pub(crate) struct HomeGuard {
-    prev_userprofile: Option<std::ffi::OsString>,
-    prev_home: Option<std::ffi::OsString>,
-    prev_homedrive: Option<std::ffi::OsString>,
-    prev_homepath: Option<std::ffi::OsString>,
-}
-
-#[cfg(test)]
-impl HomeGuard {
-    /// Redirects `USERPROFILE` and `HOME` to `path` while holding `crate::ENV_MUTEX`.
-    pub(crate) fn enter(
-        path: &std::path::Path,
-        _lock: &tokio::sync::MutexGuard<'_, ()>,
-    ) -> Self {
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        let prev_home = std::env::var_os("HOME");
-        let prev_homedrive = std::env::var_os("HOMEDRIVE");
-        let prev_homepath = std::env::var_os("HOMEPATH");
-        // SAFETY: Caller holds `crate::ENV_MUTEX` for the lifetime of this guard.
-        unsafe {
-            std::env::set_var("USERPROFILE", path);
-            std::env::set_var("HOME", path);
-            std::env::remove_var("HOMEDRIVE");
-            std::env::remove_var("HOMEPATH");
-        }
-        Self {
-            prev_userprofile,
-            prev_home,
-            prev_homedrive,
-            prev_homepath,
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        // SAFETY: Guard stays within the `crate::ENV_MUTEX` lock scope.
-        unsafe {
-            match self.prev_userprofile.take() {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-            match self.prev_home.take() {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match self.prev_homedrive.take() {
-                Some(v) => std::env::set_var("HOMEDRIVE", v),
-                None => std::env::remove_var("HOMEDRIVE"),
-            }
-            match self.prev_homepath.take() {
-                Some(v) => std::env::set_var("HOMEPATH", v),
-                None => std::env::remove_var("HOMEPATH"),
-            }
-        }
-    }
-}
+pub(crate) use mehh_test_support::{ENV_MUTEX, HomeGuard, TempTestDir};
 
 #[cfg(test)]
 mod tests {
@@ -634,7 +539,7 @@ mod tests {
             }
         }
 
-        // 1 mcp__* tool (<= DEFERRED_MCP_TOOL_THRESHOLD) is exposed eagerly
+        // 1 mcp__* tool (< DEFERRED_MCP_TOOL_COUNT_THRESHOLD) is exposed eagerly
         session.enable_mcp_tools(vec![Arc::new(DummyTool)]);
         assert_eq!(session.tools().len(), initial_count + 1);
         let eager_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();

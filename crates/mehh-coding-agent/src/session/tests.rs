@@ -2189,9 +2189,21 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
 
     // 5. Symlink inside session_dir pointing to ~/.mehh/agent/auth.json must be rejected.
     #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(&auth_jsonl, default_sess_dir.join("sneaky.jsonl")).is_ok();
+    let link_res = std::os::unix::fs::symlink(&auth_jsonl, default_sess_dir.join("sneaky.jsonl"));
     #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_file(&auth_jsonl, default_sess_dir.join("sneaky.jsonl")).is_ok();
+    let link_res = std::os::windows::fs::symlink_file(&auth_jsonl, default_sess_dir.join("sneaky.jsonl"));
+    let linked = match link_res {
+        Ok(()) => true,
+        Err(e) => {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix: {e}");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (session symlink auth check): cannot create symlink ({e})");
+                false
+            }
+        }
+    };
     if linked {
         assert!(
             SessionManager::open_session_checked(
@@ -2231,9 +2243,21 @@ fn audit_list_and_latest_session_skip_symlink_entries_and_clone_lazy_empty() {
 
     let link_file = sess_dir.join("leak.jsonl");
     #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(&outside_file, &link_file).is_ok();
+    let link_res = std::os::unix::fs::symlink(&outside_file, &link_file);
     #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_file(&outside_file, &link_file).is_ok();
+    let link_res = std::os::windows::fs::symlink_file(&outside_file, &link_file);
+    let linked = match link_res {
+        Ok(()) => true,
+        Err(e) => {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix: {e}");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (audit_list_and_latest_session_skip_symlink_entries): cannot create symlink ({e})");
+                false
+            }
+        }
+    };
     if linked {
         let listed = list_sessions_in_dir(&sess_dir).unwrap();
         assert_eq!(listed.len(), 1);

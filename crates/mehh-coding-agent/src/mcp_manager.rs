@@ -29,13 +29,13 @@ pub struct McpRefreshReport {
 }
 
 /// Snapshot of a connected MCP server needed to fetch its tools off-manager without borrowing `&mut McpManager`.
-pub(crate) struct McpToolRefreshTarget {
-    pub(crate) name: String,
-    pub(crate) client: Arc<McpClient>,
-    pub(crate) timeout: Duration,
+pub struct McpToolRefreshTarget {
+    pub name: String,
+    pub client: Arc<McpClient>,
+    pub timeout: Duration,
 }
 
-pub(crate) type McpFetchedServerTools =
+pub type McpFetchedServerTools =
     Vec<(String, Arc<McpClient>, anyhow::Result<Vec<McpToolInfo>>)>;
 
 /// Snapshot of a single server configuration scheduled for background reconnection.
@@ -264,6 +264,8 @@ async fn compute_mcp_roots_shared(cwd: PathBuf) -> Arc<Vec<McpRoot>> {
         .unwrap_or_else(|_| Arc::new(build_mcp_roots(&cwd_fallback)))
 }
 
+type AdaptedServerTools = (Vec<Arc<dyn AgentTool>>, Vec<(String, String)>);
+
 impl McpManager {
     /// Loads MCP configs from disk (`~/.mehh/agent/mcp.json` and, only when `trusted` is true,
     /// `<cwd>/.mehh/mcp.json`) and attempts connection to each enabled stdio server.
@@ -286,12 +288,12 @@ impl McpManager {
         Ok(Self::connect_with_configs_and_sandbox(cwd, configs, trusted, Some(sandbox_config)).await)
     }
 
-    /// Connects to an already-loaded map of MCP server configs.
+    /// Connects to an already-loaded map of MCP server configs (fail-closed: `trusted = false`).
     pub async fn connect_with_configs(
         cwd: &Path,
         configs: HashMap<String, McpServerConfig>,
     ) -> Self {
-        Self::connect_with_configs_and_sandbox(cwd, configs, true, None).await
+        Self::connect_with_configs_and_sandbox(cwd, configs, false, None).await
     }
 
     /// Connects to preloaded MCP configs with explicit trust and optional shared sandbox config.
@@ -380,35 +382,21 @@ impl McpManager {
             };
             match res {
                 Ok((client, tool_infos)) => {
-                    let dirty = mgr.tools_dirty.clone();
-                    client.on_notification(
-                        "notifications/tools/list_changed",
-                        Arc::new(move |_params| {
-                            dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }),
-                    );
+                    mgr.attach_tools_changed_hook(&client);
                     let timeout = mgr
                         .configs
                         .get(&name)
                         .and_then(|c| c.effective_timeout_ms())
                         .map(Duration::from_millis);
-                    let raw_names: Vec<String> =
-                        tool_infos.iter().map(|t| t.name.clone()).collect();
-                    let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
+                    let (adapted, pairs) = Self::adapt_server_tools_with_raw(
                         &name,
-                        tool_infos,
                         &client,
+                        tool_infos,
                         &mut used_names,
                         timeout,
                     );
-                    let pairs = adapted
-                        .iter()
-                        .zip(raw_names)
-                        .map(|(t, raw)| (t.name().to_string(), raw))
-                        .collect();
                     let tool_count = adapted.len();
-                    mgr.server_tools.insert(name.clone(), adapted);
-                    mgr.server_tool_raw_names.insert(name.clone(), pairs);
+                    mgr.store_adapted_server_tools(name.clone(), adapted, pairs);
                     mgr.clients.push((name.clone(), client));
                     mgr.summaries.push(McpConnectionSummary {
                         server: name,
@@ -648,7 +636,7 @@ impl McpManager {
     }
 
     /// Snapshots connected clients and per-server timeouts for off-thread tool fetching.
-    pub(crate) fn snapshot_tool_refresh_targets(&self) -> Vec<McpToolRefreshTarget> {
+    pub fn snapshot_tool_refresh_targets(&self) -> Vec<McpToolRefreshTarget> {
         self.clients
             .iter()
             .map(|(name, client)| {
@@ -668,7 +656,7 @@ impl McpManager {
     }
 
     /// Fetches updated tool lists for the snapshotted servers without borrowing `McpManager`.
-    pub(crate) async fn fetch_server_tools_snapshot(
+    pub async fn fetch_server_tools_snapshot(
         targets: Vec<McpToolRefreshTarget>,
     ) -> McpFetchedServerTools {
         let futs = targets.into_iter().map(|t| async move {
@@ -686,7 +674,7 @@ impl McpManager {
     }
 
     /// Applies fetched server tools onto this manager, returning whether tools changed and any errors.
-    pub(crate) fn apply_fetched_server_tools(
+    pub fn apply_fetched_server_tools(
         &mut self,
         results: McpFetchedServerTools,
     ) -> McpRefreshReport {
@@ -707,23 +695,15 @@ impl McpManager {
                         .get(&name)
                         .and_then(|c| c.effective_timeout_ms())
                         .map(Duration::from_millis);
-                    let raw_names: Vec<String> =
-                        new_tools.iter().map(|t| t.name.clone()).collect();
-                    let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
+                    let (adapted, pairs) = Self::adapt_server_tools_with_raw(
                         &name,
-                        new_tools,
                         &client,
+                        new_tools,
                         &mut used,
                         timeout,
                     );
                     if !Self::adapted_tools_match(self.server_tools.get(&name), &adapted) {
-                        let pairs = adapted
-                            .iter()
-                            .zip(raw_names)
-                            .map(|(t, raw)| (t.name().to_string(), raw))
-                            .collect();
-                        self.server_tools.insert(name.clone(), adapted);
-                        self.server_tool_raw_names.insert(name, pairs);
+                        self.store_adapted_server_tools(name, adapted, pairs);
                         changed = true;
                     }
                 }
@@ -820,30 +800,57 @@ impl McpManager {
         });
     }
 
-    #[cfg(test)]
-    pub(crate) fn attach_client_for_test(
-        &mut self,
+    fn attach_tools_changed_hook(&self, client: &McpClient) {
+        let dirty = self.tools_dirty.clone();
+        client.on_notification(
+            "notifications/tools/list_changed",
+            Arc::new(move |_params| {
+                dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+    }
+
+    fn adapt_server_tools_with_raw(
         name: &str,
-        client: Arc<McpClient>,
-        tool_infos: Vec<mehh_mcp::McpToolInfo>,
-    ) {
-        let mut used = self.names_used_by_other_servers(Some(name));
+        client: &Arc<McpClient>,
+        tool_infos: Vec<McpToolInfo>,
+        used_names: &mut HashSet<String>,
+        timeout: Option<Duration>,
+    ) -> AdaptedServerTools {
         let raw_names: Vec<String> = tool_infos.iter().map(|t| t.name.clone()).collect();
         let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
-            name,
-            tool_infos,
-            &client,
-            &mut used,
-            None,
+            name, tool_infos, client, used_names, timeout,
         );
         let pairs = adapted
             .iter()
             .zip(raw_names)
             .map(|(t, raw)| (t.name().to_string(), raw))
             .collect();
+        (adapted, pairs)
+    }
+
+    fn store_adapted_server_tools(
+        &mut self,
+        name: String,
+        adapted: Vec<Arc<dyn AgentTool>>,
+        pairs: Vec<(String, String)>,
+    ) {
+        self.server_tools.insert(name.clone(), adapted);
+        self.server_tool_raw_names.insert(name, pairs);
+    }
+
+    #[doc(hidden)]
+    pub fn attach_client_for_test(
+        &mut self,
+        name: &str,
+        client: Arc<McpClient>,
+        tool_infos: Vec<mehh_mcp::McpToolInfo>,
+    ) {
+        let mut used = self.names_used_by_other_servers(Some(name));
+        let (adapted, pairs) =
+            Self::adapt_server_tools_with_raw(name, &client, tool_infos, &mut used, None);
         let tool_count = adapted.len();
-        self.server_tools.insert(name.to_string(), adapted);
-        self.server_tool_raw_names.insert(name.to_string(), pairs);
+        self.store_adapted_server_tools(name.to_string(), adapted, pairs);
         self.clients.push((name.to_string(), client));
         self.upsert_summary_in_order(McpConnectionSummary {
             server: name.to_string(),
@@ -1020,31 +1027,18 @@ impl McpManager {
                 )
             }
             McpReconnectTargetResult::Connected { client, tool_infos } => {
-                let dirty = self.tools_dirty.clone();
-                client.on_notification(
-                    "notifications/tools/list_changed",
-                    Arc::new(move |_params| {
-                        dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }),
-                );
+                self.attach_tools_changed_hook(&client);
                 let mut used = self.names_used_by_other_servers(Some(name));
                 let timeout = cfg.effective_timeout_ms().map(Duration::from_millis);
-                let raw_names: Vec<String> = tool_infos.iter().map(|t| t.name.clone()).collect();
-                let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
+                let (adapted, pairs) = Self::adapt_server_tools_with_raw(
                     name,
-                    tool_infos,
                     &client,
+                    tool_infos,
                     &mut used,
                     timeout,
                 );
-                let pairs = adapted
-                    .iter()
-                    .zip(raw_names)
-                    .map(|(t, raw)| (t.name().to_string(), raw))
-                    .collect();
                 let tool_count = adapted.len();
-                self.server_tools.insert(name.to_string(), adapted);
-                self.server_tool_raw_names.insert(name.to_string(), pairs);
+                self.store_adapted_server_tools(name.to_string(), adapted, pairs);
                 let old_client = if let Some(pos) = self.clients.iter().position(|(n, _)| n == name)
                 {
                     Some(std::mem::replace(&mut self.clients[pos].1, client))
@@ -1191,6 +1185,28 @@ mod tests {
         assert!(mgr.tools().is_empty());
         assert!(mgr.summaries().is_empty());
         assert!(mgr.configured_server_names().is_empty());
+        mgr.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn connect_with_configs_defaults_to_untrusted() {
+        let temp_dir = crate::TempTestDir::new("mcp_mgr_untrusted");
+        let mut configs = HashMap::new();
+        configs.insert(
+            "stdio_srv".to_string(),
+            McpServerConfig {
+                enabled: Some(false),
+                command: Some("echo".to_string()),
+                defer_loading: Some(false),
+                always_load_tools: Some(vec!["tool_a".to_string()]),
+                ..Default::default()
+            },
+        );
+        let mgr = McpManager::connect_with_configs(temp_dir.path(), configs).await;
+        assert!(!mgr.trusted, "connect_with_configs must default to untrusted");
+        let policy = mgr.deferral_policy();
+        assert!(policy.force_eager_tools.is_empty());
+        assert!(policy.always_load_tools.is_empty());
         mgr.close_all().await;
     }
 

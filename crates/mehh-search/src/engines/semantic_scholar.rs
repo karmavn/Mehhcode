@@ -104,10 +104,6 @@ impl Engine for SemanticScholar {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// The paper URL, falling back to the DOI and finally to the Semantic Scholar
 /// landing page for the paper id.
 fn paper_url(item: &serde_json::Value) -> String {

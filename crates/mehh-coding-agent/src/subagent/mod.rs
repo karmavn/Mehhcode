@@ -472,7 +472,7 @@ impl SubagentTool {
                 "mode": {
                     "type": "string",
                     "enum": ["research", "coding", "review", "planner", "evaluator"],
-                    "description": "Execution mode: 'research' (read-only code & doc search), 'coding' (full editing & tests, recursion disabled), 'review' (read-only code review), 'planner' (read-only Sprint Contract & implementation plan), 'evaluator' (read-only + shell test verification without file edits)."
+                    "description": "Execution mode: 'research' (read-only code & doc search), 'coding' (full editing & tests, recursion disabled), 'review' (read-only code review), 'planner' (read-only Sprint Contract & implementation plan), 'evaluator' (read-only tools + full shell execution for tests/verification; shell commands are not sandboxed read-only and rely on session permissions + prompt instructions not to edit files)."
                 },
                 "tasks": {
                     "type": "array",
@@ -616,7 +616,7 @@ impl SubagentTool {
     /// - `Guided`: preserves the full mode toolset from `filter_tools_for_mode`.
     /// - `Minimal`:
     ///   - `coding`: `read`, `edit`, `write`, plus active shell (`bash` or `powershell`)
-    ///   - `evaluator`: `read`, plus active shell (`bash` or `powershell`)
+    ///   - `evaluator`: `read`, plus active shell (`bash` or `powershell`; not sandboxed read-only)
     ///   - `research` / `review` / `planner`: `read`, `grep`, `find`, `ls`
     pub fn tools_for_policy(
         &self,

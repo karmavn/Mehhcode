@@ -92,7 +92,7 @@ pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<St
 }
 
 /// Returns true for symlink/reparse-point metadata (including Windows NTFS junctions).
-pub(crate) fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
+pub fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

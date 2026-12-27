@@ -150,13 +150,16 @@ fn emit_chunks(
     if token_count > hard_cap {
         if overlap > 0 {
             emit_chunks(markdown, &blocks[overlap..], 0, hard_cap, tokenizer, chunks);
-        } else {
+            return;
+        }
+        if blocks.len() > 1 {
             let mid = blocks.len() / 2;
-            debug_assert!(mid > 0, "single units must fit");
             emit_chunks(markdown, &blocks[..mid], 0, hard_cap, tokenizer, chunks);
             emit_chunks(markdown, &blocks[mid..], 0, hard_cap, tokenizer, chunks);
+            return;
         }
-        return;
+        // Single unit over the cap (`split_oversized` should prevent this):
+        // emit it as-is instead of recursing forever on `mid == 0`.
     }
     let index = chunks.len();
     let kind = if blocks.iter().all(|block| block.kind == first.kind) {
@@ -537,5 +540,39 @@ fn fit_token_span(
             fit_token_span(text, start, start + mid, cap, tokenizer, emit);
             fit_token_span(text, start + mid, end, cap, tokenizer, emit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_chunks_single_oversized_unit_does_not_recurse_forever() {
+        // `split_oversized` is supposed to guarantee single units fit the
+        // cap; if that invariant is ever broken, `mid == 0` must not turn
+        // into unbounded recursion.
+        let markdown = "a ".repeat(500);
+        let blocks = vec![Unit {
+            byte_start: 0,
+            byte_end: markdown.len(),
+            heading_path: Arc::from([]),
+            kind: ChunkKind::Prose,
+            token_count: 9999,
+            heading_end: 0,
+            char_start: 0,
+            char_end: markdown.chars().count(),
+            heading: false,
+        }];
+        let mut chunks = Vec::new();
+        emit_chunks(
+            &markdown,
+            &blocks,
+            0,
+            10,
+            Tokenizer::Cl100kBase,
+            &mut chunks,
+        );
+        assert_eq!(chunks.len(), 1);
     }
 }

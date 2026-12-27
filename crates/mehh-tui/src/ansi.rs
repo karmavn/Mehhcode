@@ -652,12 +652,6 @@ impl AnsiCodeTracker {
         res
     }
 
-    pub fn get_line_end_reset(&self) -> String {
-        let mut res = String::new();
-        self.write_line_end_reset(&mut res);
-        res
-    }
-
     pub fn has_active_codes(&self) -> bool {
         self.bold
             || self.dim

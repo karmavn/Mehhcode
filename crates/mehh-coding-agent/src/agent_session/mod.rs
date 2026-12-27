@@ -11,7 +11,7 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use prompt::last_working_checklist_in_messages;
-pub(crate) use compaction::provider_allows_missing_api_key;
+pub use compaction::provider_allows_missing_api_key;
 pub(super) use recent_files::RecentFilesTracker;
 
 mod recent_files {
@@ -144,7 +144,7 @@ mod recent_files {
             }
         }
 
-        #[cfg_attr(not(test), allow(dead_code))]
+        #[cfg(test)]
         pub(crate) fn record_tool_call(
             &mut self,
             cwd: &Path,
@@ -506,7 +506,7 @@ pub fn can_retry_overflow_from_scratch(messages: &[Message]) -> bool {
 /// clears the `active_cancel` slot (if the slot was owned by this guard).
 /// Outcome of asynchronously refreshing provider credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ApiKeyRefreshOutcome {
+pub enum ApiKeyRefreshOutcome {
     /// Explicit CLI `--api-key` or offline `faux` provider: caller must keep current session key.
     Skip,
     /// Dynamic lookup from auth store / environment / models config (`None` when absent/removed).
@@ -629,8 +629,6 @@ pub const DEFERRED_MCP_TOOL_COUNT_THRESHOLD: usize = 10;
 pub const DEFERRED_MCP_TOOL_TOKEN_THRESHOLD: usize = 10_000;
 /// Strict eager token budget cap for `alwaysLoadTools` exemptions when deferring.
 pub const DEFERRED_MCP_ALWAYS_LOAD_TOKEN_CAP: usize = 5_000;
-/// Compatibility alias for [`DEFERRED_MCP_TOOL_COUNT_THRESHOLD`].
-pub const DEFERRED_MCP_TOOL_THRESHOLD: usize = DEFERRED_MCP_TOOL_COUNT_THRESHOLD;
 
 /// Per-tool / per-server deferral exemptions and overrides derived from `McpServerConfig`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -661,7 +659,7 @@ pub struct SessionInitOptions {
 
 /// Optional lightweight auxiliary target (`auxiliary_model`) for summarization.
 #[derive(Clone)]
-pub(crate) struct AuxiliaryTarget {
+pub struct AuxiliaryTarget {
     pub model: Model,
     pub provider: Arc<dyn LlmProvider>,
     pub api_key: Option<String>,
@@ -744,7 +742,7 @@ pub struct AgentSession {
     pub prompt_templates: Vec<PromptTemplate>,
     pub no_context_files: bool,
     cached_context_files: Option<Vec<(PathBuf, String)>>,
-    pub(crate) cached_prompt_and_tools_tokens: usize,
+    pub cached_prompt_and_tools_tokens: usize,
     pub steering_queue: Arc<Mutex<VecDeque<Message>>>,
     pub follow_up_queue: Arc<Mutex<VecDeque<Message>>>,
     pub active_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -834,7 +832,7 @@ pub struct AgentSession {
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pub(crate) pending_warnings: Vec<String>,
     finish_verify_warnings: Arc<std::sync::Mutex<Vec<String>>>,
-    pub(crate) verification: Arc<Mutex<crate::verification_state::VerificationState>>,
+    pub verification: Arc<Mutex<crate::verification_state::VerificationState>>,
     /// Sliding-window semantic failure tracker (Task 16). Observed passively for
     /// both profiles; intervenes only under Guided `SemanticNudge`.
     semantic_anti_loop: Arc<Mutex<crate::tool_inspection::SemanticAntiLoop>>,
@@ -1940,7 +1938,7 @@ impl AgentSession {
         self.cli_session_overrides.no_approve
     }
 
-    pub(crate) fn clear_permission_mode_override(&mut self) {
+    pub fn clear_permission_mode_override(&mut self) {
         self.cli_session_overrides.permission_mode = None;
     }
 
@@ -2118,14 +2116,14 @@ impl AgentSession {
         mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
     }
 
-    #[cfg(test)]
-    pub(crate) fn seed_subagent_cache_for_test(&self, provider: &str, key: Option<String>) {
+    #[doc(hidden)]
+    pub fn seed_subagent_cache_for_test(&self, provider: &str, key: Option<String>) {
         mehh_ai::lock_recover(&self.subagent_api_key_cache)
             .insert(provider.to_string(), crate::subagent::CachedApiKey::from_static(key));
     }
 
-    #[cfg(test)]
-    pub(crate) fn subagent_cache_counts_for_test(&self) -> (usize, usize) {
+    #[doc(hidden)]
+    pub fn subagent_cache_counts_for_test(&self) -> (usize, usize) {
         let len = mehh_ai::lock_recover(&self.subagent_api_key_cache).len();
         (len, len)
     }
@@ -2190,11 +2188,11 @@ impl AgentSession {
         std::mem::take(&mut self.pending_warnings)
     }
 
-    pub(crate) fn take_finish_verify_warnings(&self) -> Vec<String> {
+    pub fn take_finish_verify_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *mehh_ai::lock_recover(&self.finish_verify_warnings))
     }
 
-    pub(crate) fn clear_semantic_recorded_turn_for_retry(&self) {
+    pub fn clear_semantic_recorded_turn_for_retry(&self) {
         mehh_ai::lock_recover(&self.lead_worker).semantic_recorded_turn = None;
     }
 
@@ -2291,18 +2289,18 @@ impl AgentSession {
             .map(|(_, summary, _)| summary.to_string())
     }
 
-    pub(crate) fn handoff_sections_snapshot(&self) -> String {
+    pub fn handoff_sections_snapshot(&self) -> String {
         let last_summary = self.latest_compaction_summary_on_active_branch();
         mehh_ai::lock_recover(&self.verification).handoff_sections(last_summary.as_deref())
     }
 
-    pub(crate) fn compaction_handoff_options(&self) -> Option<String> {
+    pub fn compaction_handoff_options(&self) -> Option<String> {
         (crate::verification_state::handoff_sync_enabled()
             && self.session_policy.profile != crate::settings::HarnessProfile::Minimal)
             .then(|| self.handoff_sections_snapshot())
     }
 
-    pub(crate) fn moim_file_cache(&self) -> Arc<Mutex<crate::todo::MoimFileCache>> {
+    pub fn moim_file_cache(&self) -> Arc<Mutex<crate::todo::MoimFileCache>> {
         Arc::clone(&self.moim_file_cache)
     }
 
@@ -2336,7 +2334,6 @@ impl AgentSession {
         *mehh_ai::write_recover(&self.skills_handle) = self.skills.clone();
     }
 
-    #[cfg(test)]
     pub(super) fn reload_skills_after_write(&mut self) {
         self.skills = if self.cli_session_overrides.skip_skills {
             Vec::new()
@@ -2557,7 +2554,7 @@ impl AgentSession {
         self.refresh_subagent_tool();
     }
 
-    pub(crate) fn auxiliary_target(&self) -> Option<AuxiliaryTarget> {
+    pub fn auxiliary_target(&self) -> Option<AuxiliaryTarget> {
         mehh_ai::read_recover(&self.auxiliary_target).clone()
     }
 
@@ -3290,7 +3287,7 @@ impl AgentSession {
     }
 
     /// Updates `auxiliary_target.api_key` when the configured auxiliary model belongs to `provider`.
-    pub(crate) fn set_auxiliary_api_key_for_provider(
+    pub fn set_auxiliary_api_key_for_provider(
         &mut self,
         provider: &str,
         api_key: Option<String>,
@@ -3568,7 +3565,7 @@ impl AgentSession {
     }
 
     /// Resolves and refreshes credentials asynchronously for `provider` unless overridden by `--api-key`.
-    pub(crate) async fn refresh_resolved_api_key_outcome(
+    pub async fn refresh_resolved_api_key_outcome(
         provider: &str,
         model_api: &str,
         has_explicit_api_key: bool,

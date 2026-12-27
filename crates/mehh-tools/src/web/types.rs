@@ -46,38 +46,6 @@ pub enum ProviderError {
     Cancelled,
 }
 
-impl ProviderError {
-    pub fn should_failover(&self) -> bool {
-        matches!(
-            self,
-            Self::RateLimited { .. } | Self::VendorUnavailable { .. } | Self::PolicyBlocked(_)
-        )
-    }
-
-    pub fn cooldown_duration(&self) -> Option<Duration> {
-        const MAX_COOLDOWN_SECS: u64 = 300;
-        match self {
-            Self::RateLimited { retry_after, .. } => Some(
-                retry_after
-                    .unwrap_or(Duration::from_secs(60))
-                    .min(Duration::from_secs(MAX_COOLDOWN_SECS)),
-            ),
-            Self::VendorUnavailable { status, .. } => {
-                let secs = if matches!(status, Some(401..=403)) {
-                    300
-                } else {
-                    30
-                };
-                Some(Duration::from_secs(secs))
-            }
-            Self::OriginBlocked { .. }
-            | Self::PolicyBlocked(_)
-            | Self::BadRequest(_)
-            | Self::Cancelled => None,
-        }
-    }
-}
-
 impl fmt::Display for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -100,31 +68,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_provider_error_classification() {
+    fn test_provider_error_display() {
         let rl = ProviderError::RateLimited {
             retry_after: None,
             detail: "429".into(),
         };
-        assert!(rl.should_failover());
-        assert_eq!(rl.cooldown_duration(), Some(Duration::from_secs(60)));
-
-        let auth_refusal = ProviderError::VendorUnavailable {
-            status: Some(403),
-            detail: "blocked".into(),
-        };
-        assert!(auth_refusal.should_failover());
-        assert_eq!(
-            auth_refusal.cooldown_duration(),
-            Some(Duration::from_secs(300))
-        );
+        assert_eq!(rl.to_string(), "Rate limited: 429");
 
         let origin = ProviderError::OriginBlocked {
             status: 429,
             detail: "origin rate limited".into(),
         };
-        assert!(!origin.should_failover());
-        assert_eq!(origin.cooldown_duration(), None);
-        assert!(!ProviderError::BadRequest("bad".into()).should_failover());
-        assert!(!ProviderError::Cancelled.should_failover());
+        assert_eq!(origin.to_string(), "HTTP 429 from target site: origin rate limited");
+        assert_eq!(ProviderError::BadRequest("bad".into()).to_string(), "Bad request: bad");
+        assert_eq!(ProviderError::Cancelled.to_string(), "Cancelled");
     }
 }

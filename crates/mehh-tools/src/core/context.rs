@@ -88,19 +88,7 @@ pub fn canonicalize_lossy(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn strip_verbatim_prefix_cow(raw: &str) -> std::borrow::Cow<'_, str> {
-    if raw
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case("//?/UNC/"))
-    {
-        std::borrow::Cow::Owned(format!(r"\\{}", &raw[8..]))
-    } else if raw
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\") || p.eq_ignore_ascii_case("//?/"))
-    {
-        std::borrow::Cow::Borrowed(&raw[4..])
-    } else {
-        std::borrow::Cow::Borrowed(raw)
-    }
+    mehh_ai::strip_windows_verbatim_prefix(raw)
 }
 
 /// Normalize a path for equality/prefix comparison: strip Windows verbatim

@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
@@ -511,7 +512,8 @@ impl Query {
 // ---------------------------------------------------------------------------
 
 /// The estimated search intent of a query, derived from lexical signals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SearchIntent {
     /// Broad topic exploration ("rust async runtime").
@@ -539,7 +541,8 @@ impl SearchIntent {
 }
 
 /// The freshness / recency requirement detected in a query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Freshness {
     /// No recency signal: results of any age are acceptable.
@@ -575,7 +578,8 @@ impl Freshness {
 }
 
 /// One search term with its estimated importance.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct QueryTerm {
     /// Lowercased, edge-punctuation-trimmed token (quoted phrases keep their words).
     pub text: String,
@@ -586,7 +590,8 @@ pub struct QueryTerm {
 }
 
 /// Structured, LLM-independent understanding of a query's search terms.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct QueryUnderstanding {
     /// The search terms with whitespace collapsed (bangs excluded by the caller).
     pub normalized: String,

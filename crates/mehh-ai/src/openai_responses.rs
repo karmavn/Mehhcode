@@ -54,6 +54,10 @@ fn openai_responses_url(base_url: &str) -> String {
 }
 
 impl LlmProvider for OpenAiResponsesProvider {
+    fn provider_kind(&self) -> &'static str {
+        "openai-responses"
+    }
+
     fn stream(
         &self,
         model: &Model,

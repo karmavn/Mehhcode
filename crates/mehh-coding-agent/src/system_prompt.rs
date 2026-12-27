@@ -138,7 +138,7 @@ const DEFAULT_PREAMBLE_PREFIX: &str = "You are a coding assistant running inside
 const DEFAULT_PREAMBLE_BASIC: &str = "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, and modify code.";
 const DEFAULT_PREAMBLE_WEB: &str = "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, modify code, and look up live information on the web using your enabled web tools.";
 
-pub(crate) fn is_default_preamble(preamble: &str) -> bool {
+pub fn is_default_preamble(preamble: &str) -> bool {
     let trimmed = preamble.trim();
     trimmed == DEFAULT_PREAMBLE_PREFIX
         || trimmed == DEFAULT_PREAMBLE_BASIC
@@ -424,6 +424,47 @@ pub(crate) fn build_system_prompt_with_profile(
         date,
         harness_profile,
     )
+}
+
+/// Splits a rendered system prompt into its preamble and its addendum.
+pub fn split_system_prompt(prompt: &str) -> (Option<String>, Option<String>) {
+    let preamble_end = [
+        "\n\n<tools>\n",
+        "\n\n<rules>\n",
+        "\n\n<project_context>\n",
+        "\n\n<addendum>\n",
+        "\n\n<available_skills>\n",
+        "\n\n<current_date>",
+        "\n\n<cwd>",
+    ]
+    .iter()
+    .filter_map(|marker| prompt.find(marker))
+    .min()
+    .unwrap_or(prompt.len());
+
+    let preamble_raw = prompt[..preamble_end].trim();
+    let custom = if preamble_raw.is_empty() {
+        None
+    } else {
+        Some(preamble_raw.to_string())
+    };
+
+    let addendum = prompt
+        .rfind("\n\n<addendum>\n")
+        .or_else(|| prompt.strip_prefix("<addendum>\n").map(|_| 0))
+        .and_then(|pos| {
+            let tag_start = if prompt[pos..].starts_with("<addendum>\n") {
+                pos
+            } else {
+                pos + 2
+            };
+            let inner = &prompt[tag_start + "<addendum>\n".len()..];
+            inner
+                .find("\n</addendum>")
+                .map(|end| inner[..end].to_string())
+        });
+
+    (custom, addendum)
 }
 
 /// Variant accepting pre-discovered project context files and a caller-pinned UTC date string.
@@ -764,7 +805,7 @@ mod tests {
             !prompt.contains("Create or overwrite files"),
             "redundant tool_summary description must be omitted: {prompt}"
         );
-        let (preamble, addendum) = crate::interactive::split_system_prompt(&prompt);
+        let (preamble, addendum) = split_system_prompt(&prompt);
         assert_eq!(preamble.as_deref(), Some("CUSTOM PREAMBLE"));
         assert_eq!(addendum.as_deref(), Some("CUSTOM ADDENDUM"));
     }

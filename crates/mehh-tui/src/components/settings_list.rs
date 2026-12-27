@@ -361,16 +361,7 @@ impl SettingsList {
     }
 
     fn visible_bounds(selected: usize, max_visible: usize, total: usize) -> (usize, usize) {
-        if total == 0 {
-            return (0, 0);
-        }
-        let clamped_sel = selected.min(total - 1);
-        let max_vis = max_visible.max(1).min(total);
-        let start = clamped_sel
-            .saturating_sub(max_vis / 2)
-            .min(total.saturating_sub(max_vis));
-        let end = (start + max_vis).min(total);
-        (start, end)
+        super::visible_bounds(selected, max_visible, total)
     }
 
     fn precompute_inspector(

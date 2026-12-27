@@ -565,7 +565,7 @@ pub enum CliMode {
     Interactive,
 }
 
-pub use mehh_coding_agent::suggest_closest;
+pub use mehh_tui::suggest_closest;
 
 pub fn parse_cli_mode(s: &str) -> anyhow::Result<CliMode> {
     match s.trim().to_ascii_lowercase().as_str() {

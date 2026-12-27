@@ -2382,3 +2382,99 @@ async fn cleanup_undo_diff_inputs() {
         "move diff must use to_path -> from_path headers:\n{diff}"
     );
 }
+
+#[tokio::test]
+async fn single_file_undo_refuses_external_drift_without_force() {
+    let dir = crate::TempTestDir::new("undo_single_drift");
+    let store = std::sync::Arc::new(EditUndoStore::new());
+    let file = dir.path().join("drift.txt");
+    std::fs::write(&file, b"post").unwrap();
+    assert!(store.push_single_file_tx(
+        get_mutation_queue_key(&file),
+        file.clone(),
+        file.clone(),
+        Some(b"pre".to_vec()),
+        mehh_ai::sha256_bytes(b"post"),
+        "edit drift.txt".to_string(),
+    ));
+    // External modification after the recorded edit: current content no
+    // longer matches the recorded post-edit hash.
+    std::fs::write(&file, b"tampered").unwrap();
+
+    let undo_tool = UndoEditTool::new(dir.path().to_path_buf(), store.clone());
+    let err = undo_tool
+        .execute(
+            "undo_drift",
+            json!({ "path": "drift.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("changed") || err.contains("drift"),
+        "expected drift refusal, got: {err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"tampered");
+
+    undo_tool
+        .execute(
+            "undo_drift_force",
+            json!({ "path": "drift.txt", "force": true })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"pre");
+}
+
+#[tokio::test]
+async fn single_file_undo_refuses_to_delete_created_file_modified_after_creation() {
+    let dir = crate::TempTestDir::new("undo_single_created_drift");
+    let store = std::sync::Arc::new(EditUndoStore::new());
+    let file = dir.path().join("created.txt");
+    std::fs::write(&file, b"created").unwrap();
+    assert!(store.push_single_file_tx(
+        get_mutation_queue_key(&file),
+        file.clone(),
+        file.clone(),
+        None,
+        mehh_ai::sha256_bytes(b"created"),
+        "create created.txt".to_string(),
+    ));
+    std::fs::write(&file, b"tampered").unwrap();
+
+    let undo_tool = UndoEditTool::new(dir.path().to_path_buf(), store.clone());
+    let err = undo_tool
+        .execute(
+            "undo_created_drift",
+            json!({ "path": "created.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("changed") || err.contains("drift"),
+        "expected drift refusal, got: {err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"tampered");
+
+    undo_tool
+        .execute(
+            "undo_created_force",
+            json!({ "path": "created.txt", "force": true })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!file.exists());
+}

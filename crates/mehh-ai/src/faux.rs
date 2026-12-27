@@ -71,6 +71,10 @@ impl FauxProvider {
 }
 
 impl LlmProvider for FauxProvider {
+    fn provider_kind(&self) -> &'static str {
+        "faux"
+    }
+
     fn stream(
         &self,
         model: &Model,

@@ -87,15 +87,17 @@ Global configuration files live under `~/.mehh/agent/`. Trusted workspaces may a
 | Crate | Responsibility |
 | --- | --- |
 | `mehh-cli` | `mehh` CLI binary entrypoint and argument handling |
-| `mehh-coding-agent` | Session lifecycle (JSONL v3), TUI orchestration, print/JSON modes, trust, permissions, subagents, skills, compaction |
+| `mehh-coding-agent` | Session lifecycle (JSONL v3), print/JSON modes, trust, permissions, subagents, skills, compaction |
+| `mehh-interactive` | Terminal interactive TUI event loop, commands, modals, dock/markdown rendering |
 | `mehh-agent` | Core agent turn loop, tool dispatch, steering/follow-up queues, cancellation |
 | `mehh-ai` | Anthropic/OpenAI/faux LLM streaming adapters, built-in model catalog, OAuth, retry/overflow handling |
 | `mehh-tools` | Built-in filesystem, search, web, analysis, undo, and shell tools |
-| `mehh-tui` | Terminal UI widgets, markdown renderer, editor, themes, and input handling (`crossterm`) |
+| `mehh-tui` | Terminal UI primitives, markdown layout, editor, themes, and input handling (`crossterm`) |
 | `mehh-mcp` | MCP client over local stdio transport and resource meta-tools |
 | `mehh-execpolicy` | Shell command tokenizer and fail-closed prefix permission evaluator |
 | `mehh-sandbox` | OS-level sandbox planning (`bwrap` / Seatbelt / Windows restricted token + Job Object) and secret env var scrubbing |
 | `mehh-search` | Embedded Mehhsearch metasearch, direct page reader, and deterministic research pipeline (`AGPL-3.0-or-later`, edition 2024) |
+| `mehh-test-support` | Shared test fixtures, env lock guards, and temporary directory helpers (`dev`/test crate) |
 
 ## Embedded Web Backend (Mehhsearch)
 

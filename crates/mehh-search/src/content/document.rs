@@ -182,7 +182,12 @@ impl<'de> DeserializeSeed<'de> for &mut JsonBudget {
     type Value = Value;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        self.nodes -= 1;
+        let Some(remaining) = self.nodes.checked_sub(1) else {
+            self.clipped = true;
+            IgnoredAny::deserialize(deserializer)?;
+            return Ok(Value::Null);
+        };
+        self.nodes = remaining;
         deserializer.deserialize_any(self)
     }
 }

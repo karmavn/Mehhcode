@@ -6,32 +6,7 @@ use std::path::{Path, PathBuf};
 static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) use crate::file_lock::with_file_lock as with_settings_file_lock;
-
-/// Strips Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`, plus forward-slash
-/// `//?/` / `//?/UNC/` equivalents) while preserving the underlying drive or UNC path.
-///
-/// Maps `\\?\UNC\server\share` -> `\\server\share` and `\\?\C:\...` -> `C:\...`.
-pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
-    if let Some(rest) = path.strip_prefix(r"\\?\") {
-        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
-            return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
-        }
-        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc/")) {
-            return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
-        }
-        return std::borrow::Cow::Borrowed(rest);
-    }
-    if let Some(rest) = path.strip_prefix("//?/") {
-        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc/")) {
-            return std::borrow::Cow::Owned(format!("//{}", &rest[4..]));
-        }
-        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
-            return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
-        }
-        return std::borrow::Cow::Borrowed(rest);
-    }
-    std::borrow::Cow::Borrowed(path)
-}
+pub use mehh_ai::strip_windows_verbatim_prefix;
 
 /// Replaces the DACL on a freshly created file handle with a single entry for
 /// the current process user. On Windows there is no std API for this; without it
@@ -114,7 +89,7 @@ pub(crate) fn restrict_to_current_user_windows_handle(
 
 /// Atomically writes `bytes` to `path` via a unique temp file in the same directory and `rename`.
 /// When `restricted` is true on Unix, creates the temp file with `0o600` permissions.
-pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> anyhow::Result<()> {
+pub fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -635,7 +610,7 @@ impl SettingsManager {
         with_settings_file_lock(path, || Self::save_file_unlocked(path, settings))
     }
 
-    pub(crate) fn save_file_unlocked(path: &Path, settings: &Settings) -> anyhow::Result<()> {
+    pub fn save_file_unlocked(path: &Path, settings: &Settings) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(settings)
             .context("Failed to serialize settings to JSON")?;
         write_file_atomic(path, json.as_bytes(), true)

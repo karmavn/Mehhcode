@@ -14,6 +14,7 @@ packages/ai/src/providers/.model-generation-*/
 
 # Environment
 .env
+.env.*
 
 # Editor files
 .vscode/
@@ -61,11 +62,13 @@ __pycache__/
 *.pyc
 
 # Generated review/source dumps (see .agents/skills/review-export)
+mehh_optimization_dump_parts/
 mehhcode_dump_parts/
 provider_dump_parts/
 sandbox_dump_parts/
 tools_dump_parts/
 tui_dump_parts/
+*_dump_parts/
 *_dump.txt
 modified_files_dump.txt
 modified_diff_dump.txt

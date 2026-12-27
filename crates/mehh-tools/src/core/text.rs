@@ -203,22 +203,6 @@ pub(crate) fn normalize_crlf_cow(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// Normalizes CRLF line endings and strips trailing horizontal whitespace per line.
-pub fn normalize_for_fuzzy_match(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut first = true;
-    for line in s.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line.trim_end_matches([' ', '\t']);
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        out.push_str(trimmed);
-    }
-    out
-}
-
 pub(crate) fn apply_replacements_to_original(
     original: &str,
     replacements: &[MatchedReplacement],

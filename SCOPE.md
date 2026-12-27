@@ -1,7 +1,7 @@
 # Mehhcode v0.1 Scope
 
 ## In Scope (v0.1)
-- **Surfaces:** TUI (`mehh-tui` + `interactive/`) and Print mode (`-p`, `text` / `json`).
+- **Surfaces:** TUI (`mehh-tui` + `mehh-interactive`) and Print mode (`-p`, `text` / `json`).
 - **Providers:** Anthropic (`anthropic-messages`), OpenAI/ChatGPT (`openai-responses` + `openai-completions` for OpenAI-compatible custom endpoints), and `faux` (offline testing).
 - **Subagent:** `SubagentTool`, `SubagentControl`, `subagent_lifecycle`, batch scratchpad, `research`/`coding`/`review` modes, lead/worker.
 - **Web:** `web_search`, `web_fetch`, `web_research` backed by in-process `mehh-search` (AGPL-3.0-or-later; direct-only transport, destination-policy hook, public-only search, retired `fetchFallback`, operator-only renderer with `Static` fallback), `UrlPolicyChecker`, redirect guard, sandbox network policy, and `session_search` spill search.

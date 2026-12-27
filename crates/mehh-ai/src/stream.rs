@@ -213,6 +213,11 @@ pub fn create_event_stream_with_capacity(
 }
 
 pub trait LlmProvider: Send + Sync {
+    /// Short stable identifier of the provider implementation (e.g. `"anthropic"`, `"openai-responses"`).
+    fn provider_kind(&self) -> &'static str {
+        "custom"
+    }
+
     fn stream(
         &self,
         model: &Model,

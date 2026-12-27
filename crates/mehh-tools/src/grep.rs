@@ -49,6 +49,44 @@ fn truncate_line(s: &str, max_len: usize) -> String {
     }
 }
 
+fn count_matches_in_file(content: &str, re: &regex::Regex, limit: usize) -> usize {
+    let mut match_count = 0usize;
+    for raw_line in content.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if re.is_match(line) {
+            match_count += 1;
+            if match_count >= limit {
+                break;
+            }
+        }
+    }
+    match_count
+}
+
+fn scan_content_for_mode(
+    path_display: &str,
+    content: &str,
+    re: &regex::Regex,
+    context: usize,
+    output_mode: GrepOutputMode,
+    remaining_limit: usize,
+) -> (Vec<String>, usize, Vec<usize>) {
+    match output_mode {
+        GrepOutputMode::Content => {
+            search_in_file(path_display, content, re, context, remaining_limit)
+        }
+        GrepOutputMode::FilesWithMatches => {
+            let count = count_matches_in_file(content, re, 1);
+            (Vec::new(), count, Vec::new())
+        }
+        GrepOutputMode::Count => {
+            let count = count_matches_in_file(content, re, usize::MAX);
+            (Vec::new(), count, Vec::new())
+        }
+    }
+}
+
 /// Returns (formatted lines, number of matches, and the exclusive end index in
 /// `lines` for keeping `1..=match_count` matches). Cutting at `match_cut_ends[k - 1]`
 /// preserves trailing context for the `k`-th match without leaking leading context
@@ -499,8 +537,14 @@ impl AgentTool for GrepTool {
                     GrepOutputMode::FilesWithMatches => 1,
                     GrepOutputMode::Count => usize::MAX,
                 };
-                let (lines, count, _) =
-                    search_in_file(&rel_display, content, &re, effective_context, file_match_limit);
+                let (lines, count, _) = scan_content_for_mode(
+                    &rel_display,
+                    content,
+                    &re,
+                    effective_context,
+                    output_mode,
+                    file_match_limit,
+                );
                 if count > 0 {
                     match output_mode {
                         GrepOutputMode::Content => {
@@ -662,7 +706,14 @@ impl AgentTool for GrepTool {
                         }
                     }
                     let content = std::str::from_utf8(&bytes).ok()?;
-                    Some(search_in_file(display, content, &re, effective_context, batch_limit))
+                    Some(scan_content_for_mode(
+                        display,
+                        content,
+                        &re,
+                        effective_context,
+                        output_mode,
+                        batch_limit,
+                    ))
                 };
 
                 if num_workers <= 1 {

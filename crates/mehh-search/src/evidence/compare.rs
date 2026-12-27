@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +19,8 @@ use crate::evidence::{
 };
 
 /// How much independent agreement a topic has.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConsensusLevel {
     StrongConsensus,
@@ -28,7 +30,8 @@ pub enum ConsensusLevel {
 }
 
 /// The kind of deterministic contradiction found between two claims.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictKind {
     NumericDiscrepancy,
@@ -37,7 +40,8 @@ pub enum ConflictKind {
 }
 
 /// One claim sentence with its provenance.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ClaimExcerpt {
     pub source_id: String,
     pub source_url: String,
@@ -48,7 +52,8 @@ pub struct ClaimExcerpt {
 }
 
 /// Claims from different sources that talk about the same topic.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct TopicComparison {
     pub topic_terms: Vec<String>,
     pub supporting_sources: Vec<String>,
@@ -58,7 +63,8 @@ pub struct TopicComparison {
 }
 
 /// A concrete contradiction between two independent sources.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct EvidenceConflict {
     pub conflict_kind: ConflictKind,
     pub topic_terms: Vec<String>,

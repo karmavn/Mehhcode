@@ -7,10 +7,11 @@ mod types;
 mod tests;
 
 pub use storage::{
-    create_default_file, default_session_path, export_session, export_session_to_target,
-    latest_session_path, latest_session_path_in_dir, list_sessions, list_sessions_in_dir,
-    session_dir_for_cwd,
+    export_session, export_session_to_target, latest_session_path, latest_session_path_in_dir,
+    list_sessions, list_sessions_in_dir, session_dir_for_cwd,
 };
+#[cfg(test)]
+pub(crate) use storage::default_session_path;
 pub(crate) use storage::{
     scan_safe_session_jsonl_files, SafeSessionDirError,
 };

@@ -59,7 +59,7 @@ pub fn default_permissions_path() -> Result<PathBuf> {
 mod evaluate;
 mod normalize;
 mod store;
-pub(crate) use normalize::escape_glob_literal;
+pub use normalize::escape_glob_literal;
 
 #[cfg(test)]
 mod tests;

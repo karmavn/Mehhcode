@@ -35,8 +35,8 @@ AREA_PRESETS: dict[str, tuple[str, str, list[str]]] = {
             "crates/mehh-execpolicy/src/lib.rs",
             "crates/mehh-coding-agent/src/permissions.rs",
             "crates/mehh-coding-agent/src/tool_inspection.rs",
-            "crates/mehh-coding-agent/src/interactive/events/input.rs",
-            "crates/mehh-coding-agent/tests/test_tool_inspection.rs",
+            "crates/mehh-interactive/src/events/input.rs",
+            "crates/mehh-coding-agent/tests/integration/test_tool_inspection.rs",
             "crates/mehh-tools/src/bash.rs",
             "crates/mehh-tools/src/powershell.rs",
             "crates/mehh-tools/src/core/shell.rs",
@@ -52,12 +52,25 @@ def assert_no_bom(path: pathlib.Path) -> bytes:
     return raw
 
 
+def _has_git_head(repo_dir: pathlib.Path) -> bool:
+    return (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=repo_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
 def export_modified_dumps(repo_dir: pathlib.Path) -> int:
     files_out = repo_dir / "modified_files_dump.txt"
     diff_out = repo_dir / "modified_diff_dump.txt"
+    diff_base = ["HEAD"] if _has_git_head(repo_dir) else ["--cached"]
 
     res = subprocess.run(
-        ["git", "diff", "--name-only"],
+        ["git", "diff", "--name-only", *diff_base],
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -83,7 +96,7 @@ def export_modified_dumps(repo_dir: pathlib.Path) -> int:
             out.write("\n")
 
     diff_res = subprocess.run(
-        ["git", "diff"],
+        ["git", "diff", *diff_base],
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -374,10 +387,12 @@ def _pack_into_parts(
 
 
 def export_full_parts(repo_dir: pathlib.Path, out_dir: pathlib.Path, max_parts: int) -> int:
+    if out_dir.resolve() == repo_dir.resolve():
+        raise ValueError(f"Refusing to write part dumps directly into repo root: {out_dir}")
     entries = _collect_production_entries(repo_dir)
     parts = _pack_into_parts(entries, max_parts)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old in out_dir.glob("*.txt"):
+    for old in out_dir.glob("mehhcode_part*.txt"):
         old.unlink()
 
     total_parts = len(parts)

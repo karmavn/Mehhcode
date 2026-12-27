@@ -784,7 +784,7 @@ impl SubagentTool {
                 self.cwd.display()
             ),
             "evaluator" => format!(
-                "You are an independent evaluator subagent working in {}. Do not edit source files; run tests, linters, and verification commands via the shell and report concrete pass/fail evidence.",
+                "You are an independent evaluator subagent working in {}. By convention, do not edit source files; run tests, linters, and verification commands via the shell and report concrete pass/fail evidence.",
                 self.cwd.display()
             ),
             _ => format!(

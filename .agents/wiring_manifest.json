@@ -2,7 +2,6 @@
   "version": 1,
   "legacy_verbatim_strip_files": [
     "crates/mehh-ai/src/unicode.rs",
-    "crates/mehh-coding-agent/src/settings.rs",
     "crates/mehh-sandbox/src/prepare.rs"
   ],
   "sibling_families": {
@@ -28,7 +27,7 @@
         "crates/mehh-execpolicy/src/lib.rs",
         "crates/mehh-coding-agent/src/permissions.rs",
         "crates/mehh-coding-agent/src/tool_inspection.rs",
-        "crates/mehh-coding-agent/src/interactive/events/input.rs"
+        "crates/mehh-interactive/src/events/input.rs"
       ]
     },
     "shell_tools": {
@@ -49,11 +48,11 @@
       ]
     },
     "interactive_settings": {
-      "search_scope": "crates/mehh-coding-agent/src/interactive/commands",
+      "search_scope": "crates/mehh-interactive/src/commands",
       "members": [
-        "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs",
-        "crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs",
-        "crates/mehh-coding-agent/src/interactive/commands/mod.rs"
+        "crates/mehh-interactive/src/commands/settings_ui.rs",
+        "crates/mehh-interactive/src/commands/autocomplete.rs",
+        "crates/mehh-interactive/src/commands/mod.rs"
       ]
     },
     "subagent_pipeline": {
@@ -130,7 +129,7 @@
       "crates/mehh-cli/src/bootstrap.rs",
       "crates/mehh-coding-agent/src/subagent/runner.rs",
       "crates/mehh-coding-agent/src/agent_session/mod.rs",
-      "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs"
+      "crates/mehh-interactive/src/commands/settings_ui.rs"
     ],
     "crates/mehh-sandbox/src/policy.rs": [
       "crates/mehh-cli/src/bootstrap.rs",
@@ -156,9 +155,9 @@
       "crates/mehh-coding-agent/src/mcp_manager.rs",
       "crates/mehh-cli/src/bootstrap.rs"
     ],
-    "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs": [
-      "crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs",
-      "crates/mehh-coding-agent/src/interactive/commands/mod.rs"
+    "crates/mehh-interactive/src/commands/settings_ui.rs": [
+      "crates/mehh-interactive/src/commands/autocomplete.rs",
+      "crates/mehh-interactive/src/commands/mod.rs"
     ],
     "crates/mehh-coding-agent/src/harness_policy.rs": [
       "crates/mehh-coding-agent/src/agent_session/mod.rs",
@@ -171,8 +170,8 @@
       "crates/mehh-coding-agent/src/agent_session/prompt.rs",
       "crates/mehh-coding-agent/src/subagent/runner.rs",
       "crates/mehh-coding-agent/src/post_edit_check.rs",
-      "crates/mehh-coding-agent/src/interactive/events/tasks.rs",
-      "crates/mehh-coding-agent/src/interactive/events/signals.rs"
+      "crates/mehh-interactive/src/events/tasks.rs",
+      "crates/mehh-interactive/src/events/signals.rs"
     ]
   }
 }

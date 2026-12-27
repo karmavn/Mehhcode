@@ -320,18 +320,40 @@ pub fn user_home_dir() -> Option<std::path::PathBuf> {
     resolve_home_dir_with(|k| std::env::var_os(k), cfg!(windows))
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`, plus forward-slash
+/// `//?/` / `//?/UNC/` equivalents) while preserving the underlying drive or UNC path.
+///
+/// Maps `\\?\UNC\server\share` -> `\\server\share` and `\\?\C:\...` -> `C:\...`.
+pub fn strip_windows_verbatim_prefix(path: &str) -> Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
+            return Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc/")) {
+            return Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+        return Cow::Borrowed(rest);
+    }
+    if let Some(rest) = path.strip_prefix("//?/") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc/")) {
+            return Cow::Owned(format!("//{}", &rest[4..]));
+        }
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
+            return Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(path)
+}
+
 /// Strips Windows verbatim `\\?\` / `\\?\UNC\` prefixes without changing case.
 pub fn strip_win_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
-            std::path::PathBuf::from(format!(r"\\{}", &raw[8..]))
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            std::path::PathBuf::from(rest)
-        } else {
-            path.to_path_buf()
+        match strip_windows_verbatim_prefix(&raw) {
+            Cow::Borrowed(b) if b.len() == raw.len() => path.to_path_buf(),
+            stripped => std::path::PathBuf::from(stripped.as_ref()),
         }
     }
     #[cfg(not(windows))]

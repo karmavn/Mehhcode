@@ -842,7 +842,10 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(rc_bad_tier, 2)
             self.assertFalse(receipt.exists())
 
-            # 1. Dry-run holdout consumes custodian receipt once; changing pilot output dir cannot replay.
+            # 1. Dry-run holdout must NOT consume the custodian receipt; only
+            # the real execute path may claim it. Re-running dry-run with a
+            # different pilot output dir stays harmless and leaves the
+            # receipt unclaimed.
             out_buf = io.StringIO()
             with redirect_stdout(out_buf):
                 rc = run.main([
@@ -852,15 +855,17 @@ class ExecutionTests(unittest.TestCase):
                     '--task-id', 'h1', '--trial', '1',
                 ])
             self.assertEqual(rc, 0)
-            self.assertTrue(receipt.is_file())
-            with redirect_stderr(io.StringIO()):
-                rc_replay = run.main([
+            self.assertFalse(receipt.exists())
+            out_buf2 = io.StringIO()
+            with redirect_stdout(out_buf2):
+                rc_replay_dry = run.main([
                     'run', '--stage', '3-final', '--suite', 'holdout', '--variant', 'bundle',
                     '--tier', 'standard', '--manifest', str(mpath),
                     '--verdicts', str(vpath), '--receipt', str(receipt),
                     '--task-id', 'h1_replay_dir', '--trial', '1',
                 ])
-            self.assertNotEqual(rc_replay, 0)
+            self.assertEqual(rc_replay_dry, 0)
+            self.assertFalse(receipt.exists())
 
             # 2. compare --stage 3-final --against C requires 3-bundle dev/harbor + matching digest + holdout.
             c_rows = []

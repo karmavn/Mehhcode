@@ -333,11 +333,11 @@ fn public_client_with_resolver(
 }
 
 #[cfg(test)]
-fn blocking_client_with_resolver(
+fn async_client_with_resolver(
     user_agent: &str,
     resolver: Arc<dyn Resolve>,
-) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(PublicResolver(resolver)))
@@ -548,15 +548,13 @@ impl PageReader {
         })
     }
 
-    /// A reader with the backend selected by `[fetch]`. Provider-specific code
-    /// lives in [`crate::fetch`], not in this module.
+    /// A reader configured from `[fetch]` and `[outgoing]`.
     pub fn from_settings(
         outgoing: &crate::settings::Outgoing,
-        fetch: &crate::settings::FetchSettings,
+        _fetch: &crate::settings::FetchSettings,
         overrides: &[(String, SocketAddr)],
     ) -> Result<Self, String> {
-        Ok(Self::new(outgoing, overrides)?
-            .with_source(crate::fetch::from_settings(fetch, outgoing)?))
+        Self::new(outgoing, overrides)
     }
 
     /// Replace the optional external backend. `None` keeps the direct fetcher.

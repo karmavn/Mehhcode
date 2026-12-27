@@ -5,6 +5,8 @@ members = [
     "crates/mehh-agent",
     "crates/mehh-tools",
     "crates/mehh-coding-agent",
+    "crates/mehh-interactive",
+    "crates/mehh-test-support",
     "crates/mehh-tui",
     "crates/mehh-mcp",
     "crates/mehh-execpolicy",
@@ -39,11 +41,14 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 unicode-width = "0.2"
 unicode-segmentation = "1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
 
 mehh-ai = { path = "crates/mehh-ai", version = "0.1.0" }
 mehh-agent = { path = "crates/mehh-agent", version = "0.1.0" }
 mehh-tools = { path = "crates/mehh-tools", version = "0.1.0" }
 mehh-coding-agent = { path = "crates/mehh-coding-agent", version = "0.1.0" }
+mehh-interactive = { path = "crates/mehh-interactive", version = "0.1.0" }
+mehh-test-support = { path = "crates/mehh-test-support", version = "0.1.0" }
 mehh-tui = { path = "crates/mehh-tui", version = "0.1.0" }
 mehh-mcp = { path = "crates/mehh-mcp", version = "0.1.0" }
 mehh-execpolicy = { path = "crates/mehh-execpolicy", version = "0.1.0" }
@@ -58,6 +63,18 @@ await_holding_lock = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = 0
 
 [profile.release]
 lto = "thin"

@@ -512,7 +512,7 @@ fn append_jsonl_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn summarize_tool_args_for_tool_with_count(
+pub fn summarize_tool_args_for_tool_with_count(
     tool_name: Option<&str>,
     args: &serde_json::Map<String, serde_json::Value>,
     compact_ui: bool,

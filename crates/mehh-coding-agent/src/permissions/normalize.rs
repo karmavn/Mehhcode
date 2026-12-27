@@ -109,7 +109,7 @@ pub(super) fn is_non_compound_path_prefix(prefix: &str) -> bool {
 
 /// Escapes glob metacharacters in a resolved static path prefix so directory names
 /// containing `[`, `]`, `*`, `?`, `{`, `}` stay literal when joined with a glob suffix.
-pub(crate) fn escape_glob_literal(s: &str) -> String {
+pub fn escape_glob_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

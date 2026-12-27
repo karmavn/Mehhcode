@@ -211,11 +211,23 @@ mod tests {
             .is_ok_and(|status| status.success())
     }
 
+    fn require_pdftotext(test_name: &str) -> bool {
+        if pdftotext_available() {
+            return true;
+        }
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{test_name}: pdftotext (Poppler) must be installed in CI"
+        );
+        eprintln!("SKIPPED ({test_name}): pdftotext not found on PATH");
+        false
+    }
+
     #[tokio::test]
     async fn pdf_without_text_requires_ocr() {
         // gated on the extractor being installed; the missing-extractor
         // error case stays deterministic (see the test above).
-        if !pdftotext_available() {
+        if !require_pdftotext("pdf_without_text_requires_ocr") {
             return;
         }
         let error = extract(
@@ -229,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_pdf_is_an_error() {
-        if !pdftotext_available() {
+        if !require_pdftotext("malformed_pdf_is_an_error") {
             return;
         }
         let error = extract(b"%PDF-1.4\ninvalid\n".to_vec(), 100)

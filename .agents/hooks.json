@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python -B hooks/stop_wiring_guard.py",
+        "command": "python -B .agents/hooks/stop_wiring_guard.py",
         "timeout": 10
       }
     ]

@@ -397,16 +397,24 @@ mod tests {
         let sym = std::os::windows::fs::symlink_file(&target, &link);
         #[cfg(not(any(unix, windows)))]
         let sym: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "u"));
-        if sym.is_ok() {
-            let tool = WriteTool::new(dir.path().to_path_buf());
-            let params = json!({ "path": "link.txt", "content": "hello" })
-                .as_object()
-                .unwrap()
-                .clone();
-            tool.execute("tc", params, CancellationToken::new(), None)
-                .await
-                .expect("write through dangling symlink should create target parent");
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        match sym {
+            Ok(()) => {
+                let tool = WriteTool::new(dir.path().to_path_buf());
+                let params = json!({ "path": "link.txt", "content": "hello" })
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                tool.execute("tc", params, CancellationToken::new(), None)
+                    .await
+                    .expect("write through dangling symlink should create target parent");
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+            }
+            Err(e) => {
+                #[cfg(unix)]
+                panic!("symlink creation must succeed on Unix: {e}");
+                #[cfg(not(unix))]
+                eprintln!("SKIPPED (write_creates_dangling_symlink_target_parent): {e}");
+            }
         }
     }
 

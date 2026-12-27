@@ -8,7 +8,8 @@
 
 **Tech Stack:** Rust, Cargo, Tokio, fake engine, fake provider và test transport có sẵn.
 
-**Spec:** [Thiết kế B sau review](../specs/2026-12-25-rust-cleanup-balanced-design.md). Bản chờ duyệt cùng thiết kế. Chưa cho phép sửa source.
+**Spec:** [Thiết kế B sau review](../specs/2026-12-25-rust-cleanup-balanced-design.md).
+**Trạng thái:** Đã hoàn tất và merge tại commit `2f168d1` (`merge: integrate 2026-12-25-rust-cleanup-balanced`); giữ làm tài liệu tham chiếu lịch sử (lưu ý `mehh-coding-agent/src/interactive/` sau đó đã tách sang `crates/mehh-interactive/`).
 
 ## Global Constraints
 

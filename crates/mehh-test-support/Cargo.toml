@@ -1,0 +1,13 @@
+[package]
+name = "mehh-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared test-only helpers (env mutex, home guard, temp dirs) for the mehh workspace"
+
+[dependencies]
+mehh-ai = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

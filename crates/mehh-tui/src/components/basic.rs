@@ -596,21 +596,12 @@ impl SelectList {
     /// Returns `(start, end, filtered_indices)` for the currently visible viewport rows.
     pub fn visible_range(&self) -> (usize, usize, Vec<usize>) {
         let filtered = self.filtered_indices();
-        let (start, end) = Self::visible_bounds(self.selected, self.max_visible, filtered.len());
+        let (start, end) = super::visible_bounds(self.selected, self.max_visible, filtered.len());
         (start, end, filtered)
     }
 
     fn visible_bounds(selected: usize, max_visible: usize, total: usize) -> (usize, usize) {
-        if total == 0 {
-            return (0, 0);
-        }
-        let clamped_sel = selected.min(total - 1);
-        let max_vis = max_visible.max(1).min(total);
-        let start = clamped_sel
-            .saturating_sub(max_vis / 2)
-            .min(total.saturating_sub(max_vis));
-        let end = (start + max_vis).min(total);
-        (start, end)
+        super::visible_bounds(selected, max_visible, total)
     }
 
     /// Renders pre-filtered rows using the provided `theme` and `max_visible` cap without cloning the list.

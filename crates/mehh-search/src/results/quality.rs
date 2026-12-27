@@ -362,23 +362,24 @@ fn the_baseline_reproduces_the_recorded_before_metrics() {
     let fixture = fixture();
     let run = run(&fixture, Config::baseline());
     println!("baseline {run:?}");
-    if let (Some(hit1), Some(hit5), Some(mrr)) = (
+    let (Some(hit1), Some(hit5), Some(mrr)) = (
         fixture.baseline.hit1,
         fixture.baseline.hit5,
         fixture.baseline.mrr,
-    ) {
-        assert_eq!(
-            run.all.hit1, hit1,
-            "baseline hit@1 moved; update the fixture only with a measured change"
-        );
-        assert_eq!(run.all.hit5, hit5, "baseline hit@5 moved");
-        assert!(
-            (run.all.mrr - mrr).abs() < 1e-9,
-            "baseline MRR moved: {} vs {}",
-            run.all.mrr,
-            mrr
-        );
-    }
+    ) else {
+        panic!("fixture baseline metrics (hit@1, hit@5, mrr@10) must be present");
+    };
+    assert_eq!(
+        run.all.hit1, hit1,
+        "baseline hit@1 moved; update the fixture only with a measured change"
+    );
+    assert_eq!(run.all.hit5, hit5, "baseline hit@5 moved");
+    assert!(
+        (run.all.mrr - mrr).abs() < 1e-9,
+        "baseline MRR moved: {} vs {}",
+        run.all.mrr,
+        mrr
+    );
 }
 
 #[test]

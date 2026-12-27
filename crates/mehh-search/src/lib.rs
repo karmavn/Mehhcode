@@ -29,7 +29,6 @@ pub mod research;
 pub mod results;
 pub mod robots;
 pub mod settings;
-pub mod version;
 
 pub use aggregator::{SearchRequest, SearchResponse, Searcher};
 pub use engine::EngineRegistry;

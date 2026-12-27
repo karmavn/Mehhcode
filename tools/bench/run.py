@@ -1544,10 +1544,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return 2
         if args.receipt is None or args.verdicts is None:
             raise ValueError("Stage '3-final' holdout requires --verdicts and external --receipt")
-        _assert_not_symlink_or_reparse(args.verdicts, "verdicts")
-        verdicts_data = json.loads(args.verdicts.read_text(encoding="utf-8"))
-        seal_digest = str(((manifest.get("holdout") or {}).get("digest")) or "")
-        authorize_final(verdicts_data, seal_digest, args.receipt)
+        # Dry-run must never consume the one-time custodian receipt: claiming
+        # it is reserved for the real execute path. A dry-run only validates
+        # that --verdicts/--receipt were supplied (checks above).
+        if args.execute:
+            _assert_not_symlink_or_reparse(args.verdicts, "verdicts")
+            verdicts_data = json.loads(args.verdicts.read_text(encoding="utf-8"))
+            seal_digest = str(((manifest.get("holdout") or {}).get("digest")) or "")
+            authorize_final(verdicts_data, seal_digest, args.receipt)
     print(json.dumps(payload, indent=2))
     if args.execute:
         return asyncio.run(_execute_a(args, manifest))

@@ -144,10 +144,6 @@ impl BenchProvider {
     pub fn owned_calls(&self) -> usize {
         self.owned_calls.load(Ordering::Relaxed)
     }
-
-    pub fn retained_requests(&self) -> usize {
-        0
-    }
 }
 
 impl LlmProvider for BenchProvider {
@@ -276,7 +272,8 @@ pub async fn run_sample(turns: usize) -> Sample {
         turns,
         provider_calls: provider.provider_calls(),
         owned_calls: provider.owned_calls(),
-        retained_requests: provider.retained_requests(),
+        // `BenchProvider` never retains contexts; kept as 0 for the `tools/bench/micro.py` schema.
+        retained_requests: 0,
         wall_ms,
         session: session_stats,
         loop_stats,
@@ -311,7 +308,8 @@ mod tests {
         let sample = run_sample(10).await;
         assert_eq!(sample.provider_calls, 10);
         assert_eq!(sample.owned_calls, 0);
-        assert_eq!(sample.retained_requests, 0);
+        assert_eq!(sample.loop_stats.explicit_clones, 0);
+        assert!(!sample.measurement_points.is_empty());
     }
 
     #[tokio::test]

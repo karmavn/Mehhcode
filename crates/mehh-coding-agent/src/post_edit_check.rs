@@ -932,7 +932,7 @@ pub enum ToolchainCheckOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum L1Outcome {
+pub enum L1Outcome {
     Passed,
     Failed,
     NotFound,
@@ -2321,6 +2321,11 @@ fn foo<'a>(x: &'a str) -> &'static str {
                 .is_ok_and(|o| o.status.success())
         });
         if !has_python {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "level1_python_ast_parse_runs_without_dash_dash_bug: python/python3 must be installed in CI"
+            );
+            eprintln!("SKIPPED (level1_python_ast_parse_runs_without_dash_dash_bug): python/python3 not found on PATH");
             return;
         }
 

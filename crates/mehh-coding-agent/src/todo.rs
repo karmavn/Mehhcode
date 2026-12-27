@@ -173,7 +173,7 @@ pub(crate) fn strip_generated_moim_text(text: &mut String) -> bool {
 }
 
 /// Strips trailing system-generated `<working_checklist>` blocks when displaying stored messages to users.
-pub(crate) fn strip_working_checklist_display(text: &str) -> String {
+pub fn strip_working_checklist_display(text: &str) -> String {
     if !text.contains(MOIM_START) {
         return text.to_string();
     }
@@ -216,7 +216,7 @@ const MOIM_RACY_CLEAN_WINDOW: std::time::Duration = std::time::Duration::from_se
 
 /// Cached reader for `<cwd>/.mehh/MOIM.md` keyed on `(mtime, len)` with a 2s racy-clean rule.
 #[derive(Debug, Default)]
-pub(crate) struct MoimFileCache {
+pub struct MoimFileCache {
     last_meta: Option<(std::time::SystemTime, u64)>,
     last_content: Option<String>,
     #[cfg(test)]
@@ -233,7 +233,7 @@ impl MoimFileCache {
         self.last_content = None;
     }
 
-    pub(crate) fn read_cached(&mut self, cwd: &Path) -> Option<String> {
+    pub fn read_cached(&mut self, cwd: &Path) -> Option<String> {
         self.read_cached_at(cwd, std::time::SystemTime::now())
     }
 

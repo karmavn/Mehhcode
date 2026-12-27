@@ -18,6 +18,7 @@ pub mod quote;
 
 use std::collections::{BTreeSet, HashMap};
 
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -46,7 +47,8 @@ const MAX_HEADING_CHARS: usize = 200;
 /// Timestamps of one source document. `published_at` / `modified_at` are
 /// normalized to RFC 3339 UTC when parseable (ISO-8601, RFC 2822 and a few
 /// plain formats); unparseable values are kept as the raw string.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SourceTimestamps {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
@@ -71,7 +73,8 @@ impl SourceTimestamps {
 }
 
 /// One fetched source document.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SourceDocument {
     pub id: String,
     pub url: String,
@@ -86,7 +89,8 @@ pub struct SourceDocument {
 
 /// One semantic paragraph of a source document, with its exact char span in
 /// the original text and a stable id/fingerprint.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct EvidenceParagraph {
     pub paragraph_id: String,
     pub source_id: String,
@@ -100,7 +104,8 @@ pub struct EvidenceParagraph {
 }
 
 /// One source as seen through the independence analysis.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct GroundedSource {
     pub source_id: String,
     pub url: String,
@@ -115,7 +120,8 @@ pub struct GroundedSource {
 }
 
 /// Structured, grounded output for one query over a set of source documents.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct EvidenceBundle {
     pub query: String,
     pub generated_at: String,

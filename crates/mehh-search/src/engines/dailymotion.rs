@@ -133,10 +133,6 @@ impl Engine for Dailymotion {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// The creation time as an RFC 3339 string.
 fn published_date(item: &serde_json::Value) -> String {
     let seconds = json_path(item, "created_time").and_then(serde_json::Value::as_i64);

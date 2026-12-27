@@ -292,8 +292,13 @@ mod tests {
         ));
 
         if let Err(e) = link_res {
-            eprintln!("skipping ls symlink dir test: {e}");
-            return;
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix: {e}");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (test_ls_marks_symlinked_dir_with_trailing_slash): {e}");
+                return;
+            }
         }
 
         let tool = LsTool::new(dir.path().to_path_buf());

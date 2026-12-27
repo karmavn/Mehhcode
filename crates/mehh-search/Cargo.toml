@@ -10,33 +10,36 @@ description = "Mehhsearch metasearch engine embedded in Mehhcode (AGPL-3.0-or-la
 name = "mehhsearch"
 
 [dependencies]
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "net", "process", "signal", "time", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "http2", "json", "gzip", "brotli", "deflate", "cookies", "blocking"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+tokio = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-tls-native-roots", "brotli"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
 toml = "1.2"
 yaml_serde = "0.10.7"
 scraper = "0.29"
 tiktoken = { version = "4.1.2", default-features = false, features = ["vocab-cl100k_base", "vocab-o200k_base"] }
-schemars = { version = "1", features = ["derive"] }
+schemars = { version = "1", features = ["derive"], optional = true }
 url = "2"
 percent-encoding = "2"
-futures = "0.3"
+futures = { workspace = true }
 tracing = "0.1"
 quick-xml = { version = "0.42", features = ["serialize"] }
 thiserror = "2"
-regex = "1"
-sha2 = "0.11"
+regex = { workspace = true }
+sha2 = { workspace = true }
 getrandom = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-base64 = "0.23"
+base64 = { workspace = true }
 tempfile = "3"
 encoding_rs = "0.8.35"
 
 [features]
-default = []
+default = ["schema"]
+schema = ["dep:schemars"]
 
 [dev-dependencies]
+mehh-search = { path = ".", features = ["schema"] }
+schemars = { version = "1", features = ["derive"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

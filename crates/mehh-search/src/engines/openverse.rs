@@ -101,10 +101,6 @@ impl Engine for Openverse {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// The pixel size, like upstream's resolution field.
 fn resolution(item: &serde_json::Value) -> String {
     let width = json_str(item, "width");

@@ -347,7 +347,7 @@ pub(crate) fn last_working_checklist_in_messages(messages: &[Message]) -> Option
     None
 }
 
-pub(crate) struct PendingPromptSnapshot {
+pub struct PendingPromptSnapshot {
     verification: Arc<std::sync::Mutex<crate::verification_state::VerificationState>>,
     cwd: std::path::PathBuf,
     trusted: bool,
@@ -355,7 +355,7 @@ pub(crate) struct PendingPromptSnapshot {
 }
 
 impl PendingPromptSnapshot {
-    pub(crate) async fn finish(self, cancel: &CancellationToken) {
+    pub async fn finish(self, cancel: &CancellationToken) {
         if cancel.is_cancelled() {
             // Preserve prior prompt's verification state on cancel (matching `begin_new_external_user_prompt`).
             return;
@@ -1552,18 +1552,18 @@ impl AgentSession {
 
     fn take_and_build_pending_context_edit_entries(
         &mut self,
-    ) -> Vec<crate::session::SessionEntryKind> {
+    ) -> (Vec<crate::session::SessionEntryKind>, Vec<(usize, usize)>) {
         let pending = {
             let mut guard = mehh_ai::lock_recover(&self.context_prune_state);
             guard.clear_in_memory_and_take_to_persist()
         };
         if pending.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let active_entries = self.session.active_path_entries();
         let edits = crate::session::collect_context_edits(&active_entries);
         let mut out = Vec::with_capacity(pending.len());
-        let mut savings = mehh_ai::lock_recover(&self.context_savings);
+        let mut savings_records = Vec::with_capacity(pending.len());
 
         for item in pending {
             let target = active_entries.iter().rev().find_map(|entry| {
@@ -1592,7 +1592,7 @@ impl AgentSession {
                         &current_blocks,
                         &stub,
                     );
-                savings.record(raw, sent);
+                savings_records.push((raw, sent));
                 out.push(crate::session::SessionEntryKind::ContextEdit {
                     target_id,
                     replacement: Some(crate::session::ContextEditReplacement {
@@ -1601,7 +1601,7 @@ impl AgentSession {
                 });
             }
         }
-        out
+        (out, savings_records)
     }
 
     fn has_completed_assistant_message(messages: &[Message]) -> bool {
@@ -1618,7 +1618,7 @@ impl AgentSession {
     }
 
     /// Appends new messages from an agent turn to the session manager (test-only sync helper).
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
         let sanitized_messages =
@@ -1630,9 +1630,10 @@ impl AgentSession {
                     .map(|message| crate::session::SessionEntryKind::Message { message }),
             )?;
         }
-        let context_edits = self.take_and_build_pending_context_edit_entries();
+        let (context_edits, savings_records) = self.take_and_build_pending_context_edit_entries();
         if !context_edits.is_empty() {
             self.session.append_entries(context_edits)?;
+            self.record_context_savings_batch(&savings_records);
         }
         if Self::has_completed_assistant_message(new_messages) {
             let mut rf_guard = mehh_ai::lock_recover(&self.recent_files);
@@ -1678,7 +1679,7 @@ impl AgentSession {
         if !prepared.entries_is_empty() {
             let _ = self.session.execute_prepared_append_async(prepared).await?;
         }
-        let context_edits = self.take_and_build_pending_context_edit_entries();
+        let (context_edits, savings_records) = self.take_and_build_pending_context_edit_entries();
         if !context_edits.is_empty() {
             let prepared_edits = self.session.prepare_append_entries(context_edits)?;
             if !prepared_edits.entries_is_empty() {
@@ -1687,6 +1688,7 @@ impl AgentSession {
                     .execute_prepared_append_async(prepared_edits)
                     .await?;
             }
+            self.record_context_savings_batch(&savings_records);
         }
         if self
             .skills_dirty
@@ -1860,7 +1862,7 @@ impl AgentSession {
             .await
     }
 
-    pub(crate) fn begin_new_external_user_prompt(
+    pub fn begin_new_external_user_prompt(
         &self,
         cancel: &CancellationToken,
     ) -> Option<PendingPromptSnapshot> {

@@ -1,4 +1,6 @@
-use mehh_ai::{faux_model, FauxProvider, LlmProvider, Model, StopReason};
+use mehh_ai::{LlmProvider, Model, StopReason};
+#[cfg(test)]
+use mehh_ai::{faux_model, FauxProvider};
 use std::sync::Arc;
 
 /// Default number of Lead turns granted per rescue before returning to Worker.
@@ -65,7 +67,8 @@ impl LeadWorkerManager {
         }
     }
 
-    pub fn new_for_test(lead_name: &str, worker_name: &str, lead_turns: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(lead_name: &str, worker_name: &str, lead_turns: usize) -> Self {
         let mut lead = faux_model();
         lead.id = lead_name.to_string();
         let mut worker = faux_model();

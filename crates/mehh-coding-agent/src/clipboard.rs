@@ -263,7 +263,7 @@ fn read_clipboard_command(
     Ok(bytes)
 }
 
-pub(crate) fn validate_png_bytes(bytes: Vec<u8>) -> Result<Vec<u8>> {
+pub fn validate_png_bytes(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
         anyhow::bail!(
             "Clipboard image exceeds the {} MiB limit",

@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use regex::Regex;
+#[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +25,8 @@ const MAX_CITED_CHARS: usize = 2_000;
 
 /// One located quote: the highest-relevance sentence of a top paragraph,
 /// with its exact char span in the original source text.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct LocatedQuote {
     pub quote_id: String,
     pub source_id: String,
@@ -40,7 +42,8 @@ pub struct LocatedQuote {
 }
 
 /// How well a quote matches its source text.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationStatus {
     ExactMatch,
@@ -50,7 +53,8 @@ pub enum VerificationStatus {
 }
 
 /// Result of [`verify_quote`]. Spans are char offsets into `source_text`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct QuoteVerification {
     pub status: VerificationStatus,
     pub matched_char_start: Option<usize>,
@@ -59,7 +63,8 @@ pub struct QuoteVerification {
 }
 
 /// One `[n]` citation found in a synthesized report, checked against sources.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct CitationCheck {
     /// The citation as written, e.g. `[1]`.
     pub citation: String,

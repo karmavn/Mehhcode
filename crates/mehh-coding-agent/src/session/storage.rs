@@ -11,7 +11,7 @@ use crate::file_lock::with_file_lock as with_session_file_lock;
 type PreparedChildSession = (SessionManager, Option<(PathBuf, Vec<u8>)>);
 
 /// Prepared batch of session entries ready for blocking disk persistence and commit.
-pub(crate) struct PreparedSessionAppend {
+pub struct PreparedSessionAppend {
     entries: Vec<SessionEntry>,
     disk_plan: Option<SessionDiskWritePlan>,
 }
@@ -610,17 +610,13 @@ pub fn latest_session_path_in_dir(dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Computes default session file path under `~/.mehh/sessions/<cwd_hash>/<timestamp>_<uuid_v7>.jsonl`.
-pub fn default_session_path(cwd: &Path) -> Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn default_session_path(cwd: &Path) -> Result<PathBuf> {
     let dir = session_dir_for_cwd(cwd)?;
     let ts = now_iso8601().replace(':', "-");
     let id = Uuid::now_v7().to_string();
     let filename = format!("{ts}_{id}.jsonl");
     Ok(dir.join(filename))
-}
-
-/// Creates a new default file-backed session manager for the given working directory.
-pub fn create_default_file(cwd: impl Into<PathBuf>) -> Result<SessionManager> {
-    SessionManager::create_default_file(cwd)
 }
 
 /// Exports a session file to an optional destination file or to stdout.
@@ -881,7 +877,7 @@ impl SessionManager {
 
     /// Async counterpart to [`Self::open_session_checked`] that offloads file validation and loading
     /// to a blocking task.
-    pub(crate) async fn open_session_checked_async(
+    pub async fn open_session_checked_async(
         raw_path: &Path,
         cwd: &Path,
         active_session_dir: Option<&Path>,
@@ -980,7 +976,7 @@ impl SessionManager {
             .ok_or_else(|| anyhow!("append_entries unexpectedly returned zero IDs"))
     }
 
-    pub(crate) fn prepare_append_entries<I>(&self, kinds: I) -> Result<PreparedSessionAppend>
+    pub fn prepare_append_entries<I>(&self, kinds: I) -> Result<PreparedSessionAppend>
     where
         I: IntoIterator<Item = SessionEntryKind>,
     {
@@ -1089,7 +1085,7 @@ impl SessionManager {
         ids
     }
 
-    pub(crate) async fn execute_prepared_append_async(
+    pub async fn execute_prepared_append_async(
         &mut self,
         prepared: PreparedSessionAppend,
     ) -> Result<Vec<String>> {
@@ -1274,7 +1270,7 @@ impl SessionManager {
     }
 
     /// Async counterpart to [`Self::export_jsonl`] that offloads file writes to a blocking task.
-    pub(crate) async fn export_jsonl_async(&self, output_path: &Path) -> Result<()> {
+    pub async fn export_jsonl_async(&self, output_path: &Path) -> Result<()> {
         let content = self.export_bytes()?;
         let output_path = output_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -1449,7 +1445,7 @@ impl SessionManager {
     }
 
     /// Async counterpart to [`Self::fork_at`] that offloads file creation to a blocking task.
-    pub(crate) async fn fork_at_async(
+    pub async fn fork_at_async(
         &self,
         target_entry_id: Option<&str>,
     ) -> Result<SessionManager> {
@@ -1545,7 +1541,7 @@ impl SessionManager {
     }
 
     /// Async counterpart to [`Self::clone_at_leaf`] that offloads file creation to a blocking task.
-    pub(crate) async fn clone_at_leaf_async(&self) -> Result<SessionManager> {
+    pub async fn clone_at_leaf_async(&self) -> Result<SessionManager> {
         let (manager, pending_write) = self.prepare_clone_at_leaf()?;
         if let Some((dest_path, content)) = pending_write {
             tokio::task::spawn_blocking(move || {

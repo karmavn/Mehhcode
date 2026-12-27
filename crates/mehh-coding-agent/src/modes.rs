@@ -11,8 +11,6 @@ use mehh_ai::StopReason;
 
 use crate::agent_session::AgentSession;
 
-pub use crate::interactive::run_interactive_mode;
-
 /// Output rendering mode for print executions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {

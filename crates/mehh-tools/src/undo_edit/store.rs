@@ -15,10 +15,17 @@ pub(super) enum StoredSnapshot {
         target: PathBuf,
         tx_id: Option<u64>,
         permissions: Option<std::fs::Permissions>,
+        /// Hash of the content the recorded edit produced. `None` for
+        /// snapshots recorded through `push_snapshot`, which captures only
+        /// pre-edit bytes and therefore cannot prove the current file is
+        /// still the content that edit produced.
+        post_hash: Option<[u8; 32]>,
     },
     DidNotExist {
         target: PathBuf,
         tx_id: Option<u64>,
+        /// Hash of the created content; see `Existed::post_hash`.
+        post_hash: Option<[u8; 32]>,
     },
     MoveEndpoint {
         from_path: PathBuf,
@@ -42,8 +49,13 @@ impl StoredSnapshot {
                 target,
                 tx_id,
                 permissions,
+                post_hash: None,
             },
-            FileSnapshot::DidNotExist { target } => Self::DidNotExist { target, tx_id },
+            FileSnapshot::DidNotExist { target } => Self::DidNotExist {
+                target,
+                tx_id,
+                post_hash: None,
+            },
         }
     }
 

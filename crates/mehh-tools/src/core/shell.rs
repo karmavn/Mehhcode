@@ -970,6 +970,109 @@ pub(crate) fn shell_tool_parameters(command_desc: &str) -> serde_json::Value {
     })
 }
 
+macro_rules! define_shell_tool_struct {
+    (
+        struct_name: $ToolName:ident,
+        kind: $kind_expr:expr,
+        guard: $guard_expr:expr
+    ) => {
+        #[derive(Debug, Clone)]
+        pub struct $ToolName {
+            pub cwd: std::path::PathBuf,
+            pub path_policy: crate::core::context::PathPolicy,
+            pub sandbox_config: crate::SharedSandboxConfig,
+            pub proxy_pool: std::sync::Arc<mehh_sandbox::ProxyPool>,
+            pub spill_registry: Option<std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
+            pub spill_hint: crate::session_spill::SpillAccessHint,
+        }
+
+        impl $ToolName {
+            pub fn new(cwd: std::path::PathBuf) -> Self {
+                Self {
+                    cwd,
+                    path_policy: crate::core::context::PathPolicy::Unrestricted,
+                    sandbox_config: std::sync::Arc::new(std::sync::RwLock::new(
+                        mehh_sandbox::SandboxConfig::default(),
+                    )),
+                    proxy_pool: std::sync::Arc::new(mehh_sandbox::ProxyPool::new()),
+                    spill_registry: None,
+                    spill_hint: crate::session_spill::SpillAccessHint::Disabled,
+                }
+            }
+
+            pub fn with_path_policy(mut self, policy: crate::core::context::PathPolicy) -> Self {
+                self.path_policy = policy;
+                self
+            }
+
+            /// Replaces `self.sandbox_config` with a detached clone updated to `policy`.
+            /// Intended for standalone tools and tests; session-wired builders must use
+            /// [`Self::with_sandbox_config`] so runtime `/sandbox` and `/reload` updates stay shared.
+            pub fn with_sandbox_policy(mut self, policy: mehh_sandbox::SandboxPolicy) -> Self {
+                self.sandbox_config =
+                    crate::core::shell::with_sandbox_policy_detached(&self.sandbox_config, policy);
+                self
+            }
+
+            pub fn with_sandbox_config(
+                mut self,
+                sandbox_config: crate::SharedSandboxConfig,
+            ) -> Self {
+                self.sandbox_config = sandbox_config;
+                self
+            }
+
+            pub fn with_proxy_pool(
+                mut self,
+                proxy_pool: std::sync::Arc<mehh_sandbox::ProxyPool>,
+            ) -> Self {
+                self.proxy_pool = proxy_pool;
+                self
+            }
+
+            pub fn with_spill_registry(
+                mut self,
+                spill_registry: std::sync::Arc<crate::session_spill::SessionSpillRegistry>,
+            ) -> Self {
+                self.spill_registry = Some(spill_registry);
+                self
+            }
+
+            pub fn with_spill_hint(
+                mut self,
+                spill_hint: crate::session_spill::SpillAccessHint,
+            ) -> Self {
+                self.spill_hint = spill_hint;
+                self
+            }
+
+            async fn execute_shell(
+                &self,
+                params: &serde_json::Map<String, serde_json::Value>,
+                cancel: tokio_util::sync::CancellationToken,
+                on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+            ) -> Result<mehh_agent::AgentToolResult, String> {
+                let guard: fn() -> Result<(), String> = $guard_expr;
+                guard()?;
+                crate::core::shell::execute_shell_tool(
+                    $kind_expr,
+                    &self.cwd,
+                    &self.path_policy,
+                    &self.sandbox_config,
+                    Some(&self.proxy_pool),
+                    self.spill_registry.as_ref(),
+                    self.spill_hint,
+                    params,
+                    cancel,
+                    on_update,
+                )
+                .await
+            }
+        }
+    };
+}
+pub(crate) use define_shell_tool_struct;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_shell_tool(
     kind: ShellKind,
@@ -1252,6 +1355,13 @@ fn tokenize_simple_micro_command(command: &str) -> Option<Vec<String>> {
 fn is_sensitive_micro_path(path: &Path) -> bool {
     for c in path.components() {
         let lower = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        // Single source of truth for credential filenames (auth.json,
+        // mcp-auth.json, trust.json, .env*, .ssh, .mehh) shared with the
+        // write/read path policy; the extra names below only widen the
+        // micro fast-path refusal, never narrow it.
+        if crate::core::context::is_protected_credential_name(&lower) {
+            return true;
+        }
         if lower == ".env"
             || lower.starts_with(".env.")
             || matches!(
@@ -3424,6 +3534,36 @@ test result: FAILED. 1 passed; 1 failed\n";
             big_out.raw_bytes,
             big_out.sent_bytes
         );
+    }
+
+    #[test]
+    fn readonly_micro_command_falls_back_for_protected_credential_files() {
+        let dir = crate::TempTestDir::new("micro_protected_credentials");
+        let ws = dir.path();
+        for name in ["auth.json", "mcp-auth.json", "trust.json"] {
+            std::fs::write(ws.join(name), "{\"secret\":true}\n").unwrap();
+        }
+        let sb = std::sync::Arc::new(std::sync::RwLock::new(
+            mehh_sandbox::SandboxConfig::default(),
+        ));
+        let policy = crate::core::context::PathPolicy::WorkspaceOnly(vec![ws.to_path_buf()]);
+        for name in ["auth.json", "mcp-auth.json", "trust.json"] {
+            assert!(
+                is_sensitive_micro_path(Path::new(name)),
+                "{name} must be treated as a sensitive micro path"
+            );
+            assert!(
+                try_run_readonly_micro_command(
+                    ShellKind::PosixSh,
+                    ws,
+                    &policy,
+                    &sb,
+                    &format!("cat {name}"),
+                )
+                .is_none(),
+                "micro fast-path must not read protected credential file {name}"
+            );
+        }
     }
 
     #[test]

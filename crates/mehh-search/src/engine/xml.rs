@@ -22,6 +22,13 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+/// Maximum element nesting accepted from the network. Mirrors
+/// `content::document::MAX_XML_DEPTH`: traversal (`descendants`, XPath
+/// `xml_text`) and even dropping a deep `XmlElement` tree recurse in Rust,
+/// so an unbounded feed could overflow the stack and abort the process —
+/// `catch_unwind` at the engine boundary cannot intercept that.
+pub(super) const MAX_XML_DEPTH: usize = 128;
+
 /// One element of the XML tree.
 #[derive(Debug, Clone)]
 pub struct XmlElement {
@@ -61,14 +68,17 @@ impl XmlElement {
     /// All descendant elements in document order (excluding self).
     pub fn descendants(&self) -> Vec<&XmlElement> {
         let mut out = Vec::new();
-        self.collect_descendants(&mut out);
+        self.collect_descendants(&mut out, 0);
         out
     }
 
-    fn collect_descendants<'a>(&'a self, out: &mut Vec<&'a XmlElement>) {
+    fn collect_descendants<'a>(&'a self, out: &mut Vec<&'a XmlElement>, depth: usize) {
+        if depth >= MAX_XML_DEPTH {
+            return;
+        }
         for child in &self.children {
             out.push(child);
-            child.collect_descendants(out);
+            child.collect_descendants(out, depth + 1);
         }
     }
 }
@@ -101,6 +111,9 @@ impl XmlDocument {
         loop {
             match reader.read_event() {
                 Ok(Event::Start(start)) => {
+                    if stack.len() >= MAX_XML_DEPTH {
+                        return None;
+                    }
                     stack.push(element_from_start(&start)?);
                 }
                 Ok(Event::Empty(start)) => {
@@ -305,5 +318,43 @@ mod tests {
             "<!DOCTYPE html><html><body>xml</body></html>",
             Some("text/html")
         ));
+    }
+
+    #[test]
+    fn deeply_nested_xml_is_rejected_at_the_depth_cap() {
+        let depth = 300;
+        let mut body = String::new();
+        for _ in 0..depth {
+            body.push_str("<a>");
+        }
+        body.push_str("deep");
+        for _ in 0..depth {
+            body.push_str("</a>");
+        }
+        assert!(
+            XmlDocument::parse(&body).is_none(),
+            "documents deeper than the cap must be rejected so traversal stays bounded"
+        );
+    }
+
+    #[test]
+    fn descendants_stay_bounded_on_a_manually_built_deep_tree() {
+        // `XmlElement` fields are pub, so a caller can hand-build a tree
+        // deeper than anything `parse` accepts; traversal must still stop.
+        let mut element = XmlElement {
+            name: "leaf".to_string(),
+            attributes: Vec::new(),
+            text: String::new(),
+            children: Vec::new(),
+        };
+        for _ in 0..300 {
+            element = XmlElement {
+                name: "a".to_string(),
+                attributes: Vec::new(),
+                text: String::new(),
+                children: vec![element],
+            };
+        }
+        assert!(element.descendants().len() <= MAX_XML_DEPTH);
     }
 }

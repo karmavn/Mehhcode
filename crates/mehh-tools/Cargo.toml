@@ -24,5 +24,8 @@ globset = { workspace = true }
 ignore = { workspace = true }
 similar = { workspace = true }
 
+[dev-dependencies]
+mehh-test-support = { workspace = true }
+
 [lints]
 workspace = true

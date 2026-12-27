@@ -19,7 +19,7 @@ const MAX_HYPOTHESES: usize = 8;
 type GitDirtySnapshot = BTreeMap<String, Option<(u64, u64)>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TestRunOutcome {
+pub enum TestRunOutcome {
     Passed,
     Failed,
 }
@@ -34,16 +34,16 @@ impl TestRunOutcome {
 }
 
 #[derive(Default)]
-pub(crate) struct VerificationState {
+pub struct VerificationState {
     dirty: bool,
     nudges_sent: u8,
     pending_nudge: Option<Arc<AtomicBool>>,
     /// Typed outcome of the most recent Level-1 toolchain check batch.
     /// Never inferred from tool output text, and never clears `dirty`.
-    pub(crate) l1_passed: Option<bool>,
-    pub(crate) l1_outcome: Option<L1Outcome>,
-    pub(crate) test_outcome: Option<TestRunOutcome>,
-    pub(crate) unverified_edits_since_test: bool,
+    pub l1_passed: Option<bool>,
+    pub l1_outcome: Option<L1Outcome>,
+    pub test_outcome: Option<TestRunOutcome>,
+    pub unverified_edits_since_test: bool,
     rejected_hypotheses: Vec<String>,
     git_baseline: Option<GitDirtySnapshot>,
 }
@@ -311,14 +311,14 @@ impl VerificationState {
         }
     }
 
-    pub(crate) fn record_l1_status(&mut self, passed: Option<bool>, outcome: Option<L1Outcome>) {
+    pub fn record_l1_status(&mut self, passed: Option<bool>, outcome: Option<L1Outcome>) {
         self.record_l1_outcome(passed);
         if let Some(status) = outcome {
             self.l1_outcome = Some(status);
         }
     }
 
-    pub(crate) fn record_rejected_hypotheses(&mut self, hypotheses: Vec<String>) {
+    pub fn record_rejected_hypotheses(&mut self, hypotheses: Vec<String>) {
         for raw in hypotheses {
             let Some(clean) = sanitize_handoff_bullet(&raw) else {
                 continue;
@@ -644,7 +644,7 @@ pub(crate) fn enabled(policy: CompletionGatePolicy) -> bool {
         && matches!(policy, CompletionGatePolicy::SoftNudge { max_nudges: 1.. })
 }
 
-pub(crate) fn handoff_sync_enabled() -> bool {
+pub fn handoff_sync_enabled() -> bool {
     matches!(option_env!("MEHH_BENCH_VARIANT"), Some("handoff" | "bundle"))
         && mehh_tools::bundle_mechanism_selected("handoff")
 }

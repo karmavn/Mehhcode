@@ -299,12 +299,21 @@ impl<'a> XmlNode<'a> {
 /// Mirrors scraper's ElementRef::text so an XML result and an HTML result
 /// produce the same string for the same markup.
 fn xml_text(element: &XmlElement) -> String {
+    xml_text_at_depth(element, 0)
+}
+
+fn xml_text_at_depth(element: &XmlElement, depth: usize) -> String {
+    // Defence in depth alongside the parse-time cap in `xml.rs`: element
+    // fields are pub, so a hand-built tree could still be arbitrarily deep.
+    if depth >= super::xml::MAX_XML_DEPTH {
+        return String::new();
+    }
     let mut parts: Vec<String> = Vec::new();
     if !element.text.trim().is_empty() {
         parts.push(element.text.clone());
     }
     for child in &element.children {
-        let text = xml_text(child);
+        let text = xml_text_at_depth(child, depth + 1);
         if !text.trim().is_empty() {
             parts.push(text);
         }

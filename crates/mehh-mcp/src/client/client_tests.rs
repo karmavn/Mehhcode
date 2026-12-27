@@ -205,7 +205,10 @@ async fn incoming_notifications_cancelled_triggers_server_request_token() {
     let client_transport = Arc::new(client_transport);
     let server_transport = Arc::new(server_transport);
 
-    tokio::spawn({
+    let (handler_started_tx, handler_started_rx) = tokio::sync::oneshot::channel();
+    let handler_started_tx = std::sync::Mutex::new(Some(handler_started_tx));
+
+    let srv = tokio::spawn({
         let server_transport = server_transport.clone();
         async move {
             if let Some(Ok(JsonRpcMessage::Request(req))) = server_transport.recv().await {
@@ -229,7 +232,7 @@ async fn incoming_notifications_cancelled_triggers_server_request_token() {
             ));
             server_transport.send(req_msg).await.unwrap();
 
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), handler_started_rx).await;
 
             // Send cancellation
             let cancel_msg = JsonRpcMessage::Notification(JsonRpcNotification::new(
@@ -243,21 +246,30 @@ async fn incoming_notifications_cancelled_triggers_server_request_token() {
     let client = McpClient::connect(client_transport).await.unwrap();
     let cancelled_flag = Arc::new(AtomicBool::new(false));
     let flag_clone = cancelled_flag.clone();
+    let cancelled_notify = Arc::new(tokio::sync::Notify::new());
+    let notify_clone = cancelled_notify.clone();
 
     client.set_request_handler(
         "custom/long_op",
         Arc::new(move |_params, token| {
+            if let Some(tx) = handler_started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
             let flag = flag_clone.clone();
+            let notify = notify_clone.clone();
             Box::pin(async move {
                 token.cancelled().await;
                 flag.store(true, Ordering::SeqCst);
+                notify.notify_one();
                 Ok(serde_json::json!({ "status": "aborted" }))
             })
         }),
     );
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let notified = tokio::time::timeout(Duration::from_secs(2), cancelled_notify.notified()).await;
+    assert!(notified.is_ok(), "cancellation handler must run");
     assert!(cancelled_flag.load(Ordering::SeqCst));
+    let _ = srv.await;
     let _ = client.close().await;
 }
 
@@ -412,12 +424,15 @@ async fn dynamic_notification_and_request_handler_registries_fire() {
 
     let notif_received = Arc::new(AtomicBool::new(false));
     let notif_clone = notif_received.clone();
+    let notif_notify = Arc::new(tokio::sync::Notify::new());
+    let notif_notify_cb = notif_notify.clone();
     client.on_notification(
         "notifications/custom_event",
         Arc::new(move |params| {
             if let Some(p) = params {
                 if p.get("key") == Some(&serde_json::json!("value")) {
                     notif_clone.store(true, Ordering::SeqCst);
+                    notif_notify_cb.notify_one();
                 }
             }
         }),
@@ -441,7 +456,12 @@ async fn dynamic_notification_and_request_handler_registries_fire() {
         closed_clone.store(true, Ordering::SeqCst);
     }));
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), notif_notify.notified())
+            .await
+            .is_ok(),
+        "notification must be delivered"
+    );
     assert!(notif_received.load(Ordering::SeqCst));
 
     client.close().await.unwrap();
@@ -1538,6 +1558,9 @@ async fn max_total_timeout_emits_max_total_timeout_cancel_reason() {
                         .and_then(|v| v.as_str())
                     {
                         reasons_srv.lock().unwrap().push(r.to_string());
+                        if r.contains("max total timeout") {
+                            break;
+                        }
                     }
                 }
                 _ => {}
@@ -1558,14 +1581,13 @@ async fn max_total_timeout_emits_max_total_timeout_cancel_reason() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("max total duration"));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     let reasons = cancel_reasons.lock().unwrap().clone();
     assert!(
         reasons.iter().any(|r| r.contains("max total timeout")),
         "expected max total timeout cancel reason, got: {reasons:?}"
     );
     client.close().await.unwrap();
-    srv.abort();
 }
 
 #[tokio::test]
@@ -1599,6 +1621,7 @@ async fn test_clean_eof_after_stray_transport_error_reports_connection_closed() 
         rx: tokio::sync::Mutex::new(recv_rx),
     });
 
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let srv = tokio::spawn(async move {
         if let Some(Ok(JsonRpcMessage::Request(req))) = server_in.recv().await {
             let resp = JsonRpcResponse::success(
@@ -1618,6 +1641,7 @@ async fn test_clean_eof_after_stray_transport_error_reports_connection_closed() 
         let _ = recv_tx.send(Some(Ok(JsonRpcMessage::Notification(
             JsonRpcNotification::new("notifications/tools/list_changed", None),
         ))));
+        let _ = ready_tx.send(());
         // 3. Call arrives -> close cleanly with EOF instead of replying.
         if let Some(Ok(_call_req)) = server_in.recv().await {
             let _ = recv_tx.send(None);
@@ -1625,7 +1649,10 @@ async fn test_clean_eof_after_stray_transport_error_reports_connection_closed() 
     });
 
     let client = McpClient::connect(transport).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ready_rx)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
     let err = client
         .call_tool("after_recovery", serde_json::json!({}), None)
         .await
@@ -1710,11 +1737,13 @@ async fn enqueue_response_full_channel_does_not_block_reader_and_caps_fallback()
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen_clone = seen_errors.clone();
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     err_listeners
         .lock()
         .unwrap()
         .push(Arc::new(move |msg: String| {
-            seen_clone.lock().unwrap().push(msg);
+            seen_clone.lock().unwrap().push(msg.clone());
+            let _ = err_tx.send(msg);
         }));
     let closed = Arc::new(AtomicBool::new(false));
 
@@ -1769,7 +1798,14 @@ async fn enqueue_response_full_channel_does_not_block_reader_and_caps_fallback()
         &closed,
         Duration::from_millis(25),
     );
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    for _ in 0..2 {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), err_rx.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
     let errs = seen_errors.lock().unwrap().clone();
     assert!(
         errs.len() >= 2,
@@ -1787,7 +1823,7 @@ async fn enqueue_response_full_channel_does_not_block_reader_and_caps_fallback()
         &closed,
         Duration::from_millis(25),
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
     assert_eq!(seen_errors.lock().unwrap().len(), before);
 }
 
@@ -1797,6 +1833,7 @@ async fn cleanup_timeout_notifications() {
 
     struct RecordingTransport {
         cancels: Arc<std::sync::Mutex<Vec<String>>>,
+        cancel_notify: Arc<tokio::sync::Notify>,
         delay_send: bool,
         closed: AtomicBool,
         sent_count: AtomicUsize,
@@ -1818,6 +1855,7 @@ async fn cleanup_timeout_notifications() {
                         .unwrap_or("")
                         .to_string();
                     self.cancels.lock().unwrap().push(reason);
+                    self.cancel_notify.notify_waiters();
                 }
             }
             Ok(())
@@ -1833,8 +1871,10 @@ async fn cleanup_timeout_notifications() {
 
     let make_client = |delay_send: bool| {
         let cancels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let tr = Arc::new(RecordingTransport {
             cancels: cancels.clone(),
+            cancel_notify: cancel_notify.clone(),
             delay_send,
             closed: AtomicBool::new(false),
             sent_count: AtomicUsize::new(0),
@@ -1857,11 +1897,11 @@ async fn cleanup_timeout_notifications() {
             reader_task: Mutex::new(None),
             writer_task: Mutex::new(None),
         };
-        (client, cancels)
+        (client, cancels, cancel_notify)
     };
 
     // 1. Blocked during send -> 0 cancels, exact idle message.
-    let (c1, k1) = make_client(true);
+    let (c1, k1, _) = make_client(true);
     let e1 = c1
         .request_with_options(
             "tools/list",
@@ -1870,14 +1910,14 @@ async fn cleanup_timeout_notifications() {
         )
         .await
         .unwrap_err();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
     assert_eq!(e1.to_string(), "MCP request timed out after 40ms");
     assert!(k1.lock().unwrap().is_empty());
     assert!(lock_std(&c1.pending_requests).is_empty());
     assert!(lock_std(&c1.progress_senders).is_empty());
 
     // 2. initialize sent -> 0 cancels.
-    let (c2, k2) = make_client(false);
+    let (c2, k2, _) = make_client(false);
     let e2 = c2
         .request_with_options(
             "initialize",
@@ -1886,13 +1926,13 @@ async fn cleanup_timeout_notifications() {
         )
         .await
         .unwrap_err();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
     assert_eq!(e2.to_string(), "MCP request timed out after 40ms");
     assert!(k2.lock().unwrap().is_empty());
     assert!(lock_std(&c2.pending_requests).is_empty());
 
     // 3. Normal sent request -> 1 cancel with exact idle reason.
-    let (c3, k3) = make_client(false);
+    let (c3, k3, n3) = make_client(false);
     let e3 = c3
         .request_with_options(
             "tools/list",
@@ -1901,14 +1941,18 @@ async fn cleanup_timeout_notifications() {
         )
         .await
         .unwrap_err();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    if k3.lock().unwrap().is_empty() {
+        tokio::time::timeout(Duration::from_secs(2), n3.notified())
+            .await
+            .unwrap();
+    }
     assert_eq!(e3.to_string(), "MCP request timed out after 40ms");
     assert_eq!(k3.lock().unwrap().as_slice(), ["timeout after 40ms"]);
     assert!(lock_std(&c3.pending_requests).is_empty());
     assert!(lock_std(&c3.progress_senders).is_empty());
 
     // 4. Continuous progress hitting max total timeout -> 1 cancel with exact total reason.
-    let (c4, k4) = make_client(false);
+    let (c4, k4, n4) = make_client(false);
     let progress_map = c4.progress_senders.clone();
     let feeder = tokio::spawn(async move {
         loop {
@@ -1936,7 +1980,11 @@ async fn cleanup_timeout_notifications() {
         .await
         .unwrap_err();
     feeder.abort();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    if k4.lock().unwrap().is_empty() {
+        tokio::time::timeout(Duration::from_secs(2), n4.notified())
+            .await
+            .unwrap();
+    }
     assert_eq!(
         e4.to_string(),
         "MCP request timed out after max total duration of 110ms"

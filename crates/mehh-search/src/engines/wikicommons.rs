@@ -112,10 +112,6 @@ impl Engine for Wikicommons {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 /// The file name without the File: prefix and without the extension.
 fn page_title(item: &serde_json::Value) -> String {
     let raw = json_str(item, "title");

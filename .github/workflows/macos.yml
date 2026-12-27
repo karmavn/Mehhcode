@@ -47,8 +47,16 @@ jobs:
       - name: Install Poppler (macOS)
         run: brew install poppler
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.154
+
       - name: Cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Cargo test
-        run: cargo test --locked --workspace
+      - name: Cargo test (nextest)
+        run: cargo nextest run --locked --workspace
+
+      - name: Cargo doctests
+        run: cargo test --locked --workspace --doc

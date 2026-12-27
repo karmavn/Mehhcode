@@ -499,17 +499,18 @@ impl Resolve for Answers {
     }
 }
 
-#[test]
-fn blocking_crawler_rejects_private_dns_answers_before_connecting() {
+#[tokio::test]
+async fn crawler_rejects_private_dns_answers_before_connecting() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let resolver = Arc::new(Answers(Mutex::new(VecDeque::from([vec![address]]))));
-    let client = blocking_client_with_resolver("mehhsearch-index", resolver.clone()).unwrap();
+    let client = async_client_with_resolver("mehhsearch-index", resolver.clone()).unwrap();
     assert!(
         client
             .get(format!("http://example.test:{}/", address.port()))
             .send()
+            .await
             .is_err()
     );
     assert!(

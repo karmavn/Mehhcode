@@ -10,7 +10,7 @@ pub(crate) const PROACTIVE_PRUNE_TOOL_RESULT_MIN_BYTES: usize = 12 * 1024;
 pub(crate) const PROACTIVE_PRUNE_TAIL_PROTECT_MESSAGES: usize = 4;
 
 /// Returns true when `model` belongs to a local/faux provider that does not require an API key.
-pub(crate) fn provider_allows_missing_api_key(model: &Model) -> bool {
+pub fn provider_allows_missing_api_key(model: &Model) -> bool {
     if model.provider.eq_ignore_ascii_case("faux") || model.api.eq_ignore_ascii_case("faux") {
         return true;
     }
@@ -22,18 +22,19 @@ pub(crate) fn provider_allows_missing_api_key(model: &Model) -> bool {
 
 use mehh_ai::{clip_utf8_prefix, clip_utf8_suffix};
 
+fn trailing_bounded_moim_span(text: &str) -> Option<(usize, usize)> {
+    crate::todo::trailing_closed_moim_span(text)
+        .filter(|&(s, e)| (e - s) <= 4096 && crate::todo::is_generated_checklist_block(&text[s..e]))
+}
+
 fn truncate_text_with_byte_caps(
     text: &str,
     head_bytes: usize,
     tail_bytes: usize,
 ) -> Option<String> {
-    let (body, moim_suffix) = match crate::todo::trailing_closed_moim_span(text) {
-        Some((s, e))
-            if crate::todo::is_generated_checklist_block(&text[s..e]) && (e - s) <= 4096 =>
-        {
-            (&text[..s], Some(&text[s..e]))
-        }
-        _ => (text, None),
+    let (body, moim_suffix) = match trailing_bounded_moim_span(text) {
+        Some((s, e)) => (&text[..s], Some(&text[s..e])),
+        None => (text, None),
     };
     let head = clip_utf8_prefix(body, head_bytes);
     let tail = clip_utf8_suffix(body, tail_bytes);
@@ -57,8 +58,7 @@ fn truncate_overflow_blocks(blocks: &mut Vec<mehh_ai::ToolResultContentBlock>, c
     let last_text = blocks.iter().rposition(|b| matches!(b, Text(t) if !t.text.is_empty()));
     let moim_span = last_text.and_then(|idx| {
         let Text(t) = &blocks[idx] else { return None };
-        crate::todo::trailing_closed_moim_span(&t.text)
-            .filter(|&(s, e)| e - s <= 4096 && crate::todo::is_generated_checklist_block(&t.text[s..e]))
+        trailing_bounded_moim_span(&t.text)
     });
     let body = |idx, block: &mehh_ai::TextContent| {
         if Some(idx) == last_text { moim_span.map_or(block.text.len(), |(s, _)| s) } else { block.text.len() }
@@ -164,11 +164,11 @@ fn truncate_tool_result_blocks_for_proactive_prune(
             .iter_mut()
             .find(|b| matches!(b, mehh_ai::ToolResultContentBlock::Text(_)))
         {
-            let has_moim = crate::todo::trailing_closed_moim_span(&t.text)
-                .is_some_and(|(s, e)| {
-                    crate::todo::is_generated_checklist_block(&t.text[s..e]) && (e - s) <= 4096
-                });
-            let (head_bytes, tail_bytes) = if has_moim { (1536, 512) } else { (2048, 1024) };
+            let (head_bytes, tail_bytes) = if trailing_bounded_moim_span(&t.text).is_some() {
+                (1536, 512)
+            } else {
+                (2048, 1024)
+            };
             if let Some(updated) = truncate_text_with_byte_caps(
                 &t.text,
                 head_bytes,
@@ -303,7 +303,7 @@ impl AgentSession {
     }
     /// Returns the total estimated overhead tokens for the system prompt, static tools,
     /// and any dynamically activated `tool_search` tools.
-    pub(crate) fn effective_overhead_tokens(&self) -> usize {
+    pub fn effective_overhead_tokens(&self) -> usize {
         let dynamic_guard = mehh_ai::read_recover(&self.dynamic_tools);
         self.cached_prompt_and_tools_tokens.saturating_add(
             crate::compaction::estimate_tool_definitions_tokens(&dynamic_guard),
@@ -311,7 +311,7 @@ impl AgentSession {
     }
 
     /// Returns the context window of the currently active model (Worker when routed, else Lead).
-    pub(crate) fn active_context_window(&self) -> u64 {
+    pub fn active_context_window(&self) -> u64 {
         let active_cw = mehh_ai::lock_recover(&self.lead_worker)
             .active_model()
             .context_window;
@@ -352,21 +352,23 @@ impl AgentSession {
         )
     }
 
+    fn active_keep_recent_tokens(&self) -> usize {
+        crate::compaction::CompactionSettings::for_context_window(
+            self.active_context_window(),
+            true,
+        )
+        .keep_recent_tokens
+    }
+
     /// Prepares emergency overflow compaction metadata synchronously (falling back to 1024 recent tokens).
     pub fn prepare_overflow_compaction(&self) -> Option<crate::compaction::CompactionPreparation> {
         if !self.compaction_flags().overflow_recovery {
             return None;
         }
-        let comp_settings = crate::compaction::CompactionSettings::for_context_window(
-            self.active_context_window(),
-            true,
-        );
+        let keep_recent_tokens = self.active_keep_recent_tokens();
         let active_entries = self.session.active_path_entries();
-        crate::compaction::prepare_compaction_refs(
-            &active_entries,
-            comp_settings.keep_recent_tokens,
-        )
-        .or_else(|| crate::compaction::prepare_compaction_refs(&active_entries, 1024))
+        crate::compaction::prepare_compaction_refs(&active_entries, keep_recent_tokens)
+            .or_else(|| crate::compaction::prepare_compaction_refs(&active_entries, 1024))
     }
 
     /// Async helper to persist a completed compaction entry into the active session branch
@@ -720,7 +722,7 @@ impl AgentSession {
     /// context threshold (75% Auto/Minimal, 68% Guided, or proactive compaction) is reached.
     /// Restricts scanning to `first_kept_pos..` and is strictly idempotent across existing
     /// `ContextEdit` entries.
-    pub(crate) async fn prune_oversized_old_tool_results_async(&mut self) -> Result<bool> {
+    pub async fn prune_oversized_old_tool_results_async(&mut self) -> Result<bool> {
         use std::collections::HashSet;
 
         if !self.adaptive_prune_threshold_reached() {
@@ -735,25 +737,38 @@ impl AgentSession {
 
         let mut combined: Vec<(String, crate::session::ContextEditableContent)> =
             Vec::with_capacity(epoch_edits.len() + oversized_edits.len());
+        let mut savings_records: Vec<(usize, usize)> =
+            Vec::with_capacity(epoch_edits.len() + oversized_edits.len());
         let mut seen_ids: HashSet<String> = HashSet::with_capacity(epoch_edits.len());
 
-        {
-            let mut savings = mehh_ai::lock_recover(&self.context_savings);
-            for ep in epoch_edits {
-                seen_ids.insert(ep.target_id.clone());
-                savings.record(ep.raw_bytes, ep.sent_bytes);
-                combined.push((ep.target_id, ep.replacement));
+        for ep in epoch_edits {
+            seen_ids.insert(ep.target_id.clone());
+            savings_records.push((ep.raw_bytes, ep.sent_bytes));
+            combined.push((ep.target_id, ep.replacement));
+        }
+        for (target_id, replacement, raw_bytes, sent_bytes) in oversized_edits {
+            if seen_ids.contains(&target_id) {
+                continue;
             }
-            for (target_id, replacement, raw_bytes, sent_bytes) in oversized_edits {
-                if seen_ids.contains(&target_id) {
-                    continue;
-                }
-                savings.record(raw_bytes, sent_bytes);
-                combined.push((target_id, replacement));
-            }
+            savings_records.push((raw_bytes, sent_bytes));
+            combined.push((target_id, replacement));
         }
 
-        self.apply_batched_context_edits_async(combined).await
+        let applied = self.apply_batched_context_edits_async(combined).await?;
+        if applied {
+            self.record_context_savings_batch(&savings_records);
+        }
+        Ok(applied)
+    }
+
+    pub(super) fn record_context_savings_batch(&self, records: &[(usize, usize)]) {
+        if records.is_empty() {
+            return;
+        }
+        let mut savings = mehh_ai::lock_recover(&self.context_savings);
+        for &(raw_bytes, sent_bytes) in records {
+            savings.record(raw_bytes, sent_bytes);
+        }
     }
 
     /// Truncates oversized `ToolResult` entries still kept after the latest compaction
@@ -763,7 +778,7 @@ impl AgentSession {
         self.truncate_kept_tool_results(false).await
     }
 
-    pub(crate) async fn truncate_kept_after_overflow(&mut self, compacted: bool) -> Result<bool> {
+    pub async fn truncate_kept_after_overflow(&mut self, compacted: bool) -> Result<bool> {
         self.truncate_kept_tool_results(!compacted).await
     }
 
@@ -780,10 +795,7 @@ impl AgentSession {
         }
         let applied = self.apply_batched_context_edits_async(pending_edits).await?;
         if applied {
-            let mut savings = mehh_ai::lock_recover(&self.context_savings);
-            for (raw_bytes, sent_bytes) in savings_records {
-                savings.record(raw_bytes, sent_bytes);
-            }
+            self.record_context_savings_batch(&savings_records);
         }
         Ok(applied)
     }
@@ -833,11 +845,7 @@ impl AgentSession {
             anyhow::bail!("Operation aborted");
         }
 
-        let keep = crate::compaction::CompactionSettings::for_context_window(
-            self.active_context_window(),
-            true,
-        )
-        .keep_recent_tokens;
+        let keep = self.active_keep_recent_tokens();
         let res = self.compact_with_budget(custom_instructions, keep).await?;
         guard.disarm_and_clear();
         Ok(res)
@@ -906,7 +914,7 @@ impl AgentSession {
     }
 
     /// Validates `target_id` and collects abandoned branch entries when `--summarize` needs an LLM call.
-    pub(crate) fn prepare_tree_navigation_summary(
+    pub fn prepare_tree_navigation_summary(
         &self,
         target_id: &str,
     ) -> Result<Option<(Option<String>, Vec<crate::session::SessionEntry>)>> {
@@ -932,30 +940,9 @@ impl AgentSession {
         }
     }
 
-    /// Completes branching to `target_id` and optionally appends a precomputed `BranchSummary`.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn apply_tree_navigation(
-        &mut self,
-        target_id: &str,
-        old_leaf_id: Option<String>,
-        summary: Option<String>,
-    ) -> Result<()> {
-        self.session.branch_from(target_id)?;
-        if let Some(sum) = summary {
-            let from_id = old_leaf_id.unwrap_or_else(|| "root".to_string());
-            self.session
-                .append_entry(crate::session::SessionEntryKind::BranchSummary {
-                    from_id,
-                    summary: sum,
-                })?;
-        }
-        Ok(())
-    }
-
-    /// Async counterpart to [`Self::apply_tree_navigation`] that offloads blocking disk
-    /// persistence to `tokio::task::spawn_blocking`.
-    pub(crate) async fn apply_tree_navigation_async(
+    /// Completes branching to `target_id` and optionally appends a precomputed `BranchSummary`,
+    /// offloading blocking disk persistence to `tokio::task::spawn_blocking`.
+    pub async fn apply_tree_navigation_async(
         &mut self,
         target_id: &str,
         old_leaf_id: Option<String>,

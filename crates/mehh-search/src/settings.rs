@@ -689,9 +689,10 @@ pub enum SearchStrategy {
 }
 
 /// Which sources answer a search: local indexes, external engines or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-#[schemars(crate = "schemars")]
+#[cfg_attr(feature = "schema", schemars(crate = "schemars"))]
 pub enum SearchMode {
     /// Local indexes and external engines together.
     Hybrid,

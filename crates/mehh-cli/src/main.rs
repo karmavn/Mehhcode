@@ -8,10 +8,12 @@ use mehh_ai::{
 use mehh_coding_agent::models_config::ModelRegistry;
 use mehh_coding_agent::{
     expand_parsed_prompt_template_with_files, expand_skill_command_with_files, list_sessions,
-    parse_prompt_template_invocation, parse_skill_command, perform_login_with_prompt,
-    perform_logout, process_file_arguments_with_policy, run_interactive_mode_with_registry,
+    parse_prompt_template_invocation, parse_skill_command, process_file_arguments_with_policy,
     run_print_mode_content, run_print_mode_content_pre_expanded, AgentSession, OutputMode,
     ProcessedPromptArgs, SessionManager, SessionSummary, Settings,
+};
+use mehh_interactive::{
+    perform_login_with_prompt, perform_logout, run_interactive_mode_with_registry,
 };
 #[cfg(test)]
 use mehh_coding_agent::process_file_arguments;
@@ -37,6 +39,7 @@ fn parse_tool_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn resolve_cli_tools(
     args: &CliArgs,
     cwd: PathBuf,
@@ -44,6 +47,7 @@ pub fn resolve_cli_tools(
     resolve_cli_tools_with_web(args, cwd, mehh_tools::WebConfig::default())
 }
 
+#[cfg(test)]
 pub fn resolve_cli_tools_with_web(
     args: &CliArgs,
     cwd: PathBuf,
@@ -58,6 +62,7 @@ pub fn resolve_cli_tools_with_web(
 }
 
 /// Variant of [`resolve_cli_tools_with_web`] sharing an externally managed [`EditUndoStore`].
+#[cfg(test)]
 pub fn resolve_cli_tools_with_web_and_undo(
     args: &CliArgs,
     cwd: PathBuf,
@@ -281,6 +286,7 @@ pub fn select_startup_model(
 }
 
 /// Resolves a model from the built-in catalog or constructs a fallback custom `Model`.
+#[cfg(test)]
 pub fn resolve_or_custom_model(
     model_arg: Option<&str>,
     provider_arg: Option<&str>,

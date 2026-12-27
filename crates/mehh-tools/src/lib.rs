@@ -352,33 +352,7 @@ pub fn select_coding_tools_with_options(
 }
 
 #[cfg(test)]
-pub(crate) struct TempTestDir(PathBuf);
-
-#[cfg(test)]
-impl TempTestDir {
-    pub(crate) fn new(prefix: &str) -> Self {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "mehh_tools_test_{prefix}_{}_{}",
-            std::process::id(),
-            id
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub(crate) use mehh_test_support::TempTestDir;
 
 #[cfg(test)]
 mod tests {

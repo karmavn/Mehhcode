@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod common;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -11,11 +12,12 @@ use clap::Parser;
 use mehh_agent::AgentTool;
 use mehh_cli::CliArgs;
 use mehh_coding_agent::{
-    copy_toggle, unwrap_deferred_call_target, AgentSession, DeferredCallTool, DeferredToolCatalog,
+    unwrap_deferred_call_target, AgentSession, DeferredCallTool, DeferredToolCatalog,
     HarnessProfile, InspectionVerdict, NetworkMode, PermissionInspector, PermissionMode,
     SandboxBackendPreference, SandboxPolicy, SessionInitOptions, SessionManager, Settings,
     SettingsManager, SubagentTool, TodoState, TodoTool, ToolInspectionContext, ToolSearchTool,
 };
+use mehh_interactive::copy_toggle;
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -791,7 +793,7 @@ fn cli_help_options_self_parse_and_have_no_drifted_terms() {
 #[tokio::test]
 async fn cross_surface_security_parity_matrix_fails_closed() {
     use mehh_coding_agent::agent_session::CliSessionOverrides;
-    use mehh_coding_agent::interactive::{handle_slash_command, InteractiveState, TranscriptItem};
+    use mehh_interactive::{handle_slash_command, InteractiveState, TranscriptItem};
     use mehh_coding_agent::permissions::{PermissionAction, PermissionRule};
 
     let guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
@@ -961,35 +963,75 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
     assert!(unwrap_deferred_call_target(&empty_catalog, &non_obj_args).is_err());
 }
 
+fn strip_rust_comments_and_cfg_tests(src: &str) -> String {
+    common::extract_production_views(src).comment_free
+}
+
 #[test]
 fn ui_hotkeys_advertised_in_help_have_handlers_in_events() {
+    use mehh_tui::{Keybindings, TuiAction};
+
+    let kb = Keybindings::default_bindings();
+    let hotkeys_help = mehh_interactive::format_hotkeys(&kb);
+    assert!(
+        hotkeys_help.contains("Cycle scoped models"),
+        "format_hotkeys must advertise CycleModel:\n{hotkeys_help}"
+    );
+    assert!(
+        hotkeys_help.to_ascii_lowercase().contains("alt+m"),
+        "format_hotkeys must advertise Alt+M:\n{hotkeys_help}"
+    );
+
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
-    let commands_mod = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/commands/mod.rs")).unwrap();
-    let events_mod = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/events/mod.rs")).unwrap();
-    let events_input = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/events/input.rs")).unwrap();
-    let tui_editor = fs::read_to_string(root.join("crates/mehh-tui/src/components/editor.rs")).unwrap();
-    let tui_editor_nav = fs::read_to_string(root.join("crates/mehh-tui/src/components/editor/navigation.rs")).unwrap();
-    let combined_events = format!("{events_mod}\n{events_input}\n{tui_editor}\n{tui_editor_nav}");
+    let commands_mod = strip_rust_comments_and_cfg_tests(
+        &fs::read_to_string(root.join("crates/mehh-interactive/src/commands/mod.rs")).unwrap(),
+    );
+    let combined_events = [
+        "crates/mehh-interactive/src/events/mod.rs",
+        "crates/mehh-interactive/src/events/input.rs",
+        "crates/mehh-tui/src/components/editor.rs",
+        "crates/mehh-tui/src/components/editor/navigation.rs",
+    ]
+    .iter()
+    .map(|rel| strip_rust_comments_and_cfg_tests(&fs::read_to_string(root.join(rel)).unwrap()))
+    .collect::<Vec<_>>()
+    .join("\n");
 
-    assert!(commands_mod.contains("TuiAction::CycleModel"), "format_hotkeys must list TuiAction::CycleModel");
+    assert!(commands_mod.contains("TuiAction::CycleModel"));
     assert!(commands_mod.contains("Alt+M"), "/help Keybindings block must advertise Alt+M");
 
-    for action in [
-        "TuiAction::CycleModel",
-        "TuiAction::ToggleThinking",
-        "TuiAction::Interrupt",
-        "TuiAction::ClearOrExit",
-        "TuiAction::ScrollUp",
-        "TuiAction::ScrollDown",
-        "TuiAction::ScrollBottom",
-        "TuiAction::HistorySearch",
+    for (action, name) in [
+        (TuiAction::CycleModel, "TuiAction::CycleModel"),
+        (TuiAction::ToggleThinking, "TuiAction::ToggleThinking"),
+        (TuiAction::Interrupt, "TuiAction::Interrupt"),
+        (TuiAction::ClearOrExit, "TuiAction::ClearOrExit"),
+        (TuiAction::ScrollUp, "TuiAction::ScrollUp"),
+        (TuiAction::ScrollDown, "TuiAction::ScrollDown"),
+        (TuiAction::ScrollBottom, "TuiAction::ScrollBottom"),
+        (TuiAction::HistorySearch, "TuiAction::HistorySearch"),
     ] {
+        let bindings = kb
+            .get_bindings(action)
+            .unwrap_or_else(|| panic!("missing default keybindings for {name}"));
+        assert!(!bindings.is_empty(), "empty bindings for {name}");
+        for key in bindings {
+            assert!(
+                kb.matches(key, action),
+                "Keybindings::matches({key:?}, {name}) failed"
+            );
+            assert!(
+                hotkeys_help.contains(key.as_str()),
+                "format_hotkeys missing binding {key:?} for {name}:\n{hotkeys_help}"
+            );
+        }
         assert!(
-            combined_events.contains(action),
-            "advertised hotkey {action} must have a handler in interactive/events/"
+            combined_events.contains(&format!("matches(&key_str, {name})"))
+                || combined_events.contains(&format!("matches(key_str, {name})"))
+                || combined_events.contains(&format!("has({name})")),
+            "advertised hotkey {name} must have a real handler call in production event code"
         );
     }
 }

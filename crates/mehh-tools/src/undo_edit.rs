@@ -275,6 +275,7 @@ impl EditUndoStore {
                     queue_key,
                     target,
                     pre_bytes,
+                    expected_post_hash,
                     permissions,
                     ..
                 } => {
@@ -286,17 +287,22 @@ impl EditUndoStore {
                             target: target.clone(),
                             tx_id: Some(tx_id),
                             permissions: permissions.clone(),
+                            post_hash: *expected_post_hash,
                         },
                     );
                 }
                 UndoOp::DeleteCreated {
-                    queue_key, target, ..
+                    queue_key,
+                    target,
+                    post_hash,
+                    ..
                 } => {
                     inner.push_stored_snapshot(
                         queue_key.clone(),
                         StoredSnapshot::DidNotExist {
                             target: target.clone(),
                             tx_id: Some(tx_id),
+                            post_hash: Some(*post_hash),
                         },
                     );
                 }
@@ -736,12 +742,43 @@ impl UndoEditTool {
         self
     }
 
+    /// Drift guard for single-file undo: without `force`, the current file
+    /// must still hash to the post-edit hash recorded with the snapshot.
+    /// Snapshots recorded without a post-edit hash cannot prove that, so
+    /// they are refused too — `force` is the explicit override, mirroring
+    /// the transaction undo checks in `prepare.rs`.
+    async fn verify_post_hash(
+        target: &Path,
+        expected: Option<[u8; 32]>,
+        force: bool,
+        path_owned: &str,
+    ) -> Result<(), String> {
+        if force {
+            return Ok(());
+        }
+        let Some(expected) = expected else {
+            return Err(format!(
+                "Refusing to undo {path_owned}: no post-edit hash was recorded for this snapshot; pass force=true to undo anyway"
+            ));
+        };
+        let bytes = read_file_bounded(target, MAX_SNAPSHOT_BYTES as u64)
+            .await
+            .map_err(|e| format!("Failed to read {path_owned} for undo: {e}"))?;
+        match bytes {
+            Some(bytes) if mehh_ai::sha256_bytes(&bytes) == expected => Ok(()),
+            _ => Err(format!(
+                "Refusing to undo {path_owned}: file changed since the edit was recorded (drift detected); pass force=true to undo anyway"
+            )),
+        }
+    }
+
     async fn execute_single_file(
         &self,
         path_str: &str,
         effective_policy: &PathPolicy,
         params: &serde_json::Map<String, serde_json::Value>,
         cancel: CancellationToken,
+        force: bool,
     ) -> Result<AgentToolResult, String> {
         let full_path = context::resolve_path(&self.cwd, effective_policy, path_str)?;
         // Same revalidation as `write`/`edit`: bound to the inspector-approved
@@ -804,6 +841,7 @@ impl UndoEditTool {
                 )),
                 StoredSnapshot::DidNotExist {
                     target: recorded_target,
+                    post_hash,
                     ..
                 } => {
                     if !crate::core::fs::targets_match(&current_target, &recorded_target) {
@@ -826,6 +864,13 @@ impl UndoEditTool {
                             ));
                         }
                         Ok(_) => {
+                            Self::verify_post_hash(
+                                &current_target,
+                                post_hash,
+                                force,
+                                &path_owned,
+                            )
+                            .await?;
                             remove_file_clearing_readonly_checked(&current_target)
                                 .await
                                 .map_err(|e| format!("Failed to remove {}: {}", path_owned, e))?;
@@ -848,6 +893,7 @@ impl UndoEditTool {
                     bytes: original_bytes,
                     target: recorded_target,
                     permissions,
+                    post_hash,
                     ..
                 } => {
                     if !crate::core::fs::targets_match(&current_target, &recorded_target) {
@@ -856,6 +902,7 @@ impl UndoEditTool {
                             path_owned
                         ));
                     }
+                    Self::verify_post_hash(&current_target, post_hash, force, &path_owned).await?;
                     let current_str = match tokio::fs::metadata(&current_target).await {
                         Ok(meta) if meta.is_dir() => {
                             return Err(format!(
@@ -1058,7 +1105,7 @@ impl AgentTool for UndoEditTool {
                 Err("Missing required parameter 'path' when scope is 'file'".to_string())
             }
             (Some(p), None | Some(UndoScope::File)) => {
-                self.execute_single_file(p, &effective_policy, &params, cancel)
+                self.execute_single_file(p, &effective_policy, &params, cancel, force)
                     .await
             }
             (None, None | Some(UndoScope::LastTx)) => {

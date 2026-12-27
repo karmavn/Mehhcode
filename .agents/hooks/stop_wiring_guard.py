@@ -2383,8 +2383,11 @@ def main() -> int:
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         result = evaluate_stop(payload, repo_root)
     except Exception as exc:
-        print(f"stop_wiring_guard warning: {exc}", file=sys.stderr)
-        result = {}
+        print(f"stop_wiring_guard error (fail-closed): {exc}", file=sys.stderr)
+        result = {
+            "decision": "continue",
+            "reason": f"stop_wiring_guard failed closed due to an internal error: {exc}",
+        }
     sys.stdout.write(json.dumps(result))
     return 0
 

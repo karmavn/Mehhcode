@@ -312,10 +312,9 @@ pub(crate) fn extract_relevant_passages_scored(
             });
         }
     } else {
-        let n = raw_candidates.len() as f64;
-        let mut df = vec![0.0f64; query_terms.len()];
-        let mut doc_stats: Vec<(Vec<f64>, f64)> = Vec::with_capacity(raw_candidates.len());
-        let mut total_dl = 0.0f64;
+        let mut weighted_docs: Vec<(std::collections::HashMap<String, f64>, f64)> =
+            Vec::with_capacity(raw_candidates.len());
+        let mut code_flags: Vec<bool> = Vec::with_capacity(raw_candidates.len());
 
         for cand in &raw_candidates {
             let block_lower = cand.block.to_lowercase();
@@ -323,40 +322,29 @@ pub(crate) fn extract_relevant_passages_scored(
             let dl = (heading_lower.split_whitespace().count()
                 + block_lower.split_whitespace().count())
             .max(1) as f64;
-            total_dl += dl;
 
-            let mut tfs = vec![0.0f64; query_terms.len()];
-            for (i, term) in query_terms.iter().enumerate() {
+            let mut tf_map = std::collections::HashMap::with_capacity(query_terms.len());
+            for term in query_terms {
                 let tf_body = count_term_matches(&block_lower, term.as_str()) as f64;
                 let tf_heading = count_term_matches(&heading_lower, term.as_str()) as f64;
                 let tf = tf_body + tf_heading * 2.0;
                 if tf > 0.0 {
-                    df[i] += 1.0;
+                    tf_map.insert(term.clone(), tf);
                 }
-                tfs[i] = tf;
             }
-            doc_stats.push((tfs, dl));
+            weighted_docs.push((tf_map, dl));
+            code_flags.push(cand.block.contains("```") || cand.block.contains('`'));
         }
 
-        let avgdl = (total_dl / n).max(1.0);
-        for (cand, (tfs, dl)) in raw_candidates.into_iter().zip(doc_stats) {
-            let mut bm25 = 0.0f64;
-            let mut matched_any = false;
-            for (i, tf) in tfs.into_iter().enumerate() {
-                if tf <= 0.0 {
-                    continue;
-                }
-                matched_any = true;
-                let idf = (((n - df[i] + 0.5) / (df[i] + 0.5)) + 1.0).ln();
-                let denom = tf + 1.2 * (1.0 - 0.75 + 0.75 * (dl / avgdl));
-                bm25 += idf * (tf * 2.2) / denom;
-            }
-            let score = if matched_any {
-                let code_bonus = if cand.block.contains("```") || cand.block.contains('`') {
-                    0.15
-                } else {
-                    0.0
-                };
+        let bm25_scores = crate::bm25::Bm25Index::from_weighted_docs(weighted_docs)
+            .score_query_tokens(query_terms);
+        for ((cand, bm25), has_code) in raw_candidates
+            .into_iter()
+            .zip(bm25_scores)
+            .zip(code_flags)
+        {
+            let score = if bm25 > 0.0 {
+                let code_bonus = if has_code { 0.15 } else { 0.0 };
                 bm25 + code_bonus
             } else {
                 0.0

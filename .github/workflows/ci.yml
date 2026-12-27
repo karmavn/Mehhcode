@@ -48,11 +48,16 @@ jobs:
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Poppler (Linux)
+      - name: Install Poppler & mold linker (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+        run: |
+          sudo apt-get update && sudo apt-get install -y poppler-utils mold clang
+          host_triple=$(rustc -vV | sed -n 's/^host: //p')
+          env_suffix=$(echo "$host_triple" | tr 'a-z-' 'A-Z_')
+          echo "CARGO_TARGET_${env_suffix}_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${env_suffix}_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
-      - name: Install Poppler (Windows)
+      - name: Install Poppler & configure lld-link (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -61,12 +66,32 @@ jobs:
           $pdftotext = Get-ChildItem "C:\ProgramData\chocolatey\lib\poppler" -Recurse -Filter pdftotext.exe | Select-Object -First 1
           if (-not $pdftotext) { throw "pdftotext.exe not found after poppler install" }
           Add-Content $env:GITHUB_PATH $pdftotext.DirectoryName
+          $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+          if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+            Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+            $lld = "C:\Program Files\LLVM\bin\lld-link.exe"
+          }
+          if ($lld) {
+            $hostTriple = ((rustc -vV | Select-String '^host:').Line -split ':', 2)[1].Trim()
+            $envName = 'CARGO_TARGET_' + ($hostTriple.ToUpper() -replace '-', '_') + '_LINKER'
+            Add-Content $env:GITHUB_ENV "${envName}=lld-link"
+          } else {
+            Write-Host "::warning::lld-link not found; falling back to MSVC link.exe (link will be slower)"
+          }
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.154
 
       - name: Cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Cargo test
-        run: cargo test --locked --workspace
+      - name: Cargo test (nextest)
+        run: cargo nextest run --locked --workspace
+
+      - name: Cargo doctests
+        run: cargo test --locked --workspace --doc
 
       - name: Build Windows release binary
         if: matrix.os == 'windows-latest' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))

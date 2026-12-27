@@ -31,6 +31,7 @@ const SINGLE_FLIGHT_WORKER_FLOOR: Duration = Duration::from_secs(60);
 const SINGLE_FLIGHT_WORKER_CEILING: Duration = Duration::from_secs(300);
 const RESEARCH_TOKEN_CAP: usize = 16_000;
 const RESEARCH_DEPTH: u8 = 2;
+const RESEARCH_CANCEL_GRACE: Duration = Duration::from_millis(250);
 
 // NOTE: Tokio task-locals do not cross `JoinSet::spawn` (`official_sites`).
 // `hardened_settings` forces `official_sites = false`, and `lookup_memo_allowed`
@@ -733,19 +734,24 @@ impl ResearchBackend for MehhsearchResearchBackend {
         ));
         let sleep = tokio::time::sleep_until(deadline);
         tokio::pin!(sleep);
-        let mut user_cancelled = false;
+        let grace_sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(grace_sleep);
         let mut deadline_fired = false;
         let mut events_open = true;
         let report = loop {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled(), if !user_cancelled => {
-                    user_cancelled = true;
+                _ = cancel.cancelled() => {
                     handle.cancel();
+                    return Err("cancelled".to_string());
                 }
                 _ = &mut sleep, if !deadline_fired => {
                     deadline_fired = true;
                     handle.cancel();
+                    grace_sleep.as_mut().reset(tokio::time::Instant::now() + RESEARCH_CANCEL_GRACE);
+                }
+                _ = &mut grace_sleep, if deadline_fired => {
+                    return Err("timed out".to_string());
                 }
                 event = events.recv(), if events_open => {
                     match event {
@@ -760,9 +766,6 @@ impl ResearchBackend for MehhsearchResearchBackend {
             }
         };
 
-        if user_cancelled {
-            return Err("cancelled".to_string());
-        }
         if deadline_fired && report.sources.is_empty() {
             return Err("timed out".to_string());
         }
@@ -1333,5 +1336,36 @@ mod tests {
             ..Default::default()
         };
         assert!(!render_report_markdown(&complete).contains("Status:"));
+    }
+
+    #[tokio::test]
+    async fn research_enforces_hard_deadline_and_releases_permit() {
+        let (base_url, _calls) = spawn_engine_server(Duration::from_secs(30)).await;
+        let mut settings = loopback_settings(&base_url, DnsPolicy::AllowPrivate);
+        settings.research.deadline = 60;
+        let searcher = Arc::new(Searcher::new(settings).unwrap());
+        let backend = MehhsearchResearchBackend::new(Arc::clone(&searcher));
+        let (_m, progress) = collector();
+
+        let started = Instant::now();
+        let err = backend
+            .research(
+                "hung query",
+                4,
+                2,
+                Duration::from_millis(60),
+                &CancellationToken::new(),
+                &*progress,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "timed out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "research must not wait past hard deadline+grace, took {:?}",
+            started.elapsed()
+        );
+        // Research permit must be released immediately once `research` returns.
+        assert!(searcher.research_slots.clone().try_acquire_owned().is_ok());
     }
 }

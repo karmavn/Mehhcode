@@ -1,72 +1,21 @@
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
-
 use async_trait::async_trait;
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode};
 use tokio_util::sync::CancellationToken;
 
-use crate::core::context::PathPolicy;
-use crate::core::shell::{
-    execute_shell_tool, shell_tool_parameters, with_sandbox_policy_detached, ShellKind,
-};
-use crate::session_spill::{SessionSpillRegistry, SpillAccessHint};
-use crate::SharedSandboxConfig;
-use mehh_sandbox::{SandboxConfig, SandboxPolicy};
+use crate::core::shell::{define_shell_tool_struct, shell_tool_parameters, ShellKind};
 
-#[derive(Debug, Clone)]
-pub struct BashTool {
-    pub cwd: PathBuf,
-    pub path_policy: PathPolicy,
-    pub sandbox_config: SharedSandboxConfig,
-    pub proxy_pool: Arc<mehh_sandbox::ProxyPool>,
-    pub spill_registry: Option<Arc<SessionSpillRegistry>>,
-    pub spill_hint: SpillAccessHint,
+fn allow_any_platform() -> Result<(), String> {
+    Ok(())
 }
 
-impl BashTool {
-    pub fn new(cwd: PathBuf) -> Self {
-        Self {
-            cwd,
-            path_policy: PathPolicy::Unrestricted,
-            sandbox_config: Arc::new(RwLock::new(SandboxConfig::default())),
-            proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
-            spill_registry: None,
-            spill_hint: SpillAccessHint::Disabled,
-        }
-    }
-
-    pub fn with_path_policy(mut self, policy: PathPolicy) -> Self {
-        self.path_policy = policy;
-        self
-    }
-
-    /// Replaces `self.sandbox_config` with a detached clone updated to `policy`.
-    /// Intended for standalone tools and tests; session-wired builders must use
-    /// [`Self::with_sandbox_config`] so runtime `/sandbox` and `/reload` updates stay shared.
-    pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
-        self.sandbox_config = with_sandbox_policy_detached(&self.sandbox_config, policy);
-        self
-    }
-
-    pub fn with_sandbox_config(mut self, sandbox_config: SharedSandboxConfig) -> Self {
-        self.sandbox_config = sandbox_config;
-        self
-    }
-
-    pub fn with_proxy_pool(mut self, proxy_pool: Arc<mehh_sandbox::ProxyPool>) -> Self {
-        self.proxy_pool = proxy_pool;
-        self
-    }
-
-    pub fn with_spill_registry(mut self, spill_registry: Arc<SessionSpillRegistry>) -> Self {
-        self.spill_registry = Some(spill_registry);
-        self
-    }
-
-    pub fn with_spill_hint(mut self, spill_hint: SpillAccessHint) -> Self {
-        self.spill_hint = spill_hint;
-        self
-    }
+define_shell_tool_struct! {
+    struct_name: BashTool,
+    kind: if cfg!(windows) {
+        ShellKind::WindowsPowerShellCompat
+    } else {
+        ShellKind::PosixSh
+    },
+    guard: allow_any_platform
 }
 
 #[async_trait]
@@ -98,33 +47,17 @@ impl AgentTool for BashTool {
         cancel: CancellationToken,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        let kind = if cfg!(windows) {
-            ShellKind::WindowsPowerShellCompat
-        } else {
-            ShellKind::PosixSh
-        };
-        execute_shell_tool(
-            kind,
-            &self.cwd,
-            &self.path_policy,
-            &self.sandbox_config,
-            Some(&self.proxy_pool),
-            self.spill_registry.as_ref(),
-            self.spill_hint,
-            &params,
-            cancel,
-            on_update,
-        )
-        .await
+        self.execute_shell(&params, cancel, on_update).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mehh_sandbox::NetworkMode;
+    use crate::core::context::PathPolicy;
+    use mehh_sandbox::{NetworkMode, SandboxConfig, SandboxPolicy};
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
 
     #[tokio::test]
     async fn test_bash_streams_updates_and_preserves_partial_output_on_timeout() {

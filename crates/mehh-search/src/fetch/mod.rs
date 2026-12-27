@@ -1,8 +1,7 @@
 //! Page fetching shared by the search and research layers.
 //!
 //! [`direct`] owns the direct fetcher and the generic destination checks.
-//! The optional external backend was trimmed from the embedded fork:
-//! `from_settings` always selects the direct fetcher.
+//! The optional external backend was trimmed from the embedded fork.
 // trimmed for Mehhcode embedded use
 
 pub mod cache;
@@ -22,8 +21,6 @@ pub use language::AcceptLanguage;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-
-use crate::settings::{FetchSettings, Outgoing};
 
 /// Convert an HTML document to markdown using [`crate::content::main_markdown`],
 /// resolving relative links against `base` and bounding output to `max` chars.
@@ -62,30 +59,9 @@ pub trait PageSource: Send + Sync {
     ) -> BoxFuture<'a, Result<FetchedPage, String>>;
 }
 
-/// Build the external backend requested by `[fetch]`. The external backend
-/// is trimmed from the embedded fork, so this always keeps the direct
-/// fetcher (`None`), whatever provider the settings name.
-// trimmed for Mehhcode embedded use
-pub fn from_settings(
-    _settings: &FetchSettings,
-    _outgoing: &Outgoing,
-) -> Result<Option<Arc<dyn PageSource>>, String> {
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn direct_is_the_default_backend() {
-        let settings = FetchSettings::default();
-        assert!(
-            from_settings(&settings, &Outgoing::default())
-                .unwrap()
-                .is_none()
-        );
-    }
 
     #[test]
     fn fetch_errors_are_classified_for_raw_content_status() {

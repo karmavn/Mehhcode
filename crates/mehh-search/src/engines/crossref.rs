@@ -154,10 +154,6 @@ impl Engine for Crossref {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
-}
-
 fn string_array<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a Vec<serde_json::Value>> {
     json_path(value, key).and_then(serde_json::Value::as_array)
 }

@@ -728,9 +728,14 @@ mod tests {
 
         if !linked {
             let _ = std::fs::remove_dir_all(&root);
-            return;
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix in writable_symlink_pointing_outside_cwd_is_rejected");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (writable_symlink_pointing_outside_cwd_is_rejected): Windows symlink privilege unavailable");
+                return;
+            }
         }
-
         let plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, cwd);
         assert!(
             plan.prepare().is_err(),
@@ -764,7 +769,13 @@ mod tests {
 
         if !linked {
             let _ = std::fs::remove_dir_all(&root);
-            return;
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix in symlinked_env_and_agents_succeed_in_readonly_and_workspace_write");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (symlinked_env_and_agents_succeed_in_readonly_and_workspace_write): Windows symlink privilege unavailable");
+                return;
+            }
         }
 
         let ro_prep = SandboxPlan::new(SandboxPolicy::ReadOnly, cwd.clone())
@@ -869,7 +880,13 @@ mod tests {
 
         if !linked {
             let _ = std::fs::remove_dir_all(&root);
-            return;
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix in external_symlink_hopping_through_writable_cwd_is_rejected");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (external_symlink_hopping_through_writable_cwd_is_rejected): Windows symlink privilege unavailable");
+                return;
+            }
         }
 
         let mut plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, cwd);
@@ -920,7 +937,13 @@ mod tests {
 
         if !linked {
             let _ = std::fs::remove_dir_all(&root);
-            return;
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix in symlink_cwd_itself_prepares_successfully");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (symlink_cwd_itself_prepares_successfully): Windows symlink privilege unavailable");
+                return;
+            }
         }
 
         let plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, link_cwd);
@@ -2174,8 +2197,14 @@ mod tests {
             let expected_rustup = real_home.canonicalize().unwrap().join(".rustup");
             assert_eq!(paths[1], expected_rustup);
         } else {
-            let paths = backend::seatbelt::resolve_seatbelt_home_toolchain_paths(&real_home);
-            assert!(paths[0].ends_with(".cargo"));
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix in seatbelt_toolchain_paths_canonicalize_symlinked_home");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (seatbelt_toolchain_paths_canonicalize_symlinked_home symlink leg): Windows symlink privilege unavailable");
+                let paths = backend::seatbelt::resolve_seatbelt_home_toolchain_paths(&real_home);
+                assert!(paths[0].ends_with(".cargo"));
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2622,6 +2651,11 @@ mod tests {
                 p.prepare().is_err(),
                 "extra_writable_roots symlink inside cwd pointing outside must be rejected"
             );
+        } else {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix in extra_writable_roots symlink check");
+            #[cfg(not(unix))]
+            eprintln!("SKIPPED (extra_writable_roots symlink check): Windows symlink privilege unavailable");
         }
 
         assert!(!is_secret_env_key("AWS_REGION"));
