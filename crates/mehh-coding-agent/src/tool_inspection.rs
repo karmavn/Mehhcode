@@ -192,13 +192,43 @@ fn normalize_shell_arg_path(raw: &str) -> String {
     {
         out.push('/');
     }
-    while out.ends_with("/*/") {
-        out.pop();
-    }
-    if out.ends_with("/..") && !prefix.is_empty() {
-        out.truncate(prefix.len());
-    }
     out
+}
+
+fn escapes_home_or_env_root(raw_lower: &str) -> bool {
+    const ROOTS: &[&str] = &[
+        "~",
+        "$home",
+        "${home}",
+        "$env:home",
+        "${env:home}",
+        "$env:userprofile",
+        "${env:userprofile}",
+        "%userprofile%",
+        "$env:systemdrive",
+        "${env:systemdrive}",
+        "%systemdrive%",
+    ];
+    let norm = raw_lower.replace('\\', "/");
+    let mut parts = norm.split('/').filter(|s| !s.is_empty() && *s != ".");
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !ROOTS.contains(&first) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for seg in parts {
+        if seg == ".." {
+            if depth == 0 {
+                return true;
+            }
+            depth -= 1;
+        } else {
+            depth += 1;
+        }
+    }
+    false
 }
 
 fn is_catastrophic_delete_target(raw_target: &str) -> bool {
@@ -219,6 +249,9 @@ fn is_catastrophic_delete_target(raw_target: &str) -> bool {
         if item_trimmed.is_empty() {
             continue;
         }
+        if escapes_home_or_env_root(item_trimmed) {
+            return true;
+        }
         let mut norm = normalize_shell_arg_path(item_trimmed);
         if item_trimmed.ends_with('/') && !norm.ends_with('/') && !norm.ends_with('*') {
             norm.push('/');
@@ -226,9 +259,6 @@ fn is_catastrophic_delete_target(raw_target: &str) -> bool {
         if matches!(
             norm.as_str(),
             "/" | "/*"
-                | "/.."
-                | "/../"
-                | "/../*"
                 | "~"
                 | "~/"
                 | "~/*"
@@ -269,7 +299,7 @@ fn is_catastrophic_delete_target(raw_target: &str) -> bool {
         let bytes = norm.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let rest = &norm[2..];
-            if matches!(rest, "" | "/" | "/*" | "*" | "/.." | "/../" | "/../*") {
+            if matches!(rest, "" | "/" | "/*" | "*") {
                 return true;
             }
         }
@@ -292,7 +322,7 @@ fn is_posix_rm_recurse_flag(tok: &str) -> bool {
     }
     if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
         let lower = tok.to_ascii_lowercase();
-        if !lower.starts_with("-re") || lower == "-r" || lower == "-rf" || lower == "-fr" {
+        if !lower.starts_with("-re") {
             return tok[1..].chars().any(|c| c == 'r' || c == 'R');
         }
     }
@@ -567,7 +597,7 @@ fn dotfile_glob_matches_protected(comp: &str) -> bool {
 
     // Also detect wildcards / brace globs such as `?env`, `*env`, `[.]env`, `[a]uth.json`, or
     // `.{...,e}nv` directly via globset while avoiding false positives on `*`, `*.*`, `*.rs`, `*.json`.
-    if comp.len() >= 4 && comp.contains(['?', '*', '[', '{']) {
+    if comp.len() >= 4 {
         let Ok(glob) = globset::GlobBuilder::new(comp)
             .case_insensitive(true)
             .literal_separator(true)
@@ -604,9 +634,13 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
 fn expand_simple_braces(input: &str) -> Vec<String> {
     const MAX_EXPANSIONS: usize = 16;
+    const MAX_TOTAL_OUT: usize = 64;
     let mut work = vec![input.to_string()];
     let mut out = Vec::new();
     while let Some(cur) = work.pop() {
+        if out.len() >= MAX_TOTAL_OUT {
+            break;
+        }
         let Some(open_idx) = cur.find('{') else {
             out.push(cur);
             if out.len() >= MAX_EXPANSIONS {
@@ -632,8 +666,11 @@ fn expand_simple_braces(input: &str) -> Vec<String> {
             }
         }
         let Some(c_idx) = close_idx else {
-            // Malformed braces: fall back to comma splitting with braces trimmed.
+            // Malformed braces: fall back to comma splitting with braces trimmed (bounded).
             for part in cur.split(',') {
+                if out.len() >= MAX_TOTAL_OUT {
+                    break;
+                }
                 out.push(part.replace(['{', '}'], ""));
             }
             continue;
@@ -647,9 +684,16 @@ fn expand_simple_braces(input: &str) -> Vec<String> {
         let inner = &cur[open_idx + 1..c_idx];
         let options = split_top_level_commas(inner);
         if out.len() + work.len() + options.len() > MAX_EXPANSIONS {
-            out.push(cur.clone());
-            for opt in options.into_iter().take(64) {
+            // Keep checking up to MAX_TOTAL_OUT flat options so protected names past
+            // index 16 (e.g. `{a,b,...,z,.env}`) are not skipped while strictly bounding `out`.
+            let remaining = MAX_TOTAL_OUT.saturating_sub(out.len());
+            for opt in options.into_iter().take(remaining) {
                 out.push(format!("{prefix}{opt}{suffix}"));
+            }
+            if out.len() < MAX_TOTAL_OUT {
+                out.push(cur);
+            } else {
+                break;
             }
             continue;
         }
@@ -1038,11 +1082,10 @@ fn detect_dangerous_shell_with_depth(
         }
     }
     for &mode in modes {
-        if let Some(reason) = detect_dangerous_shell_in_segments(
-            &split_shell_segments_with_mode(cmd, mode, 0),
-            mode,
-            depth,
-        ) {
+        let Ok(segments) = split_shell_segments_checked(cmd, mode, 0) else {
+            return Some("Shell command nesting exceeded parser depth limit");
+        };
+        if let Some(reason) = detect_dangerous_shell_in_segments(&segments, mode, depth) {
             return Some(reason);
         }
     }
@@ -1866,7 +1909,9 @@ impl PermissionInspector {
             mehh_execpolicy::ShellDialect::Cmd => ShellParseMode::Cmd,
             mehh_execpolicy::ShellDialect::Posix => ShellParseMode::Posix,
         };
-        let segs = split_shell_segments_with_mode(trimmed_cmd, mode, 0);
+        let Ok(segs) = split_shell_segments_checked(trimmed_cmd, mode, 0) else {
+            return false;
+        };
         if segs.len() != 1 || segs[0].is_empty() {
             return false;
         }
@@ -2060,8 +2105,15 @@ impl PermissionInspector {
                     }
                 }
 
-                if let ExtractedTargets::Multi { preview, .. } = extracted {
-                    let reason = if ctx.tool_name.eq_ignore_ascii_case("undo_edit") {
+                if let ExtractedTargets::Multi {
+                    preview,
+                    single_approved_path,
+                    ..
+                } = extracted
+                {
+                    let reason = if ctx.tool_name.eq_ignore_ascii_case("undo_edit")
+                        && single_approved_path.is_none()
+                    {
                         "Tool 'undo_edit' (last transaction) requires approval".to_string()
                     } else {
                         format!("Tool '{}' requires approval", ctx.tool_name)
@@ -2614,13 +2666,6 @@ fn normalize_failure_signature(output: &str) -> String {
                 continue;
             }
         }
-        // :line:col or :line only immediately following a `<path>` placeholder.
-        if b == b':' && normalized.ends_with("<path>") {
-            if let Some(end) = scan_line_col_suffix(bytes, i) {
-                i = end;
-                continue;
-            }
-        }
         // Duration like 12.3s / 45ms / 2m (bounded on both sides, known units only).
         if b.is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
             let mut j = i;
@@ -2687,10 +2732,12 @@ pub struct SemanticAntiLoop {
 
 impl SemanticAntiLoop {
     pub fn new(window: usize, warn_at: usize, deny_at: usize) -> Self {
+        let warn_at = warn_at.max(1);
+        let deny_at = deny_at.max(warn_at);
         Self {
-            window: window.max(1),
-            warn_at: warn_at.max(1),
-            deny_at: deny_at.max(warn_at.max(1)),
+            window: window.max(deny_at),
+            warn_at,
+            deny_at,
             recent: std::collections::VecDeque::new(),
             events: 0,
             break_pending: false,
@@ -2737,8 +2784,9 @@ impl SemanticAntiLoop {
                 continue;
             }
             let (family, detail) = sig.split_once("::").unwrap_or((sig, ""));
-            let redacted = mehh_sandbox::redact_secrets(detail).0;
-            let trimmed = redacted.trim();
+            // `observe` stores only `normalize_failure_signature` output, which
+            // already ran `redact_secrets` before lowercasing.
+            let trimmed = detail.trim();
             let mut end = trimmed.len().min(120);
             while end > 0 && !trimmed.is_char_boundary(end) {
                 end -= 1;
@@ -3069,7 +3117,7 @@ fn apply_semantic_anti_loop_inner(
             }
         }
     }
-    let (action, events_delta) = {
+    let (warn_at, deny_at, action, events_delta) = {
         let mut anti = mehh_ai::lock_recover(semantic);
         let before = anti.events();
         let action = anti.observe(&family, &text, failed, direct_pass);
@@ -3078,7 +3126,7 @@ fn apply_semantic_anti_loop_inner(
             // when Task 16 intervention is disabled for this build/profile.
             anti.take_break_pending();
         }
-        (action, anti.events() - before)
+        (anti.warn_at, anti.deny_at, action, anti.events() - before)
     };
     if events_delta > 0 {
         if let Some(ledger) = ledger {
@@ -3088,12 +3136,18 @@ fn apply_semantic_anti_loop_inner(
     if !intervene {
         return;
     }
+    let notice_owned;
     let notice = match action {
         SemanticAction::Warn => {
-            "[harness:semantic] The same failure signature has recurred 3 times. Change strategy instead of repeating the same edit or command."
+            notice_owned = format!(
+                "[harness:semantic] The same failure signature has recurred {warn_at} times. Change strategy instead of repeating the same edit or command."
+            );
+            notice_owned.as_str()
         }
         SemanticAction::Break => {
-            const BREAK_NOTICE: &str = "[harness:semantic] Repeated identical failure (5x). Stopping this turn to avoid an unbounded loop; change strategy or report what remains blocked.";
+            notice_owned = format!(
+                "[harness:semantic] Repeated identical failure ({deny_at}x). Stopping this turn to avoid an unbounded loop; change strategy or report what remains blocked."
+            );
             outcome.terminate = Some(true);
             let details = outcome.details.get_or_insert_with(|| {
                 ctx.result
@@ -3110,10 +3164,10 @@ fn apply_semantic_anti_loop_inner(
             if let Some(obj) = details.as_object_mut() {
                 obj.insert(
                     "harnessSemanticBreakNotice".to_string(),
-                    serde_json::Value::String(BREAK_NOTICE.to_string()),
+                    serde_json::Value::String(notice_owned.clone()),
                 );
             }
-            BREAK_NOTICE
+            notice_owned.as_str()
         }
         SemanticAction::None => return,
     };
@@ -3510,6 +3564,8 @@ impl ToolInspectionManager {
 
     /// Atomically replaces the active permission mode and store in-place while preserving
     /// this `ToolInspectionManager` instance for existing `Arc` holders (web tools, subagents).
+    /// Concurrent callers that read `store` from disk should capture `persist_epoch()` before
+    /// loading and call [`Self::reload_policy_after_epoch`] instead.
     pub fn reload_policy(&self, mode: PermissionMode, store: crate::permissions::PermissionStore) {
         let ep = self.persist_epoch();
         self.reload_policy_after_epoch(mode, store, ep);
@@ -3527,54 +3583,81 @@ impl ToolInspectionManager {
         &self.cwd
     }
 
-    fn inspect_with_kind_and_targets(
+    fn inspect_with_targets(
         &self,
         ctx: &ToolInspectionContext,
         extracted: &ExtractedTargets,
-    ) -> (InspectionVerdict, Option<DenialKind>) {
-        if let Err(reason) = self.check_sandbox_web_tool(ctx) {
-            return (
-                InspectionVerdict::Deny { reason },
-                Some(DenialKind::Security),
-            );
+    ) -> InspectionVerdict {
+        let (verdict, _) = self.evaluate_sec_and_perm_only(ctx, extracted);
+        if let InspectionVerdict::Deny { .. } = verdict {
+            return verdict;
         }
-
-        // Priority 1: Security Inspector (runs in all modes, strictly authoritative)
-        let sec_verdict = self.security.inspect_with_targets(ctx, extracted);
-        if let InspectionVerdict::Deny { .. } = sec_verdict {
-            return (sec_verdict, Some(DenialKind::Security));
-        }
-
-        // Priority 2: Permission Inspector. This must run even when the security
-        // inspector asked for approval, otherwise a persisted NeverAllow rule
-        // would never be evaluated for out-of-cwd paths.
-        let perm_verdict = mehh_ai::lock_recover(&self.permission)
-            .inspect_sync_with_targets(ctx, extracted);
-        if let InspectionVerdict::Deny { .. } = perm_verdict {
-            return (perm_verdict, Some(DenialKind::Permission));
-        }
-
-        // Priority 3: Repetition Inspector (must run even when sec_verdict asks
-        // for out-of-cwd approval so repeated out-of-cwd attempts still trip).
+        // Priority 3: Repetition Inspector (must run even when sec/perm asks
+        // for approval so repeated out-of-cwd attempts still trip).
         let tx_id = match extracted {
             ExtractedTargets::Multi { tx_id, .. } => *tx_id,
             ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
         };
         let rep_verdict = self.repetition.inspect_sync_with_discriminator(ctx, tx_id);
         if let InspectionVerdict::Deny { .. } = rep_verdict {
-            return (rep_verdict, Some(DenialKind::Repetition));
+            return rep_verdict;
         }
+        verdict
+    }
 
-        if let InspectionVerdict::RequireApproval { .. } = sec_verdict {
-            return (sec_verdict, None);
+    async fn run_auto_mode_classifier_checked(
+        &self,
+        ctx: &ToolInspectionContext,
+        transcript_intents: &[String],
+        cancel: &CancellationToken,
+    ) -> (InspectionVerdict, Option<DenialKind>, bool, bool) {
+        let classifier_opt = mehh_ai::read_recover(&self.auto_mode_classifier).clone();
+        match classifier_opt {
+            None => (
+                InspectionVerdict::RequireApproval {
+                    reason: "Auto Mode classifier is enabled but no auxiliary model is configured"
+                        .to_string(),
+                    preview: Some(ctx.tool_name.clone()),
+                },
+                None,
+                true,
+                false,
+            ),
+            Some(classifier) => {
+                let decision = classifier.classify(ctx, transcript_intents, cancel).await;
+                if cancel.is_cancelled() {
+                    return (
+                        InspectionVerdict::Deny {
+                            reason: format!(
+                                "Tool '{}' blocked: operation cancelled",
+                                ctx.tool_name
+                            ),
+                        },
+                        None,
+                        false,
+                        true,
+                    );
+                }
+                match decision {
+                    AutoClassifierDecision::Allow => (InspectionVerdict::Allow, None, false, false),
+                    AutoClassifierDecision::RequireApproval { reason } => (
+                        InspectionVerdict::RequireApproval {
+                            reason,
+                            preview: Some(ctx.tool_name.clone()),
+                        },
+                        None,
+                        true,
+                        false,
+                    ),
+                    AutoClassifierDecision::Deny { reason } => (
+                        InspectionVerdict::Deny { reason },
+                        Some(DenialKind::Security),
+                        false,
+                        false,
+                    ),
+                }
+            }
         }
-
-        // If any inspector requested approval, return RequireApproval
-        if let InspectionVerdict::RequireApproval { .. } = perm_verdict {
-            return (perm_verdict, None);
-        }
-
-        (InspectionVerdict::Allow, None)
     }
 
     pub async fn inspect(&self, ctx: &ToolInspectionContext) -> InspectionVerdict {
@@ -3587,33 +3670,12 @@ impl ToolInspectionManager {
         transcript_intents: &[String],
     ) -> InspectionVerdict {
         let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
-        let (verdict, _) = self.inspect_with_kind_and_targets(ctx, &extracted);
+        let verdict = self.inspect_with_targets(ctx, &extracted);
         if verdict == InspectionVerdict::Allow && self.should_run_auto_classifier(ctx) {
-            let classifier_opt = mehh_ai::read_recover(&self.auto_mode_classifier).clone();
-            return match classifier_opt {
-                None => InspectionVerdict::RequireApproval {
-                    reason: "Auto Mode classifier is enabled but no auxiliary model is configured"
-                        .to_string(),
-                    preview: Some(ctx.tool_name.clone()),
-                },
-                Some(classifier) => {
-                    match classifier
-                        .classify(ctx, transcript_intents, &CancellationToken::new())
-                        .await
-                    {
-                        AutoClassifierDecision::Allow => InspectionVerdict::Allow,
-                        AutoClassifierDecision::RequireApproval { reason } => {
-                            InspectionVerdict::RequireApproval {
-                                reason,
-                                preview: Some(ctx.tool_name.clone()),
-                            }
-                        }
-                        AutoClassifierDecision::Deny { reason } => {
-                            InspectionVerdict::Deny { reason }
-                        }
-                    }
-                }
-            };
+            let (clf_verdict, _, _, _) = self
+                .run_auto_mode_classifier_checked(ctx, transcript_intents, &CancellationToken::new())
+                .await;
+            return clf_verdict;
         }
         verdict
     }
@@ -3722,37 +3784,28 @@ impl ToolInspectionManager {
         &self,
         ctx: &ToolInspectionContext,
         extracted: &ExtractedTargets,
-    ) -> (InspectionVerdict, Option<DenialKind>, InspectionVerdict, InspectionVerdict) {
+    ) -> (InspectionVerdict, Option<DenialKind>) {
         if let Err(reason) = self.check_sandbox_web_tool(ctx) {
-            let v = InspectionVerdict::Deny { reason };
-            return (v.clone(), Some(DenialKind::Security), v, InspectionVerdict::Allow);
+            return (InspectionVerdict::Deny { reason }, Some(DenialKind::Security));
         }
         let sec_verdict = self.security.inspect_with_targets(ctx, extracted);
         if let InspectionVerdict::Deny { .. } = sec_verdict {
-            return (
-                sec_verdict.clone(),
-                Some(DenialKind::Security),
-                sec_verdict,
-                InspectionVerdict::Allow,
-            );
+            return (sec_verdict, Some(DenialKind::Security));
         }
+        // Priority 2: always evaluate even when security requested approval so a
+        // persisted NeverAllow rule still denies out-of-cwd paths.
         let perm_verdict = mehh_ai::lock_recover(&self.permission)
             .inspect_sync_with_targets(ctx, extracted);
         if let InspectionVerdict::Deny { .. } = perm_verdict {
-            return (
-                perm_verdict.clone(),
-                Some(DenialKind::Permission),
-                sec_verdict,
-                perm_verdict,
-            );
+            return (perm_verdict, Some(DenialKind::Permission));
         }
         if let InspectionVerdict::RequireApproval { .. } = sec_verdict {
-            return (sec_verdict.clone(), None, sec_verdict, perm_verdict);
+            return (sec_verdict, None);
         }
         if let InspectionVerdict::RequireApproval { .. } = perm_verdict {
-            return (perm_verdict.clone(), None, sec_verdict, perm_verdict);
+            return (perm_verdict, None);
         }
-        (InspectionVerdict::Allow, None, sec_verdict, perm_verdict)
+        (InspectionVerdict::Allow, None)
     }
 
     /// Read-only preflight for speculative `ToolCallEnd` execution.
@@ -3771,7 +3824,7 @@ impl ToolInspectionManager {
             ExtractedTargets::Multi { tx_id, .. } => *tx_id,
             ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
         };
-        let (combined_verdict, _, _, _) = self.evaluate_sec_and_perm_only(ctx, &extracted);
+        let (combined_verdict, _) = self.evaluate_sec_and_perm_only(ctx, &extracted);
         if combined_verdict != InspectionVerdict::Allow {
             return None;
         }
@@ -3837,36 +3890,16 @@ impl ToolInspectionManager {
             ExtractedTargets::Multi { tx_id, .. } => *tx_id,
             ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
         };
-        let (mut combined_verdict, deny_kind, _, _) =
+        let (mut combined_verdict, mut deny_kind) =
             self.evaluate_sec_and_perm_only(ctx, &extracted);
         let mut classifier_required_approval = false;
         if combined_verdict == InspectionVerdict::Allow && self.should_run_auto_classifier(ctx) {
-            let classifier_opt = mehh_ai::read_recover(&self.auto_mode_classifier).clone();
-            match classifier_opt {
-                None => {
-                    classifier_required_approval = true;
-                    combined_verdict = InspectionVerdict::RequireApproval {
-                        reason: "Auto Mode classifier is enabled but no auxiliary model is configured"
-                            .to_string(),
-                        preview: Some(ctx.tool_name.clone()),
-                    };
-                }
-                Some(classifier) => {
-                    match classifier.classify(ctx, transcript_intents, cancel).await {
-                        AutoClassifierDecision::Allow => {}
-                        AutoClassifierDecision::RequireApproval { reason } => {
-                            classifier_required_approval = true;
-                            combined_verdict = InspectionVerdict::RequireApproval {
-                                reason,
-                                preview: Some(ctx.tool_name.clone()),
-                            };
-                        }
-                        AutoClassifierDecision::Deny { reason } => {
-                            combined_verdict = InspectionVerdict::Deny { reason };
-                        }
-                    }
-                }
-            }
+            let (clf_verdict, clf_kind, req_approval, _cancelled) = self
+                .run_auto_mode_classifier_checked(ctx, transcript_intents, cancel)
+                .await;
+            combined_verdict = clf_verdict;
+            deny_kind = clf_kind;
+            classifier_required_approval = req_approval;
         }
         match combined_verdict {
             InspectionVerdict::Deny { reason } => mehh_agent::BeforeToolCallResult {
@@ -3943,33 +3976,83 @@ impl ToolInspectionManager {
                     ExtractedTargets::Multi { tx_id, .. } => *tx_id,
                     ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
                 };
-                let (fresh_combined, fresh_kind, sec_verdict, perm_verdict) =
+                let (fresh_combined, fresh_kind) =
                     self.evaluate_sec_and_perm_only(ctx, &fresh_extracted);
-                if let InspectionVerdict::Deny { reason } = fresh_combined {
-                    return mehh_agent::BeforeToolCallResult {
-                        block: true,
-                        reason: Some(reason),
-                        details: fresh_kind
-                            .map(|k| serde_json::json!({ BLOCK_KIND_DETAIL_KEY: k.as_str() })),
-                        ..Default::default()
-                    };
-                }
-                if let InspectionVerdict::Deny { reason } =
-                    self.repetition.peek_sync_with_discriminator(ctx, fresh_tx_id)
-                {
-                    return mehh_agent::BeforeToolCallResult {
-                        block: true,
-                        reason: Some(reason),
-                        details: Some(serde_json::json!({
-                            BLOCK_KIND_DETAIL_KEY: DenialKind::Repetition.as_str()
-                        })),
-                        ..Default::default()
-                    };
-                }
-                let (effective_reason, effective_preview) = match (&sec_verdict, &perm_verdict) {
-                    (InspectionVerdict::Allow, InspectionVerdict::Allow)
-                        if !classifier_required_approval =>
-                    {
+                let (effective_reason, effective_preview) = match fresh_combined {
+                    InspectionVerdict::Deny { reason } => {
+                        return mehh_agent::BeforeToolCallResult {
+                            block: true,
+                            reason: Some(reason),
+                            details: fresh_kind
+                                .map(|k| serde_json::json!({ BLOCK_KIND_DETAIL_KEY: k.as_str() })),
+                            ..Default::default()
+                        };
+                    }
+                    InspectionVerdict::Allow if !classifier_required_approval => {
+                        if let InspectionVerdict::Deny { reason } = self
+                            .repetition
+                            .peek_sync_with_discriminator(ctx, fresh_tx_id)
+                        {
+                            return mehh_agent::BeforeToolCallResult {
+                                block: true,
+                                reason: Some(reason),
+                                details: Some(serde_json::json!({
+                                    BLOCK_KIND_DETAIL_KEY: DenialKind::Repetition.as_str()
+                                })),
+                                ..Default::default()
+                            };
+                        }
+                        if self.should_run_auto_classifier(ctx) {
+                            // Mode flipped to Auto with classifier enabled while waiting on
+                            // `approval_lock`: release the lock before the async classifier call.
+                            drop(_gate);
+                            let (clf_verdict, clf_kind, _, _) = self
+                                .run_auto_mode_classifier_checked(ctx, transcript_intents, cancel)
+                                .await;
+                            match clf_verdict {
+                                InspectionVerdict::Deny { reason } => {
+                                    return mehh_agent::BeforeToolCallResult {
+                                        block: true,
+                                        reason: Some(reason),
+                                        details: clf_kind.map(|k| {
+                                            serde_json::json!({ BLOCK_KIND_DETAIL_KEY: k.as_str() })
+                                        }),
+                                        ..Default::default()
+                                    };
+                                }
+                                InspectionVerdict::Allow => {
+                                    if let InspectionVerdict::Deny { reason } = self
+                                        .repetition
+                                        .inspect_sync_with_discriminator(ctx, fresh_tx_id)
+                                    {
+                                        return mehh_agent::BeforeToolCallResult {
+                                            block: true,
+                                            reason: Some(reason),
+                                            details: Some(serde_json::json!({
+                                                BLOCK_KIND_DETAIL_KEY: DenialKind::Repetition.as_str()
+                                            })),
+                                            ..Default::default()
+                                        };
+                                    }
+                                    return mehh_agent::BeforeToolCallResult {
+                                        approved_path: fresh_approved,
+                                        approved_paths: fresh_approved_paths,
+                                        ..Default::default()
+                                    };
+                                }
+                                InspectionVerdict::RequireApproval { reason, preview } => {
+                                    return mehh_agent::BeforeToolCallResult {
+                                        block: true,
+                                        reason: Some(format!(
+                                            "Tool '{}' blocked: approval required ({})",
+                                            ctx.tool_name,
+                                            preview.unwrap_or(reason)
+                                        )),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                        }
                         if let InspectionVerdict::Deny { reason } = self
                             .repetition
                             .inspect_sync_with_discriminator(ctx, fresh_tx_id)
@@ -3989,17 +4072,27 @@ impl ToolInspectionManager {
                             ..Default::default()
                         };
                     }
-                    (InspectionVerdict::Allow, InspectionVerdict::Allow) => {
-                        (reason.clone(), preview.clone())
+                    InspectionVerdict::Allow => {
+                        let refreshed_preview = match &fresh_extracted {
+                            ExtractedTargets::Multi { preview: Some(p), .. } => Some(p.clone()),
+                            _ => preview,
+                        };
+                        (reason, refreshed_preview)
                     }
-                    (InspectionVerdict::RequireApproval { reason, preview }, _) => {
-                        (reason.clone(), preview.clone())
-                    }
-                    (_, InspectionVerdict::RequireApproval { reason, preview }) => {
-                        (reason.clone(), preview.clone())
-                    }
-                    _ => (reason, preview),
+                    InspectionVerdict::RequireApproval { reason, preview } => (reason, preview),
                 };
+                if let InspectionVerdict::Deny { reason } =
+                    self.repetition.peek_sync_with_discriminator(ctx, fresh_tx_id)
+                {
+                    return mehh_agent::BeforeToolCallResult {
+                        block: true,
+                        reason: Some(reason),
+                        details: Some(serde_json::json!({
+                            BLOCK_KIND_DETAIL_KEY: DenialKind::Repetition.as_str()
+                        })),
+                        ..Default::default()
+                    };
+                }
 
                 let labeled = match &ctx.origin {
                     Some(o) => format!("[{o}] {effective_reason}"),
@@ -4043,7 +4136,7 @@ impl ToolInspectionManager {
                     ExtractedTargets::Multi { tx_id, .. } => *tx_id,
                     ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
                 };
-                let (post_combined, post_kind, _, _) =
+                let (post_combined, post_kind) =
                     self.evaluate_sec_and_perm_only(ctx, &post_extracted);
                 if let InspectionVerdict::Deny { reason } = post_combined {
                     return mehh_agent::BeforeToolCallResult {
@@ -4176,11 +4269,18 @@ fn is_ps_double_quote_char(c: char) -> bool {
     c == '"' || matches!(c, '\u{201C}'..='\u{201E}')
 }
 
+struct ShellParseOverflow;
+
 fn extract_paren_subshell_str(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     mode: ShellParseMode,
     parse_depth: usize,
+    overflowed: &mut bool,
 ) -> String {
+    if parse_depth >= MAX_SHELL_PARSER_DEPTH {
+        *overflowed = true;
+        return String::new();
+    }
     let mut inner = String::new();
     let mut depth = 1usize;
     let mut quote: Option<char> = None;
@@ -4216,9 +4316,15 @@ fn extract_paren_subshell_str(
                     }
                     if parse_depth < MAX_SHELL_PARSER_DEPTH {
                         let nested =
-                            extract_paren_subshell_str(chars, mode, parse_depth + 1);
+                            extract_paren_subshell_str(chars, mode, parse_depth + 1, overflowed);
                         inner.push_str(&nested);
                         inner.push(')');
+                        if *overflowed {
+                            return inner;
+                        }
+                    } else {
+                        *overflowed = true;
+                        return inner;
                     }
                     continue;
                 }
@@ -4227,7 +4333,18 @@ fn extract_paren_subshell_str(
                         inner.push(open);
                     }
                     let mut dummy_scripts = Vec::new();
-                    extract_braced_param_scripts(chars, mode, true, &mut inner, &mut dummy_scripts, parse_depth + 1);
+                    extract_braced_param_scripts(
+                        chars,
+                        mode,
+                        true,
+                        &mut inner,
+                        &mut dummy_scripts,
+                        parse_depth + 1,
+                        overflowed,
+                    );
+                    if *overflowed {
+                        return inner;
+                    }
                     continue;
                 }
                 if c == '`' && mode == ShellParseMode::Posix {
@@ -4414,7 +4531,11 @@ fn extract_paren_subshell_str(
                         &mut inner,
                         &mut dummy_scripts,
                         parse_depth + 1,
+                        overflowed,
                     );
+                    if *overflowed {
+                        return inner;
+                    }
                     at_word_start = false;
                 }
                 c if c.is_whitespace() => {
@@ -4471,7 +4592,12 @@ fn extract_braced_param_scripts(
     out_word: &mut String,
     extra_scripts: &mut Vec<String>,
     depth: usize,
+    overflowed: &mut bool,
 ) {
+    if depth >= MAX_SHELL_PARSER_DEPTH {
+        *overflowed = true;
+        return;
+    }
     let mut brace_depth = 1usize;
     if mode == ShellParseMode::WindowsPowerShell {
         // In PowerShell, `${...}` is a variable-name literal, so quotes do not delimit.
@@ -4510,10 +4636,17 @@ fn extract_braced_param_scripts(
                         out_word.push(open);
                     }
                     if depth < MAX_SHELL_PARSER_DEPTH {
-                        let nested = extract_paren_subshell_str(chars, mode, depth + 1);
+                        let nested =
+                            extract_paren_subshell_str(chars, mode, depth + 1, overflowed);
                         out_word.push_str(&nested);
                         out_word.push(')');
                         extra_scripts.push(nested);
+                        if *overflowed {
+                            return;
+                        }
+                    } else {
+                        *overflowed = true;
+                        return;
                     }
                 } else if c == '`' && mode == ShellParseMode::Posix {
                     let nested = extract_backtick_subshell_str(chars);
@@ -4543,10 +4676,17 @@ fn extract_braced_param_scripts(
                         out_word.push(open);
                     }
                     if depth < MAX_SHELL_PARSER_DEPTH {
-                        let nested = extract_paren_subshell_str(chars, mode, depth + 1);
+                        let nested =
+                            extract_paren_subshell_str(chars, mode, depth + 1, overflowed);
                         out_word.push_str(&nested);
                         out_word.push(')');
                         extra_scripts.push(nested);
+                        if *overflowed {
+                            return;
+                        }
+                    } else {
+                        *overflowed = true;
+                        return;
                     }
                 }
                 '`' if mode == ShellParseMode::Posix => {
@@ -4566,14 +4706,15 @@ fn extract_braced_param_scripts(
     }
 }
 
-fn split_shell_segments_with_mode(
+fn split_shell_segments_checked(
     cmd: &str,
     mode: ShellParseMode,
     depth: usize,
-) -> Vec<Vec<String>> {
+) -> Result<Vec<Vec<String>>, ShellParseOverflow> {
     if depth > MAX_SHELL_PARSER_DEPTH {
-        return Vec::new();
+        return Err(ShellParseOverflow);
     }
+    let mut overflowed = false;
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut current_seg: Vec<String> = Vec::new();
@@ -4683,9 +4824,16 @@ fn split_shell_segments_with_mode(
                     &mut current_word,
                     &mut extra_scripts,
                     depth + 1,
+                    &mut overflowed,
                 );
+                if overflowed {
+                    return Err(ShellParseOverflow);
+                }
             } else if ch == '$' && chars.peek() == Some(&'(') {
                 chars.next();
+                if stack.len() >= MAX_SHELL_PARSER_DEPTH {
+                    return Err(ShellParseOverflow);
+                }
                 has_word = false;
                 at_word_start = true;
                 stack.push(SavedShellFrame {
@@ -4699,6 +4847,9 @@ fn split_shell_segments_with_mode(
                 });
                 in_double = false;
             } else if ch == '`' && mode == ShellParseMode::Posix {
+                if stack.len() >= MAX_SHELL_PARSER_DEPTH {
+                    return Err(ShellParseOverflow);
+                }
                 has_word = false;
                 at_word_start = true;
                 stack.push(SavedShellFrame {
@@ -4838,6 +4989,9 @@ fn split_shell_segments_with_mode(
                         );
                     }
                 } else {
+                    if stack.len() >= MAX_SHELL_PARSER_DEPTH {
+                        return Err(ShellParseOverflow);
+                    }
                     has_word = false;
                     at_word_start = true;
                     stack.push(SavedShellFrame {
@@ -4869,12 +5023,19 @@ fn split_shell_segments_with_mode(
                     &mut current_word,
                     &mut extra_scripts,
                     depth + 1,
+                    &mut overflowed,
                 );
+                if overflowed {
+                    return Err(ShellParseOverflow);
+                }
                 has_word = true;
                 at_word_start = false;
             }
             '$' if chars.peek() == Some(&'(') => {
                 chars.next();
+                if stack.len() >= MAX_SHELL_PARSER_DEPTH {
+                    return Err(ShellParseOverflow);
+                }
                 has_word = false;
                 at_word_start = true;
                 stack.push(SavedShellFrame {
@@ -5171,9 +5332,9 @@ fn split_shell_segments_with_mode(
         flush_seg(&mut frame.seg, &mut segments);
     }
     for script in extra_scripts {
-        segments.extend(split_shell_segments_with_mode(&script, mode, depth + 1));
+        segments.extend(split_shell_segments_checked(&script, mode, depth + 1)?);
     }
-    segments
+    Ok(segments)
 }
 
 fn is_env_assignment_word(word: &str) -> bool {
@@ -5199,8 +5360,13 @@ fn is_attached_redirection(tok: &str) -> bool {
     rest.starts_with('>') || rest.starts_with('<')
 }
 
-fn slice_starts_with_c_script_flag(tokens: &[String], has_value_flags: &[&str]) -> bool {
+fn slice_starts_with_c_script_flag(
+    tokens: &[String],
+    has_value_flags: &[&str],
+    max_positional: usize,
+) -> bool {
     let mut i = 1usize;
+    let mut positionals = 0usize;
     while i < tokens.len() {
         let t = tokens[i].as_str();
         if t == "--" {
@@ -5218,6 +5384,11 @@ fn slice_starts_with_c_script_flag(tokens: &[String], has_value_flags: &[&str]) 
             continue;
         }
         if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if positionals < max_positional {
+            positionals += 1;
             i += 1;
             continue;
         }
@@ -5336,11 +5507,12 @@ fn normalize_segment_tokens(seg: &[String], mode: ShellParseMode) -> (Vec<String
                 }
                 idx += skip;
             }
-            "sudo" | "doas" | "runuser" => {
+            "sudo" | "doas" | "runuser" | "su" => {
                 if matches!(head, "runuser" | "su")
                     && slice_starts_with_c_script_flag(
                         tokens,
-                        &["-u", "-g", "-l", "-s", "-p", "-C", "-h", "-r", "-t", "-U"],
+                        &["-u", "-g", "-s", "-C", "-h", "-r", "-t", "-U"],
+                        1,
                     )
                 {
                     return (clean.split_off(idx), skipped);
@@ -5585,8 +5757,6 @@ fn detect_ps_web_transfer_params(tokens: &[String], allow_short_b: bool) -> Opti
     None
 }
 
-const MAX_EGRESS_RECURSION: usize = MAX_SHELL_RECURSION;
-
 fn detect_outbound_egress_in_segments(
     segments: &[Vec<String>],
     mode: ShellParseMode,
@@ -5602,7 +5772,7 @@ fn detect_outbound_egress_in_segments(
         let cmd_key = mehh_execpolicy::executable_key(cmd_word);
         let cmd_lower = cmd_key.as_str();
 
-        if depth < MAX_EGRESS_RECURSION {
+        if depth < MAX_SHELL_RECURSION {
             for (nested_mode, script) in extract_nested_shell_scripts(cmd_lower, tokens, mode) {
                 if let Some(kind) =
                     detect_outbound_egress_with_depth(&script, &[nested_mode], depth + 1)
@@ -5632,10 +5802,6 @@ fn detect_outbound_egress_in_segments(
                     || lower.starts_with("--mail-from=")
                     || lower == "--mail-rcpt"
                     || lower.starts_with("--mail-rcpt=")
-                    || lower == "-xpost"
-                    || lower == "-xput"
-                    || lower == "-xpatch"
-                    || lower == "-xdelete"
                     || lower
                         .strip_prefix("--request=")
                         .is_some_and(|m| matches!(m, "post" | "put" | "patch" | "delete"))
@@ -5830,27 +5996,39 @@ fn detect_outbound_egress_in_segments(
                 }
                 break;
             }
-            if (tokens.get(ai).is_some_and(|s| s.eq_ignore_ascii_case("s3"))
-                && tokens
-                    .get(ai + 1)
-                    .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "cp" | "mv" | "sync")))
-                || tokens.windows(2).any(|w| {
-                    w[0].eq_ignore_ascii_case("s3")
-                        && matches!(w[1].to_ascii_lowercase().as_str(), "cp" | "mv" | "sync")
-                })
-            {
-                return Some("cloud storage upload");
+            let service = tokens.get(ai).map(|s| s.to_ascii_lowercase());
+            let mut op_idx = ai + 1;
+            while op_idx < tokens.len() {
+                let t = tokens[op_idx].as_str();
+                if matches!(
+                    t,
+                    "--profile"
+                        | "--region"
+                        | "--endpoint-url"
+                        | "--output"
+                        | "--ca-bundle"
+                        | "--cli-read-timeout"
+                        | "--cli-connect-timeout"
+                        | "--cli-input-json"
+                        | "--cli-input-yaml"
+                        | "--color"
+                        | "--query"
+                ) {
+                    op_idx += 2.min(tokens.len() - op_idx);
+                    continue;
+                }
+                if t.starts_with('-') {
+                    op_idx += 1;
+                    continue;
+                }
+                break;
             }
-            if (tokens
-                .get(ai)
-                .is_some_and(|s| s.eq_ignore_ascii_case("s3api"))
-                && tokens
-                    .get(ai + 1)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("put-object")))
-                || tokens.windows(2).any(|w| {
-                    w[0].eq_ignore_ascii_case("s3api") && w[1].eq_ignore_ascii_case("put-object")
-                })
-            {
+            let op = tokens.get(op_idx).map(|s| s.to_ascii_lowercase());
+            if matches!(
+                (service.as_deref(), op.as_deref()),
+                (Some("s3"), Some("cp" | "mv" | "sync"))
+                    | (Some("s3api"), Some("put-object"))
+            ) {
                 return Some("cloud storage upload");
             }
         }
@@ -5878,11 +6056,10 @@ fn detect_outbound_egress_with_depth(
     depth: usize,
 ) -> Option<&'static str> {
     for &mode in modes {
-        if let Some(hit) = detect_outbound_egress_in_segments(
-            &split_shell_segments_with_mode(cmd, mode, 0),
-            mode,
-            depth,
-        ) {
+        let Ok(segments) = split_shell_segments_checked(cmd, mode, 0) else {
+            return Some("Shell command nesting exceeded parser depth limit");
+        };
+        if let Some(hit) = detect_outbound_egress_in_segments(&segments, mode, depth) {
             return Some(hit);
         }
     }
