@@ -1543,6 +1543,20 @@ fn messages_url_preserves_query_params() {
         anthropic_messages_url("https://proxy.example.com/v1/messages/?api-version=2024"),
         "https://proxy.example.com/v1/messages?api-version=2024"
     );
+    // Versioned prefix: do not insert another /v1.
+    assert_eq!(
+        anthropic_messages_url("https://gateway.example.com/v2"),
+        "https://gateway.example.com/v2/messages"
+    );
+    // Unversioned prefix: historical /v1/messages append is preserved.
+    assert_eq!(
+        anthropic_messages_url("https://gateway.example.com/proxy"),
+        "https://gateway.example.com/proxy/v1/messages"
+    );
+    assert_eq!(
+        anthropic_messages_url("https://api.anthropic.com"),
+        "https://api.anthropic.com/v1/messages"
+    );
 }
 
 #[test]

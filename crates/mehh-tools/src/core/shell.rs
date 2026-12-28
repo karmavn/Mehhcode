@@ -11,18 +11,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::output::{floor_char_boundary, RollingBytes};
 
-pub(crate) const CHUNK_READ_SIZE: usize = 4096;
-pub(crate) const MAX_STREAMING_PREVIEW_BYTES: usize = 256 * 1024;
-pub(crate) const UPDATE_THROTTLE: Duration = Duration::from_millis(100);
+const CHUNK_READ_SIZE: usize = 4096;
+const MAX_STREAMING_PREVIEW_BYTES: usize = 256 * 1024;
+const UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 pub(crate) const MAX_OUTPUT_CHARS: usize = 30_000;
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
 const PIPE_GRACE: Duration = Duration::from_millis(500);
 const MAX_POST_EXIT_GRACE: Duration = Duration::from_secs(5);
 
-pub(crate) const UTF8_OUTPUT_PREFIX: &str =
+const UTF8_OUTPUT_PREFIX: &str =
     "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
-pub(crate) const WINDOWS_POWERSHELL_EXIT_SUFFIX: &str =
+const WINDOWS_POWERSHELL_EXIT_SUFFIX: &str =
     "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }";
 
 fn parse_timeout_value(v: &Value) -> Option<u64> {
@@ -54,7 +54,7 @@ fn parse_timeout_value(v: &Value) -> Option<u64> {
 /// Timeouts are unambiguous milliseconds. `timeoutMs` is an explicit alias;
 /// zero or negative values fall back to the default instead of expiring at
 /// once.
-pub(crate) fn parse_timeout_ms(params: &Map<String, Value>) -> u64 {
+fn parse_timeout_ms(params: &Map<String, Value>) -> u64 {
     params
         .get("timeoutMs")
         .and_then(parse_timeout_value)
@@ -169,7 +169,7 @@ fn push_build_noise_run(out: &mut Vec<String>, run: &[&str]) {
     }
 }
 
-pub(crate) fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) -> String {
+fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) -> String {
     // Pass 1: Collapse runs of >= 5 consecutive build progress lines.
     let mut pass1_lines: Vec<String> = Vec::new();
     let mut noise_run: Vec<&str> = Vec::new();
@@ -211,14 +211,14 @@ pub(crate) fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) ->
             .nth(half)
             .map(|(i, _)| i)
             .unwrap_or(pass1.len());
-        let head_end = floor_char_boundary(&pass1, head_byte_target);
+        let head_end = head_byte_target;
         let tail_byte_target = pass1
             .char_indices()
             .rev()
             .nth(half.saturating_sub(1))
             .map(|(i, _)| i)
             .unwrap_or(0);
-        let tail_start = floor_char_boundary(&pass1, tail_byte_target);
+        let tail_start = tail_byte_target;
         if head_end >= tail_start {
             return pass1;
         }
@@ -250,7 +250,7 @@ pub(crate) fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) ->
         if head_used > 0 && head_used + cost > head_budget {
             break;
         }
-        if head_used == 0 && cost > head_budget && head_budget == 0 {
+        if head_used == 0 && head_budget == 0 {
             break;
         }
         *sel = true;
@@ -295,7 +295,7 @@ pub(crate) fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) ->
         if tail_used > 0 && tail_used + cost > tail_budget {
             break;
         }
-        if tail_used == 0 && cost > tail_budget && tail_budget == 0 {
+        if tail_used == 0 && tail_budget == 0 {
             break;
         }
         selected[idx] = true;
@@ -332,14 +332,15 @@ pub(crate) fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) ->
     out_lines.join("\n")
 }
 
-pub(crate) fn format_bash_output(bytes: &[u8]) -> String {
+fn format_bash_output_and_truncated(bytes: &[u8]) -> (String, bool) {
     let raw_combined = String::from_utf8_lossy(bytes);
     let combined = clean_terminal_output(&raw_combined);
+    let truncated = combined.chars().count() > MAX_OUTPUT_CHARS;
     let compressed = compress_shell_output_semantic(&combined, MAX_OUTPUT_CHARS);
     if compressed.trim().is_empty() {
-        "(no output)".to_string()
+        ("(no output)".to_string(), truncated)
     } else {
-        compressed
+        (compressed, truncated)
     }
 }
 
@@ -430,6 +431,10 @@ impl HeadTailCapture {
 
     fn scan_lines(&mut self, mut slice: &[u8], record_priority: bool) {
         while !slice.is_empty() {
+            if record_priority && self.priority_lines.len() >= PRIORITY_CAPTURE_MAX_BYTES {
+                self.cur_line_buf.clear();
+                return;
+            }
             if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
                 let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(self.cur_line_buf.len());
                 let take = nl.min(avail);
@@ -490,6 +495,7 @@ impl HeadTailCapture {
         }
     }
 
+    #[cfg(windows)]
     fn is_empty(&self) -> bool {
         self.total_bytes == 0
     }
@@ -506,10 +512,7 @@ impl HeadTailCapture {
             let mut combined = Vec::with_capacity(kept);
             combined.extend_from_slice(&self.head);
             combined.extend_from_slice(&tail_bytes);
-            let raw = String::from_utf8_lossy(&combined);
-            let cleaned = clean_terminal_output(&raw);
-            let truncated = cleaned.chars().count() > MAX_OUTPUT_CHARS;
-            return (format_bash_output(&combined), truncated);
+            return format_bash_output_and_truncated(&combined);
         }
         let head_aligned = trim_incomplete_trailing_utf8(&self.head);
         let tail_aligned = trim_incomplete_leading_utf8(&tail_bytes);
@@ -801,9 +804,6 @@ fn try_build_windows_direct_exec_spec_with_path(
                     | '<'
                     | '('
                     | ')'
-                    | '\n'
-                    | '\r'
-                    | '\0'
                     | '{'
                     | '}'
                     | '#'
@@ -848,10 +848,6 @@ fn try_build_windows_direct_exec_spec_with_path(
         let candidate = dir.join(&target_exe);
         if std::fs::symlink_metadata(&candidate)
             .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
-            && candidate
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
         {
             let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
                 continue;
@@ -861,7 +857,7 @@ fn try_build_windows_direct_exec_spec_with_path(
                 continue;
             }
             resolved_program = Some(
-                crate::core::context::strip_verbatim_prefix_cow(&candidate.to_string_lossy())
+                mehh_ai::strip_windows_verbatim_prefix(&candidate.to_string_lossy())
                     .into_owned(),
             );
             break;
@@ -1103,20 +1099,17 @@ pub(crate) async fn execute_shell_tool(
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
     let effective_spill = match spill_registry {
         Some(reg) if reg.supports_spill_root() => {
-            let hint = reg.effective_hint(spill_hint);
-            match hint {
+            match reg.effective_hint(spill_hint) {
                 crate::session_spill::SpillAccessHint::Disabled => None,
                 crate::session_spill::SpillAccessHint::DirectPathOnly => {
                     if path_policy.validate(reg.session_dir()).is_ok() {
-                        Some((reg, hint))
+                        Some(reg)
                     } else {
                         None
                     }
                 }
                 crate::session_spill::SpillAccessHint::EagerSessionSearch
-                | crate::session_spill::SpillAccessHint::DeferredSessionSearch => {
-                    Some((reg, hint))
-                }
+                | crate::session_spill::SpillAccessHint::DeferredSessionSearch => Some(reg),
             }
         }
         _ => None,
@@ -1156,7 +1149,7 @@ pub(crate) async fn execute_shell_tool(
                 on_update,
                 Some(&sandbox_cfg),
                 proxy_pool,
-                effective_spill.map(|(reg, _)| reg),
+                effective_spill,
             )
             .await?;
             (out, false)
@@ -1169,7 +1162,7 @@ pub(crate) async fn execute_shell_tool(
         outcome.text = folded;
     }
 
-    if let (Some((reg, _)), Some(ref path)) = (effective_spill, &outcome.spilled_path) {
+    if let (Some(reg), Some(ref path)) = (effective_spill, &outcome.spilled_path) {
         let live_hint = reg.effective_hint(spill_hint);
         let hint_allowed = live_hint != crate::session_spill::SpillAccessHint::DirectPathOnly
             || path_policy.validate(reg.session_dir()).is_ok();
@@ -1214,7 +1207,7 @@ fn is_build_chatter_line(trimmed: &str) -> bool {
     PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
-pub(crate) fn fold_compact_shell_output(text: &str) -> String {
+fn fold_compact_shell_output(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut chatter_run = 0usize;
     let mut prev_line: Option<String> = None;
@@ -1390,7 +1383,7 @@ fn read_micro_text_file(
     path_policy: &crate::core::context::PathPolicy,
     sandbox_config: &crate::SharedSandboxConfig,
     raw_arg: &str,
-) -> Option<Result<String, String>> {
+) -> Option<String> {
     if raw_arg.starts_with('-') {
         return None;
     }
@@ -1419,19 +1412,19 @@ fn read_micro_text_file(
     if bytes.contains(&0) {
         return None;
     }
-    String::from_utf8(bytes).ok().map(Ok)
+    String::from_utf8(bytes).ok()
 }
 
-fn success_exit_status() -> std::process::ExitStatus {
+fn exit_status_for_code(code: i32) -> std::process::ExitStatus {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        std::process::ExitStatus::from_raw(0)
+        std::process::ExitStatus::from_raw(code << 8)
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::ExitStatusExt;
-        std::process::ExitStatus::from_raw(0)
+        std::process::ExitStatus::from_raw(code as u32)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1442,25 +1435,34 @@ fn success_exit_status() -> std::process::ExitStatus {
 fn make_micro_outcome(
     raw_text: String,
     sandbox_cfg: &mehh_sandbox::SandboxConfig,
+    exit_status: std::process::ExitStatus,
 ) -> ShellOutcome {
     let raw_bytes = raw_text.len();
+    let cleaned = clean_terminal_output(&raw_text);
     let (redacted, secrets_redacted) = if sandbox_cfg.redact_secrets {
-        let (r, summary) = mehh_sandbox::redact_secrets(&raw_text);
+        let (r, summary) = mehh_sandbox::redact_secrets(&cleaned);
         (r, summary.count)
     } else {
-        (raw_text, 0)
+        (cleaned.into_owned(), 0)
     };
-    let text = compress_shell_output_semantic(&redacted, MAX_OUTPUT_CHARS);
-    let sent_bytes = text.len();
+    let mut text = compress_shell_output_semantic(&redacted, MAX_OUTPUT_CHARS);
+    if text.trim().is_empty() {
+        text = "(no output)".to_string();
+    }
+    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
     ShellOutcome {
         text,
         raw_bytes,
         sent_bytes,
-        exit_status: Some(success_exit_status()),
+        exit_status: Some(exit_status),
         aborted_reason: None,
         sandbox: Some(ShellSandboxOutcome {
             policy: sandbox_cfg.policy,
-            network: sandbox_cfg.network,
+            network: if sandbox_cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+                mehh_sandbox::NetworkMode::Full
+            } else {
+                sandbox_cfg.network
+            },
             status: None,
             blocked_network: Vec::new(),
             secrets_redacted,
@@ -1470,7 +1472,7 @@ fn make_micro_outcome(
     }
 }
 
-pub(crate) fn try_run_readonly_micro_command(
+fn try_run_readonly_micro_command(
     kind: ShellKind,
     cwd: &Path,
     path_policy: &crate::core::context::PathPolicy,
@@ -1502,13 +1504,17 @@ pub(crate) fn try_run_readonly_micro_command(
             if !args.is_empty() {
                 return None;
             }
-            "(no output)".to_string()
+            String::new()
         }
         "false" => {
             if !args.is_empty() {
                 return None;
             }
-            return Some(Err("Command exited with status 1".to_string()));
+            return Some(Ok(make_micro_outcome(
+                String::new(),
+                &sandbox_cfg,
+                exit_status_for_code(1),
+            )));
         }
         "basename" => {
             if args.len() != 1 || args[0].starts_with('-') {
@@ -1575,10 +1581,7 @@ pub(crate) fn try_run_readonly_micro_command(
             }
             let mut out_lines = Vec::with_capacity(files.len());
             for f in files {
-                let text = match read_micro_text_file(cwd, path_policy, sandbox_config, f)? {
-                    Ok(t) => t,
-                    Err(e) => return Some(Err(e)),
-                };
+                let text = read_micro_text_file(cwd, path_policy, sandbox_config, f)?;
                 let lc = text.bytes().filter(|&b| b == b'\n').count();
                 let wc_cnt = text.split_whitespace().count();
                 let bc = text.len();
@@ -1621,10 +1624,7 @@ pub(crate) fn try_run_readonly_micro_command(
             if files.len() != 1 {
                 return None;
             }
-            let text = match read_micro_text_file(cwd, path_policy, sandbox_config, files[0])? {
-                Ok(t) => t,
-                Err(e) => return Some(Err(e)),
-            };
+            let text = read_micro_text_file(cwd, path_policy, sandbox_config, files[0])?;
             let all_lines: Vec<&str> = text.lines().collect();
             let slice = if is_head {
                 &all_lines[..count.min(all_lines.len())]
@@ -1651,10 +1651,7 @@ pub(crate) fn try_run_readonly_micro_command(
             let mut total_bytes = 0usize;
             let mut line_num = 1usize;
             for f in files {
-                let text = match read_micro_text_file(cwd, path_policy, sandbox_config, f)? {
-                    Ok(t) => t,
-                    Err(e) => return Some(Err(e)),
-                };
+                let text = read_micro_text_file(cwd, path_policy, sandbox_config, f)?;
                 total_bytes = total_bytes.saturating_add(text.len());
                 if total_bytes as u64 > MAX_MICRO_FILE_BYTES {
                     return None;
@@ -1673,7 +1670,11 @@ pub(crate) fn try_run_readonly_micro_command(
         _ => return None,
     };
 
-    Some(Ok(make_micro_outcome(output, &sandbox_cfg)))
+    Some(Ok(make_micro_outcome(
+        output,
+        &sandbox_cfg,
+        exit_status_for_code(0),
+    )))
 }
 
 pub struct ShellOutcome {
@@ -1726,17 +1727,11 @@ fn attach_context_savings_details(
             obj.insert("contextSavings".to_string(), savings);
             Some(serde_json::Value::Object(obj))
         }
-        other => {
-            if other.is_some() {
-                other
-            } else {
-                Some(serde_json::json!({ "contextSavings": savings }))
-            }
-        }
+        other => other.or_else(|| Some(serde_json::json!({ "contextSavings": savings }))),
     }
 }
 
-pub(crate) fn finalize_shell_tool_result(
+fn finalize_shell_tool_result(
     outcome: ShellOutcome,
     sandbox_policy: mehh_sandbox::SandboxPolicy,
 ) -> Result<mehh_agent::AgentToolResult, String> {
@@ -1785,11 +1780,7 @@ pub(crate) fn finalize_shell_tool_result(
         } else {
             format!("{reason}:\nPartial output:\n{}", outcome.text)
         };
-        if sandbox_details.is_some()
-            || violation.is_some()
-            || !blocked_network.is_empty()
-            || outcome.sandbox.as_ref().is_some_and(|s| s.secrets_redacted > 0)
-        {
+        if sandbox_details.is_some() || violation.is_some() {
             if let Some(ref v) = violation {
                 body.push('\n');
                 body.push_str(&v.remediation_hint);
@@ -1825,11 +1816,7 @@ pub(crate) fn finalize_shell_tool_result(
                     "terminated by signal".to_string()
                 }
             };
-            if sandbox_details.is_some()
-                || violation.is_some()
-                || !blocked_network.is_empty()
-                || outcome.sandbox.as_ref().is_some_and(|s| s.secrets_redacted > 0)
-            {
+            if sandbox_details.is_some() || violation.is_some() {
                 let mut body = format!("Command {status_desc}:\n{}", outcome.text);
                 if let Some(ref v) = violation {
                     body.push('\n');
@@ -1966,7 +1953,7 @@ fn make_aborted_outcome(
 /// termination, UTF-8-safe bounded capture, and a short grace period for
 /// background children that keep the output pipe open after the shell exits.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_shell_with_config_and_pool(
+async fn run_shell_with_config_and_pool(
     kind: ShellKind,
     cwd: &Path,
     command: &str,
@@ -2943,7 +2930,7 @@ mod tests {
     #[test]
     fn cache_opt_clean_terminal_output_strips_ansi_and_collapses_progress_cr() {
         let raw = "\x1b[32mCompiling\x1b[0m \x1b]0;cargo\x07\r\nDownloading 10%\rDownloading 50%\rDownloading 100%\nDone\r";
-        let out = format_bash_output(raw.as_bytes());
+        let out = format_bash_output_and_truncated(raw.as_bytes()).0;
         assert_eq!(out, "Compiling \nDownloading 100%\nDone");
     }
 
@@ -3534,6 +3521,69 @@ test result: FAILED. 1 passed; 1 failed\n";
             big_out.raw_bytes,
             big_out.sent_bytes
         );
+    }
+
+    #[test]
+    fn readonly_micro_command_cleans_output_and_handles_empty_and_false() {
+        let dir = crate::TempTestDir::new("micro_clean_empty_false");
+        let ws = dir.path();
+        std::fs::write(ws.join("ansi.txt"), "\x1b[31mred\x1b[0m plain\n").unwrap();
+        std::fs::write(ws.join("empty.txt"), "").unwrap();
+        let sb = std::sync::Arc::new(std::sync::RwLock::new(
+            mehh_sandbox::SandboxConfig::default(),
+        ));
+        let policy = crate::core::context::PathPolicy::WorkspaceOnly(vec![ws.to_path_buf()]);
+
+        let ansi_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat ansi.txt")
+            .expect("ansi.txt handled")
+            .expect("ansi.txt ok");
+        assert!(!ansi_out.text.contains('\x1b'), "ANSI escape must be cleaned: {:?}", ansi_out.text);
+        assert!(ansi_out.text.contains("red plain"), "got: {}", ansi_out.text);
+
+        let empty_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat empty.txt")
+            .expect("empty.txt handled")
+            .expect("empty.txt ok");
+        assert_eq!(empty_out.text, "(no output)");
+
+        let false_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "false")
+            .expect("false handled")
+            .expect("false must return an outcome, not Err");
+        let status = false_out.exit_status.expect("false must carry exit status");
+        assert!(!status.success());
+        assert_eq!(status.code(), Some(1));
+
+        // `false` finalizes like the subprocess path: error result whose
+        // body names the exit code and whose details carry sandbox metadata.
+        let res = finalize_shell_tool_result(false_out, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+            .expect("false must finalize to an error result");
+        assert_eq!(res.is_error, Some(true));
+        let body = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text content"),
+        };
+        assert!(body.contains("exited with code 1"), "unexpected body: {body}");
+        assert!(
+            res.details.as_ref().and_then(|d| d.get("sandbox")).is_some(),
+            "details: {:?}",
+            res.details
+        );
+
+        // DangerFullAccess micro outcomes coerce network to Full like the
+        // subprocess outcome path.
+        let sb_full = std::sync::Arc::new(std::sync::RwLock::new(
+            mehh_sandbox::SandboxConfig {
+                policy: mehh_sandbox::SandboxPolicy::DangerFullAccess,
+                ..Default::default()
+            },
+        ));
+        let echo_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb_full, "echo hi")
+            .expect("echo handled")
+            .expect("echo ok");
+        assert_eq!(
+            echo_out.sandbox.as_ref().expect("sandbox details").network,
+            mehh_sandbox::NetworkMode::Full
+        );
+        assert_eq!(echo_out.raw_bytes, echo_out.sent_bytes);
     }
 
     #[test]

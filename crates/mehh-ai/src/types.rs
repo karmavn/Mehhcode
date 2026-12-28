@@ -213,15 +213,6 @@ pub struct Usage {
 }
 
 #[inline]
-pub(crate) fn sanitize_cost_rate(rate: f64) -> f64 {
-    if rate.is_finite() && rate >= 0.0 {
-        rate
-    } else {
-        0.0
-    }
-}
-
-#[inline]
 pub(crate) fn finite_non_neg_or_zero(v: f64) -> f64 {
     if v.is_finite() && v >= 0.0 {
         v
@@ -233,15 +224,15 @@ pub(crate) fn finite_non_neg_or_zero(v: f64) -> f64 {
 impl Usage {
     pub fn calculate_cost(&mut self, cost: &ModelCost) {
         self.cost.input =
-            finite_non_neg_or_zero((sanitize_cost_rate(cost.input) / 1_000_000.0) * self.input as f64);
+            finite_non_neg_or_zero((finite_non_neg_or_zero(cost.input) / 1_000_000.0) * self.input as f64);
         self.cost.output = finite_non_neg_or_zero(
-            (sanitize_cost_rate(cost.output) / 1_000_000.0) * self.output as f64,
+            (finite_non_neg_or_zero(cost.output) / 1_000_000.0) * self.output as f64,
         );
         self.cost.cache_read = finite_non_neg_or_zero(
-            (sanitize_cost_rate(cost.cache_read) / 1_000_000.0) * self.cache_read as f64,
+            (finite_non_neg_or_zero(cost.cache_read) / 1_000_000.0) * self.cache_read as f64,
         );
         self.cost.cache_write = finite_non_neg_or_zero(
-            (sanitize_cost_rate(cost.cache_write) / 1_000_000.0) * self.cache_write as f64,
+            (finite_non_neg_or_zero(cost.cache_write) / 1_000_000.0) * self.cache_write as f64,
         );
         self.cost.total = finite_non_neg_or_zero(
             self.cost.input + self.cost.output + self.cost.cache_read + self.cost.cache_write,

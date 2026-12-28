@@ -232,9 +232,9 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
             let is_ietf_proto = octets[0] == 192 && octets[1] == 0 && octets[2] == 0; // 192.0.0.0/24
             let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18; // 198.18.0.0/15
             let is_reserved = octets[0] >= 240; // 240.0.0.0/4
+            // is_link_local() already handled by is_always_blocked_ip above.
             v4.is_loopback()
                 || v4.is_private()
-                || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
@@ -967,7 +967,7 @@ fn has_sensitive_key_suffix(s: &str) -> bool {
     }
 }
 
-fn has_sensitive_token_prefix(raw: &str) -> bool {
+pub(crate) fn has_sensitive_token_prefix(raw: &str) -> bool {
     let trimmed = raw.trim();
     let candidate = match trimmed.as_bytes().first() {
         Some(b'b' | b'B')
@@ -1062,25 +1062,17 @@ pub fn url_contains_potential_secret(url: &reqwest::Url) -> bool {
         }
     }
     if let Some(raw_frag) = url.fragment() {
-        let decode_component = |s: &str| -> String {
-            let plus_fixed = if s.contains('+') {
-                Cow::Owned(s.replace('+', " "))
-            } else {
-                Cow::Borrowed(s)
-            };
-            percent_decode_ascii(&plus_fixed).into_owned()
-        };
         for piece in raw_frag.split(['&', ';', '/', '?']) {
             if piece.is_empty() {
                 continue;
             }
             let (raw_key, raw_val) = piece.split_once('=').unwrap_or((piece, ""));
-            let key = decode_component(raw_key);
-            let value = decode_component(raw_val);
+            let key = percent_decode(raw_key);
+            let value = percent_decode(raw_val);
             if query_pair_is_sensitive(&key, &value) {
                 return true;
             }
-            let decoded_piece = decode_component(piece);
+            let decoded_piece = percent_decode(piece);
             if has_sensitive_token_prefix(piece) || has_sensitive_token_prefix(&decoded_piece) {
                 return true;
             }

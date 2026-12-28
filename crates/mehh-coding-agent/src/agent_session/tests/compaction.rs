@@ -1110,6 +1110,114 @@ async fn steering_and_post_compaction_user_messages_preserve_closed_literal_work
 }
 
 #[tokio::test]
+async fn steering_tail_does_not_reinject_unchanged_checklist_with_recent_manifest() {
+    let dir = crate::TempTestDir::new("steering_checklist_rf_no_dup");
+    std::fs::write(dir.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session
+        .todo_state
+        .write()
+        .await
+        .add("Task 1".to_string());
+
+    // Post-compaction pending recent-files hydration for a.rs.
+    session
+        .session
+        .append_entries([crate::session::SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 10,
+            }),
+        }])
+        .unwrap();
+    let kept_id = session.session.leaf_id().unwrap().to_string();
+    session
+        .apply_prepared_compaction_async("sum".to_string(), kept_id, 50)
+        .await
+        .unwrap();
+    {
+        let path_policy = session.path_policy();
+        mehh_ai::lock_recover(&session.recent_files).record_tool_call(
+            dir.path(),
+            &path_policy,
+            "read",
+            &serde_json::Map::from_iter([("path".to_string(), serde_json::json!("a.rs"))]),
+            None,
+        );
+    }
+    assert!(mehh_ai::lock_recover(&session.recent_files)
+        .pending_compaction_id()
+        .is_some());
+
+    let (primary_user, _hist, cfg) = session.prepare_prompt("start");
+    let hook = cfg.prepare_request.expect("prepare_request hook");
+
+    // Call 1 (primary user tail): checklist + recent manifest injected.
+    let msgs1 = vec![primary_user];
+    let upd1 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(msgs1.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("first call must inject checklist + manifest");
+    let applied1 = apply_test_request_update(msgs1, upd1);
+    let primary_text = match applied1.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User, got {other:?}"),
+    };
+    assert!(primary_text.contains("<working_checklist>"), "{primary_text:?}");
+    assert!(primary_text.contains("a.rs"), "{primary_text:?}");
+
+    // Call 2 (untracked steering tail, checklist unchanged, manifest still
+    // pending): steering must receive only the manifest, not a second copy
+    // of the unchanged checklist.
+    let steering = Message::User(UserMessage {
+        content: UserContent::Text("focus on a.rs please".to_string()),
+        timestamp: now_ms() + 5,
+    });
+    let msgs2 = vec![applied1.last().unwrap().clone(), steering];
+    let upd2 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(msgs2.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    let applied2 = apply_test_request_update(msgs2, upd2.unwrap_or_default());
+    let steering_text = match applied2.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User, got {other:?}"),
+    };
+    assert!(
+        steering_text.contains("a.rs"),
+        "steering tail must still receive the recent-files manifest: {steering_text:?}"
+    );
+    assert!(
+        !steering_text.contains("<working_checklist>"),
+        "unchanged checklist must not be re-injected into steering tail: {steering_text:?}"
+    );
+}
+
+#[tokio::test]
 async fn aborted_proactive_compaction_does_not_record_stale_warning() {
     let dir = crate::TempTestDir::new("aborted_proactive_warn");
     let mut model = faux_model();

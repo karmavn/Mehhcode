@@ -2,24 +2,11 @@
 //!
 //! The embedded Mehhsearch fork ships without a real local index: handles are
 //! always `None` (`open_index_at` in `aggregator` returns `Ok(None)`), so the
-//! index search paths never run. The `Hit`/`Page` types remain for the
-//! crate's public API shape.
+//! index search paths never run. The `Hit` type remains for the crate's
+//! public API shape.
 // trimmed for Mehhcode embedded use
 
-use std::ops::Range;
 use std::path::Path;
-
-/// One page ready to be indexed (type retained for the aggregator's API shape).
-#[derive(Debug, Clone, Copy)]
-pub struct Page<'a> {
-    pub url: &'a str,
-    pub title: &'a str,
-    pub body: &'a str,
-    pub lang: &'a str,
-    /// Short excerpt shown in result lists. Empty falls back to the start of
-    /// the body.
-    pub snippet: &'a str,
-}
 
 /// One search hit.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,20 +29,5 @@ pub struct LocalIndex;
 impl LocalIndex {
     pub fn open(_path: &Path) -> Result<Self, String> {
         Err("local index is trimmed from the Mehhsearch embedded fork".to_string())
-    }
-
-    pub fn search_range(
-        &self,
-        _query: &str,
-        _range: Range<usize>,
-        _include_domains: &[String],
-        _exclude_domains: &[String],
-        _loose: bool,
-    ) -> Result<Vec<Hit>, String> {
-        Ok(Vec::new())
-    }
-
-    pub fn document_count(&self) -> usize {
-        0
     }
 }

@@ -28,9 +28,7 @@ thread_local! {
 pub(super) const MEASUREMENT_POINTS: &[&str] = &[
     "session.prepare_request.prune_make_mut",
     "session.prepare_request.user_fallback_make_mut",
-    "session.prepare_request.meter_make_mut",
     "session.prepare_request.user_fallback_push",
-    "session.prepare_request.meter_push",
     "session.combined_prefix.extend_from_slice",
     "session.combined_prefix.extend",
     "loop.current_messages.make_mut",
@@ -100,7 +98,7 @@ fn snapshot_loop_counters() -> HistoryCopyStats {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
-pub struct HistoryCopyStats {
+pub(super) struct HistoryCopyStats {
     pub cow_clones: u64,
     pub explicit_clones: u64,
     pub growths: u64,
@@ -108,7 +106,7 @@ pub struct HistoryCopyStats {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct Sample {
+pub(super) struct Sample {
     pub turns: usize,
     pub provider_calls: usize,
     pub owned_calls: usize,
@@ -122,7 +120,7 @@ pub struct Sample {
 
 /// Zero-recording provider implementing `stream_borrowed` directly.
 /// Calling `stream()` panics to guarantee no owned-context fallback occurs.
-pub struct BenchProvider {
+pub(super) struct BenchProvider {
     target_turns: usize,
     provider_calls: AtomicUsize,
     owned_calls: AtomicUsize,
@@ -198,6 +196,8 @@ impl LlmProvider for BenchProvider {
     }
 }
 
+// #[cfg(test)] kept despite the module-level gate: the wiring-manifest
+// auto-discovery keys off it to exclude this fixture from production tools.
 #[cfg(test)]
 struct FakeReadTool;
 
@@ -235,7 +235,7 @@ impl AgentTool for FakeReadTool {
     }
 }
 
-pub async fn run_sample(turns: usize) -> Sample {
+pub(super) async fn run_sample(turns: usize) -> Sample {
     let dir = crate::TempTestDir::new("dc_micro_bench");
     let mut model = mehh_ai::faux_model();
     model.context_window = 1_000_000;
@@ -308,6 +308,10 @@ mod tests {
         let sample = run_sample(10).await;
         assert_eq!(sample.provider_calls, 10);
         assert_eq!(sample.owned_calls, 0);
+        // Without bench-history the loop counters are a stubbed Default,
+        // so this assert would pass vacuously (0 == 0); only check it
+        // when the counters are actually collected.
+        #[cfg(feature = "bench-history")]
         assert_eq!(sample.loop_stats.explicit_clones, 0);
         assert!(!sample.measurement_points.is_empty());
     }

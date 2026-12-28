@@ -7,9 +7,9 @@ use crate::tool_inspection::{InspectionVerdict, ToolInspectionContext};
 use super::normalize::{
     canonical_rule_paths, canonical_rule_paths_from_resolved, canonical_url_prefix_len,
     contains_shell_operator, expand_rule_glob_for_eval, glob_specificity_len,
-    is_non_compound_path_prefix, is_path_bearing_tool, normalize_path_prefix_for_match,
-    normalize_shell_whitespace_preserving_quotes, path_matches_prefix, url_matches_prefix,
-    RuleSpecificity,
+    has_explicit_path_prefix, is_non_compound_path_prefix, is_path_bearing_tool,
+    normalize_shell_whitespace_preserving_quotes, path_matches_prefix,
+    path_prefix_specificity_len, url_matches_prefix, RuleSpecificity,
 };
 use super::{PermissionAction, PermissionRule, PermissionStore};
 
@@ -91,30 +91,14 @@ fn is_url_like_key(key: &str) -> bool {
         || lower.ends_with("_uris")
 }
 
-fn looks_like_explicit_path_arg(s: &str) -> bool {
-    let t = s.trim();
-    t.starts_with("./")
-        || t.starts_with(".\\")
-        || t.starts_with("../")
-        || t.starts_with("..\\")
-        || t.starts_with("~/")
-        || t.starts_with("~\\")
-        || t.starts_with('/')
-        || t.starts_with('\\')
-        || (t.len() >= 3
-            && t.as_bytes()[0].is_ascii_alphabetic()
-            && t.as_bytes()[1] == b':'
-            && matches!(t.as_bytes()[2], b'/' | b'\\'))
-}
-
 fn looks_like_relative_path_arg(s: &str) -> bool {
     let t = s.trim();
-    looks_like_explicit_path_arg(t) || t.contains('/') || t.contains('\\')
+    has_explicit_path_prefix(t) || t.contains('/') || t.contains('\\')
 }
 
 fn match_generic_arg_value(
     ctx: &ToolInspectionContext,
-    key: Option<&str>,
+    key: &str,
     val: &serde_json::Value,
     pfx: &str,
     fail_closed: bool,
@@ -127,17 +111,13 @@ fn match_generic_arg_value(
                 || (!pfx_trimmed.is_empty()
                     && !pfx_trimmed.chars().any(char::is_whitespace)
                     && !contains_shell_operator(pfx_trimmed));
-            if key.is_some_and(is_url_like_key)
-                && (mehh_ai::http_safety::normalize_and_validate_http_url(s).is_ok()
-                    || mehh_ai::http_safety::normalize_and_validate_http_url(pfx).is_ok())
-            {
+            let s_is_url = mehh_ai::http_safety::normalize_and_validate_http_url(s).is_ok();
+            let pfx_is_url = mehh_ai::http_safety::normalize_and_validate_http_url(pfx).is_ok();
+            if is_url_like_key(key) && (s_is_url || pfx_is_url) {
                 let ok = url_matches_prefix(s, pfx, strict_allow_query);
                 return (ok, ok);
             }
-            if key.is_some_and(is_path_like_key)
-                || (key.is_none()
-                    && (is_non_compound_path_prefix(pfx) || pfx.trim().starts_with("~/")))
-            {
+            if is_path_like_key(key) {
                 let path_ok = canonical_rule_paths(ctx, s.trim()).map_or(
                     fail_closed && pfx_could_be_rel_path,
                     |candidates| {
@@ -153,13 +133,11 @@ fn match_generic_arg_value(
             if url_matches_prefix(s, pfx, strict_allow_query) {
                 return (true, true);
             }
-            if mehh_ai::http_safety::normalize_and_validate_http_url(s).is_ok()
-                || mehh_ai::http_safety::normalize_and_validate_http_url(pfx).is_ok()
-            {
+            if s_is_url || pfx_is_url {
                 return (false, false);
             }
             if fail_closed && looks_like_relative_path_arg(s) && pfx_could_be_rel_path {
-                let explicit_path = looks_like_explicit_path_arg(s);
+                let explicit_path = has_explicit_path_prefix(s.trim());
                 let path_ok = canonical_rule_paths(ctx, s.trim()).map_or(explicit_path, |candidates| {
                     candidates
                         .iter()
@@ -169,16 +147,15 @@ fn match_generic_arg_value(
                     return (true, false);
                 }
             }
-            let trimmed_pfx = pfx.trim();
-            if !trimmed_pfx.is_empty() {
+            if !pfx_trimmed.is_empty() {
                 if fail_closed {
                     if s.trim()
                         .to_lowercase()
-                        .starts_with(&trimmed_pfx.to_lowercase())
+                        .starts_with(&pfx_trimmed.to_lowercase())
                     {
                         return (true, false);
                     }
-                } else if s.trim().starts_with(trimmed_pfx) {
+                } else if s.trim().starts_with(pfx_trimmed) {
                     return (true, false);
                 }
             }
@@ -197,7 +174,7 @@ fn match_generic_arg_value(
         serde_json::Value::Object(map) => {
             for (k, v) in map {
                 let (matched, matched_url) =
-                    match_generic_arg_value(ctx, Some(k), v, pfx, fail_closed);
+                    match_generic_arg_value(ctx, k, v, pfx, fail_closed);
                 if matched {
                     return (true, matched_url);
                 }
@@ -218,35 +195,33 @@ fn match_generic_args_all_strings(
 ) -> (bool, bool) {
     let pfx_is_url = mehh_ai::http_safety::normalize_and_validate_http_url(pfx).is_ok();
 
-    fn is_url_leaf(key: Option<&str>, s: &str) -> bool {
+    fn is_url_leaf(key: &str, s: &str) -> bool {
         let trimmed = s.trim();
         let lower = trimmed.to_ascii_lowercase();
-        key.is_some_and(is_url_like_key)
-            || key.is_some_and(is_path_like_key)
-            || key.is_some_and(|k| {
-                matches!(
-                    k.to_ascii_lowercase().as_str(),
-                    "proxy"
-                        | "host"
-                        | "hostname"
-                        | "redirect"
-                        | "redirect_url"
-                        | "next"
-                        | "origin"
-                        | "referer"
-                        | "referrer"
-                        | "callback"
-                )
-            })
+        is_url_like_key(key)
+            || is_path_like_key(key)
+            || matches!(
+                key.to_ascii_lowercase().as_str(),
+                "proxy"
+                    | "host"
+                    | "hostname"
+                    | "redirect"
+                    | "redirect_url"
+                    | "next"
+                    | "origin"
+                    | "referer"
+                    | "referrer"
+                    | "callback"
+            )
             || lower.contains("://")
             || trimmed.starts_with("//")
-            || looks_like_explicit_path_arg(trimmed)
+            || has_explicit_path_prefix(trimmed)
             || mehh_ai::http_safety::normalize_and_validate_http_url(trimmed).is_ok()
     }
 
     fn walk_all(
         ctx: &ToolInspectionContext,
-        key: Option<&str>,
+        key: &str,
         val: &serde_json::Value,
         pfx: &str,
         pfx_is_url: bool,
@@ -268,7 +243,7 @@ fn match_generic_args_all_strings(
                 .all(|item| walk_all(ctx, key, item, pfx, pfx_is_url, saw_string, any_url)),
             serde_json::Value::Object(map) => map
                 .iter()
-                .all(|(k, v)| walk_all(ctx, Some(k), v, pfx, pfx_is_url, saw_string, any_url)),
+                .all(|(k, v)| walk_all(ctx, k, v, pfx, pfx_is_url, saw_string, any_url)),
             _ => true,
         }
     }
@@ -277,7 +252,7 @@ fn match_generic_args_all_strings(
     let all_ok = args.iter().all(|(k, v)| {
         walk_all(
             ctx,
-            Some(k),
+            k,
             v,
             pfx,
             pfx_is_url,
@@ -295,10 +270,7 @@ fn match_generic_args_all_strings(
 impl PermissionStore {
     fn compiled_glob(&self, pattern: &str) -> Option<Arc<globset::GlobMatcher>> {
         {
-            let cache = self
-                .glob_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = mehh_ai::lock_recover(&self.glob_cache);
             if let Some(matcher) = cache.get(pattern) {
                 return Some(Arc::clone(matcher));
             }
@@ -311,10 +283,7 @@ impl PermissionStore {
                 .ok()?
                 .compile_matcher(),
         );
-        let mut cache = self
-            .glob_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = mehh_ai::lock_recover(&self.glob_cache);
         if cache.len() >= MAX_GLOB_CACHE_ENTRIES && !cache.contains_key(pattern) {
             cache.clear();
         }
@@ -353,9 +322,6 @@ impl PermissionStore {
         let parsed_shell = shared.parsed_shell;
         let allow_empty_targets = shared.allow_empty_targets;
         let is_path_tool = is_path_bearing_tool(&ctx.tool_name);
-        let unresolved_path_fail_closed = is_path_tool
-            && !allow_empty_targets
-            && Self::resolve_canon_paths_cached(canon_paths_cache, ctx).is_none();
 
         for rule in rules {
             if !rule.tool_name.eq_ignore_ascii_case(&ctx.tool_name) && rule.tool_name != "*" {
@@ -370,7 +336,7 @@ impl PermissionStore {
             let (matches_prefix, matched_url, shell_prefix_eval) =
                 if let Some(ref pfx) = rule.arg_prefix {
                     if pfx.trim().is_empty() {
-                        (false, false, None)
+                        (fail_closed_rule && !allow_empty_targets, false, None)
                     } else if ctx.tool_name.eq_ignore_ascii_case("web_fetch") {
                         let ok = ctx
                             .args
@@ -420,7 +386,7 @@ impl PermissionStore {
                     } else {
                         let mut found = (false, false);
                         for (k, v) in &ctx.args {
-                            let m = match_generic_arg_value(ctx, Some(k), v, pfx, fail_closed_rule);
+                            let m = match_generic_arg_value(ctx, k, v, pfx, fail_closed_rule);
                             if m.0 {
                                 found = m;
                                 break;
@@ -440,7 +406,9 @@ impl PermissionStore {
                     if let Some(expanded_glob) = expand_rule_glob_for_eval(glob_pattern, &ctx.cwd)
                     {
                         if let Some(matcher) = self.compiled_glob(&expanded_glob) {
-                            if unresolved_path_fail_closed {
+                            if !allow_empty_targets
+                                && Self::resolve_canon_paths_cached(canon_paths_cache, ctx).is_none()
+                            {
                                 fail_closed_rule
                             } else {
                                 let raw_hit =
@@ -490,8 +458,7 @@ impl PermissionStore {
                 } else if is_shell {
                     normalize_shell_whitespace_preserving_quotes(s, shared.dialect).len()
                 } else if is_path_tool {
-                    normalize_path_prefix_for_match(s, &ctx.cwd)
-                        .map_or_else(|| s.trim().len(), |n| n.len())
+                    path_prefix_specificity_len(s, &ctx.cwd)
                 } else {
                     s.trim().len()
                 }
@@ -550,21 +517,16 @@ impl PermissionStore {
         ctx: &ToolInspectionContext,
         undo_store: Option<&crate::tool_inspection::UndoStoreSlot>,
     ) -> Option<InspectionVerdict> {
-        if let Some(ref err) = self.load_error {
-            return Some(InspectionVerdict::Deny {
-                reason: format!(
-                    "Permissions store failed to load: {err} (denying tool '{}')",
-                    ctx.tool_name
-                ),
-            });
-        }
         let extracted = crate::tool_inspection::extract_multi_targets(ctx, undo_store);
-        self.evaluate_with_targets(ctx, &extracted)
+        self.evaluate_with_targets_for_mode(ctx, &extracted, false)
     }
 
     fn has_restrictive_shell_rule(&self, tool_name: &str) -> bool {
+        // `path_glob` rules never match shell tools, so they must not make
+        // every unparseable shell command require approval in Auto mode.
         let rule_matches_tool = |r: &PermissionRule| {
-            r.tool_name == "*" || r.tool_name.eq_ignore_ascii_case(tool_name)
+            r.path_glob.is_none()
+                && (r.tool_name == "*" || r.tool_name.eq_ignore_ascii_case(tool_name))
         };
         self.workspace_deny_rules.iter().any(rule_matches_tool)
             || self.rules.iter().chain(self.session_rules.iter()).any(|r| {
@@ -573,14 +535,6 @@ impl PermissionStore {
                     PermissionAction::NeverAllow | PermissionAction::AskBefore
                 ) && rule_matches_tool(r)
             })
-    }
-
-    pub(crate) fn evaluate_with_targets(
-        &self,
-        ctx: &ToolInspectionContext,
-        extracted: &crate::tool_inspection::ExtractedTargets,
-    ) -> Option<InspectionVerdict> {
-        self.evaluate_with_targets_for_mode(ctx, extracted, false)
     }
 
     pub(crate) fn evaluate_with_targets_for_mode(
@@ -729,7 +683,15 @@ impl PermissionStore {
             global_pass.matched_shell_never_allow || session_pass.matched_shell_never_allow;
 
         if !shell_safe_parse {
-            if matched_shell_never_allow {
+            // Mirror the parseable precedence below: a global AskBefore that
+            // overrides a catch-all `*` NeverAllow also overrides it here,
+            // while a session NeverAllow still wins over that AskBefore.
+            let global_ask_overrides = global_pass.matched_never_allow
+                && !global_pass.matched_non_wildcard_never_allow
+                && matches!(global_pass.best_match, Some((_, r, _)) if r.action == PermissionAction::AskBefore);
+            let hard_shell_never_allow = session_pass.matched_shell_never_allow
+                || (matched_shell_never_allow && !global_ask_overrides);
+            if hard_shell_never_allow {
                 return Some(InspectionVerdict::Deny {
                     reason: format!("Permission rule forbids tool '{}'", ctx.tool_name),
                 });
@@ -787,6 +749,9 @@ impl PermissionStore {
         // allow rule applies; anything unparseable fails closed to a prompt.
         // AskBefore is not an allow/deny decision: its `false` would become a
         // hard deny in `verdict_for`, so let the action match below handle it.
+        // A non-AskBefore rule reaching here is AlwaysAllow: every matched
+        // NeverAllow already returned Deny above (session, or global without
+        // an AskBefore override).
         if rule.action != PermissionAction::AskBefore && is_shell {
             if let (Some(pfx), Some(cmd), Some(parsed)) =
                 (rule.arg_prefix.as_deref(), shell_cmd, parsed_shell.as_ref())
@@ -800,32 +765,12 @@ impl PermissionStore {
                     preview: Some(cmd.to_string()),
                 };
                 if !eval.safe_parse {
-                    // A hard deny must stay a hard deny even when the command
-                    // cannot be parsed; only allow rules degrade to a prompt.
-                    return Some(if rule.action == PermissionAction::NeverAllow {
-                        InspectionVerdict::Deny {
-                            reason: format!("Permission rule forbids tool '{}'", ctx.tool_name),
-                        }
-                    } else {
-                        prompt()
-                    });
+                    return Some(prompt());
                 }
-                let verdict =
-                    mehh_execpolicy::verdict_for(eval, rule.action == PermissionAction::AlwaysAllow);
+                let verdict = mehh_execpolicy::verdict_for(eval, true);
                 return Some(match verdict {
                     mehh_execpolicy::Verdict::Allow => InspectionVerdict::Allow,
-                    mehh_execpolicy::Verdict::Prompt => {
-                        if matched_shell_never_allow {
-                            InspectionVerdict::Deny {
-                                reason: format!(
-                                    "Permission rule forbids tool '{}': '{cmd}'",
-                                    ctx.tool_name
-                                ),
-                            }
-                        } else {
-                            prompt()
-                        }
-                    }
+                    mehh_execpolicy::Verdict::Prompt => prompt(),
                     mehh_execpolicy::Verdict::Deny => InspectionVerdict::Deny {
                         reason: format!("Permission rule forbids tool '{}': '{cmd}'", ctx.tool_name),
                     },
@@ -835,11 +780,14 @@ impl PermissionStore {
 
         if is_shell && matched_shell_never_allow && rule.action == PermissionAction::AskBefore {
             if let (Some(cmd), Some(parsed)) = (shell_cmd, parsed_shell.as_ref()) {
+                // `path_glob` rules never match shell tools in
+                // `evaluate_rule_slice`, so a surviving rule without an
+                // `arg_prefix` covers the whole command here.
                 let uncovered = match rule.arg_prefix.as_deref() {
                     Some(pfx) => !winning_prefix_eval
                         .unwrap_or_else(|| parsed.check_prefix(pfx))
                         .all_covered,
-                    None => rule.path_glob.is_some(),
+                    None => false,
                 };
                 if uncovered {
                     return Some(InspectionVerdict::Deny {
@@ -849,35 +797,34 @@ impl PermissionStore {
             }
         }
 
-        match rule.action {
-            PermissionAction::AlwaysAllow => Some(InspectionVerdict::Allow),
-            PermissionAction::AskBefore => {
-                let preview_val = if ctx.tool_name.eq_ignore_ascii_case("web_fetch") {
-                    ctx.args.get("url")
-                } else if is_shell {
-                    ctx.args.get("command")
-                } else if ctx.tool_name.eq_ignore_ascii_case("web_search")
-                    || ctx.tool_name.eq_ignore_ascii_case("web_research")
-                {
-                    ctx.args.get("query")
-                } else {
-                    ctx.args
-                        .get("command")
-                        .or_else(|| ctx.args.get("path"))
-                        .or_else(|| ctx.args.get("url"))
-                        .or_else(|| ctx.args.get("query"))
-                };
-                Some(InspectionVerdict::RequireApproval {
-                    reason: format!(
-                        "Permission rule requires approval for tool '{}'",
-                        ctx.tool_name
-                    ),
-                    preview: preview_val.and_then(|v| v.as_str()).map(str::to_string),
-                })
-            }
-            PermissionAction::NeverAllow => Some(InspectionVerdict::Deny {
-                reason: format!("Permission rule forbids tool '{}'", ctx.tool_name),
-            }),
+        // Only AlwaysAllow and AskBefore can reach here (see above).
+        if rule.action == PermissionAction::AlwaysAllow {
+            Some(InspectionVerdict::Allow)
+        } else {
+            let preview_val = if ctx.tool_name.eq_ignore_ascii_case("web_fetch") {
+                ctx.args.get("url")
+            } else if is_shell {
+                ctx.args.get("command")
+            } else if ctx.tool_name.eq_ignore_ascii_case("web_search")
+                || ctx.tool_name.eq_ignore_ascii_case("web_research")
+            {
+                ctx.args.get("query")
+            } else if is_path_bearing_tool(&ctx.tool_name) {
+                ctx.args.get("path")
+            } else {
+                ctx.args
+                    .get("command")
+                    .or_else(|| ctx.args.get("path"))
+                    .or_else(|| ctx.args.get("url"))
+                    .or_else(|| ctx.args.get("query"))
+            };
+            Some(InspectionVerdict::RequireApproval {
+                reason: format!(
+                    "Permission rule requires approval for tool '{}'",
+                    ctx.tool_name
+                ),
+                preview: preview_val.and_then(|v| v.as_str()).map(str::to_string),
+            })
         }
     }
 }

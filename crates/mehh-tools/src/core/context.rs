@@ -10,10 +10,6 @@ pub enum PathPolicy {
     WorkspaceOnly(Vec<PathBuf>),
 }
 
-fn resolve_lossy_components(anchored: &Path, _depth: u8) -> Result<(PathBuf, bool), String> {
-    mehh_ai::resolve_path_components(anchored, false, false)
-}
-
 fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
@@ -28,10 +24,10 @@ fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {
             })?
     };
 
-    if !anchored.components().any(|c| {
-        matches!(c, Component::ParentDir | Component::CurDir)
-            || matches!(c, Component::Normal(s) if s == "." || s == "..")
-    }) {
+    if !anchored
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
         if let Ok(canon) = anchored.canonicalize() {
             return Ok((canon, false));
         }
@@ -56,9 +52,6 @@ fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {
                     let Some(parent) = cur.parent() else {
                         break;
                     };
-                    if parent == cur {
-                        break;
-                    }
                     missing_tail.push(name);
                     cur = parent;
                 }
@@ -75,7 +68,7 @@ fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {
         }
     }
 
-    resolve_lossy_components(&anchored, 0)
+    mehh_ai::resolve_path_components(&anchored, false, false)
 }
 
 /// Resolve an existing or not-yet-created path to an absolute form. Relative
@@ -87,17 +80,13 @@ pub fn canonicalize_lossy(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-pub(crate) fn strip_verbatim_prefix_cow(raw: &str) -> std::borrow::Cow<'_, str> {
-    mehh_ai::strip_windows_verbatim_prefix(raw)
-}
-
 /// Normalize a path for equality/prefix comparison: strip Windows verbatim
 /// prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``) and fold case on Windows/macOS.
 pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
     let Some(raw) = path.to_str() else {
         return path.to_path_buf();
     };
-    let stripped = strip_verbatim_prefix_cow(raw);
+    let stripped = mehh_ai::strip_windows_verbatim_prefix(raw);
 
     // macOS APFS is case-insensitive by default, like Windows NTFS.
     if cfg!(any(windows, target_os = "macos")) {
@@ -110,7 +99,7 @@ pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
 pub(crate) fn relative_components_if_within(path: &Path, cwd: &Path) -> Option<String> {
     let path_raw = path.to_str()?;
     let _cwd_raw = cwd.to_str()?;
-    let stripped_path_str = strip_verbatim_prefix_cow(path_raw);
+    let stripped_path_str = mehh_ai::strip_windows_verbatim_prefix(path_raw);
     let norm_path = normalize_path_for_comparison(Path::new(stripped_path_str.as_ref()));
     let norm_cwd = normalize_path_for_comparison(cwd);
 
@@ -162,8 +151,11 @@ pub(crate) fn strip_rel_dir_prefix<'a>(rel_path: &'a str, prefix: &str) -> Optio
         let (head, tail) = rest.split_once('/')?;
         let matched = if cfg!(any(windows, target_os = "macos")) {
             head == seg
-                || (head.is_ascii() && seg.is_ascii() && head.eq_ignore_ascii_case(seg))
-                || head.to_lowercase() == seg.to_lowercase()
+                || if head.is_ascii() && seg.is_ascii() {
+                    head.eq_ignore_ascii_case(seg)
+                } else {
+                    head.to_lowercase() == seg.to_lowercase()
+                }
         } else {
             head == seg
         };
@@ -201,29 +193,43 @@ pub fn display_relative_path(path: &Path, cwd: &Path) -> String {
         }
     }
     match path.to_str() {
-        Some(raw) => strip_verbatim_prefix_cow(raw).replace('\\', "/"),
+        Some(raw) => mehh_ai::strip_windows_verbatim_prefix(raw).replace('\\', "/"),
         None => path.to_string_lossy().replace('\\', "/"),
     }
 }
 
 pub(crate) fn is_protected_credential_name(name: &str) -> bool {
-    let cleaned = name.trim_end_matches(['.', ' ']);
+    // Strip NTFS Alternate Data Streams (`auth.json::$DATA`) before comparing.
+    let base = name.split_once(':').map_or(name, |(head, _)| head);
+    let cleaned = base.trim_end_matches(['.', ' ']);
     cleaned.eq_ignore_ascii_case(".mehh")
         || cleaned.eq_ignore_ascii_case(".ssh")
         || cleaned.eq_ignore_ascii_case(".env")
-        || (cleaned.len() >= 5
-            && cleaned
-                .as_bytes()
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b".env.")))
+        || cleaned
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b".env."))
         || cleaned.eq_ignore_ascii_case("auth.json")
         || cleaned.eq_ignore_ascii_case("mcp-auth.json")
         || cleaned.eq_ignore_ascii_case("trust.json")
 }
 
 pub(crate) fn path_targets_protected_credential(cwd: &Path, resolved: &Path) -> bool {
-    let canon_cwd = normalize_path_for_comparison(&canonicalize_lossy(cwd));
-    let canon_target = normalize_path_for_comparison(&canonicalize_lossy(resolved));
+    let resolved_abs = if resolved.is_absolute() {
+        resolved.to_path_buf()
+    } else {
+        cwd.join(resolved)
+    };
+    let (canon_cwd_raw, _) = match canonicalize_lossy_checked(cwd) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let (canon_target_raw, _) = match canonicalize_lossy_checked(&resolved_abs) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let canon_cwd = normalize_path_for_comparison(&canon_cwd_raw);
+    let canon_target = normalize_path_for_comparison(&canon_target_raw);
     let cwd_comps: Vec<Component<'_>> = canon_cwd
         .components()
         .filter(|c| !matches!(c, Component::CurDir))
@@ -411,15 +417,14 @@ mod tests {
 
     #[test]
     fn workspace_only_rejects_escape_and_empty_roots_fail_closed() {
-        let root = std::env::temp_dir().join("mehh_policy_root");
-        std::fs::create_dir_all(&root).unwrap();
+        let dir = crate::TempTestDir::new("policy_root");
+        let root = dir.path().to_path_buf();
         let policy = PathPolicy::WorkspaceOnly(vec![root.clone()]);
         assert!(resolve_path(&root, &policy, "inside.txt").is_ok());
         assert!(resolve_path(&root, &policy, "../outside.txt").is_err());
 
         let empty = PathPolicy::WorkspaceOnly(Vec::new());
         assert!(resolve_path(&root, &empty, "inside.txt").is_err());
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -667,6 +672,38 @@ mod tests {
         assert!(is_protected_credential_name("trust.json. "));
         assert!(is_protected_credential_name(".env.prod."));
         assert!(!is_protected_credential_name("trust.json.bak"));
+        // NTFS Alternate Data Streams must not bypass the protected-name check.
+        assert!(is_protected_credential_name("auth.json::$DATA"));
+        assert!(is_protected_credential_name(".env:stream"));
+        assert!(is_protected_credential_name("trust.json:hidden"));
+    }
+
+    #[test]
+    fn path_targets_protected_credential_anchors_relative_resolved_to_cwd() {
+        let base = crate::TempTestDir::new("cred_relative_anchor");
+        let ws = base.path().join("ws");
+        let env_dir = base.path().join(".env");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let link = ws.join("link");
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&env_dir, &link);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_dir(&env_dir, &link);
+        #[cfg(not(any(unix, windows)))]
+        let link_res: std::io::Result<()> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported",
+        ));
+        if link_res.is_err() {
+            eprintln!("skipping relative-anchor symlink test on restricted environment");
+            return;
+        }
+        // Relative `resolved` must anchor to `cwd` (where `link` lives), not
+        // process current_dir: resolving `link` through cwd reaches the
+        // protected `.env` dir outside the workspace root.
+        assert!(path_targets_protected_credential(&ws, Path::new("link")));
+        assert!(!path_targets_protected_credential(&ws, Path::new("file.txt")));
     }
 
     #[test]

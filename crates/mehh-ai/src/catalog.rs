@@ -304,7 +304,7 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 9. OpenRouter models (openai-completions)
+        // 3. OpenRouter models (openai-completions)
         Model {
             id: "anthropic/claude-sonnet-5.5".to_string(),
             name: "Claude Sonnet 5.5 (OpenRouter)".to_string(),
@@ -502,7 +502,7 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 10. Groq models (openai-completions)
+        // 4. Groq models (openai-completions)
         Model {
             id: "openai/gpt-oss-120b".to_string(),
             name: "GPT-OSS 120B (Groq)".to_string(),
@@ -542,7 +542,7 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 11. DeepSeek models (openai-completions)
+        // 5. DeepSeek models (openai-completions)
         Model {
             id: "deepseek-flash".to_string(),
             name: "DeepSeek V4.1 Flash".to_string(),
@@ -564,7 +564,7 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 12. xAI models (openai-completions)
+        // 6. xAI models (openai-completions)
         Model {
             id: "grok-4.7".to_string(),
             name: "Grok 4.7".to_string(),
@@ -648,7 +648,7 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 13. Cerebras models (openai-completions)
+        // 7. Cerebras models (openai-completions)
         Model {
             id: "llama-3.3-70b".to_string(),
             name: "Llama 3.3 70B (Cerebras)".to_string(),
@@ -688,7 +688,7 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 14. Together models (openai-completions)
+        // 8. Together models (openai-completions)
         Model {
             id: "deepseek-ai/DeepSeek-V4.1-Flash".to_string(),
             name: "DeepSeek V4.1 Flash (Together)".to_string(),
@@ -729,7 +729,7 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 15. Fireworks models (openai-completions)
+        // 9. Fireworks models (openai-completions)
         Model {
             id: "accounts/fireworks/models/deepseek-v4p1-flash".to_string(),
             name: "DeepSeek V4.1 Flash (Fireworks)".to_string(),

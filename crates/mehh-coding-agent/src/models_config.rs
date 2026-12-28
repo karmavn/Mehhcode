@@ -1013,8 +1013,7 @@ impl ModelRegistry {
         if !mehh_ai::provider_supports_live_models_api(&key, api_override) {
             return false;
         }
-        mehh_ai::find_provider_spec(&key).is_some_and(|s| s.supports_live_models)
-            || self.provider_has_explicit_endpoint(&key)
+        mehh_ai::find_provider_spec(&key).is_some() || self.provider_has_explicit_endpoint(&key)
     }
 
     /// Returns true when `provider` supports live discovery and has no cache or an expired cache older than [`DISCOVERED_MODELS_TTL_MS`].

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::time::Duration;
 use base64::prelude::*;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::types::now_ms;
@@ -113,13 +112,15 @@ pub fn generate_pkce() -> PkcePair {
     bytes[16..].copy_from_slice(u2.as_bytes());
 
     let verifier = BASE64_URL_SAFE_NO_PAD.encode(bytes);
-    let hash = Sha256::digest(verifier.as_bytes());
+    let hash = crate::sha256_bytes(verifier.as_bytes());
     let challenge = BASE64_URL_SAFE_NO_PAD.encode(hash);
 
     PkcePair { verifier, challenge }
 }
 
-pub use crate::http_safety::{percent_decode, percent_encode};
+// Private import only: crate root already re-exports these via
+// `pub use http_safety::*`.
+use crate::http_safety::{percent_decode, percent_encode};
 
 const ANTHROPIC_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const ANTHROPIC_TOKEN_URL_DEFAULT: &str = "https://platform.claude.com/v1/oauth/token";
@@ -427,9 +428,7 @@ fn sanitize_callback_error_text(raw: &str) -> String {
 /// # Security
 /// Validates the resolved token URL with [`validate_token_url`] and constructs an internal
 /// DNS-pinned client with redirects disabled (matching [`refresh_oauth_credential`]).
-/// `_client` is retained for backwards compatibility with existing callers.
 pub async fn exchange_code_for_tokens_with_state(
-    _client: &reqwest::Client,
     kind: OAuthProviderKind,
     code: &str,
     verifier: &str,
@@ -684,7 +683,11 @@ pub async fn wait_for_loopback_callback(
                             return None;
                         }
                         let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
-                        if path_only != "/callback" && path_only != "/" {
+                        // Providers differ: ChatGPT redirect URIs use
+                        // /auth/callback, others /callback. Accept any
+                        // callback-terminated path (state check below still
+                        // authenticates the request).
+                        if path_only != "/" && !path_only.ends_with("/callback") {
                             send_loopback_response(&mut socket, "404 Not Found", None).await;
                             return None;
                         }
@@ -796,7 +799,7 @@ static FILE_LOCK_REGISTRY: std::sync::LazyLock<
 /// Returns or creates an in-process mutex for the given lock file path.
 pub fn get_path_lock_mutex(path: &std::path::Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     let normalized = normalize_lock_path(path);
-    let mut reg = FILE_LOCK_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
+    let mut reg = crate::lock_recover(&FILE_LOCK_REGISTRY);
     reg.retain(|_, weak| weak.strong_count() > 0);
     if let Some(existing) = reg.get(&normalized).and_then(|w| w.upgrade()) {
         return existing;
@@ -851,7 +854,7 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
     }
     #[cfg(windows)]
     {
-        let stripped = strip_win_verbatim_path(&resolved);
+        let stripped = crate::unicode::strip_win_verbatim_path(&resolved);
         std::path::PathBuf::from(stripped.to_string_lossy().to_ascii_lowercase())
     }
     #[cfg(target_os = "macos")]
@@ -863,8 +866,6 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
         resolved
     }
 }
-
-pub use crate::unicode::strip_win_verbatim_path;
 
 /// RAII file lock guard holding an open file OS lock and an in-process Tokio mutex guard.
 #[derive(Debug)]
@@ -1130,7 +1131,7 @@ mod tests {
         assert!(pkce.verifier.len() >= 43);
         assert!(!pkce.challenge.is_empty());
 
-        let hash = Sha256::digest(pkce.verifier.as_bytes());
+        let hash = crate::sha256_bytes(pkce.verifier.as_bytes());
         let expected_challenge = BASE64_URL_SAFE_NO_PAD.encode(hash);
         assert_eq!(pkce.challenge, expected_challenge);
     }
@@ -1449,6 +1450,29 @@ mod tests {
 
         let code = waiter.await.unwrap().unwrap();
         assert_eq!(code, "code-xyz");
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_accepts_auth_callback_path() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiter = tokio::spawn(async move {
+            wait_for_loopback_callback(listener, "expected-state", Duration::from_secs(5)).await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /auth/callback?code=ok123&state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let code = waiter
+            .await
+            .unwrap()
+            .expect("/auth/callback must be accepted like /callback");
+        assert_eq!(code, "ok123");
     }
 
     #[tokio::test]
@@ -2165,7 +2189,6 @@ mod tests {
         );
 
         // 6. exchange_code_for_tokens_with_state rejects invalid scheme and metadata URLs via validate_token_url.
-        let client = reqwest::Client::new();
         for bad_url in [
             "ftp://example.com/token",
             "http://169.254.169.254/latest/meta-data",
@@ -2173,7 +2196,6 @@ mod tests {
             let _bad = EnvVarGuard::set("ANTHROPIC_TOKEN_URL", bad_url);
             assert!(
                 exchange_code_for_tokens_with_state(
-                    &client,
                     OAuthProviderKind::Anthropic,
                     "code-1",
                     "verifier-1",

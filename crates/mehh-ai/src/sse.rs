@@ -231,28 +231,30 @@ impl SseParser {
         }
         if !self.raw_buffer.is_empty() {
             let line_bytes = std::mem::take(&mut self.raw_buffer);
-            let line = match String::from_utf8(line_bytes) {
-                Ok(s) => std::borrow::Cow::Owned(s),
-                Err(e) => {
-                    self.incomplete_at_eof = true;
-                    String::from_utf8_lossy(e.as_bytes()).into_owned().into()
+            match String::from_utf8(line_bytes) {
+                Ok(s) => {
+                    let line = self.strip_initial_bom(s.as_str());
+                    let recognized = line.is_empty()
+                        || line.starts_with(':')
+                        || line == "data"
+                        || line.starts_with("data:")
+                        || line == "event"
+                        || line.starts_with("event:")
+                        || line == "id"
+                        || line.starts_with("id:")
+                        || line == "retry"
+                        || line.starts_with("retry:");
+                    if !recognized {
+                        self.incomplete_at_eof = true;
+                    }
+                    self.process_line(line, out);
                 }
-            };
-            let line = self.strip_initial_bom(line.as_ref());
-            let recognized = line.is_empty()
-                || line.starts_with(':')
-                || line == "data"
-                || line.starts_with("data:")
-                || line == "event"
-                || line.starts_with("event:")
-                || line == "id"
-                || line.starts_with("id:")
-                || line == "retry"
-                || line.starts_with("retry:");
-            if !recognized {
-                self.incomplete_at_eof = true;
+                Err(_) => {
+                    // Truncated UTF-8 at EOF: mark incomplete and drop the
+                    // partial line instead of emitting a lossy event.
+                    self.incomplete_at_eof = true;
+                }
             }
-            self.process_line(line, out);
         }
         if self.has_data {
             let data = std::mem::take(&mut self.current_data);
@@ -457,6 +459,22 @@ mod tests {
         let events = parser.feed_bytes(&[b'a'; 100]);
         assert!(events.is_empty());
         assert!(parser.has_overflowed());
+    }
+
+    #[test]
+    fn finish_into_does_not_emit_event_for_truncated_utf8_line() {
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        // A prior complete event still flushes; only the truncated final
+        // line is dropped.
+        parser.feed_bytes_into(b"data: first\n\n", &mut events);
+        assert_eq!(events.len(), 1);
+        // Line ends mid-codepoint (0xC3 begins a 2-byte UTF-8 sequence) at EOF.
+        parser.feed_bytes_into(b"data: caf\xc3", &mut events);
+        parser.finish_into(&mut events);
+        assert_eq!(events.len(), 1, "truncated UTF-8 line at EOF must not emit a lossy event: {events:?}");
+        assert_eq!(events[0].data, "first");
+        assert!(parser.has_pending_bytes());
     }
 
     #[test]

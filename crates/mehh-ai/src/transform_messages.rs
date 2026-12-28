@@ -351,9 +351,10 @@ where
                         NON_VISION_TOOL_IMAGE_PLACEHOLDER,
                     )
                 };
+                // turn_id_map only inserts when final_id != raw_id, so no
+                // filtering of identical mappings is needed here.
                 let tool_call_id = tool_call_id_map
                     .get(&tr.tool_call_id)
-                    .filter(|normalized_id| *normalized_id != &tr.tool_call_id)
                     .cloned()
                     .unwrap_or_else(|| tr.tool_call_id.clone());
                 transformed.push(Message::ToolResult(ToolResultMessage {

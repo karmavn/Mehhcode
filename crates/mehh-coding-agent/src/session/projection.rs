@@ -9,6 +9,11 @@ use super::types::{
 };
 use super::SessionManager;
 
+const COMPACTION_BRIDGE_TEXT: &str = "Continuing from compacted conversation summary above.";
+const BRANCH_SUMMARY_PREFIX: &str =
+    "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+const BRANCH_SUMMARY_SUFFIX: &str = "\n</summary>";
+
 struct ProjectedTokenSummary {
     message_count: usize,
     estimated_tokens: usize,
@@ -88,10 +93,7 @@ impl SessionManager {
                     messages.insert(
                         first_non_sys_idx,
                         Message::User(UserMessage {
-                            content: mehh_ai::UserContent::Text(
-                                "Continuing from compacted conversation summary above."
-                                    .to_string(),
-                            ),
+                            content: mehh_ai::UserContent::Text(COMPACTION_BRIDGE_TEXT.to_string()),
                             timestamp: bridge_ts,
                         }),
                     );
@@ -306,10 +308,7 @@ impl SessionManager {
 
     fn project_token_summary(&self, overhead_tokens: Option<usize>) -> ProjectedTokenSummary {
         const BRANCH_SUMMARY_OVERHEAD_CHARS: usize =
-            "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n\n</summary>"
-                .len();
-        const COMPACTION_BRIDGE_TEXT: &str =
-            "Continuing from compacted conversation summary above.";
+            BRANCH_SUMMARY_PREFIX.len() + BRANCH_SUMMARY_SUFFIX.len();
 
         enum AssistantSlot<'a> {
             Borrowed(&'a mehh_ai::AssistantMessage),
@@ -415,8 +414,12 @@ impl SessionManager {
                     slots.push(SlotKind::User(tokens));
                 }
                 SessionEntryKind::BranchSummary { summary, .. } => {
+                    let summary_chars = match replacement {
+                        Some(rep) => rep.content.to_text().chars().count(),
+                        None => summary.chars().count(),
+                    };
                     let tokens = crate::compaction::estimate_chars_tokens(
-                        BRANCH_SUMMARY_OVERHEAD_CHARS + summary.chars().count(),
+                        BRANCH_SUMMARY_OVERHEAD_CHARS + summary_chars,
                     );
                     slots.push(SlotKind::User(tokens));
                 }
@@ -646,41 +649,51 @@ impl SessionManager {
             }
         }
 
-        while let Some((idx, depth)) = stack.pop() {
-            if visited[idx] {
-                continue;
-            }
-            visited[idx] = true;
+        'seed: loop {
+            while let Some((idx, depth)) = stack.pop() {
+                if visited[idx] {
+                    continue;
+                }
+                visited[idx] = true;
 
-            let entry = &self.entries[idx];
-            let is_active = active_set.contains(entry.id.as_str());
-            let is_leaf = self.leaf_id.as_deref() == Some(entry.id.as_str());
-            let is_user_or_branch = matches!(
-                &entry.kind,
-                SessionEntryKind::Message {
-                    message: Message::User(_)
-                } | SessionEntryKind::BranchSummary { .. }
-                    | SessionEntryKind::Compaction { .. }
-            );
+                let entry = &self.entries[idx];
+                let is_active = active_set.contains(entry.id.as_str());
+                let is_leaf = self.leaf_id.as_deref() == Some(entry.id.as_str());
+                let is_user_or_branch = matches!(
+                    &entry.kind,
+                    SessionEntryKind::Message {
+                        message: Message::User(_)
+                    } | SessionEntryKind::BranchSummary { .. }
+                        | SessionEntryKind::Compaction { .. }
+                );
 
-            tree.push(SessionTreeNode {
-                entry_id: entry.id.clone(),
-                parent_id: entry.parent_id.clone(),
-                depth,
-                label: entry_to_label(entry),
-                timestamp: entry.timestamp.clone(),
-                is_active,
-                is_leaf,
-                is_user_or_branch,
-            });
+                tree.push(SessionTreeNode {
+                    entry_id: entry.id.clone(),
+                    parent_id: entry.parent_id.clone(),
+                    depth,
+                    label: entry_to_label(entry),
+                    timestamp: entry.timestamp.clone(),
+                    is_active,
+                    is_leaf,
+                    is_user_or_branch,
+                });
 
-            if let Some(child_indices) = children.get(&Some(entry.id.as_str())) {
-                for &child_idx in child_indices.iter().rev() {
-                    if !visited[child_idx] {
-                        stack.push((child_idx, depth + 1));
+                if let Some(child_indices) = children.get(&Some(entry.id.as_str())) {
+                    for &child_idx in child_indices.iter().rev() {
+                        if !visited[child_idx] {
+                            stack.push((child_idx, depth + 1));
+                        }
                     }
                 }
             }
+
+            // Entries trapped in a parentId cycle detached from every root
+            // are unreachable from the seeds above; surface them at depth 0
+            // instead of dropping them from the tree entirely.
+            let Some(next) = (0..self.entries.len()).find(|&i| !visited[i]) else {
+                break 'seed;
+            };
+            stack.push((next, 0));
         }
 
         tree
@@ -786,9 +799,10 @@ pub(crate) fn project_entry_with_edits(
             }))
         }
         SessionEntryKind::BranchSummary { summary, .. } => {
-            const BRANCH_SUMMARY_PREFIX: &str =
-                "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
-            const BRANCH_SUMMARY_SUFFIX: &str = "\n</summary>";
+            let summary = match replacement {
+                Some(rep) => rep.content.to_text(),
+                None => summary.clone(),
+            };
             let ts = parse_iso8601_or_now(&entry.timestamp);
             Some(Message::User(UserMessage {
                 content: mehh_ai::UserContent::Text(format!(
@@ -843,20 +857,18 @@ pub(crate) fn clean_orphaned_tool_pairs(
 }
 
 fn truncate_chars(s: &str, max_chars: usize, keep_chars: usize) -> Option<&str> {
-    if s.len() <= max_chars {
+    if s.chars().count() <= max_chars {
         return None;
     }
-    let mut keep_byte_end: Option<usize> = (keep_chars == 0).then_some(0);
-    for (count, (idx, _)) in s.char_indices().enumerate() {
-        if count == keep_chars {
-            keep_byte_end = Some(idx);
-        }
-        if count == max_chars {
-            let end = keep_byte_end.unwrap_or(s.len());
-            return s.get(..end);
-        }
+    s.get(..mehh_ai::byte_index_at_char(s, keep_chars))
+}
+
+/// First line of `line` capped at 40 characters with an ellipsis when longer.
+fn truncated_line(line: &str, keep_chars: usize) -> String {
+    match truncate_chars(line, 40, keep_chars) {
+        Some(prefix) => format!("{prefix}..."),
+        None => line.to_string(),
     }
-    None
 }
 
 fn entry_to_label(entry: &SessionEntry) -> String {
@@ -865,20 +877,16 @@ fn entry_to_label(entry: &SessionEntry) -> String {
             Message::User(u) => {
                 let txt = crate::todo::strip_working_checklist_display(&u.content.text());
                 let line = txt.lines().next().unwrap_or("").trim();
-                if let Some(prefix) = truncate_chars(line, 40, 37) {
-                    format!("User: {prefix}...")
-                } else if line.is_empty() {
+                if line.is_empty() {
                     "User".to_string()
                 } else {
-                    format!("User: {line}")
+                    format!("User: {}", truncated_line(line, 37))
                 }
             }
             Message::Assistant(a) => {
                 let txt = a.text_content();
                 let line = txt.lines().next().unwrap_or("").trim();
-                if let Some(prefix) = truncate_chars(line, 40, 37) {
-                    format!("Assistant: {prefix}...")
-                } else if line.is_empty() {
+                if line.is_empty() {
                     let first_tc = a.content.iter().find_map(|b| match b {
                         mehh_ai::AssistantContentBlock::ToolCall(tc) => Some(tc),
                         _ => None,
@@ -889,16 +897,16 @@ fn entry_to_label(entry: &SessionEntry) -> String {
                         "Assistant".to_string()
                     }
                 } else {
-                    format!("Assistant: {line}")
+                    format!("Assistant: {}", truncated_line(line, 37))
                 }
             }
             Message::ToolResult(tr) => format!("ToolResult: {}", tr.tool_name),
             Message::System(s) => {
                 let line = s.content.lines().next().unwrap_or("").trim();
-                if let Some(prefix) = truncate_chars(line, 40, 37) {
-                    format!("System: {prefix}...")
+                if line.is_empty() {
+                    "System".to_string()
                 } else {
-                    format!("System: {line}")
+                    format!("System: {}", truncated_line(line, 37))
                 }
             }
         },
@@ -908,18 +916,18 @@ fn entry_to_label(entry: &SessionEntry) -> String {
         SessionEntryKind::ModelChange { model_id, .. } => format!("Model: {model_id}"),
         SessionEntryKind::Compaction { summary, .. } => {
             let line = summary.lines().next().unwrap_or("").trim();
-            if let Some(prefix) = truncate_chars(line, 40, 37) {
-                format!("Compaction: {prefix}...")
+            if line.is_empty() {
+                "Compaction".to_string()
             } else {
-                format!("Compaction: {line}")
+                format!("Compaction: {}", truncated_line(line, 37))
             }
         }
         SessionEntryKind::BranchSummary { summary, .. } => {
             let line = summary.lines().next().unwrap_or("").trim();
-            if let Some(prefix) = truncate_chars(line, 40, 37) {
-                format!("Branch: {prefix}...")
+            if line.is_empty() {
+                "Branch".to_string()
             } else {
-                format!("Branch: {line}")
+                format!("Branch: {}", truncated_line(line, 37))
             }
         }
         SessionEntryKind::SessionInfo { name } => {
@@ -942,12 +950,13 @@ fn entry_to_label(entry: &SessionEntry) -> String {
         } => {
             let txt = content.text();
             let line = txt.lines().next().unwrap_or("").trim();
-            if let Some(prefix) = truncate_chars(line, 40, 30) {
-                format!("CustomMessage [{custom_type}]: {prefix}...")
-            } else if line.is_empty() {
+            if line.is_empty() {
                 format!("CustomMessage [{custom_type}]")
             } else {
-                format!("CustomMessage [{custom_type}]: {line}")
+                format!(
+                    "CustomMessage [{custom_type}]: {}",
+                    truncated_line(line, 30)
+                )
             }
         }
         SessionEntryKind::ContextEdit {

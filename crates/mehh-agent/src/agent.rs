@@ -185,9 +185,9 @@ impl Agent {
     }
 
     pub fn reset(&mut self) {
+        // clear_messages already clears both self.messages and state.messages.
         self.clear_messages();
         let mut st = mehh_ai::write_recover(&self.state);
-        st.messages.clear();
         st.is_streaming = false;
         st.streaming_message = None;
         st.pending_tool_calls.clear();
@@ -904,7 +904,7 @@ mod tests {
         assert!(agent_one.steering_queue().lock().unwrap().is_empty());
     }
 
-    // 8. Test before_tool_call and after_tool_call hooks
+    // 8. Test before_tool_call hook (Agent exposes no after_tool_call hook)
     #[tokio::test]
     async fn test_tool_hooks() {
         let provider = Arc::new(FauxProvider::new());

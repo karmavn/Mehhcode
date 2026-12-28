@@ -209,10 +209,12 @@ impl PermissionStore {
             if rule.action != PermissionAction::NeverAllow {
                 continue;
             }
+            // `workspace_deny_rules` only ever holds NeverAllow rules, like
+            // `rule` after the filter above, so scope alone decides duplication.
             let already = self
                 .workspace_deny_rules
                 .iter()
-                .any(|r| rules_have_same_scope(r, rule) && r.action == rule.action);
+                .any(|r| rules_have_same_scope(r, rule));
             if !already {
                 self.workspace_deny_rules.push(rule.clone());
             }

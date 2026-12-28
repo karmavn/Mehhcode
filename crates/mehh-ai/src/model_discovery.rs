@@ -30,7 +30,6 @@ pub struct ProviderSpec {
     pub default_base_url: &'static str,
     pub env_var: &'static str,
     pub auth_methods: &'static [ProviderAuthMethod],
-    pub supports_live_models: bool,
 }
 
 /// Ordered catalog of first-class providers shown in the connect UI.
@@ -42,7 +41,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.anthropic.com/v1",
         env_var: "ANTHROPIC_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "openai",
@@ -51,7 +49,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.openai.com/v1",
         env_var: "OPENAI_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey, ProviderAuthMethod::OAuth],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "openrouter",
@@ -60,7 +57,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://openrouter.ai/api/v1",
         env_var: "OPENROUTER_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "deepseek",
@@ -69,7 +65,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.deepseek.com/v1",
         env_var: "DEEPSEEK_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "groq",
@@ -78,7 +73,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.groq.com/openai/v1",
         env_var: "GROQ_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "xai",
@@ -87,7 +81,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.x.ai/v1",
         env_var: "XAI_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "together",
@@ -96,7 +89,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.together.xyz/v1",
         env_var: "TOGETHER_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "fireworks",
@@ -105,7 +97,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.fireworks.ai/inference/v1",
         env_var: "FIREWORKS_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
     ProviderSpec {
         id: "cerebras",
@@ -114,7 +105,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         default_base_url: "https://api.cerebras.ai/v1",
         env_var: "CEREBRAS_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
     },
 ];
 
@@ -682,21 +672,15 @@ fn strip_trailing_date_suffix(id: &str) -> &str {
     id
 }
 
-fn family_defaults(_provider: &str, model_id: &str) -> (u64, u64, Vec<String>) {
+fn family_defaults(model_id: &str) -> (u64, u64, Vec<String>) {
     let lower = model_id.trim().to_ascii_lowercase();
     let bare = lower.rsplit('/').next().unwrap_or(&lower);
     let vision = vec!["text".to_string(), "image".to_string()];
     let text_only = vec!["text".to_string()];
 
-    if let Some(cv) = parse_claude_version(&lower) {
-        if cv.major >= 5 {
-            return (1_000_000, 128_000, vision);
-        }
-        if cv.major >= 4 || (cv.major == 3 && cv.minor == Some(7)) {
-            return (200_000, 64_000, vision);
-        }
-        return (200_000, 8_192, vision);
-    }
+    // NOTE: no parse_claude_version branch here: the sole caller only
+    // invokes family_defaults when claude_version_for_model (which parses
+    // the same id) already returned None, so that branch was unreachable.
     if bare.starts_with("claude-") || bare.contains(".claude-") {
         if is_legacy_non_reasoning_claude(bare) {
             return (200_000, 8_192, vision);
@@ -881,7 +865,7 @@ fn enrich_discovered_model_indexed(
     let (default_ctx, default_max, default_input) = if let Some(cv) = claude_ver {
         claude_defaults_for_version(cv)
     } else {
-        family_defaults(&provider_norm, &raw_model.id)
+        family_defaults(&raw_model.id)
     };
     let mut enriched = raw_model;
     enriched.provider = provider_norm.clone();
@@ -1362,7 +1346,9 @@ pub fn provider_supports_live_models_api(provider: &str, api_override: Option<&s
     if matches!(api.as_deref(), Some("faux")) {
         return false;
     }
-    find_provider_spec(&p).is_none_or(|spec| spec.supports_live_models)
+    // Unknown/custom providers are assumed to expose a /models-style
+    // endpoint (historical behavior); only faux/empty are excluded above.
+    true
 }
 
 pub async fn fetch_provider_models_with_headers(
@@ -1400,7 +1386,29 @@ pub async fn fetch_provider_models_with_headers(
 
     let mut clean_parsed = parsed_url.clone();
     clean_parsed.set_fragment(None);
-    clean_parsed.set_query(None);
+    // Keep non-sensitive query params (e.g. ?api-version=2024-10-01) on the
+    // base_url handed back in discovered models; drop only sensitive pairs.
+    {
+        let kept: Vec<(String, String)> = parsed_url
+            .query_pairs()
+            .filter(|(k, v)| {
+                !crate::http_safety::query_pair_is_sensitive(k, v.trim())
+                    && !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "key" | "api_key" | "apikey" | "access_token" | "token" | "auth"
+                    )
+            })
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        clean_parsed.query_pairs_mut().clear();
+        if kept.is_empty() {
+            clean_parsed.set_query(None);
+        } else {
+            clean_parsed
+                .query_pairs_mut()
+                .extend_pairs(kept.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+    }
     let trimmed_path = clean_parsed.path().trim_end_matches('/').to_string();
     if let Some(stripped) = trimmed_path.strip_suffix("/models") {
         clean_parsed.set_path(stripped);
@@ -2539,7 +2547,7 @@ mod tests {
         let models = fetch_provider_models_with_headers(
             &client,
             "anthropic",
-            &format!("http://{addr}/v1/models#frag"),
+            &format!("http://{addr}/v1/models?api-version=2024-10-01#frag"),
             Some("sk-ant-oat01-secret"),
             None,
             Some(&HashMap::from([("x-api-key".to_string(), "override-key".to_string())])),
@@ -2548,7 +2556,15 @@ mod tests {
         .unwrap();
         srv.abort();
         assert_eq!(models.len(), 2);
-        assert!(models.iter().all(|m| m.base_url == format!("http://{addr}/v1")));
+        // Non-sensitive query params survive onto discovered models' base_url;
+        // the fragment is dropped.
+        assert!(
+            models
+                .iter()
+                .all(|m| m.base_url == format!("http://{addr}/v1?api-version=2024-10-01")),
+            "base_urls: {:?}",
+            models.iter().map(|m| &m.base_url).collect::<Vec<_>>()
+        );
         let reqs = seen_reqs.lock().await;
         assert!(reqs[1].contains("after_id=cur-1"), "{}", reqs[1]);
         let r0_lower = reqs[0].to_ascii_lowercase();

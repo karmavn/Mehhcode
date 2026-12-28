@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 
-use mehh_ai::{LlmProvider, Message, Model};
+use mehh_ai::{clip_utf8_prefix, clip_utf8_suffix, LlmProvider, Message, Model};
 
 use super::{ActiveCancelGuard, AgentSession};
 
@@ -20,11 +20,18 @@ pub fn provider_allows_missing_api_key(model: &Model) -> bool {
         .unwrap_or(false)
 }
 
-use mehh_ai::{clip_utf8_prefix, clip_utf8_suffix};
-
 fn trailing_bounded_moim_span(text: &str) -> Option<(usize, usize)> {
     crate::todo::trailing_closed_moim_span(text)
         .filter(|&(s, e)| (e - s) <= 4096 && crate::todo::is_generated_checklist_block(&text[s..e]))
+}
+
+/// Splits `text` into (body, trailing MOIM span) so callers can clip the
+/// body without slicing through the span.
+fn split_trailing_moim_span(text: &str) -> (&str, Option<&str>) {
+    match trailing_bounded_moim_span(text) {
+        Some((start, end)) => (&text[..start], Some(&text[start..end])),
+        None => (text, None),
+    }
 }
 
 fn truncate_text_with_byte_caps(
@@ -117,14 +124,12 @@ fn truncate_overflow_blocks(blocks: &mut Vec<mehh_ai::ToolResultContentBlock>, c
             inserted = true;
         }
         updated.push_str(tail);
+        // For non-last blocks (and the last block without a MOIM span)
+        // `len` is the full text length, so there is no suffix to append.
         if Some(idx) == last_text {
             if let Some((s, e)) = moim_span {
                 updated.push_str(&t.text[s..e]);
-            } else {
-                updated.push_str(&t.text[len..]);
             }
-        } else {
-            updated.push_str(&t.text[len..]);
         }
         t.text = updated;
         t.text_signature = None;
@@ -175,6 +180,7 @@ fn truncate_tool_result_blocks_for_proactive_prune(
                 tail_bytes,
             ) {
                 t.text = updated;
+                t.text_signature = None;
             }
         }
     } else {
@@ -189,6 +195,7 @@ fn truncate_tool_result_blocks_for_proactive_prune(
                     tail_cap,
                 ) {
                     t.text = updated;
+                    t.text_signature = None;
                 }
             }
         }
@@ -205,11 +212,25 @@ fn truncate_tool_result_blocks_for_proactive_prune(
                 }
                 _ => None,
             });
-            let head = first_text.map_or("", |s| clip_utf8_prefix(s, 1536));
-            let tail = last_text.map_or("", |s| clip_utf8_suffix(s, 1024));
-            let collapsed = format!(
+            // Preserve a trailing MOIM (working checklist) span intact on
+            // both ends instead of cutting through it with blind clips.
+            let (head_body, head_moim) =
+                first_text.map_or(("", None), split_trailing_moim_span);
+            let head = clip_utf8_prefix(head_body, 1536);
+            let (tail_body, tail_moim) =
+                last_text.map_or(("", None), split_trailing_moim_span);
+            let tail = clip_utf8_suffix(tail_body, 1024);
+            let mut collapsed = format!(
                 "{head}\n\n[... pruned {text_blocks} old tool output blocks ({total_bytes} bytes) ...]\n\n{tail}"
             );
+            if let Some(moim) = head_moim {
+                collapsed.push_str("\n\n");
+                collapsed.push_str(moim);
+            }
+            if let Some(moim) = tail_moim {
+                collapsed.push_str("\n\n");
+                collapsed.push_str(moim);
+            }
             let mut next_blocks = Vec::with_capacity(blocks.len());
             next_blocks.push(mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
                 text: collapsed,
@@ -330,11 +351,10 @@ impl AgentSession {
         if !self.compaction_flags().proactive_compaction {
             return None;
         }
-        let auto_compact_enabled = true;
         let budget = crate::compaction::ContextBudget {
             context_window: self.active_context_window(),
             overhead_tokens: self.effective_overhead_tokens(),
-            auto_compact_enabled,
+            auto_compact_enabled: true,
         };
         let current_tokens = self
             .session
@@ -1031,5 +1051,55 @@ impl AgentSession {
             .await?;
 
         Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_tool_result_blocks_for_proactive_prune;
+    use mehh_ai::{TextContent, ToolResultContentBlock};
+
+    fn text_block(text: String) -> ToolResultContentBlock {
+        ToolResultContentBlock::Text(TextContent {
+            text,
+            text_signature: Some("sig".to_string()),
+        })
+    }
+
+    #[test]
+    fn multi_block_collapse_preserves_trailing_moim_span_intact() {
+        let moim = "<working_checklist>\n- [ ] keep me\n</working_checklist>";
+        // 40 blocks of ~350 bytes: per-block caps (256 B) cannot shrink
+        // them (head+tail+notice >= body), so the total stays >= 12 KiB
+        // and the collapse fallback runs — its tail clip must not slice
+        // through the trailing MOIM span in the last block.
+        let mut blocks: Vec<ToolResultContentBlock> =
+            (0..39).map(|_| text_block("x".repeat(350))).collect();
+        blocks.push(text_block(format!("{}\n\n{moim}", "c".repeat(306))));
+        assert!(
+            truncate_tool_result_blocks_for_proactive_prune(&mut blocks),
+            "oversized multi-block result must be pruned"
+        );
+        assert_eq!(blocks.len(), 1, "collapse must produce a single text block");
+        let collapsed = match &blocks[0] {
+            ToolResultContentBlock::Text(t) => &t.text,
+            ToolResultContentBlock::Image(_) => panic!("expected collapsed text block"),
+        };
+        assert!(
+            collapsed.ends_with(moim),
+            "MOIM span must survive collapse byte-intact at the end: ...{}",
+            &collapsed[collapsed.len().saturating_sub(200)..]
+        );
+        assert_eq!(
+            collapsed.matches("<working_checklist>").count(),
+            1,
+            "MOIM span must appear exactly once"
+        );
+        if let ToolResultContentBlock::Text(t) = &blocks[0] {
+            assert_eq!(
+                t.text_signature, None,
+                "rewritten text must drop the stale signature"
+            );
+        }
     }
 }

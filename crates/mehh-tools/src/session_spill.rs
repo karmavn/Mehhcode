@@ -188,7 +188,7 @@ fn verify_private_dir_unix(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
-    PathBuf::from(crate::core::context::strip_verbatim_prefix_cow(&s).as_ref())
+    PathBuf::from(mehh_ai::strip_windows_verbatim_prefix(&s).as_ref())
 }
 
 #[cfg(windows)]

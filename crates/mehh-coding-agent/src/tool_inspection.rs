@@ -1239,7 +1239,7 @@ fn displayable_path(path: PathBuf) -> PathBuf {
 
 /// Returns true if a single normalized path component is a protected secret/config target.
 /// Strips Windows NTFS Alternate Data Streams (`file::$DATA`) before comparison.
-fn is_protected_path_component(component: &str) -> bool {
+pub(crate) fn is_protected_path_component(component: &str) -> bool {
     let without_drive = if component.len() >= 2
         && component.as_bytes()[0].is_ascii_alphabetic()
         && component.as_bytes()[1] == b':'

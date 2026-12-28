@@ -41,11 +41,10 @@ pub use audit::*;
 pub use auth::*;
 #[cfg(unix)]
 pub use mehh_sandbox::run_linux_uds_bridge;
-pub use mehh_sandbox::{register_sandbox_bridge_exe, SANDBOX_BRIDGE_FLAG};
 pub use mehh_sandbox::{
-    normalize_domain_pattern, probe_status_for_sandbox_config,
-    BlockedNetworkAttempt, NetworkMode, SandboxBackendPreference, SandboxConfig, SandboxPolicy,
-    SandboxStatus, SandboxViolation, ViolationKind,
+    normalize_domain_pattern, probe_status_for_sandbox_config, register_sandbox_bridge_exe,
+    BlockedNetworkAttempt, NetworkMode, SANDBOX_BRIDGE_FLAG, SandboxBackendPreference,
+    SandboxConfig, SandboxPolicy, SandboxStatus, SandboxViolation, ViolationKind,
 };
 pub use branch_summarization::*;
 pub use clipboard::*;
@@ -90,13 +89,13 @@ pub(crate) use mehh_test_support::{ENV_MUTEX, HomeGuard, TempTestDir};
 mod tests {
     use std::fs;
     use std::sync::Arc;
-    use uuid::Uuid;
 
     use mehh_ai::{
         now_ms, AssistantContentBlock, AssistantMessage, Message, Model, ModelCost, StopReason,
         TextContent, ThinkingLevel, ToolCall, Usage, UserContent, UserMessage,
     };
 
+    use crate::TempTestDir;
     use crate::agent_session::AgentSession;
     use crate::auth::resolve_api_key;
     use crate::modes::{run_print_mode, OutputMode};
@@ -104,24 +103,81 @@ mod tests {
     use crate::settings::{Settings, SettingsManager};
     use crate::system_prompt::{build_system_prompt, discover_context_files};
 
-    fn make_test_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("mehh_test_{name}_{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn test_model(id: &str, name: &str) -> Model {
+        Model {
+            id: id.to_string(),
+            name: name.to_string(),
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            base_url: "http://localhost".to_string(),
+            reasoning: false,
+            input: vec!["text".to_string()],
+            cost: ModelCost::default(),
+            context_window: 100_000,
+            max_tokens: 4096,
+            headers: None,
+            ..Default::default()
+        }
+    }
+
+    fn assistant_text(
+        text: &str,
+        stop_reason: StopReason,
+        response_id: Option<&str>,
+    ) -> AssistantMessage {
+        AssistantMessage {
+            content: vec![AssistantContentBlock::Text(TextContent {
+                text: text.to_string(),
+                text_signature: None,
+            })],
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-model".to_string(),
+            response_id: response_id.map(str::to_string),
+            usage: Usage::default(),
+            stop_reason,
+            error_message: None,
+            timestamp: now_ms(),
+        }
+    }
+
+    fn assistant_tool_call(
+        name: &str,
+        id: &str,
+        response_id: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> AssistantMessage {
+        AssistantMessage {
+            content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+                arguments_error: None,
+                thought_signature: None,
+            })],
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-model".to_string(),
+            response_id: Some(response_id.to_string()),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: now_ms(),
+        }
     }
 
     #[test]
     fn test_session_jsonl_v3_roundtrip_and_tree() {
-        let temp_dir = make_test_dir("session_v3");
-        let file_path = temp_dir.join("test_session.jsonl");
+        let temp_dir = TempTestDir::new("session_v3");
+        let file_path = temp_dir.path().join("test_session.jsonl");
 
         // 1. Create file session and append messages
-        let mut session = SessionManager::open_file(&file_path, &temp_dir).unwrap();
+        let mut session = SessionManager::open_file(&file_path, temp_dir.path()).unwrap();
         assert_eq!(session.header().version, 3);
         assert_eq!(session.header().kind, "session");
         assert!(session.leaf_id().is_none());
 
-        let _m1 = session
+        let _ = session
             .append_message(Message::User(UserMessage {
                 content: UserContent::Text("Initial prompt".to_string()),
                 timestamp: now_ms(),
@@ -129,20 +185,11 @@ mod tests {
             .unwrap();
 
         let m2 = session
-            .append_message(Message::Assistant(AssistantMessage {
-                content: vec![AssistantContentBlock::Text(TextContent {
-                    text: "Assistant response 1".to_string(),
-                    text_signature: None,
-                })],
-                api: "faux".to_string(),
-                provider: "faux".to_string(),
-                model: "faux-model".to_string(),
-                response_id: None,
-                usage: Usage::default(),
-                stop_reason: StopReason::Stop,
-                error_message: None,
-                timestamp: now_ms(),
-            }))
+            .append_message(Message::Assistant(assistant_text(
+                "Assistant response 1",
+                StopReason::Stop,
+                None,
+            )))
             .unwrap();
 
         let m3 = session
@@ -167,28 +214,19 @@ mod tests {
             }))
             .unwrap();
 
-        let _m5 = session
-            .append_message(Message::Assistant(AssistantMessage {
-                content: vec![AssistantContentBlock::Text(TextContent {
-                    text: "Assistant reply on branch B".to_string(),
-                    text_signature: None,
-                })],
-                api: "faux".to_string(),
-                provider: "faux".to_string(),
-                model: "faux-model".to_string(),
-                response_id: None,
-                usage: Usage::default(),
-                stop_reason: StopReason::Stop,
-                error_message: None,
-                timestamp: now_ms(),
-            }))
+        let _ = session
+            .append_message(Message::Assistant(assistant_text(
+                "Assistant reply on branch B",
+                StopReason::Stop,
+                None,
+            )))
             .unwrap();
 
         let branch_b_ctx = session.build_context_messages();
         assert_eq!(branch_b_ctx.len(), 4); // m1, m2, m4, m5
 
         // 3. Test Compaction on active path
-        let _comp_id = session
+        let _ = session
             .append_entry(SessionEntryKind::Compaction {
                 summary: "Compacted history summary prior to branch B work".to_string(),
                 first_kept_entry_id: m4.clone(),
@@ -226,7 +264,7 @@ mod tests {
         }
 
         // 4. Reload from disk and verify exact match
-        let reloaded = SessionManager::open_file(&file_path, &temp_dir).unwrap();
+        let reloaded = SessionManager::open_file(&file_path, temp_dir.path()).unwrap();
         assert_eq!(reloaded.session_id(), session.session_id());
         assert_eq!(reloaded.entries().len(), session.entries().len());
         assert_eq!(reloaded.leaf_id(), Some(m6.as_str()));
@@ -237,8 +275,6 @@ mod tests {
             Message::System(s) => assert!(s.content.contains("Compacted history summary")),
             _ => panic!("Expected system message"),
         }
-
-        let _ = fs::remove_dir_all(temp_dir);
     }
 
     #[test]
@@ -277,13 +313,14 @@ mod tests {
 
     #[test]
     fn test_auth_resolve_api_key() {
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
         // Explicit key takes highest precedence
         let resolved = resolve_api_key("anthropic", Some("explicit-key-123"), None);
         assert_eq!(resolved, Some("explicit-key-123".to_string()));
 
         // Auth file parsing
-        let temp_dir = make_test_dir("auth_test");
-        let auth_path = temp_dir.join("auth.json");
+        let temp_dir = TempTestDir::new("auth_test");
+        let auth_path = temp_dir.path().join("auth.json");
 
         let auth_json = serde_json::json!({
             "testprovider": {
@@ -301,17 +338,16 @@ mod tests {
 
         let resolved_missing = resolve_api_key("nonexistent", None, Some(&auth_path));
         assert_eq!(resolved_missing, None);
-
-        let _ = fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_system_prompt_and_context_discovery() {
-        let temp_dir = make_test_dir("prompt_test");
-        let agents_md = temp_dir.join("AGENTS.md");
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
+        let temp_dir = TempTestDir::new("prompt_test");
+        let agents_md = temp_dir.path().join("AGENTS.md");
         fs::write(&agents_md, "# Test Rules\nFollow standard protocols.").unwrap();
 
-        let sub_dir = temp_dir.join("subdir");
+        let sub_dir = temp_dir.path().join("subdir");
         fs::create_dir_all(&sub_dir).unwrap();
 
         let discovered = discover_context_files(&sub_dir);
@@ -327,29 +363,15 @@ mod tests {
         assert!(prompt.contains("<project_context>"));
         assert!(prompt.contains("<addendum>\nCustom addendum\n</addendum>"));
         assert!(prompt.contains("<cwd>"));
-
-        let _ = fs::remove_dir_all(temp_dir);
     }
 
     #[tokio::test]
     async fn test_agent_session_faux_write_read_roundtrip() {
-        let temp_dir = make_test_dir("agent_session_e2e");
-        let session_file = temp_dir.join("session.jsonl");
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let temp_dir = TempTestDir::new("agent_session_e2e");
+        let session_file = temp_dir.path().join("session.jsonl");
 
-        let model = Model {
-            id: "faux-model".to_string(),
-            name: "Faux Model".to_string(),
-            api: "faux".to_string(),
-            provider: "faux".to_string(),
-            base_url: "http://localhost".to_string(),
-            reasoning: false,
-            input: vec!["text".to_string()],
-            cost: ModelCost::default(),
-            context_window: 100_000,
-            max_tokens: 4096,
-            headers: None,
-            ..Default::default()
-        };
+        let model = test_model("faux-model", "Faux Model");
 
         // Turn 1: Assistant calls write tool
         let mut write_args = serde_json::Map::new();
@@ -362,23 +384,7 @@ mod tests {
             serde_json::Value::String("persisted content from faux".to_string()),
         );
 
-        let turn1 = AssistantMessage {
-            content: vec![AssistantContentBlock::ToolCall(ToolCall {
-                id: "call_write_1".to_string(),
-                name: "write".to_string(),
-                arguments: write_args,
-                arguments_error: None,
-                thought_signature: None,
-            })],
-            api: "faux".to_string(),
-            provider: "faux".to_string(),
-            model: "faux-model".to_string(),
-            response_id: Some("resp_1".to_string()),
-            usage: Usage::default(),
-            stop_reason: StopReason::ToolUse,
-            error_message: None,
-            timestamp: now_ms(),
-        };
+        let turn1 = assistant_tool_call("write", "call_write_1", "resp_1", write_args);
 
         // Turn 2: Assistant calls read tool
         let mut read_args = serde_json::Map::new();
@@ -387,48 +393,23 @@ mod tests {
             serde_json::Value::String("hello.txt".to_string()),
         );
 
-        let turn2 = AssistantMessage {
-            content: vec![AssistantContentBlock::ToolCall(ToolCall {
-                id: "call_read_1".to_string(),
-                name: "read".to_string(),
-                arguments: read_args,
-                arguments_error: None,
-                thought_signature: None,
-            })],
-            api: "faux".to_string(),
-            provider: "faux".to_string(),
-            model: "faux-model".to_string(),
-            response_id: Some("resp_2".to_string()),
-            usage: Usage::default(),
-            stop_reason: StopReason::ToolUse,
-            error_message: None,
-            timestamp: now_ms(),
-        };
+        let turn2 = assistant_tool_call("read", "call_read_1", "resp_2", read_args);
 
         // Turn 3: Assistant finishes with confirmation text
-        let turn3 = AssistantMessage {
-            content: vec![AssistantContentBlock::Text(TextContent {
-                text: "Successfully verified hello.txt content!".to_string(),
-                text_signature: None,
-            })],
-            api: "faux".to_string(),
-            provider: "faux".to_string(),
-            model: "faux-model".to_string(),
-            response_id: Some("resp_3".to_string()),
-            usage: Usage::default(),
-            stop_reason: StopReason::Stop,
-            error_message: None,
-            timestamp: now_ms(),
-        };
+        let turn3 = assistant_text(
+            "Successfully verified hello.txt content!",
+            StopReason::Stop,
+            Some("resp_3"),
+        );
 
         let faux = mehh_ai::FauxProvider::new();
         faux.add_response(turn1);
         faux.add_response(turn2);
         faux.add_response(turn3);
 
-        let session_mgr = SessionManager::open_file(&session_file, &temp_dir).unwrap();
+        let session_mgr = SessionManager::open_file(&session_file, temp_dir.path()).unwrap();
         let mut session = AgentSession::new(
-            temp_dir.clone(),
+            temp_dir.path().to_path_buf(),
             model,
             Arc::new(faux),
             session_mgr,
@@ -450,63 +431,40 @@ mod tests {
         assert_eq!(new_messages.len(), 6);
 
         // Verify write tool wrote the file to disk
-        let written_file = temp_dir.join("hello.txt");
+        let written_file = temp_dir.path().join("hello.txt");
         assert!(written_file.exists());
         let content = fs::read_to_string(&written_file).unwrap();
         assert_eq!(content, "persisted content from faux");
 
         // Verify session file was persisted to disk
         assert!(session_file.exists());
-        let reloaded = SessionManager::open_file(&session_file, &temp_dir).unwrap();
+        let reloaded = SessionManager::open_file(&session_file, temp_dir.path()).unwrap();
         assert_eq!(reloaded.entries().len(), 6);
 
         // Verify print mode with text output
         let faux2 = mehh_ai::FauxProvider::new();
-        faux2.add_response(AssistantMessage {
-            content: vec![AssistantContentBlock::Text(TextContent {
-                text: "Print mode response text".to_string(),
-                text_signature: None,
-            })],
-            api: "faux".to_string(),
-            provider: "faux".to_string(),
-            model: "faux-model".to_string(),
-            response_id: None,
-            usage: Usage::default(),
-            stop_reason: StopReason::Stop,
-            error_message: None,
-            timestamp: now_ms(),
-        });
+        faux2.add_response(assistant_text(
+            "Print mode response text",
+            StopReason::Stop,
+            None,
+        ));
         session.provider = Arc::new(faux2);
 
         let final_text = run_print_mode(&mut session, "Say print mode", OutputMode::Text)
             .await
             .unwrap();
         assert_eq!(final_text, "Print mode response text");
-
-        let _ = fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_agent_session_enable_mcp_tools() {
-        let temp_dir = make_test_dir("mcp_tools");
-        let session_mgr = SessionManager::in_memory(&temp_dir);
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
+        let temp_dir = TempTestDir::new("mcp_tools");
+        let session_mgr = SessionManager::in_memory(temp_dir.path());
         let faux = mehh_ai::FauxProvider::new();
-        let model = Model {
-            id: "test-model".to_string(),
-            name: "Test Model".to_string(),
-            api: "faux".to_string(),
-            provider: "faux".to_string(),
-            base_url: "http://localhost".to_string(),
-            reasoning: false,
-            input: vec!["text".to_string()],
-            cost: ModelCost::default(),
-            context_window: 100_000,
-            max_tokens: 4096,
-            headers: None,
-            ..Default::default()
-        };
+        let model = test_model("test-model", "Test Model");
         let mut session = AgentSession::new(
-            temp_dir.clone(),
+            temp_dir.path().to_path_buf(),
             model,
             Arc::new(faux),
             session_mgr,
@@ -545,67 +503,5 @@ mod tests {
         let eager_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
         assert!(eager_names.contains(&"mcp__test__dummy"));
         assert!(session.system_prompt.contains("- mcp__test__dummy\n"));
-
-        let _ = fs::remove_dir_all(temp_dir);
-    }
-
-    #[tokio::test]
-    async fn user_home_dir_falls_back_to_home_when_userprofile_empty() {
-        let _env_lock = crate::ENV_MUTEX.lock().await;
-        struct EnvGuard {
-            userprofile: Option<std::ffi::OsString>,
-            home: Option<std::ffi::OsString>,
-            homedrive: Option<std::ffi::OsString>,
-            homepath: Option<std::ffi::OsString>,
-        }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                match &self.userprofile {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match &self.home {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-                match &self.homedrive {
-                    Some(v) => std::env::set_var("HOMEDRIVE", v),
-                    None => std::env::remove_var("HOMEDRIVE"),
-                }
-                match &self.homepath {
-                    Some(v) => std::env::set_var("HOMEPATH", v),
-                    None => std::env::remove_var("HOMEPATH"),
-                }
-            }
-        }
-        let _guard = EnvGuard {
-            userprofile: std::env::var_os("USERPROFILE"),
-            home: std::env::var_os("HOME"),
-            homedrive: std::env::var_os("HOMEDRIVE"),
-            homepath: std::env::var_os("HOMEPATH"),
-        };
-
-        let expected = std::env::temp_dir().join("mehh_home_fallback_test");
-        std::env::set_var("USERPROFILE", "");
-        std::env::set_var("HOME", &expected);
-        std::env::remove_var("HOMEDRIVE");
-        std::env::remove_var("HOMEPATH");
-        assert_eq!(crate::user_home_dir().as_deref(), Some(expected.as_path()));
-
-        std::env::set_var("HOME", "   ");
-        assert_eq!(crate::user_home_dir(), None);
-
-        std::env::set_var("HOMEDRIVE", "D:");
-        std::env::set_var("HOMEPATH", r"\Users\Dev");
-        #[cfg(windows)]
-        assert_eq!(
-            crate::user_home_dir().as_deref(),
-            Some(std::path::Path::new(r"D:\Users\Dev"))
-        );
-
-        std::env::set_var("USERPROFILE", expected.with_file_name("up_home"));
-        std::env::set_var("HOME", &expected);
-        #[cfg(not(windows))]
-        assert_eq!(crate::user_home_dir().as_deref(), Some(expected.as_path()));
     }
 }

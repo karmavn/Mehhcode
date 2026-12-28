@@ -53,9 +53,6 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
-    if tz.eq_ignore_ascii_case("z") {
-        return Some(0);
-    }
     let (sign, rest) = if let Some(r) = tz.strip_prefix('+') {
         (1i64, r)
     } else {
@@ -127,19 +124,28 @@ pub fn parse_iso8601_or_now(s: &str) -> i64 {
         return now_ms();
     };
 
-    let Ok(y) = ys.parse::<i64>() else {
+    // Reject a leading `+`/`-` sign: `str::parse::<i64>` would otherwise
+    // accept malformed fields such as `+2026` or `+01`.
+    let parse_digits = |s: &str| -> Option<i64> {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let Some(y) = parse_digits(ys) else {
         return now_ms();
     };
-    let Ok(m) = ms_s.parse::<i64>() else {
+    let Some(m) = parse_digits(ms_s) else {
         return now_ms();
     };
-    let Ok(d) = ds.parse::<i64>() else {
+    let Some(d) = parse_digits(ds) else {
         return now_ms();
     };
-    let Ok(h) = hs.parse::<i64>() else {
+    let Some(h) = parse_digits(hs) else {
         return now_ms();
     };
-    let Ok(min) = mins_s.parse::<i64>() else {
+    let Some(min) = parse_digits(mins_s) else {
         return now_ms();
     };
 
@@ -152,7 +158,7 @@ pub fn parse_iso8601_or_now(s: &str) -> i64 {
         }
         None => (sec_part, None),
     };
-    let Ok(sec) = sec_str.parse::<i64>() else {
+    let Some(sec) = parse_digits(sec_str) else {
         return now_ms();
     };
     let ms: i64 = if let Some(frac) = frac_opt {

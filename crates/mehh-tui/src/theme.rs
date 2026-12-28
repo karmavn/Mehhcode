@@ -612,11 +612,6 @@ impl Theme {
         self.sgr("\x1b[23m")
     }
 
-    /// SGR underline enable sequence (`""` when `ColorProfile::None`).
-    pub fn underline_open(&self) -> &'static str {
-        self.sgr("\x1b[4m")
-    }
-
     /// SGR strikethrough enable sequence (`""` when `ColorProfile::None`).
     pub fn strike_open(&self) -> &'static str {
         self.sgr("\x1b[9m")

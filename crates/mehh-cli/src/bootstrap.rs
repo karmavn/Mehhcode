@@ -9,16 +9,16 @@ use mehh_coding_agent::trust::resolve_project_trust_with_override;
 use mehh_coding_agent::{AgentSession, McpManager, PermissionMode, Settings, SettingsManager};
 
 use super::{
-    apply_cli_thinking_override, configure_cli_subagent, resolve_cli_tools_with_options,
-    resolve_session_manager, select_startup_model,
+    apply_cli_thinking_override, args_is_faux, configure_cli_subagent,
+    resolve_cli_tools_with_options, resolve_session_manager, select_startup_model,
 };
 
 pub(crate) struct BootstrappedSession {
     pub(crate) session: AgentSession,
     pub(crate) mcp_manager: Option<McpManager>,
     pub(crate) connect_mcp_in_background: bool,
-    pub(crate) is_interactive: bool,
-    pub(crate) cli_mode: CliMode,
+    // `is_interactive`/`cli_mode` are owned by the caller (run_async_cli)
+    // and intentionally not echoed back here.
     pub(crate) bench_ledger: Option<Arc<mehh_coding_agent::usage_ledger::SessionUsageLedger>>,
     pub(crate) bench_started_at: Option<std::time::Instant>,
 }
@@ -216,10 +216,8 @@ pub(crate) fn resolve_trust_and_settings_with_meta(
         if sb.backend == Some(mehh_coding_agent::SandboxBackendPreference::None) {
             sb.backend = Some(mehh_coding_agent::SandboxBackendPreference::Auto);
         }
-        if args.sandbox_strict {
-            sb.strict = Some(true);
-            cli_overrides.strict = Some(true);
-        }
+        // sandbox_strict was already applied above when the sandbox-flag
+        // block ran (strict is one of its triggers).
         settings.sandbox = Some(sb);
         cli_overrides.policy = Some(mehh_coding_agent::SandboxPolicy::ReadOnly);
         cli_overrides.network = Some(mehh_coding_agent::NetworkMode::Off);
@@ -233,14 +231,7 @@ pub(crate) fn resolve_startup_model_and_provider(
     settings: &Settings,
     model_registry: &ModelRegistry,
 ) -> anyhow::Result<(Model, Arc<dyn LlmProvider>)> {
-    let is_faux = args
-        .provider
-        .as_deref()
-        .is_some_and(|p| p.eq_ignore_ascii_case("faux"))
-        || args
-            .model
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("faux") || m.eq_ignore_ascii_case("faux-1"));
+    let is_faux = args_is_faux(args);
 
     if is_faux {
         let model = faux::faux_model();
@@ -303,13 +294,15 @@ fn configure_cli_tools_and_flags(
     model: &Model,
     model_registry: &ModelRegistry,
 ) -> anyhow::Result<bool> {
-    if args.no_context_files {
-        agent_session.set_no_context_files(true);
-    }
+    // no_context_files/skills/prompt_templates are already applied via
+    // SessionInitOptions in bootstrap_session; re-applying them here was a no-op.
     if args.verbose {
         eprintln!(
             "model={} provider={} api={} base_url={}",
-            model.id, model.provider, model.api, model.base_url
+            model.id,
+            model.provider,
+            model.api,
+            mehh_ai::sanitize_url_for_error(&model.base_url)
         );
     }
     let exclude_contains = |name: &str| {
@@ -410,22 +403,13 @@ fn configure_cli_tools_and_flags(
         agent_session.set_scoped_models(resolved);
     }
 
-    if args.no_skills && !agent_session.skills.is_empty() {
-        agent_session.skills.clear();
-        agent_session.sync_skills_handle();
-        agent_session.rebuild_system_prompt_if_ready();
-    }
-    if args.no_prompt_templates {
-        agent_session.prompt_templates.clear();
-    }
-
     Ok(include_subagent)
 }
 
 /// Assembles a ready-to-run `AgentSession` and optional `McpManager` uniformly across all `CliMode`s.
 pub(crate) async fn bootstrap_session(
     args: &CliArgs,
-    cli_mode: CliMode,
+    _cli_mode: CliMode,
     cli_thinking: Option<ThinkingLevel>,
     cwd: PathBuf,
     model_registry: &ModelRegistry,
@@ -527,15 +511,15 @@ pub(crate) async fn bootstrap_session(
     apply_cli_thinking_override(&mut agent_session, cli_thinking);
     agent_session.sync_thinking_for_model(true);
 
+    // mcp_manager is only Some when !is_interactive && !no_tools && !no_mcp
+    // (see the connect guard above), so no re-checks are needed here.
     let (mcp_tools, mcp_policy) = if let Some(ref mgr) = mcp_manager {
-        if !is_interactive {
-            for summary in mgr.summaries() {
-                if let Some(ref err) = summary.error {
-                    eprintln!(
-                        "Warning: MCP server '{}' failed to connect: {}",
-                        summary.server, err
-                    );
-                }
+        for summary in mgr.summaries() {
+            if let Some(ref err) = summary.error {
+                eprintln!(
+                    "Warning: MCP server '{}' failed to connect: {}",
+                    summary.server, err
+                );
             }
         }
         (mgr.tools().to_vec(), mgr.deferral_policy())
@@ -546,7 +530,7 @@ pub(crate) async fn bootstrap_session(
         )
     };
 
-    if !args.no_tools && !mcp_tools.is_empty() {
+    if !mcp_tools.is_empty() {
         agent_session.enable_mcp_tools_with_policy(mcp_tools, mcp_policy);
     }
 
@@ -563,8 +547,6 @@ pub(crate) async fn bootstrap_session(
         session: agent_session,
         mcp_manager,
         connect_mcp_in_background: is_interactive && !args.no_tools && !args.no_mcp,
-        is_interactive,
-        cli_mode,
         bench_ledger,
         bench_started_at,
     })
@@ -772,8 +754,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-            assert_eq!(boot.is_interactive, is_interactive);
-            assert_eq!(boot.cli_mode, mode);
             assert!(boot.mcp_manager.is_none());
             assert_eq!(
                 boot.session.inspection_manager.mode().await,

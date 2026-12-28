@@ -16,6 +16,8 @@ use crate::stream::{
 };
 use crate::types::{AssistantMessage, AssistantMessageEvent, Model, StopReason, StreamOptions};
 
+const SSE_OVERFLOW_ERROR: &str = "SSE event exceeded maximum buffer size (16 MiB)";
+
 /// Driver interface bridging provider-specific SSE stream state machines to the shared HTTP driver.
 pub(crate) trait SseStreamStateDriver: Send {
     fn process_sse_event(&mut self, ev: &SseEvent, out: &mut Vec<AssistantMessageEvent>);
@@ -91,7 +93,9 @@ pub(crate) fn flush_events(
 ) {
     sender.record_usage_presence(saw_input_usage, saw_output_usage);
     for ev in events {
-        sender.push(ev);
+        // Sync test/diagnostic path: a full/closed channel drops the event
+        // by design (runtime uses send_drain_cancellable instead).
+        let _ = sender.push(ev);
     }
 }
 
@@ -290,9 +294,7 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
                         events.clear();
                         sse_parser.feed_bytes_into(bytes.as_ref(), &mut events);
                         if sse_parser.has_overflowed() {
-                            state.mark_error(
-                                "SSE event exceeded maximum buffer size (16 MiB)".to_string(),
-                            );
+                            state.mark_error(SSE_OVERFLOW_ERROR.to_string());
                             finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
                             return;
                         }
@@ -319,10 +321,17 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
                         return;
                     }
                     Err(_) => {
-                        state.mark_error(format!(
-                            "Stream read timed out after {} seconds",
-                            chunk_timeout.as_secs()
-                        ));
+                        state.mark_error(if chunk_timeout >= Duration::from_secs(1) {
+                            format!(
+                                "Stream read timed out after {} seconds",
+                                chunk_timeout.as_secs()
+                            )
+                        } else {
+                            format!(
+                                "Stream read timed out after {}ms",
+                                chunk_timeout.as_millis()
+                            )
+                        });
                         finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
                         return;
                     }
@@ -332,17 +341,11 @@ async fn drive_sse_byte_stream_with_timeout<S, B, E, D>(
         }
     }
 
-    if sse_parser.has_overflowed() {
-        state.mark_error("SSE event exceeded maximum buffer size (16 MiB)".to_string());
-        finish_cleared_and_send(state, &mut batch, &sender, cancel).await;
-        return;
-    }
-
     events.clear();
     sse_parser.finish_into(&mut events);
     batch.clear();
     if sse_parser.has_overflowed() {
-        state.mark_error("SSE event exceeded maximum buffer size (16 MiB)".to_string());
+        state.mark_error(SSE_OVERFLOW_ERROR.to_string());
     } else if sse_parser.has_pending_bytes() {
         state.mark_error(state.premature_eof_message().to_string());
     } else {
@@ -371,12 +374,6 @@ mod tests {
     impl StreamChunkError for String {
         fn into_error_message(self) -> String {
             self
-        }
-    }
-
-    impl StreamChunkError for &'static str {
-        fn into_error_message(self) -> String {
-            self.to_string()
         }
     }
 
@@ -736,7 +733,7 @@ mod tests {
         assert!(driver.is_done());
         assert_eq!(
             driver.mark_error_calls,
-            vec!["Stream read timed out after 0 seconds"]
+            vec!["Stream read timed out after 20ms"]
         );
         let err_msg = stream.collect_final_message().await.unwrap();
         assert_eq!(err_msg.stop_reason, StopReason::Error);

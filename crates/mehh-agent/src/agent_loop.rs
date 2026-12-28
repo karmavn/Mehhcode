@@ -39,13 +39,6 @@ pub mod history_counters {
         }
     }
 
-    pub const RECORD_POINTS: &[&str] = &[
-        "loop.current_messages.make_mut",
-        "loop.current_messages.push",
-        "loop.new_messages.push",
-        "loop.agent_end.clone",
-    ];
-
     #[cfg(test)]
     thread_local! {
         static LOCAL_COW_CLONES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -259,6 +252,76 @@ fn restore_pending_messages(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal loop helper forwarding message buffers, error state, hooks, and emitter"
+)]
+async fn finish_loop_with_synthetic_error(
+    current_messages: &mut Arc<Vec<Message>>,
+    new_messages: &mut Vec<Message>,
+    error_msg: AssistantMessage,
+    tool_results: Vec<ToolResultMessage>,
+    turns_completed: usize,
+    config: &AgentLoopConfig,
+    on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    replace_trailing_assistant: bool,
+) -> Vec<Message> {
+    let emit = |event: AgentEvent| {
+        if let Some(ref cb) = on_event {
+            cb(event);
+        }
+    };
+    if replace_trailing_assistant
+        && matches!(current_messages.last(), Some(Message::Assistant(_)))
+    {
+        // The trailing pause_turn assistant is already persisted; appending a
+        // second consecutive assistant message is rejected by strict providers.
+        let trailing = current_messages.last().cloned();
+        let msgs = make_mut_current(current_messages);
+        if let Some(Message::Assistant(slot)) = msgs.last_mut() {
+            *slot = error_msg.clone();
+        }
+        // Mirror the tail_replacement sync guard: only rewrite new_messages
+        // when its tail is still the same message we just replaced.
+        if new_messages.last().is_some_and(|n| Some(n) == trailing.as_ref()) {
+            if let Some(Message::Assistant(slot)) = new_messages.last_mut() {
+                *slot = error_msg.clone();
+            }
+        }
+    } else {
+        push_msg(
+            make_mut_current(current_messages),
+            Message::Assistant(error_msg.clone()),
+        );
+        push_msg(new_messages, Message::Assistant(error_msg.clone()));
+        emit(AgentEvent::MessageStart {
+            message: Message::Assistant(error_msg.clone()),
+        });
+        emit(AgentEvent::MessageEnd {
+            message: Message::Assistant(error_msg.clone()),
+        });
+    }
+    if let Some(ref hook) = config.finish_turn {
+        let turn_ctx = crate::types::AgentTurnContext {
+            turn_index: turns_completed,
+            messages: Arc::clone(current_messages),
+            assistant_message: error_msg.clone(),
+            tool_results: tool_results.clone(),
+        };
+        let _ = hook(turn_ctx, config.cancel.clone()).await;
+    }
+    emit(AgentEvent::TurnEnd {
+        message: error_msg,
+        tool_results,
+    });
+    if on_event.is_some() {
+        emit(AgentEvent::AgentEnd {
+            messages: clone_new_for_agent_end(new_messages),
+        });
+    }
+    std::mem::take(new_messages)
+}
+
 pub async fn run_agent_loop(
     prompts: Vec<Message>,
     history: Vec<Message>,
@@ -271,14 +334,27 @@ pub async fn run_agent_loop(
         }
     };
 
-    let static_tool_defs: Arc<[ToolDefinition]> = config.cached_tool_defs.clone().unwrap_or_else(|| {
-        config
+    // A caller-supplied cache is only trusted when its names line up
+    // positionally with `config.tools`; a same-length tool swap with a stale
+    // cache would otherwise send the old schemas to the model. Contract:
+    // same-name tools are assumed to carry the same schema — callers that
+    // change a tool's schema must also refresh/drop `cached_tool_defs`.
+    let cache_matches = |defs: &[ToolDefinition]| {
+        defs.len() == config.tools.len()
+            && defs
+                .iter()
+                .zip(config.tools.iter())
+                .all(|(d, t)| d.name == t.name())
+    };
+    let static_tool_defs: Arc<[ToolDefinition]> = match &config.cached_tool_defs {
+        Some(defs) if cache_matches(defs) => Arc::clone(defs),
+        _ => config
             .tools
             .iter()
             .map(|t| tool_to_definition(t.as_ref()))
             .collect::<Vec<_>>()
-            .into()
-    });
+            .into(),
+    };
 
     let mut current_messages = Arc::new(history);
     let mut new_messages: Vec<Message> = Vec::new();
@@ -297,7 +373,6 @@ pub async fn run_agent_loop(
             emit(AgentEvent::MessageEnd {
                 message: prompt.clone(),
             });
-            push_msg(make_mut_current(&mut current_messages), prompt.clone());
             push_msg(&mut new_messages, prompt);
         }
         if on_event.is_some() {
@@ -481,7 +556,11 @@ pub async fn run_agent_loop(
                             active_tools = tools;
                             tools_overridden = true;
                         }
-                    } else if let Some(tail_msg) = update.tail_replacement {
+                    }
+                    // Apply tail_replacement even when context is also set;
+                    // silently dropping it (old `else if`) diverged the
+                    // persisted history from the hook's intent.
+                    if let Some(tail_msg) = update.tail_replacement {
                         let messages = make_mut_current(&mut current_messages);
                         if let Some(last_cur) = messages.last_mut() {
                             let sync_new = new_messages.last().is_some_and(|n| n == last_cur);
@@ -506,15 +585,6 @@ pub async fn run_agent_loop(
                         current_thinking_level = tl;
                     }
                 }
-                if config.cancel.is_cancelled() {
-                    new_messages.truncate(drained_new_len);
-                    restore_pending_messages(
-                        &mut drained_user_messages,
-                        &config.steering_queue,
-                        &config.follow_up_queue,
-                    );
-                    break 'outer;
-                }
             }
 
             if config.cancel.is_cancelled() {
@@ -526,6 +596,47 @@ pub async fn run_agent_loop(
                 );
                 break 'outer;
             }
+            // Refresh drained clones through transform_context/prepare_request:
+            // listeners must see the messages actually sent to the model, not
+            // the pre-hook copies captured at drain time.
+            let drained_emit_messages = {
+                let count = drained_emit_messages.len();
+                let same_kind = |a: &Message, b: &Message| {
+                    matches!(
+                        (a, b),
+                        (Message::System(_), Message::System(_))
+                            | (Message::User(_), Message::User(_))
+                            | (Message::Assistant(_), Message::Assistant(_))
+                            | (Message::ToolResult(_), Message::ToolResult(_))
+                    )
+                };
+                let timestamp_of = |m: &Message| match m {
+                    Message::System(s) => s.timestamp,
+                    Message::User(u) => u.timestamp,
+                    Message::Assistant(a) => a.timestamp,
+                    Message::ToolResult(t) => t.timestamp,
+                };
+                // Positional tail alignment is only trusted when variants line
+                // up and timestamps match; the final position may differ in
+                // timestamp because tail_replacement legitimately creates a
+                // fresh message for the tail.
+                let aligned = count > 0
+                    && current_messages.len() >= count
+                    && current_messages[current_messages.len() - count..]
+                        .iter()
+                        .zip(drained_emit_messages.iter())
+                        .enumerate()
+                        .all(|(idx, (cur, drained))| {
+                            same_kind(cur, drained)
+                                && (timestamp_of(cur) == timestamp_of(drained)
+                                    || idx + 1 == count)
+                        });
+                if aligned {
+                    current_messages[current_messages.len() - count..].to_vec()
+                } else {
+                    drained_emit_messages
+                }
+            };
             for msg in drained_emit_messages {
                 emit(AgentEvent::MessageStart {
                     message: msg.clone(),
@@ -560,7 +671,6 @@ pub async fn run_agent_loop(
             push_msg(&mut new_messages, Message::Assistant(assistant_message.clone()));
 
             if assistant_message.stop_reason.is_terminal_failure() {
-                drop(spec_pool);
                 if let Some(ref hook) = config.finish_turn {
                     let turn_ctx = crate::types::AgentTurnContext {
                         turn_index: turns_completed,
@@ -597,7 +707,6 @@ pub async fn run_agent_loop(
             if !tool_calls.is_empty() {
                 consecutive_pause_turns = 0;
                 if is_truncated_tool_turn {
-                    drop(spec_pool);
                     let batch = fail_truncated_tool_calls(&tool_calls, &on_event);
                     let msgs_mut = make_mut_current(&mut current_messages);
                     for tr in &batch {
@@ -612,36 +721,17 @@ pub async fn run_agent_loop(
                         error_msg.error_message = Some(format!(
                             "Tool call arguments were truncated {consecutive_truncated_turns} consecutive times at the output token limit; stopping to avoid an unbounded retry loop."
                         ));
-                        push_msg(
-                            make_mut_current(&mut current_messages),
-                            Message::Assistant(error_msg.clone()),
-                        );
-                        push_msg(&mut new_messages, Message::Assistant(error_msg.clone()));
-                        emit(AgentEvent::MessageStart {
-                            message: Message::Assistant(error_msg.clone()),
-                        });
-                        emit(AgentEvent::MessageEnd {
-                            message: Message::Assistant(error_msg.clone()),
-                        });
-                        if let Some(ref hook) = config.finish_turn {
-                            let turn_ctx = crate::types::AgentTurnContext {
-                                turn_index: turns_completed,
-                                messages: Arc::clone(&current_messages),
-                                assistant_message: error_msg.clone(),
-                                tool_results: tool_results.clone(),
-                            };
-                            let _ = hook(turn_ctx, config.cancel.clone()).await;
-                        }
-                        emit(AgentEvent::TurnEnd {
-                            message: error_msg,
+                        return finish_loop_with_synthetic_error(
+                            &mut current_messages,
+                            &mut new_messages,
+                            error_msg,
                             tool_results,
-                        });
-                        if on_event.is_some() {
-                            emit(AgentEvent::AgentEnd {
-                                messages: clone_new_for_agent_end(&new_messages),
-                            });
-                        }
-                        return new_messages;
+                            turns_completed,
+                            &config,
+                            &on_event,
+                            false,
+                        )
+                        .await;
                     }
 
                     has_more_tool_calls = true;
@@ -676,36 +766,17 @@ pub async fn run_agent_loop(
                     error_msg.error_message = Some(format!(
                         "Provider returned pause_turn {consecutive_pause_turns} consecutive times without tool execution; stopping to avoid an unbounded loop."
                     ));
-                    push_msg(
-                        make_mut_current(&mut current_messages),
-                        Message::Assistant(error_msg.clone()),
-                    );
-                    push_msg(&mut new_messages, Message::Assistant(error_msg.clone()));
-                    emit(AgentEvent::MessageStart {
-                        message: Message::Assistant(error_msg.clone()),
-                    });
-                    emit(AgentEvent::MessageEnd {
-                        message: Message::Assistant(error_msg.clone()),
-                    });
-                    if let Some(ref hook) = config.finish_turn {
-                        let turn_ctx = crate::types::AgentTurnContext {
-                            turn_index: turns_completed,
-                            messages: Arc::clone(&current_messages),
-                            assistant_message: error_msg.clone(),
-                            tool_results: tool_results.clone(),
-                        };
-                        let _ = hook(turn_ctx, config.cancel.clone()).await;
-                    }
-                    emit(AgentEvent::TurnEnd {
-                        message: error_msg,
+                    return finish_loop_with_synthetic_error(
+                        &mut current_messages,
+                        &mut new_messages,
+                        error_msg,
                         tool_results,
-                    });
-                    if on_event.is_some() {
-                        emit(AgentEvent::AgentEnd {
-                            messages: clone_new_for_agent_end(&new_messages),
-                        });
-                    }
-                    return new_messages;
+                        turns_completed,
+                        &config,
+                        &on_event,
+                        true,
+                    )
+                    .await;
                 }
                 has_more_tool_calls = true;
             } else {
@@ -769,7 +840,6 @@ pub async fn run_agent_loop(
             }
             if (has_more_tool_calls || !pending_messages.is_empty())
                 && !config.cancel.is_cancelled()
-                && !config.max_turns.is_some_and(|cap| turns_completed >= cap)
             {
                 emit(AgentEvent::TurnStart);
                 turn_open = true;
@@ -783,9 +853,7 @@ pub async fn run_agent_loop(
                 .into_iter()
                 .map(|m| (PendingSource::FollowUp, m))
                 .collect();
-            if config.cancel.is_cancelled()
-                || config.max_turns.is_some_and(|cap| turns_completed >= cap)
-            {
+            if config.cancel.is_cancelled() {
                 break 'outer;
             }
             emit(AgentEvent::TurnStart);
@@ -840,13 +908,10 @@ enum SpeculativeOutcome {
 }
 
 struct SpeculativeEntry {
-    id: String,
-    name: String,
-    arguments: serde_json::Map<String, serde_json::Value>,
     approval: crate::types::SpeculativeApproval,
     cancel: CancellationToken,
     consumed: bool,
-    outcome: Option<SpeculativeOutcome>,
+    outcome: SpeculativeOutcome,
 }
 
 impl Drop for SpeculativeEntry {
@@ -913,18 +978,18 @@ impl SpeculativePool {
                 .filter(|tc| counts.get(tc.id.as_str()) == Some(&1))
                 .map(|tc| (tc.id.as_str(), (tc.name.as_str(), &tc.arguments)))
                 .collect();
-        let mut dropped: Vec<String> = Vec::new();
+        let mut any_dropped = false;
         self.metas.retain(|id, (name, arguments, _approval, cancel)| {
             let matched = keep
                 .get(id.as_str())
                 .is_some_and(|(n, a)| *n == name.as_str() && *a == arguments);
             if !matched {
                 cancel.cancel();
-                dropped.push(id.clone());
+                any_dropped = true;
             }
             matched
         });
-        if !dropped.is_empty() {
+        if any_dropped {
             self.in_flight.retain(|(id, _)| self.metas.contains_key(id));
             self.ready.retain(|id, _| self.metas.contains_key(id));
         }
@@ -1027,7 +1092,7 @@ fn maybe_spawn_speculative(
     }
 
     let approval = if let Some(ref hook) = config.can_speculate_tool_call {
-        match hook(tc, &validated_args, Some(true)) {
+        match hook(tc, &validated_args) {
             Some(a) => a,
             None => return,
         }
@@ -1092,13 +1157,10 @@ fn pop_matching_speculative(
     };
     if name == tc.name && arguments == tc.arguments {
         Some(SpeculativeEntry {
-            id: tc.id.clone(),
-            name,
-            arguments,
             approval,
             cancel,
             consumed: false,
-            outcome: Some(outcome),
+            outcome,
         })
     } else {
         cancel.cancel();
@@ -1137,9 +1199,17 @@ async fn stream_assistant_response(
     };
 
     let owned_tool_defs: Vec<ToolDefinition>;
+    let names_match = |defs: &[ToolDefinition]| {
+        tools
+            .iter()
+            .zip(defs.iter())
+            .all(|(t, d)| t.name() == d.name)
+    };
     let tool_defs_slice: Option<&[ToolDefinition]> = match static_tool_defs {
-        Some(base) if tools.len() == base.len() => (!base.is_empty()).then_some(base),
-        Some(base) if tools.len() > base.len() => {
+        Some(base) if tools.len() == base.len() && names_match(base) => {
+            (!base.is_empty()).then_some(base)
+        }
+        Some(base) if tools.len() > base.len() && names_match(base) => {
             let mut defs = Vec::with_capacity(tools.len());
             defs.extend_from_slice(base);
             for t in &tools[base.len()..] {
@@ -1184,9 +1254,7 @@ async fn stream_assistant_response(
             let mut next_fut = std::pin::pin!(stream.next());
             futures::future::poll_fn(|cx| {
                 spec_pool.poll_in_flight(cx);
-                let res = std::future::Future::poll(next_fut.as_mut(), cx);
-                spec_pool.poll_in_flight(cx);
-                res
+                std::future::Future::poll(next_fut.as_mut(), cx)
             })
             .await
         };
@@ -1360,11 +1428,12 @@ struct SingleToolOutcome {
     terminate: bool,
 }
 
-fn aborted_tool_outcome(
+fn synthetic_error_outcome(
     tool_call: &ToolCall,
+    result: AgentToolResult,
+    terminate: bool,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
 ) -> SingleToolOutcome {
-    let result = AgentToolResult::text("Operation aborted");
     if let Some(ref cb) = on_event {
         cb(AgentEvent::ToolExecutionEnd {
             tool_call_id: tool_call.id.clone(),
@@ -1385,8 +1454,20 @@ fn aborted_tool_outcome(
             duration_ms: None,
             usage: None,
         },
-        terminate: false,
+        terminate,
     }
+}
+
+fn aborted_tool_outcome(
+    tool_call: &ToolCall,
+    on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+) -> SingleToolOutcome {
+    synthetic_error_outcome(
+        tool_call,
+        AgentToolResult::text("Operation aborted"),
+        false,
+        on_event,
+    )
 }
 
 fn find_tool_with_index<'a>(
@@ -1410,7 +1491,7 @@ async fn execute_single_tool(
     tools: &[Arc<dyn AgentTool>],
     tool_index: Option<&HashMap<&str, usize>>,
     static_tool_defs: Option<&[ToolDefinition]>,
-    shared_messages: Option<&Arc<Vec<Message>>>,
+    shared_messages: &Arc<Vec<Message>>,
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
     spec_entry: Option<SpeculativeEntry>,
@@ -1430,75 +1511,33 @@ async fn execute_single_tool(
         Some(found) => found,
         None => {
             drop(spec_entry);
-            let res = AgentToolResult::text(format!("Tool {} not found", tool_call.name));
-            emit(AgentEvent::ToolExecutionEnd {
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                result: res.clone(),
-                is_error: true,
-                duration_ms: None,
-            });
-            return SingleToolOutcome {
-                tool_result_message: ToolResultMessage {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: res.content,
-                    details: res.details,
-                    is_error: true,
-                    timestamp: now_ms(),
-                    duration_ms: None,
-                    usage: None,
-                },
-                terminate: false,
-            };
+            return synthetic_error_outcome(
+                tool_call,
+                AgentToolResult::text(format!("Tool {} not found", tool_call.name)),
+                false,
+                on_event,
+            );
         }
     };
 
-    let owned_def;
-    let tool_def = match static_tool_defs.and_then(|defs| {
-        defs.get(tool_idx)
-            .filter(|d| d.name == tool.name())
-            .or_else(|| defs.iter().find(|d| d.name == tool.name()))
-    }) {
-        Some(d) => d,
-        None => {
-            owned_def = tool_to_definition(tool.as_ref());
-            &owned_def
-        }
-    };
+    let mut owned_def = None;
+    let tool_def = find_tool_def(tool, tool_idx, static_tool_defs, &mut owned_def);
     let mut validated_args = match mehh_ai::validation::validate_tool_arguments(tool_def, tool_call) {
         Ok(args) => args,
         Err(err_msg) => {
             drop(spec_entry);
-            let res = AgentToolResult::text(err_msg);
-            emit(AgentEvent::ToolExecutionEnd {
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                result: res.clone(),
-                is_error: true,
-                duration_ms: None,
-            });
-            return SingleToolOutcome {
-                tool_result_message: ToolResultMessage {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: res.content,
-                    details: res.details,
-                    is_error: true,
-                    timestamp: now_ms(),
-                    duration_ms: None,
-                    usage: None,
-                },
-                terminate: false,
-            };
+            return synthetic_error_outcome(
+                tool_call,
+                AgentToolResult::text(err_msg),
+                false,
+                on_event,
+            );
         }
     };
     crate::types::strip_inspected_target_args(&mut validated_args);
 
     let make_agent_context = || crate::types::AgentContext {
-        messages: shared_messages
-            .map(Arc::clone)
-            .unwrap_or_else(|| Arc::new(Vec::new())),
+        messages: Arc::clone(shared_messages),
         tools: Some(tools.to_vec()),
     };
     let mut reusable_agent_ctx: Option<crate::types::AgentContext> = None;
@@ -1528,26 +1567,7 @@ async fn execute_single_tool(
                 .unwrap_or_else(|| "Tool execution was blocked".to_string());
             let mut res = AgentToolResult::text(reason);
             res.details = before_res.details;
-            emit(AgentEvent::ToolExecutionEnd {
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                result: res.clone(),
-                is_error: true,
-                duration_ms: None,
-            });
-            return SingleToolOutcome {
-                tool_result_message: ToolResultMessage {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: res.content,
-                    details: res.details,
-                    is_error: true,
-                    timestamp: now_ms(),
-                    duration_ms: None,
-                    usage: None,
-                },
-                terminate: before_res.terminate,
-            };
+            return synthetic_error_outcome(tool_call, res, before_res.terminate, on_event);
         }
         if before_res.terminate {
             terminate = true;
@@ -1561,49 +1581,48 @@ async fn execute_single_tool(
         return aborted_tool_outcome(tool_call, on_event);
     }
 
-    let on_update_cb: Option<AgentToolUpdateCallback> = if on_event.is_some() {
-        let on_event_clone = on_event.clone();
-        let tc_id = tool_call.id.clone();
-        let tc_name = tool_call.name.clone();
-        let tc_args = tool_call.arguments.clone();
-        Some(Arc::new(move |partial: AgentToolResult| {
-            if let Some(ref cb) = on_event_clone {
-                cb(AgentEvent::ToolExecutionUpdate {
-                    tool_call_id: tc_id.clone(),
-                    tool_name: tc_name.clone(),
-                    args: tc_args.clone(),
-                    partial_result: partial,
-                });
-            }
-        }))
-    } else {
-        None
-    };
-
     // Capture clean arguments for `after_tool_call` before binding internal
     // canonical target paths for `tool.execute`.
     let args_for_after = config.after_tool_call.as_ref().map(|_| validated_args.clone());
     let mut used_speculative = None;
     if let Some(mut entry) = spec_entry {
-        if entry.id == tool_call.id
-            && entry.name == tool_call.name
-            && entry.arguments == tool_call.arguments
-            && entry.approval.approved_path == approved_path
+        if entry.approval.approved_path == approved_path
             && entry.approval.approved_paths == approved_paths
         {
-            if let Some(outcome) = entry.outcome.take() {
-                let (res, dur) = match outcome {
-                    SpeculativeOutcome::Ready(pair) => pair,
-                    SpeculativeOutcome::Pending(fut) => fut.await,
-                };
-                entry.consumed = true;
-                used_speculative = Some((res, Some(dur)));
-            }
+            // Placeholder is never read: `entry` drops right after this block.
+            let outcome = std::mem::replace(
+                &mut entry.outcome,
+                SpeculativeOutcome::Ready((Err(String::new()), 0)),
+            );
+            let (res, dur) = match outcome {
+                SpeculativeOutcome::Ready(pair) => pair,
+                SpeculativeOutcome::Pending(fut) => fut.await,
+            };
+            entry.consumed = true;
+            used_speculative = Some((res, Some(dur)));
         }
     }
     let (exec_res, duration_ms) = match used_speculative {
         Some(pair) => pair,
         None => {
+            let on_update_cb: Option<AgentToolUpdateCallback> = if on_event.is_some() {
+                let on_event_clone = on_event.clone();
+                let tc_id = tool_call.id.clone();
+                let tc_name = tool_call.name.clone();
+                let tc_args = tool_call.arguments.clone();
+                Some(Arc::new(move |partial: AgentToolResult| {
+                    if let Some(ref cb) = on_event_clone {
+                        cb(AgentEvent::ToolExecutionUpdate {
+                            tool_call_id: tc_id.clone(),
+                            tool_name: tc_name.clone(),
+                            args: tc_args.clone(),
+                            partial_result: partial,
+                        });
+                    }
+                }))
+            } else {
+                None
+            };
             let sched_policy = tool.scheduling_policy(&validated_args);
             let permit_res = config
                 .read_limits
@@ -1705,9 +1724,9 @@ async fn execute_single_tool(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_tool_calls_sequential(
+async fn run_one_tool_call(
     assistant_message: &AssistantMessage,
-    tool_calls: &[ToolCall],
+    tc: &ToolCall,
     tools: &[Arc<dyn AgentTool>],
     tool_index: Option<&HashMap<&str, usize>>,
     static_tool_defs: Option<&[ToolDefinition]>,
@@ -1722,78 +1741,49 @@ async fn execute_tool_calls_sequential(
         }
     };
 
-    let mut outcomes = Vec::new();
-    let mut messages = Vec::new();
-    let shared_messages = (config.before_tool_call.is_some() || config.after_tool_call.is_some())
-        .then(|| Arc::clone(current_messages));
-
-    for (idx, tc) in tool_calls.iter().enumerate() {
-        if config.cancel.is_cancelled() {
-            let remaining = emit_synthetic_tool_errors(
-                &tool_calls[idx..],
-                |_| "Tool call aborted because operation was cancelled".to_string(),
-                on_event,
-            );
-            messages.extend(remaining);
-            break;
-        }
-
-        let spec_entry = pop_matching_speculative(spec_pool.as_deref_mut(), tc);
-        // Later speculative futures would sit unpolled (holding permits)
-        // while this call executes; a fresh permit wait could deadlock.
-        if let Some(pool) = spec_pool.as_deref_mut() {
-            pool.discard_all();
-        }
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tc.id.clone(),
-            tool_name: tc.name.clone(),
-            args: tc.arguments.clone(),
-        });
-
-        let outcome = execute_single_tool(
-            assistant_message,
-            tc,
-            tools,
-            tool_index,
-            static_tool_defs,
-            shared_messages.as_ref(),
-            config,
+    if config.cancel.is_cancelled() {
+        let remaining = emit_synthetic_tool_errors(
+            std::slice::from_ref(tc),
+            |_| "Tool call aborted because operation was cancelled".to_string(),
             on_event,
-            spec_entry,
-        )
-        .await;
-
-        emit(AgentEvent::MessageStart {
-            message: Message::ToolResult(outcome.tool_result_message.clone()),
-        });
-        emit(AgentEvent::MessageEnd {
-            message: Message::ToolResult(outcome.tool_result_message.clone()),
-        });
-
-        let should_terminate = outcome.terminate;
-        messages.push(outcome.tool_result_message.clone());
-        outcomes.push(outcome);
-
-        if should_terminate || config.cancel.is_cancelled() {
-            if idx + 1 < tool_calls.len() {
-                let reason = if should_terminate {
-                    "Tool call skipped because a previous tool terminated the turn"
-                } else {
-                    "Tool call aborted because operation was cancelled"
-                };
-                let remaining = emit_synthetic_tool_errors(
-                    &tool_calls[idx + 1..],
-                    |_| reason.to_string(),
-                    on_event,
-                );
-                messages.extend(remaining);
-            }
-            break;
-        }
+        );
+        return (remaining, false);
     }
 
-    let terminate = outcomes.iter().any(|o| o.terminate);
-    (messages, terminate)
+    let spec_entry = pop_matching_speculative(spec_pool.as_deref_mut(), tc);
+    // Later speculative futures would sit unpolled (holding permits)
+    // while this call executes; a fresh permit wait could deadlock.
+    if let Some(pool) = spec_pool {
+        pool.discard_all();
+    }
+    emit(AgentEvent::ToolExecutionStart {
+        tool_call_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+        args: tc.arguments.clone(),
+    });
+
+    let outcome = execute_single_tool(
+        assistant_message,
+        tc,
+        tools,
+        tool_index,
+        static_tool_defs,
+        current_messages,
+        config,
+        on_event,
+        spec_entry,
+    )
+    .await;
+
+    emit(AgentEvent::MessageStart {
+        message: Message::ToolResult(outcome.tool_result_message.clone()),
+    });
+    emit(AgentEvent::MessageEnd {
+        message: Message::ToolResult(outcome.tool_result_message.clone()),
+    });
+
+    let terminate = outcome.terminate;
+    (vec![outcome.tool_result_message], terminate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1832,8 +1822,6 @@ async fn execute_tool_calls_parallel(
         });
     }
 
-    let shared_messages = (config.before_tool_call.is_some() || config.after_tool_call.is_some())
-        .then(|| Arc::clone(current_messages));
     let futures = tool_calls.iter().zip(spec_entries).map(|(tc, spec_entry)| {
         execute_single_tool(
             assistant_message,
@@ -1841,7 +1829,7 @@ async fn execute_tool_calls_parallel(
             tools,
             tool_index,
             static_tool_defs,
-            shared_messages.as_ref(),
+            current_messages,
             config,
             on_event,
             spec_entry,
@@ -1851,17 +1839,18 @@ async fn execute_tool_calls_parallel(
     let outcomes = futures::future::join_all(futures).await;
 
     let mut messages = Vec::new();
-    for outcome in &outcomes {
+    let mut terminate = false;
+    for outcome in outcomes {
+        terminate |= outcome.terminate;
         emit(AgentEvent::MessageStart {
             message: Message::ToolResult(outcome.tool_result_message.clone()),
         });
         emit(AgentEvent::MessageEnd {
             message: Message::ToolResult(outcome.tool_result_message.clone()),
         });
-        messages.push(outcome.tool_result_message.clone());
+        messages.push(outcome.tool_result_message);
     }
 
-    let terminate = outcomes.iter().any(|o| o.terminate);
     (messages, terminate)
 }
 
@@ -1920,9 +1909,9 @@ async fn execute_tool_calls(
         let (batch, batch_terminate, next_idx) =
             if is_tool_sequential(&tool_calls[idx], tools, tool_index, static_tool_defs) {
                 let next_idx = idx + 1;
-                let (batch, batch_terminate) = execute_tool_calls_sequential(
+                let (batch, batch_terminate) = run_one_tool_call(
                     assistant_message,
-                    &tool_calls[idx..next_idx],
+                    &tool_calls[idx],
                     tools,
                     tool_index,
                     static_tool_defs,
@@ -1938,9 +1927,9 @@ async fn execute_tool_calls(
                     .find(|&i| is_tool_sequential(&tool_calls[i], tools, tool_index, static_tool_defs))
                     .unwrap_or(tool_calls.len());
                 let (batch, batch_terminate) = if end - idx == 1 {
-                    execute_tool_calls_sequential(
+                    run_one_tool_call(
                         assistant_message,
-                        &tool_calls[idx..end],
+                        &tool_calls[idx],
                         tools,
                         tool_index,
                         static_tool_defs,

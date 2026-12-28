@@ -23,12 +23,6 @@ pub fn select_elements<'a>(html: &'a Html, css: &str) -> Result<Vec<ElementRef<'
     Ok(html.select(&selector).collect())
 }
 
-/// The first element matching `css`.
-pub fn select_one<'a>(html: &'a Html, css: &str) -> Result<Option<ElementRef<'a>>, EngineError> {
-    let selector = selector(css)?;
-    Ok(html.select(&selector).next())
-}
-
 /// The first child of `root` matching `css`.
 pub fn child<'a>(root: ElementRef<'a>, css: &str) -> Option<ElementRef<'a>> {
     let selector = Selector::parse(css).ok()?;
@@ -485,18 +479,6 @@ pub fn locale_language(locale: &str) -> String {
         .to_lowercase()
 }
 
-/// The region part of a SearXNG locale ("ja-JP" -> "jp"), "all" when unset.
-pub fn locale_region(locale: &str) -> String {
-    let locale = locale.trim();
-    if locale.is_empty() || locale == "all" || locale == "auto" {
-        return "all".to_string();
-    }
-    match locale.split(['-', '_']).nth(1) {
-        Some(region) => region.to_lowercase(),
-        None => "all".to_string(),
-    }
-}
-
 /// Parse the language pair and payload used by SearXNG's online-dictionary
 /// processors (for example `en-de hello` or `english-german hallo`).
 /// Unknown language identifiers and queries without a payload are rejected.
@@ -651,20 +633,8 @@ fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> String {
     }
 }
 
-/// Unwrap the `url=` parameter of a redirect link (Bing News apiclick).
 pub fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
-}
-
-pub fn unwrap_url_parameter(link: &str) -> String {
-    let Some(index) = link.find("url=") else {
-        return link.to_string();
-    };
-    let encoded = link[index + 4..].split('&').next().unwrap_or_default();
-    match percent_encoding::percent_decode_str(encoded).decode_utf8() {
-        Ok(decoded) => decoded.to_string(),
-        Err(_) => link.to_string(),
-    }
 }
 
 #[cfg(test)]

@@ -616,11 +616,6 @@ impl PageReader {
             .await
     }
 
-    /// Whether an external page renderer command is configured on this reader.
-    pub fn has_renderer(&self) -> bool {
-        !self.renderer_command.is_empty()
-    }
-
     /// Read a language variant. The same preference must be used when paging.
     pub async fn read_with_language(
         &self,

@@ -764,7 +764,6 @@ pub(crate) async fn handle_non_approval_selector_key_with_mcp(
                             &session.cwd,
                             active_dir.as_deref(),
                             &session.path_policy(),
-                            session.trusted,
                         )
                         .await
                         {

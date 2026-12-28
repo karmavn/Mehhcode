@@ -137,11 +137,19 @@ impl LlmProvider for AnthropicProvider {
 fn anthropic_messages_url(base_url: &str) -> String {
     const DEFAULT_BASE: &str = "https://api.anthropic.com/v1";
     let path = crate::http_safety::normalized_endpoint_path(base_url, DEFAULT_BASE);
-    // Only a final `/messages` segment means the endpoint is already complete.
-    // A base like `/messages-proxy/v1` must still get `/v1/messages` appended.
-    let extra: &[&str] = if path.rsplit('/').next() == Some("messages") {
+    let final_segment = path.rsplit('/').next().unwrap_or("");
+    let is_version_like = final_segment.len() >= 2
+        && final_segment.starts_with('v')
+        && final_segment[1..].bytes().all(|b| b.is_ascii_digit());
+    // Only a version-like final segment (e.g. /v2) suppresses the implicit
+    // /v1: https://gateway.example/v2 -> /v2/messages, not /v2/v1/messages.
+    // Unversioned prefixes (/proxy, /anthropic) keep the historical
+    // /v1/messages append, as does a bare host. A base like
+    // `/messages-proxy/v1` still gets `/messages` appended via the
+    // ends_with("/v1") arm.
+    let extra: &[&str] = if final_segment == "messages" {
         &[]
-    } else if path.ends_with("/v1") {
+    } else if is_version_like {
         &["messages"]
     } else {
         &["v1", "messages"]
@@ -868,12 +876,33 @@ fn build_anthropic_messages(
 
                 // Anthropic requires `tool_result` blocks at the start of their own user turn,
                 // never appended after text/image blocks of a preceding user message.
+                // If a user message immediately precedes (e.g. steering),
+                // merge into it with tool_results prepended instead of
+                // emitting two consecutive "role": "user" entries.
                 let mut combined_user_blocks = tool_results;
                 combined_user_blocks.extend(error_images);
-                messages.push(serde_json::json!({
-                    "role": "user",
-                    "content": combined_user_blocks,
-                }));
+                let merged = match messages.last_mut() {
+                    Some(last)
+                        if last.get("role").and_then(|r| r.as_str()) == Some("user") =>
+                    {
+                        match last.get_mut("content").and_then(|c| c.as_array_mut()) {
+                            Some(content) => {
+                                let mut merged_blocks = std::mem::take(&mut combined_user_blocks);
+                                merged_blocks.append(content);
+                                *content = merged_blocks;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if !merged {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": combined_user_blocks,
+                    }));
+                }
             }
             Message::Assistant(a) => {
                 has_seen_non_system = true;
@@ -2036,8 +2065,8 @@ impl AnthropicStreamState {
         if self.cache_write_1h > 0 {
             let w1h = self.cache_write_1h;
             let w5m = self.output.usage.cache_write.saturating_sub(w1h);
-            let input_rate = crate::types::sanitize_cost_rate(self.model.cost.input);
-            let cw_rate = crate::types::sanitize_cost_rate(self.model.cost.cache_write);
+            let input_rate = crate::types::finite_non_neg_or_zero(self.model.cost.input);
+            let cw_rate = crate::types::finite_non_neg_or_zero(self.model.cost.cache_write);
             let per_tok_1h = if input_rate > 0.0 {
                 (input_rate / 1_000_000.0) * 2.0
             } else {

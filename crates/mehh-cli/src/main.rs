@@ -22,25 +22,39 @@ pub use mehh_cli::{parse_cli_mode, should_run_interactive, suggest_closest, CliA
 mod bench_summary;
 mod bootstrap;
 
-/// `todo`, `context_prune`, `session_search`, `memory_skill`, and `subagent`
-/// are added after tool selection, so they must never reach `select_coding_tools`
-/// (which only knows built-in tools).
+/// Meta-tools added after built-in tool selection; they must never reach
+/// `select_coding_tools_with_options` (which only knows built-in tools).
+/// Keep in sync with the meta pushes in `bootstrap::configure_cli_tools_and_flags`.
+pub(crate) const META_TOOL_NAMES: &[&str] = &[
+    "todo",
+    "context_prune",
+    "session_search",
+    "memory_skill",
+    "load_skill",
+    "subagent",
+];
+
+/// True when the CLI args explicitly select the faux test provider/model.
+pub(crate) fn args_is_faux(args: &CliArgs) -> bool {
+    args.provider
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("faux"))
+        || args
+            .model
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("faux") || m.eq_ignore_ascii_case("faux-1"))
+}
+
 fn parse_tool_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(|t| t.trim().to_string())
-        .filter(|t| {
-            !t.is_empty()
-                && !matches!(
-                    t.as_str(),
-                    "todo" | "context_prune" | "session_search" | "memory_skill" | "subagent"
-                )
-        })
+        .filter(|t| !t.is_empty() && !META_TOOL_NAMES.contains(&t.as_str()))
         .collect()
 }
 
 #[cfg(test)]
-pub fn resolve_cli_tools(
+pub(crate) fn resolve_cli_tools(
     args: &CliArgs,
     cwd: PathBuf,
 ) -> anyhow::Result<Vec<Arc<dyn mehh_agent::AgentTool>>> {
@@ -48,7 +62,7 @@ pub fn resolve_cli_tools(
 }
 
 #[cfg(test)]
-pub fn resolve_cli_tools_with_web(
+pub(crate) fn resolve_cli_tools_with_web(
     args: &CliArgs,
     cwd: PathBuf,
     web: mehh_tools::WebConfig,
@@ -63,7 +77,7 @@ pub fn resolve_cli_tools_with_web(
 
 /// Variant of [`resolve_cli_tools_with_web`] sharing an externally managed [`EditUndoStore`].
 #[cfg(test)]
-pub fn resolve_cli_tools_with_web_and_undo(
+pub(crate) fn resolve_cli_tools_with_web_and_undo(
     args: &CliArgs,
     cwd: PathBuf,
     web: mehh_tools::WebConfig,
@@ -81,7 +95,7 @@ pub fn resolve_cli_tools_with_web_and_undo(
 }
 
 /// Resolves built-in CLI tools using explicit sandbox, path-policy, web, and undo runtime options.
-pub fn resolve_cli_tools_with_options(
+pub(crate) fn resolve_cli_tools_with_options(
     args: &CliArgs,
     cwd: PathBuf,
     options: mehh_tools::ToolRuntimeOptions,
@@ -99,7 +113,7 @@ pub fn resolve_cli_tools_with_options(
 }
 
 /// Attaches `subagent` without widening the parent session's `--tools` or `--exclude-tools` filter.
-pub fn configure_cli_subagent(
+pub(crate) fn configure_cli_subagent(
     args: &CliArgs,
     cwd: &Path,
     agent_session: &mut AgentSession,
@@ -150,7 +164,7 @@ pub fn configure_cli_subagent(
 }
 
 
-pub fn handle_export(
+pub(crate) fn handle_export(
     input_file: &Path,
     output_file: Option<&Path>,
     cwd: &Path,
@@ -163,7 +177,7 @@ pub fn handle_export(
     Ok(())
 }
 
-pub fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
+pub(crate) fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
     match s.trim().to_ascii_lowercase().as_str() {
         "off" => Ok(ThinkingLevel::Off),
         "minimal" => Ok(ThinkingLevel::Minimal),
@@ -191,27 +205,18 @@ pub fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
     }
 }
 
-/// Returns the request format used for a provider's API.
-pub fn api_for_provider(provider: &str) -> &'static str {
-    mehh_coding_agent::models_config::default_api_for_provider(provider)
-}
-
 /// Returns the default base URL for a provider.
-pub fn base_url_for_provider(provider: &str) -> String {
+/// `catalog::default_base_url` already covers the OpenAI aliases
+/// (`openai`, `openai-responses`, `openai-chatgpt`, `openai-codex`).
+pub(crate) fn base_url_for_provider(provider: &str) -> String {
     let provider = provider.to_ascii_lowercase();
-    if let Some(url) = catalog::default_base_url(&provider) {
-        return url.to_string();
-    }
-    match provider.as_str() {
-        "openai" | "openai-responses" | "openai-chatgpt" | "openai-codex" => {
-            "https://api.openai.com/v1".to_string()
-        }
-        _ => String::new(),
-    }
+    catalog::default_base_url(&provider)
+        .map(str::to_string)
+        .unwrap_or_default()
 }
 
 /// Selects effective `(model_arg, provider_arg)` so an explicit `--model` is never overridden by `settings.default_provider`.
-pub fn select_cli_model_and_provider<'a>(
+pub(crate) fn select_cli_model_and_provider<'a>(
     args_model: Option<&'a str>,
     args_provider: Option<&'a str>,
     settings: &'a Settings,
@@ -238,7 +243,7 @@ pub fn select_cli_model_and_provider<'a>(
 }
 
 /// Applies `--thinking` only when explicitly provided so `settings.default_thinking_level` is preserved otherwise.
-pub fn apply_cli_thinking_override(
+pub(crate) fn apply_cli_thinking_override(
     session: &mut AgentSession,
     cli_thinking: Option<ThinkingLevel>,
 ) {
@@ -248,7 +253,7 @@ pub fn apply_cli_thinking_override(
 }
 
 /// Resolves the initial startup model cleanly, preferring connected providers on zero-config launch.
-pub fn select_startup_model(
+pub(crate) fn select_startup_model(
     registry: &ModelRegistry,
     args: &CliArgs,
     settings: &Settings,
@@ -287,7 +292,7 @@ pub fn select_startup_model(
 
 /// Resolves a model from the built-in catalog or constructs a fallback custom `Model`.
 #[cfg(test)]
-pub fn resolve_or_custom_model(
+pub(crate) fn resolve_or_custom_model(
     model_arg: Option<&str>,
     provider_arg: Option<&str>,
     default_provider: Option<&str>,
@@ -301,7 +306,7 @@ pub fn resolve_or_custom_model(
 }
 
 /// Resolves a model from `registry` (built-in catalog + `models.json`) or constructs a fallback custom `Model`.
-pub fn resolve_or_custom_model_with_registry(
+pub(crate) fn resolve_or_custom_model_with_registry(
     registry: &ModelRegistry,
     model_arg: Option<&str>,
     provider_arg: Option<&str>,
@@ -350,7 +355,9 @@ pub fn resolve_or_custom_model_with_registry(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| api_for_provider(&provider).to_string());
+            .unwrap_or_else(|| {
+                mehh_coding_agent::models_config::default_api_for_provider(&provider).to_string()
+            });
         let base_url = custom_cfg
             .and_then(|c| c.base_url.clone())
             .unwrap_or_else(|| base_url_for_provider(&provider));
@@ -383,7 +390,7 @@ pub fn resolve_or_custom_model_with_registry(
 }
 
 /// Selects and creates a SessionManager based on CLI flags and default persistence.
-pub fn create_session_manager(
+pub(crate) fn create_session_manager(
     no_session: bool,
     session_path: Option<&Path>,
     cwd: &Path,
@@ -398,7 +405,7 @@ pub fn create_session_manager(
 }
 
 /// Returns the display label of a stored session.
-pub fn session_label(summary: &SessionSummary) -> String {
+pub(crate) fn session_label(summary: &SessionSummary) -> String {
     summary
         .name
         .clone()
@@ -407,7 +414,7 @@ pub fn session_label(summary: &SessionSummary) -> String {
 }
 
 /// Renders a numbered list of stored sessions.
-pub fn format_session_list(sessions: &[SessionSummary]) -> String {
+pub(crate) fn format_session_list(sessions: &[SessionSummary]) -> String {
     sessions
         .iter()
         .enumerate()
@@ -425,7 +432,7 @@ pub fn format_session_list(sessions: &[SessionSummary]) -> String {
 }
 
 /// Resolves a session file from a path or a session id (exact or prefix).
-pub fn resolve_resume_path(
+pub(crate) fn resolve_resume_path(
     sessions: &[SessionSummary],
     spec: &str,
 ) -> anyhow::Result<PathBuf> {
@@ -475,7 +482,7 @@ pub fn resolve_resume_path(
 }
 
 /// Parses a 1-based session selection typed by the user.
-pub fn parse_session_choice(input: &str, count: usize) -> anyhow::Result<usize> {
+pub(crate) fn parse_session_choice(input: &str, count: usize) -> anyhow::Result<usize> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         anyhow::bail!("No session selected (input closed)");
@@ -489,26 +496,8 @@ pub fn parse_session_choice(input: &str, count: usize) -> anyhow::Result<usize> 
     Ok(idx)
 }
 
-/// Builds the system prompt for a session from its final tool list (used by unit tests).
-#[cfg(test)]
-pub fn assemble_system_prompt(
-    session: &AgentSession,
-    cwd: &Path,
-    custom_prompt: Option<&str>,
-    append_prompt: Option<&str>,
-) -> String {
-    let tool_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
-    mehh_coding_agent::build_system_prompt_with_skills(
-        cwd,
-        custom_prompt,
-        append_prompt,
-        &tool_names,
-        session.skills(),
-    )
-}
-
 /// Prints the stored sessions and reads a 1-based selection from stdin.
-pub fn prompt_session_selection(sessions: &[SessionSummary]) -> anyhow::Result<PathBuf> {
+pub(crate) fn prompt_session_selection(sessions: &[SessionSummary]) -> anyhow::Result<PathBuf> {
     if sessions.is_empty() {
         anyhow::bail!("No saved sessions found for this directory.");
     }
@@ -534,7 +523,7 @@ pub fn prompt_session_selection(sessions: &[SessionSummary]) -> anyhow::Result<P
 }
 
 /// Selects the session manager for this run, honouring the session related flags.
-pub fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<SessionManager> {
+pub(crate) fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<SessionManager> {
     let mut sm = if args.no_session {
         create_session_manager(true, None, cwd)?
     } else if let Some(path) = args.session.as_deref() {
@@ -667,16 +656,7 @@ fn main() -> anyhow::Result<()> {
         return handle_export(export_input, export_output, &cwd);
     }
 
-    let is_faux_fast = !args.list_models
-        && args.models.is_none()
-        && (args
-            .provider
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("faux"))
-            || args
-                .model
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("faux") || m.eq_ignore_ascii_case("faux-1")));
+    let is_faux_fast = !args.list_models && args.models.is_none() && args_is_faux(&args);
     let model_registry = if is_faux_fast {
         ModelRegistry::builtin_only()
     } else {
@@ -778,7 +758,7 @@ async fn run_async_cli(
     )
     .await?;
 
-    let (run_res, interrupted) = if boot.is_interactive {
+    let (run_res, interrupted) = if is_interactive {
         let summaries = boot
             .mcp_manager
             .as_ref()
@@ -795,18 +775,19 @@ async fn run_async_cli(
         (res, false)
     } else {
         let headless_fut = async {
-            match boot.cli_mode {
+            match cli_mode {
                 CliMode::Text => {
                     run_print_flow(&mut boot.session, &args, OutputMode::Text).await
                 }
                 CliMode::Json => {
                     run_print_flow(&mut boot.session, &args, OutputMode::Json).await
                 }
-                CliMode::Interactive => {
-                    anyhow::bail!(
-                        "Interactive mode requires a TTY stdout (redirected stdout is not supported)."
-                    );
-                }
+                // Unreachable: validate_interactive_tty bails without a TTY,
+                // and with a TTY should_run_interactive selects the
+                // interactive branch above.
+                CliMode::Interactive => unreachable!(
+                    "interactive mode with a TTY must take the interactive branch"
+                ),
             }
         };
         tokio::select! {
@@ -851,11 +832,13 @@ async fn run_async_cli(
     }
     drop(boot);
     run_res?;
-    if interrupted {
-        return Ok(Some(130));
-    }
+    // Surface a bench-summary write failure even on the interrupt path;
+    // previously the 130 return hid it behind a warning.
     if let Some(err) = summary_write_err {
         anyhow::bail!("Failed to write benchmark summary: {err}");
+    }
+    if interrupted {
+        return Ok(Some(130));
     }
     Ok(None)
 }
@@ -1328,6 +1311,7 @@ mod tests {
 
     #[test]
     fn test_api_for_provider_covers_every_request_format() {
+        use mehh_coding_agent::models_config::default_api_for_provider as api_for_provider;
         assert_eq!(api_for_provider("anthropic"), "anthropic-messages");
         assert_eq!(api_for_provider("openai"), "openai-responses");
         assert_eq!(api_for_provider("openai-responses"), "openai-responses");
@@ -1445,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn test_assemble_system_prompt_keeps_custom_prompt_and_addendum() {
+    fn test_build_system_prompt_keeps_custom_prompt_and_addendum() {
         let dir = make_temp_dir("mehh_cli_prompt");
         let session_mgr = SessionManager::in_memory(&dir);
         let mut session = AgentSession::new(
@@ -1457,11 +1441,13 @@ mod tests {
         );
         session.set_tools(Vec::new());
 
-        let prompt = assemble_system_prompt(
-            &session,
+        let tool_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
+        let prompt = mehh_coding_agent::build_system_prompt_with_skills(
             &dir,
             Some("ALWAYS ANSWER IN FRENCH"),
             Some("EXTRA RULES"),
+            &tool_names,
+            session.skills(),
         );
 
         assert!(

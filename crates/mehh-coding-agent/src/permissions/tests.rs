@@ -24,6 +24,22 @@ fn make_ctx(tool: &str, command: Option<&str>, path: Option<&str>) -> ToolInspec
     }
 }
 
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+}
+
 #[test]
 fn permission_store_ask_before_shell_rule_returns_require_approval_not_deny() {
     let store = PermissionStore::new(
@@ -146,49 +162,12 @@ async fn permission_store_workspace_cannot_override_global_never_allow_and_corru
 #[tokio::test]
 async fn missing_home_fails_closed_for_global_permissions() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
-    struct EnvGuard {
-        userprofile: Option<std::ffi::OsString>,
-        home: Option<std::ffi::OsString>,
-        homedrive: Option<std::ffi::OsString>,
-        homepath: Option<std::ffi::OsString>,
-    }
-    impl EnvGuard {
-        fn clear() -> Self {
-            let guard = Self {
-                userprofile: std::env::var_os("USERPROFILE"),
-                home: std::env::var_os("HOME"),
-                homedrive: std::env::var_os("HOMEDRIVE"),
-                homepath: std::env::var_os("HOMEPATH"),
-            };
-            std::env::remove_var("USERPROFILE");
-            std::env::remove_var("HOME");
-            std::env::remove_var("HOMEDRIVE");
-            std::env::remove_var("HOMEPATH");
-            guard
-        }
-    }
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-            match &self.home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.homedrive {
-                Some(v) => std::env::set_var("HOMEDRIVE", v),
-                None => std::env::remove_var("HOMEDRIVE"),
-            }
-            match &self.homepath {
-                Some(v) => std::env::set_var("HOMEPATH", v),
-                None => std::env::remove_var("HOMEPATH"),
-            }
-        }
-    }
-
-    let _guard = EnvGuard::clear();
+    // Empty values are ignored by `user_home_dir`, so setting them is
+    // equivalent to clearing for the missing-home fallback.
+    let _userprofile = mehh_test_support::EnvVarGuard::set("USERPROFILE", "");
+    let _home = mehh_test_support::EnvVarGuard::set("HOME", "");
+    let _homedrive = mehh_test_support::EnvVarGuard::set("HOMEDRIVE", "");
+    let _homepath = mehh_test_support::EnvVarGuard::set("HOMEPATH", "");
     let store = PermissionStore::load_fail_closed(Path::new("."), false);
     let ctx = make_ctx("read", None, Some("notes.txt"));
     assert!(
@@ -481,21 +460,6 @@ fn absolute_path_glob_resolves_symlinked_prefix_without_relaxing_relative_globs(
     std::fs::write(real_etc.join("passwd"), "root:x:0:0").unwrap();
     std::fs::write(outside.join("secret.rs"), "fn secret() {}").unwrap();
 
-    let make_dir_link = |link: &Path, target: &Path| -> bool {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link).is_ok()
-        }
-        #[cfg(windows)]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .output()
-                .is_ok_and(|o| o.status.success())
-        }
-    };
     assert!(make_dir_link(&link_etc, &real_etc));
     assert!(make_dir_link(&ws.join("src").join("escape"), &outside));
 
@@ -1321,6 +1285,127 @@ async fn c3_unparseable_shell_never_falsely_denies_unrelated_and_never_silently_
         ),
         "Auto mode must still Deny unparseable shell matching NeverAllow"
     );
+}
+
+#[test]
+fn nested_relative_prefix_beats_broader_dot_slash_prefix_and_scope_normalizes() {
+    let dir = crate::TempTestDir::new("perm_nested_prefix");
+    std::fs::create_dir_all(dir.path().join("src").join("secrets")).unwrap();
+    std::fs::write(dir.path().join("src").join("secrets").join("key.rs"), "").unwrap();
+    std::fs::write(dir.path().join("src").join("main.rs"), "").unwrap();
+
+    let store = PermissionStore::new(
+        vec![
+            PermissionRule {
+                tool_name: "read".to_string(),
+                arg_prefix: Some("./src".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            },
+            PermissionRule {
+                tool_name: "read".to_string(),
+                arg_prefix: Some("src/secrets".to_string()),
+                path_glob: None,
+                action: PermissionAction::AskBefore,
+            },
+        ],
+        None,
+    );
+    let mut secret_ctx = make_ctx("read", None, Some("src/secrets/key.rs"));
+    secret_ctx.cwd = dir.path().to_path_buf();
+    assert!(
+        matches!(store.evaluate(&secret_ctx), Some(InspectionVerdict::RequireApproval { .. })),
+        "narrower src/secrets AskBefore must beat broader ./src AlwaysAllow, got {:?}",
+        store.evaluate(&secret_ctx)
+    );
+    let mut main_ctx = make_ctx("read", None, Some("src/main.rs"));
+    main_ctx.cwd = dir.path().to_path_buf();
+    assert_eq!(store.evaluate(&main_ctx), Some(InspectionVerdict::Allow));
+
+    assert_eq!(
+        normalize_rule_arg_prefix("read", "./src/"),
+        normalize_rule_arg_prefix("read", "src"),
+        "./src/, src/ and src must be the same scope for dedup"
+    );
+}
+
+#[tokio::test]
+async fn wildcard_path_glob_rule_does_not_restrict_auto_mode_unparseable_shell() {
+    let store = PermissionStore::new(
+        vec![PermissionRule {
+            tool_name: "*".to_string(),
+            arg_prefix: None,
+            path_glob: Some("**/.env".to_string()),
+            action: PermissionAction::NeverAllow,
+        }],
+        None,
+    );
+    let mgr = crate::tool_inspection::ToolInspectionManager::new_with_store(
+        crate::tool_inspection::PermissionMode::Auto,
+        PathBuf::from("."),
+        store,
+    );
+    let cargo_ctx = make_ctx("bash", Some("cargo test 2>&1"), None);
+    assert_eq!(
+        mgr.inspect(&cargo_ctx).await,
+        InspectionVerdict::Allow,
+        "a *-rule with only path_glob can never match a shell tool, so it must not force approval in Auto mode"
+    );
+}
+
+#[test]
+fn wildcard_never_allow_override_ask_before_applies_to_unparseable_shell() {
+    let store = PermissionStore::new(
+        vec![
+            PermissionRule {
+                tool_name: "*".to_string(),
+                arg_prefix: None,
+                path_glob: None,
+                action: PermissionAction::NeverAllow,
+            },
+            PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: None,
+                path_glob: None,
+                action: PermissionAction::AskBefore,
+            },
+        ],
+        None,
+    );
+    assert!(matches!(
+        store.evaluate(&make_ctx("bash", Some("echo hi"), None)),
+        Some(InspectionVerdict::RequireApproval { .. })
+    ));
+    assert!(
+        matches!(
+            store.evaluate(&make_ctx("bash", Some("cargo test 2>&1"), None)),
+            Some(InspectionVerdict::RequireApproval { .. })
+        ),
+        "bash AskBefore overriding catch-all * NeverAllow must also apply when the shell command cannot be safely parsed"
+    );
+}
+
+#[test]
+fn cmd_dialect_does_not_treat_single_quote_as_quote_and_query_scope_encodes_values() {
+    assert_eq!(
+        normalize_shell_whitespace_preserving_quotes(
+            "echo it's  fine",
+            mehh_execpolicy::ShellDialect::Cmd
+        ),
+        "echo it's fine"
+    );
+    assert_eq!(
+        normalize_shell_whitespace_preserving_quotes(
+            "echo 'a  b'",
+            mehh_execpolicy::ShellDialect::Posix
+        ),
+        "echo 'a  b'"
+    );
+
+    let encoded = normalize_rule_arg_prefix("web_fetch", "https://example.com/?a=x%26y=1");
+    let separate = normalize_rule_arg_prefix("web_fetch", "https://example.com/?a=x&y=1");
+    assert_eq!(encoded, "https://example.com/?a=x%26y%3D1");
+    assert_ne!(encoded, separate);
 }
 
 #[test]
@@ -2411,23 +2496,8 @@ fn cleanup_permission_matrix() {
     );
 
     // 4. Unresolvable path/glob + junction/symlink escape.
-    let make_link = |link: &Path, target: &Path| -> bool {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link).is_ok()
-        }
-        #[cfg(windows)]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .output()
-                .is_ok_and(|o| o.status.success())
-        }
-    };
     let esc_link = ws.join("src").join("esc");
-    assert!(make_link(&esc_link, &outside));
+    assert!(make_dir_link(&esc_link, &outside));
     let outside_glob = format!(
         "{}/**",
         crate::settings::strip_windows_verbatim_prefix(&outside.to_string_lossy())

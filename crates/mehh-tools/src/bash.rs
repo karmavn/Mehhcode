@@ -4,10 +4,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::shell::{define_shell_tool_struct, shell_tool_parameters, ShellKind};
 
-fn allow_any_platform() -> Result<(), String> {
-    Ok(())
-}
-
 define_shell_tool_struct! {
     struct_name: BashTool,
     kind: if cfg!(windows) {
@@ -15,7 +11,7 @@ define_shell_tool_struct! {
     } else {
         ShellKind::PosixSh
     },
-    guard: allow_any_platform
+    guard: || Ok(())
 }
 
 #[async_trait]

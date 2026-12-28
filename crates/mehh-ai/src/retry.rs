@@ -362,7 +362,10 @@ pub(crate) fn collect_header_secrets(
             continue;
         }
         let trimmed = v.trim();
-        if trimmed.is_empty() {
+        // Match http_safety::push_secret_if_meaningful: a 1–3 char "secret"
+        // (e.g. X-Api-Key: a) would redact every occurrence of that char in
+        // error text, destroying overflow/retry classification.
+        if trimmed.len() < 4 && !crate::http_safety::has_sensitive_token_prefix(trimmed) {
             continue;
         }
         secrets.push(trimmed.to_string());
@@ -394,7 +397,6 @@ fn is_non_retryable_transport_message(src_lower: &str) -> bool {
         || src_lower.contains("inappropriate message")
         || src_lower.contains("peer is incompatible")
         || src_lower.contains("peer misbehaved")
-        || src_lower.contains("bad certificate")
         || src_lower.contains("unrecognized name")
         || src_lower.contains("protocol version")
         || src_lower.contains("blocked ")
@@ -439,41 +441,39 @@ fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     if is_non_retryable_transport_message(&top_level_kind.to_ascii_lowercase()) {
         return false;
     }
-    let mut source = err.source();
-    while let Some(cur) = source {
-        if cur
-            .downcast_ref::<crate::http_safety::DnsPolicyBlockedError>()
-            .is_some()
-            || is_non_retryable_transport_message(&cur.to_string().to_ascii_lowercase())
-        {
-            return false;
-        }
-        source = cur.source();
-    }
-    if err.is_timeout() || err.is_connect() {
-        return true;
-    }
+    // Single pass over the source chain: a non-retryable signal anywhere in
+    // the chain wins over retryable signals, so remember rather than return.
+    let mut retryable_found = false;
     let mut source = err.source();
     while let Some(cur) = source {
         let src_lower = cur.to_string().to_ascii_lowercase();
-        if let Some(io_err) = cur.downcast_ref::<std::io::Error>() {
-            if matches!(
-                io_err.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::TimedOut
-            ) {
-                return true;
-            }
+        if cur
+            .downcast_ref::<crate::http_safety::DnsPolicyBlockedError>()
+            .is_some()
+            || is_non_retryable_transport_message(&src_lower)
+        {
+            return false;
         }
-        if is_retryable_transport_message(&src_lower) {
-            return true;
+        if !retryable_found {
+            if let Some(io_err) = cur.downcast_ref::<std::io::Error>() {
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::TimedOut
+                ) {
+                    retryable_found = true;
+                }
+            }
+            if is_retryable_transport_message(&src_lower) {
+                retryable_found = true;
+            }
         }
         source = cur.source();
     }
-    false
+    retryable_found || err.is_timeout() || err.is_connect()
 }
 
 /// Reads up to `max_bytes` from `resp` within `timeout`.

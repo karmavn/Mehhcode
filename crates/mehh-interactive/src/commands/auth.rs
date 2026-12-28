@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 pub(crate) fn oauth_login_http_client() -> anyhow::Result<reqwest::Client> {
     mehh_ai::http_safety::build_safe_http_client(
         mehh_ai::http_safety::DnsPolicy::PublicOnly,
@@ -32,10 +33,9 @@ where
         anyhow::anyhow!("Provider '{provider}' does not support OAuth. Provide an API key instead.")
     })?;
 
-    let client = oauth_login_http_client()?;
     let cred = match kind {
         OAuthProviderKind::Anthropic | OAuthProviderKind::OpenAiChatGpt => {
-            login_via_pkce_with_prompt(&client, kind, on_prompt).await?
+            login_via_pkce_with_prompt(kind, on_prompt).await?
         }
     };
 
@@ -115,7 +115,6 @@ pub async fn refresh_session_api_key(
 
 /// Runs the OAuth PKCE flow against a loopback callback listener.
 pub(super) async fn login_via_pkce_with_prompt<F>(
-    client: &reqwest::Client,
     kind: OAuthProviderKind,
     on_prompt: F,
 ) -> anyhow::Result<StoredCredential>
@@ -142,7 +141,6 @@ where
     let code =
         oauth::wait_for_loopback_callback(listener, &state, Duration::from_secs(300)).await?;
     oauth::exchange_code_for_tokens_with_state(
-        client,
         kind,
         &code,
         &pkce.verifier,

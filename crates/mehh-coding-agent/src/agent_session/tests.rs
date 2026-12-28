@@ -2080,6 +2080,32 @@ async fn recent_files_preserves_literal_tags_and_does_not_hydrate_on_error_assis
             .is_some(),
         "Error assistant message must not consume pending <recent_files> hydration"
     );
+
+    // Refusal and ContextExceeded are terminal failures too and must not
+    // consume the pending hydration either.
+    for reason in [
+        mehh_ai::StopReason::Refusal,
+        mehh_ai::StopReason::ContextExceeded,
+    ] {
+        let ast = Message::Assistant(mehh_ai::AssistantMessage {
+            content: Vec::new(),
+            api: session.model.api.clone(),
+            provider: session.model.provider.clone(),
+            model: session.model.id.clone(),
+            response_id: None,
+            usage: mehh_ai::Usage::default(),
+            stop_reason: reason,
+            error_message: Some("terminal".to_string()),
+            timestamp: 12,
+        });
+        session.finish_prompt_async(&[ast]).await.unwrap();
+        assert!(
+            mehh_ai::lock_recover(&session.recent_files)
+                .pending_compaction_id()
+                .is_some(),
+            "{reason:?} assistant message must not consume pending <recent_files> hydration"
+        );
+    }
 }
 #[tokio::test]
 async fn dc_usage_terminal_once() {
@@ -2621,7 +2647,7 @@ async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
     );
     let custom_reg = Arc::new(
         mehh_tools::SessionSpillRegistry::new_with_base_dir(
-            sha256_hex(b"sess-owner"),
+            mehh_ai::sha256_hex(b"sess-owner"),
             dir.path(),
             base_spill.clone(),
         )
@@ -2771,7 +2797,7 @@ async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
     // Reject shell spill from wrong session registry
     let other_reg = Arc::new(
         mehh_tools::SessionSpillRegistry::new_with_base_dir(
-            sha256_hex(b"sess-other"),
+            mehh_ai::sha256_hex(b"sess-other"),
             dir.path(),
             base_spill.clone(),
         )

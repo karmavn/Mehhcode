@@ -2202,10 +2202,23 @@ fn all_workspace_agent_tools_declare_explicit_read_only_and_mcp_strip_stays_in_s
     let strip_close = extract_brace_span(&session_tools_views.code_only, strip_open)
         .expect("strip_mcp_tools brace span")
         .1;
-    let strip_literals: BTreeSet<String> =
-        extract_string_literals(&session_tools_views.comment_free[strip_open..=strip_close])
-            .into_iter()
-            .collect();
+    // strip_mcp_tools delegates to is_mcp_tool_name/is_deferred_proxy_name;
+    // the literal tool names must live in those helper bodies specifically.
+    let strip_body = &session_tools_views.code_only[strip_open..=strip_close];
+    assert!(
+        strip_body.contains("is_mcp_tool_name") && strip_body.contains("is_deferred_proxy_name"),
+        "strip_mcp_tools must delegate to is_mcp_tool_name/is_deferred_proxy_name helpers"
+    );
+    let helper_bodies = format!(
+        "{}\n{}",
+        extract_fn_body(&session_tools_views.code_only, "fn is_mcp_tool_name(")
+            .expect("is_mcp_tool_name helper must exist"),
+        extract_fn_body(&session_tools_views.code_only, "fn is_deferred_proxy_name(")
+            .expect("is_deferred_proxy_name helper must exist")
+    );
+    let strip_literals: BTreeSet<String> = extract_string_literals(&helper_bodies)
+        .into_iter()
+        .collect();
 
     for expected in mcp_static_tool_names
         .iter()
@@ -2214,7 +2227,7 @@ fn all_workspace_agent_tools_declare_explicit_read_only_and_mcp_strip_stays_in_s
     {
         assert!(
             strip_literals.contains(expected),
-            "strip_mcp_tools in agent_session/tools.rs missing `{expected}` (has: {strip_literals:?})"
+            "agent_session/tools.rs missing MCP strip literal `{expected}` (has: {strip_literals:?})"
         );
     }
 
@@ -2679,7 +2692,7 @@ fn subagent_tool_fields_are_forwarded_and_constructed_from_single_source() {
     let set_av_body = extract_fn_body(&session_mod_code, "pub fn set_auto_verify_explicit(")
         .expect("set_auto_verify_explicit must exist");
     assert!(
-        set_av_body.contains("self.refresh_subagent_tool()"),
+        set_av_body.contains("self.refresh_subagent_tool_only()"),
         "set_auto_verify_explicit must refresh the attached SubagentTool"
     );
 }

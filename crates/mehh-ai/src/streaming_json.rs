@@ -102,22 +102,29 @@ pub fn parse_tool_call_arguments(
         }
     });
 
+    // Redact token-shaped/key-value secrets even with no caller-supplied
+    // secret list (regex-based redaction), then enforce the hard cap on
+    // the final snippet length.
+    let snippet = crate::truncate_with_ellipsis(
+        &crate::retry::redact_error_body_with_limit(
+            text,
+            &[],
+            crate::retry::MAX_ERROR_BODY_CHARS,
+        ),
+        crate::retry::MAX_ERROR_BODY_CHARS,
+    );
+
     match parsed_val {
         Ok(Value::Object(map)) => (map, None),
         Ok(_) => (
             Map::new(),
             Some(format!(
-                "Tool arguments must be a JSON object\n\nReceived arguments:\n{}",
-                crate::truncate_with_ellipsis(text, crate::retry::MAX_ERROR_BODY_CHARS)
+                "Tool arguments must be a JSON object\n\nReceived arguments:\n{snippet}"
             )),
         ),
         Err(err) => (
             Map::new(),
-            Some(format!(
-                "{}\n\nReceived arguments:\n{}",
-                err,
-                crate::truncate_with_ellipsis(text, crate::retry::MAX_ERROR_BODY_CHARS)
-            )),
+            Some(format!("{err}\n\nReceived arguments:\n{snippet}")),
         ),
     }
 }
@@ -161,12 +168,19 @@ impl ToolCallArgumentsStream {
         }
         if self.text.len().saturating_add(delta.len()) > MAX_TOOL_ARGS_BYTES {
             self.overflowed = true;
+            self.text = String::new();
             return;
         }
         self.text.push_str(delta);
     }
 
     pub fn replace(&mut self, text: &str) {
+        // NOTE: replace intentionally resets `overflowed` when the snapshot
+        // does not extend the buffered text: some providers restart the
+        // arguments payload from scratch, and replace is the recovery path
+        // (locked in by tool_call_arguments_stream_enforces_max_bytes_and_
+        // resets_on_overwrite). Provider callers additionally guard with
+        // has_overflowed() before replacing cumulative deltas.
         if !self.overflowed && text.starts_with(&self.text) {
             let delta = &text[self.text.len()..];
             if !delta.is_empty() {
@@ -302,7 +316,11 @@ mod tests {
         }
         assert_eq!(stream.text().len(), MAX_TOOL_ARGS_BYTES);
         stream.push("overflow");
-        assert_eq!(stream.text().len(), MAX_TOOL_ARGS_BYTES);
+        assert!(stream.has_overflowed());
+        assert!(
+            stream.text().is_empty(),
+            "overflow must release the buffered text instead of retaining 16 MiB"
+        );
 
         let (args, err) = stream.finish();
         assert!(args.is_empty());

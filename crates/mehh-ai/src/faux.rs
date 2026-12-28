@@ -84,10 +84,15 @@ impl LlmProvider for FauxProvider {
     ) -> AssistantEventStream {
         let (sender, stream) = create_event_stream();
 
+        let make_aborted = || {
+            let mut aborted = AssistantMessage::empty_for_model(model);
+            aborted.stop_reason = StopReason::Aborted;
+            aborted.error_message = Some("Request was cancelled".to_string());
+            aborted
+        };
+
         if cancel.is_cancelled() {
-            let mut message = AssistantMessage::empty_for_model(model);
-            message.stop_reason = StopReason::Aborted;
-            message.error_message = Some("Request was cancelled".to_string());
+            let message = make_aborted();
             let _ = sender.push(AssistantMessageEvent::Start {
                 partial: message.clone(),
             });
@@ -120,9 +125,7 @@ impl LlmProvider for FauxProvider {
         };
 
         if cancel.is_cancelled() {
-            let mut aborted = AssistantMessage::empty_for_model(model);
-            aborted.stop_reason = StopReason::Aborted;
-            aborted.error_message = Some("Request was cancelled".to_string());
+            let aborted = make_aborted();
             let _ = sender.push(AssistantMessageEvent::Start {
                 partial: aborted.clone(),
             });
@@ -244,22 +247,35 @@ impl LlmProvider for FauxProvider {
             });
         }
 
-        let make_aborted = || {
-            let mut aborted = AssistantMessage::empty_for_model(model);
-            aborted.stop_reason = StopReason::Aborted;
-            aborted.error_message = Some("Request was cancelled".to_string());
-            aborted
-        };
         sender.record_usage_presence(true, true);
         let mut saw_terminal = false;
         let mut iter = events.into_iter();
         while let Some(ev) = iter.next() {
             if cancel.is_cancelled() {
                 if !saw_terminal {
-                    let _ = sender.try_push(AssistantMessageEvent::Error {
+                    // Retry while Full instead of dropping Error(Aborted):
+                    // the consumer draining the channel will make room.
+                    let mut aborted_ev = AssistantMessageEvent::Error {
                         reason: StopReason::Aborted,
                         error: make_aborted(),
-                    });
+                    };
+                    let mut attempts = 0u32;
+                    loop {
+                        match sender.try_push(aborted_ev) {
+                            Ok(()) => break,
+                            Err(err) => match *err {
+                                tokio::sync::mpsc::error::TrySendError::Full(ev) => {
+                                    aborted_ev = ev;
+                                    attempts += 1;
+                                    if attempts > 250 {
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
+                                }
+                                tokio::sync::mpsc::error::TrySendError::Closed(_) => break,
+                            },
+                        }
+                    }
                 }
                 break;
             }
@@ -286,10 +302,18 @@ impl LlmProvider for FauxProvider {
                                     biased;
                                     _ = cancel_bg.cancelled() => {
                                         if !saw_terminal {
-                                            let _ = sender.try_push(AssistantMessageEvent::Error {
-                                                reason: StopReason::Aborted,
-                                                error: aborted_template,
-                                            });
+                                            // Channel is full by construction
+                                            // (that is why we are on the bg
+                                            // path); a try_push here would
+                                            // silently drop the terminal
+                                            // event. Await delivery instead
+                                            // (fails promptly if closed).
+                                            sender
+                                                .send(AssistantMessageEvent::Error {
+                                                    reason: StopReason::Aborted,
+                                                    error: aborted_template,
+                                                })
+                                                .await;
                                         }
                                         break;
                                     }
@@ -316,10 +340,33 @@ impl LlmProvider for FauxProvider {
                                 loop {
                                     if cancel_bg.is_cancelled() {
                                         if !saw_terminal {
-                                            let _ = sender.try_push(AssistantMessageEvent::Error {
-                                                reason: StopReason::Aborted,
-                                                error: aborted_template,
-                                            });
+                                            // Retry until delivered/closed:
+                                            // a single try_push on the full
+                                            // channel would drop Error(Aborted).
+                                            let mut aborted_ev =
+                                                AssistantMessageEvent::Error {
+                                                    reason: StopReason::Aborted,
+                                                    error: aborted_template,
+                                                };
+                                            let mut attempts = 0u32;
+                                            loop {
+                                                match sender.try_push(aborted_ev) {
+                                                    Ok(()) => break,
+                                                    Err(err) => match *err {
+                                                        tokio::sync::mpsc::error::TrySendError::Full(ev) => {
+                                                            aborted_ev = ev;
+                                                            attempts += 1;
+                                                            if attempts > 250 {
+                                                                break;
+                                                            }
+                                                            std::thread::sleep(
+                                                                std::time::Duration::from_millis(2),
+                                                            );
+                                                        }
+                                                        tokio::sync::mpsc::error::TrySendError::Closed(_) => break,
+                                                    },
+                                                }
+                                            }
                                         }
                                         return;
                                     }

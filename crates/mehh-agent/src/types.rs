@@ -204,7 +204,6 @@ pub type CanSpeculateHook = Arc<
     dyn Fn(
             &ToolCall,
             &serde_json::Map<String, serde_json::Value>,
-            Option<bool>,
         ) -> Option<SpeculativeApproval>
         + Send
         + Sync,

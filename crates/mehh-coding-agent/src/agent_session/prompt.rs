@@ -313,6 +313,49 @@ fn last_working_checklist_in_str(text: &str) -> Option<&str> {
         .filter(|b| is_generated_checklist_block(b))
 }
 
+/// Like [`last_working_checklist_in_str`] but finds a generated checklist
+/// anywhere in the text (e.g. when a recent-files manifest was appended
+/// after it, so it is no longer trailing).
+fn last_working_checklist_anywhere_in_str(text: &str) -> Option<&str> {
+    crate::todo::last_closed_moim_span(text)
+        .map(|(s, e)| &text[s..e])
+        .filter(|b| is_generated_checklist_block(b))
+}
+
+fn last_working_checklist_anywhere_in_messages(messages: &[Message]) -> Option<&str> {
+    for msg in messages.iter().rev() {
+        match msg {
+            Message::User(u) => match &u.content {
+                UserContent::Text(t) => {
+                    if let Some(found) = last_working_checklist_anywhere_in_str(t) {
+                        return Some(found);
+                    }
+                }
+                UserContent::Blocks(blocks) => {
+                    for b in blocks.iter().rev() {
+                        if let mehh_ai::UserContentBlock::Text(t) = b {
+                            if let Some(found) = last_working_checklist_anywhere_in_str(&t.text) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                }
+            },
+            Message::ToolResult(tr) => {
+                for b in tr.content.iter().rev() {
+                    if let mehh_ai::ToolResultContentBlock::Text(t) = b {
+                        if let Some(found) = last_working_checklist_anywhere_in_str(&t.text) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) fn last_working_checklist_in_messages(messages: &[Message]) -> Option<&str> {
     for msg in messages.iter().rev() {
         match msg {
@@ -669,12 +712,13 @@ impl AgentSession {
 
         let spec_mgr = self.inspection_manager.clone();
         let spec_cwd = self.cwd.clone();
-        config.can_speculate_tool_call = Some(Arc::new(move |tc, args, is_read_only| {
+        config.can_speculate_tool_call = Some(Arc::new(move |tc, args| {
             let ctx = crate::tool_inspection::ToolInspectionContext {
                 tool_call_id: tc.id.clone(),
                 tool_name: tc.name.clone(),
                 args: args.clone(),
-                is_read_only,
+                // The loop only consults this hook for read-only tools.
+                is_read_only: Some(true),
                 cwd: spec_cwd.clone(),
                 origin: None,
             };
@@ -878,7 +922,7 @@ impl AgentSession {
                     let rf_args = owned_ctx.args.clone();
                     let rf_details = owned_ctx.result.details.clone();
                     if let Ok(entries) = tokio::task::spawn_blocking(move || {
-                        super::recent_files::collect_recent_file_entries_blocking(
+                        super::recent_files::RecentFilesTracker::collect_recent_file_entries_blocking(
                             &rf_cwd,
                             &rf_policy,
                             &rf_tool_name,
@@ -966,7 +1010,9 @@ impl AgentSession {
             .filter(|m| matches!(m, Message::Assistant(_)))
             .count();
         let meter_overhead_tokens = self.effective_overhead_tokens();
-        let last_metered_tool_call_id: Arc<std::sync::Mutex<Option<String>>> =
+        // (message count, tool_call_id): providers may reuse ids like
+        // "call_0" across turns, so id alone cannot dedupe metering.
+        let last_metered_tool_call_id: Arc<std::sync::Mutex<Option<(usize, String)>>> =
             Arc::new(std::sync::Mutex::new(None));
         let prepare_prune_state = self.context_prune_state.clone();
         let prepare_accountant = Arc::new(std::sync::Mutex::new(
@@ -1016,11 +1062,7 @@ impl AgentSession {
                     .any(|m| {
                         matches!(
                             m,
-                            Message::Assistant(a)
-                                if !matches!(
-                                    a.stop_reason,
-                                    mehh_ai::StopReason::Error | mehh_ai::StopReason::Aborted
-                                )
+                            Message::Assistant(a) if !a.stop_reason.is_terminal_failure()
                         )
                     });
                 let recent_snapshot = {
@@ -1193,6 +1235,21 @@ impl AgentSession {
                                 let rf_suffix = recent_manifest
                                     .as_deref()
                                     .filter(|_| !has_rf_in_tail);
+                                // Filter an unchanged checklist BEFORE composing
+                                // with the recent-files suffix; otherwise
+                                // prev_block (bare checklist) never equals the
+                                // composed block and it gets re-injected forever.
+                                // Also check anywhere-in-history: when a manifest
+                                // follows the checklist in the previous message,
+                                // trailing extraction misses it entirely.
+                                let prev_anywhere =
+                                    last_working_checklist_anywhere_in_messages(
+                                        &ctx.messages[..len - 1],
+                                    );
+                                let desired = desired.filter(|d| {
+                                    prev_block.as_deref() != Some(*d)
+                                        && prev_anywhere.as_deref() != Some(*d)
+                                });
                                 let effective_desired: Option<String> = match (desired, rf_suffix) {
                                     (Some(d), Some(rf)) => Some(format!("{d}\n\n{rf}")),
                                     (Some(d), None) => Some(d.to_string()),
@@ -1276,10 +1333,11 @@ impl AgentSession {
                     _ => None,
                 };
                 if let Some(tc_id) = tail_tool_call_id {
+                    let meter_key = (ctx.messages.len(), tc_id);
                     let should_meter = {
                         let mut guard = mehh_ai::lock_recover(&last_metered_tool_call_id);
-                        if guard.as_deref() != Some(tc_id.as_str()) {
-                            *guard = Some(tc_id);
+                        if guard.as_ref() != Some(&meter_key) {
+                            *guard = Some(meter_key);
                             true
                         } else {
                             false
@@ -1608,16 +1666,14 @@ impl AgentSession {
         messages.iter().any(|m| {
             matches!(
                 m,
-                Message::Assistant(a)
-                    if !matches!(
-                        a.stop_reason,
-                        mehh_ai::StopReason::Error | mehh_ai::StopReason::Aborted
-                    )
+                Message::Assistant(a) if !a.stop_reason.is_terminal_failure()
             )
         })
     }
 
-    /// Appends new messages from an agent turn to the session manager (test-only sync helper).
+    /// Appends new messages from an agent turn to the session manager.
+    /// Sync helper used by the interactive SIGINT fallback path (and tests);
+    /// the async `finish_prompt_async` is preferred on the main prompt path.
     #[doc(hidden)]
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;

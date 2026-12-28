@@ -6,7 +6,6 @@
 
 pub mod state;
 pub mod util;
-pub mod xml;
 pub mod xpath;
 
 use std::collections::{BTreeMap, HashMap};
@@ -81,11 +80,6 @@ impl EngineRequest {
 
     pub fn form(mut self, values: Vec<(String, String)>) -> Self {
         self.form = values;
-        self
-    }
-
-    pub fn json_body(mut self, value: serde_json::Value) -> Self {
-        self.json = Some(value);
         self
     }
 

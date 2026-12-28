@@ -595,6 +595,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn user_home_dir_falls_back_to_home_when_userprofile_empty() {
+        let lock = mehh_test_support::ENV_MUTEX.lock().await;
+        let expected = std::env::temp_dir().join("mehh_home_fallback_test");
+        let _guard = mehh_test_support::HomeGuard::enter(&expected, &lock);
+
+        std::env::set_var("USERPROFILE", "");
+        std::env::set_var("HOME", &expected);
+        assert_eq!(user_home_dir().as_deref(), Some(expected.as_path()));
+
+        std::env::set_var("HOME", "   ");
+        assert_eq!(user_home_dir(), None);
+
+        #[cfg(windows)]
+        {
+            std::env::set_var("HOMEDRIVE", "D:");
+            std::env::set_var("HOMEPATH", r"\Users\Dev");
+            assert_eq!(
+                user_home_dir().as_deref(),
+                Some(std::path::Path::new(r"D:\Users\Dev"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::set_var("USERPROFILE", expected.with_file_name("up_home"));
+            std::env::set_var("HOME", &expected);
+            assert_eq!(user_home_dir().as_deref(), Some(expected.as_path()));
+        }
+    }
+
     #[test]
     fn unicode_truncation_guards_short_caps_and_iso2022_designators() {
         let s = "ab\u{1F600}cd";

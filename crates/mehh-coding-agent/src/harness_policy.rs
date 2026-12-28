@@ -238,6 +238,26 @@ pub struct GlobalL1Authority {
     pub worker_ceiling: Option<L1SubprocessCeiling>,
 }
 
+impl GlobalL1Authority {
+    pub(crate) fn recompute_ceilings(&mut self) {
+        self.main_ceiling = l1_ceiling(
+            self.global_profile,
+            self.global_auto_verify,
+            self.main_tier,
+            None,
+        );
+        self.worker_ceiling = self.worker_tier.map(|wt| {
+            l1_ceiling(self.global_profile, self.global_auto_verify, wt, None)
+        });
+        self.combined = l1_ceiling(
+            self.global_profile,
+            self.global_auto_verify,
+            self.main_tier,
+            self.worker_tier,
+        );
+    }
+}
+
 /// Computes the Level 1 subprocess ceiling for a harness profile, explicit global
 /// `autoVerify` setting, main model tier, and optional configured worker tier.
 ///

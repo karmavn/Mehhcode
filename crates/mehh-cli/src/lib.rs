@@ -8,7 +8,7 @@ use mehh_coding_agent::trust::TrustOverride;
 use mehh_coding_agent::ProcessedPromptArgs;
 use tokio::time::{timeout, timeout_at, Instant};
 
-pub const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
 const STDIN_READ_CHUNK_BYTES: usize = 64 * 1024;
 const SUPPLEMENTARY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SUPPLEMENTARY_MAX_WALL_BUDGET: Duration = Duration::from_secs(30);
@@ -104,7 +104,8 @@ pub struct CliArgs {
         long = "bench-summary",
         value_name = "PATH",
         help = "Write a per-trial JSON benchmark summary sidecar (headless only)",
-        help_heading = "Output & Automation"
+        help_heading = "Output & Automation",
+        hide = true
     )]
     pub bench_summary: Option<PathBuf>,
 
@@ -484,6 +485,14 @@ impl CliArgs {
         if self.login.is_some() && self.logout.is_some() {
             anyhow::bail!("Cannot specify both --login and --logout");
         }
+        if self.export.is_some() {
+            if self.list_models || self.login.is_some() || self.logout.is_some() {
+                anyhow::bail!("Cannot combine --export with --list-models, --login, or --logout");
+            }
+            if self.prompt.len() > 1 {
+                anyhow::bail!("--export accepts at most one output path argument");
+            }
+        }
         let cli_mode = parse_cli_mode(&self.mode)?;
         if self.print && cli_mode == CliMode::Interactive {
             anyhow::bail!(
@@ -667,7 +676,7 @@ fn append_capped_chunk(
 /// When `supplementary` is true, stdin is only an addition to a prompt argument,
 /// so an idle pipe must not block the run forever. When false, stdin is the
 /// prompt itself and the reader is drained until EOF or `max_bytes`.
-pub async fn read_piped_stdin_from_with_limit<R>(
+pub(crate) async fn read_piped_stdin_from_with_limit<R>(
     reader: R,
     supplementary: bool,
     max_bytes: usize,
@@ -767,7 +776,7 @@ where
 }
 
 /// Reads piped input from an arbitrary reader capped at [`MAX_STDIN_BYTES`] (16 MiB).
-pub async fn read_piped_stdin_from<R>(reader: R, supplementary: bool) -> anyhow::Result<String>
+pub(crate) async fn read_piped_stdin_from<R>(reader: R, supplementary: bool) -> anyhow::Result<String>
 where
     R: Read + Send + 'static,
 {
@@ -1162,7 +1171,7 @@ mod tests {
             &["mehh", "--mode", "json", "-p", "explain code"],
             &["mehh", "--session-id", "abc-123", "--session-dir", "sessions"],
             &["mehh", "-c", "--session-dir", "sessions"],
-            &["mehh", "-r", "abc-123", "--session-dir", "sessions"],
+            &["mehh", "-r=abc-123", "--session-dir", "sessions"],
         ];
         for argv in valid_cases {
             let args = CliArgs::try_parse_from(*argv).unwrap();

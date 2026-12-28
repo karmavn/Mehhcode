@@ -1131,12 +1131,6 @@ impl Settings {
         Self::merge_values(Self::defaults_value(), Self::user_value(text, true)?)
     }
 
-    /// Upstream's `server.public_instance`, also accepted under `[general]`
-    /// for configurations written for older versions of this port.
-    pub fn is_public_instance(&self) -> bool {
-        self.general.public_instance || self.server.public_instance
-    }
-
     /// The built-in defaults (no user file involved).
     pub fn defaults() -> Settings {
         toml::from_str(DEFAULT_SETTINGS).expect("built-in settings.toml must be valid")

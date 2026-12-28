@@ -1003,7 +1003,7 @@ async fn cancelled_tool_does_not_invoke_before_hook() {
         &config.tools,
         None,
         None,
-        None,
+        &Arc::new(Vec::new()),
         &config,
         &None,
         None,
@@ -1075,11 +1075,10 @@ async fn sequential_tool_terminate_stops_remaining_calls_and_parallel_uses_any()
     ];
 
     let empty_messages = std::sync::Arc::new(Vec::new());
-    let (msgs, terminate) = execute_tool_calls_sequential(
+    let (msgs, terminate) = execute_tool_calls(
         &assistant,
         &calls,
         &config.tools,
-        None,
         Some(&[]),
         &empty_messages,
         &config,
@@ -1173,7 +1172,7 @@ async fn forged_inspected_target_arg_is_stripped_before_hooks_and_tool() {
         &config.tools,
         None,
         None,
-        None,
+        &Arc::new(Vec::new()),
         &config,
         &None,
         None,
@@ -1207,7 +1206,7 @@ async fn forged_inspected_target_arg_is_stripped_before_hooks_and_tool() {
         &config.tools,
         None,
         None,
-        None,
+        &Arc::new(Vec::new()),
         &config,
         &None,
         None,
@@ -1305,7 +1304,7 @@ async fn forged_inspected_targets_arg_is_stripped_before_hooks_and_tool() {
         &config.tools,
         None,
         None,
-        None,
+        &Arc::new(Vec::new()),
         &config,
         &None,
         None,
@@ -1369,7 +1368,7 @@ async fn forged_inspected_targets_arg_is_stripped_before_hooks_and_tool() {
         &config.tools,
         None,
         None,
-        None,
+        &Arc::new(Vec::new()),
         &config,
         &None,
         None,
@@ -1395,7 +1394,7 @@ async fn forged_inspected_targets_arg_is_stripped_before_hooks_and_tool() {
         &config.tools,
         None,
         None,
-        None,
+        &Arc::new(Vec::new()),
         &config,
         &None,
         None,
@@ -1419,7 +1418,7 @@ async fn forged_inspected_targets_arg_is_stripped_before_hooks_and_tool() {
         &config.tools,
         None,
         None,
-        None,
+        &Arc::new(Vec::new()),
         &config,
         &None,
         None,
@@ -2610,7 +2609,7 @@ async fn speculative_execution_pipelines_during_stream_respects_barrier_cap_and_
     cfg.tools = vec![read_tool, write_tool];
     let before_count = Arc::new(AtomicUsize::new(0));
     let before_count_cb = before_count.clone();
-    cfg.can_speculate_tool_call = Some(Arc::new(|tc, _, _| {
+    cfg.can_speculate_tool_call = Some(Arc::new(|tc, _| {
         Some(crate::types::SpeculativeApproval {
             approved_path: tc
                 .arguments
@@ -2729,7 +2728,7 @@ async fn speculative_execution_pipelines_during_stream_respects_barrier_cap_and_
     });
     let mut cfg3 = AgentLoopConfig::new(faux_model(), provider3);
     cfg3.tools = vec![read_tool3];
-    cfg3.can_speculate_tool_call = Some(Arc::new(|_, _, _| {
+    cfg3.can_speculate_tool_call = Some(Arc::new(|_, _| {
         Some(crate::types::SpeculativeApproval::default())
     }));
     cfg3.before_tool_call = Some(Arc::new(|_, _| {
@@ -2767,16 +2766,10 @@ async fn speculative_execution_pipelines_during_stream_respects_barrier_cap_and_
 fn dropped_unconsumed_speculative_entry_cancels_token_immediately() {
     let cancel = CancellationToken::new();
     let entry = SpeculativeEntry {
-        id: "s1".to_string(),
-        name: "read".to_string(),
-        arguments: serde_json::Map::new(),
         approval: crate::types::SpeculativeApproval::default(),
         cancel: cancel.clone(),
         consumed: false,
-        outcome: Some(SpeculativeOutcome::Ready((
-            Ok(AgentToolResult::text("ok")),
-            1,
-        ))),
+        outcome: SpeculativeOutcome::Ready((Ok(AgentToolResult::text("ok")), 1)),
     };
     assert!(!cancel.is_cancelled());
     drop(entry);
@@ -2787,13 +2780,10 @@ fn dropped_unconsumed_speculative_entry_cancels_token_immediately() {
 
     let cancel_ok = CancellationToken::new();
     let entry_ok = SpeculativeEntry {
-        id: "s2".to_string(),
-        name: "read".to_string(),
-        arguments: serde_json::Map::new(),
         approval: crate::types::SpeculativeApproval::default(),
         cancel: cancel_ok.clone(),
         consumed: true,
-        outcome: None,
+        outcome: SpeculativeOutcome::Ready((Ok(AgentToolResult::text("ok")), 1)),
     };
     drop(entry_ok);
     assert!(

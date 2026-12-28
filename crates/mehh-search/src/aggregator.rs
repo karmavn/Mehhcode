@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::Cache;
-use crate::engine::state::{EngineSnapshot, EngineStates};
+use crate::engine::state::EngineStates;
 use crate::engine::{EngineHandle, EngineItem, EngineRegistry, FailureKind};
 use crate::localindex::LocalIndex;
 #[cfg(test)]
@@ -1230,12 +1230,6 @@ impl Searcher {
                 (None, Some(error))
             }
         }
-    }
-
-    /// Engine statistics for `/stats`.
-    pub fn engine_snapshots(&self) -> Vec<EngineSnapshot> {
-        self.states
-            .snapshot_configured(&self.registry.names(), self.registry.failed())
     }
 }
 

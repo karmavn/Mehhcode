@@ -158,10 +158,6 @@ impl PageCache {
         self.lock().ttl
     }
 
-    pub fn set_ttl(&self, ttl: Duration) {
-        self.lock().ttl = ttl;
-    }
-
     /// Returns a fresh entry, subject to the origin and local lifetimes.
     pub fn get(&self, key: &str) -> Option<ServedPage> {
         self.lookup(key, true).map(|(page, _)| (*page).clone())

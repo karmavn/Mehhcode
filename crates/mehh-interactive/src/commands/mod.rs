@@ -1478,7 +1478,6 @@ Keybindings:
                             &session.cwd,
                             active_dir.as_deref(),
                             &session.path_policy(),
-                            session.trusted,
                         )
                         .await
                         {
@@ -1970,7 +1969,6 @@ Keybindings:
                         &session.cwd,
                         active_dir.as_deref(),
                         &read_policy,
-                        session.trusted,
                     )
                     .await
                     {

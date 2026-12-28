@@ -90,9 +90,8 @@ pub(super) fn contains_shell_operator(s: &str) -> bool {
     })
 }
 
-pub(super) fn is_non_compound_path_prefix(prefix: &str) -> bool {
-    let trimmed = prefix.trim();
-    let looks_like_path = trimmed.starts_with('/')
+pub(super) fn has_explicit_path_prefix(trimmed: &str) -> bool {
+    trimmed.starts_with('/')
         || trimmed.starts_with('\\')
         || trimmed.starts_with("~/")
         || trimmed.starts_with("~\\")
@@ -103,8 +102,22 @@ pub(super) fn is_non_compound_path_prefix(prefix: &str) -> bool {
         || (trimmed.len() >= 3
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
             && trimmed.as_bytes()[1] == b':'
-            && matches!(trimmed.as_bytes()[2], b'/' | b'\\'));
-    looks_like_path && !contains_shell_operator(trimmed)
+            && matches!(trimmed.as_bytes()[2], b'/' | b'\\'))
+}
+
+pub(super) fn is_non_compound_path_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim();
+    has_explicit_path_prefix(trimmed) && !contains_shell_operator(trimmed)
+}
+
+/// `\` is a path separator only on Windows; on Unix it is a valid filename
+/// character and must not be conflated with `/`.
+fn slashify(s: &str) -> String {
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.to_string()
+    }
 }
 
 /// Escapes glob metacharacters in a resolved static path prefix so directory names
@@ -180,6 +193,14 @@ fn join_expanded_prefix_and_suffix(
     }
 }
 
+fn split_static_for_mode(input: &str, escape_for_glob: bool) -> (&str, &str) {
+    if escape_for_glob {
+        split_static_and_glob_suffix(input)
+    } else {
+        (input, "")
+    }
+}
+
 fn expand_rule_path_with_mode(raw: &str, cwd: &Path, escape_for_glob: bool) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -192,11 +213,7 @@ fn expand_rule_path_with_mode(raw: &str, cwd: &Path, escape_for_glob: bool) -> O
         let home = crate::user_home_dir()?;
         let base_home =
             crate::tool_inspection::resolve_existing_path(&home, "").unwrap_or(home);
-        let (static_part, suffix) = if escape_for_glob {
-            split_static_and_glob_suffix(input)
-        } else {
-            (input, "")
-        };
+        let (static_part, suffix) = split_static_for_mode(input, escape_for_glob);
         let rel = static_part
             .strip_prefix('~')
             .unwrap_or("")
@@ -223,11 +240,7 @@ fn expand_rule_path_with_mode(raw: &str, cwd: &Path, escape_for_glob: bool) -> O
         || contains_parent_dir(input)
     {
         let base_cwd = crate::tool_inspection::resolve_existing_path(cwd, "")?;
-        let (static_part, suffix) = if escape_for_glob {
-            split_static_and_glob_suffix(input)
-        } else {
-            (input, "")
-        };
+        let (static_part, suffix) = split_static_for_mode(input, escape_for_glob);
         if !static_part.is_empty() {
             let joined = crate::tool_inspection::resolve_existing_path(&base_cwd, static_part)
                 .unwrap_or_else(|| {
@@ -252,11 +265,7 @@ fn expand_rule_path_with_mode(raw: &str, cwd: &Path, escape_for_glob: bool) -> O
     }
 
     if Path::new(trimmed).is_absolute() || Path::new(input).is_absolute() {
-        let (static_part, suffix) = if escape_for_glob {
-            split_static_and_glob_suffix(input)
-        } else {
-            (input, "")
-        };
+        let (static_part, suffix) = split_static_for_mode(input, escape_for_glob);
         let effective_static = if cfg!(windows)
             && static_part.len() == 2
             && static_part.as_bytes()[1] == b':'
@@ -276,11 +285,6 @@ fn expand_rule_path_with_mode(raw: &str, cwd: &Path, escape_for_glob: bool) -> O
                 escape_for_glob,
             ));
         }
-        return Some(if cfg!(windows) {
-            input.replace('\\', "/")
-        } else {
-            input.to_string()
-        });
     }
 
     Some(if cfg!(windows) {
@@ -301,7 +305,7 @@ pub(super) fn expand_rule_glob_for_eval(raw: &str, cwd: &Path) -> Option<String>
 pub(super) fn normalize_path_prefix_for_match(raw: &str, cwd: &Path) -> Option<String> {
     let expanded = expand_rule_path_for_eval(raw, cwd)?;
     let stripped = crate::settings::strip_windows_verbatim_prefix(expanded.trim());
-    let mut norm = stripped.replace('\\', "/");
+    let mut norm = slashify(&stripped);
     while norm.len() > 1 && norm.ends_with('/') {
         if norm.len() == 3 && norm.as_bytes()[1] == b':' {
             break;
@@ -311,11 +315,39 @@ pub(super) fn normalize_path_prefix_for_match(raw: &str, cwd: &Path) -> Option<S
     (!norm.is_empty()).then_some(norm)
 }
 
+/// Specificity length for a path `arg_prefix`, measured in cwd-relative terms
+/// when the expanded prefix lies under `cwd`. Without this, `"./src"` (expanded
+/// to an absolute path) would outrank the narrower bare-relative `"src/secrets"`
+/// purely because the cwd prefix inflates its length.
+pub(super) fn path_prefix_specificity_len(raw: &str, cwd: &Path) -> usize {
+    let Some(norm) = normalize_path_prefix_for_match(raw, cwd) else {
+        return raw.trim().len();
+    };
+    if let Some(cwd_path) = crate::tool_inspection::resolve_existing_path(cwd, "") {
+        let cwd_norm = slashify(
+            &crate::settings::strip_windows_verbatim_prefix(&cwd_path.to_string_lossy()),
+        );
+        let cwd_norm = cwd_norm.trim_end_matches('/');
+        let (n, c) = if cfg!(windows) {
+            (norm.to_ascii_lowercase(), cwd_norm.to_ascii_lowercase())
+        } else {
+            (norm.clone(), cwd_norm.to_string())
+        };
+        if n == c {
+            return 0;
+        }
+        if let Some(rel) = n.strip_prefix(&c).and_then(|rest| rest.strip_prefix('/')) {
+            return rel.len();
+        }
+    }
+    norm.len()
+}
+
 pub(super) fn path_matches_prefix(candidate: &str, raw_prefix: &str, cwd: &Path) -> bool {
     let Some(norm_pfx) = normalize_path_prefix_for_match(raw_prefix, cwd) else {
         return false;
     };
-    let norm_cand_raw = crate::settings::strip_windows_verbatim_prefix(candidate).replace('\\', "/");
+    let norm_cand_raw = slashify(&crate::settings::strip_windows_verbatim_prefix(candidate));
     let (cand, pfx) = if cfg!(windows) {
         (
             norm_cand_raw.to_ascii_lowercase(),
@@ -341,7 +373,7 @@ pub(super) fn path_matches_prefix(candidate: &str, raw_prefix: &str, cwd: &Path)
 pub(super) fn canonical_rule_paths_from_resolved(resolved: &Path, cwd: &Path) -> Vec<String> {
     let resolved_text = resolved.to_string_lossy();
     let stripped_resolved = crate::settings::strip_windows_verbatim_prefix(&resolved_text);
-    let absolute = stripped_resolved.replace('\\', "/");
+    let absolute = slashify(&stripped_resolved);
 
     let cwd_text = cwd.to_string_lossy();
     let stripped_cwd = crate::settings::strip_windows_verbatim_prefix(&cwd_text);
@@ -350,7 +382,7 @@ pub(super) fn canonical_rule_paths_from_resolved(resolved: &Path, cwd: &Path) ->
     if let Ok(relative) =
         Path::new(stripped_resolved.as_ref()).strip_prefix(Path::new(stripped_cwd.as_ref()))
     {
-        candidates.push(relative.to_string_lossy().replace('\\', "/"));
+        candidates.push(slashify(&relative.to_string_lossy()));
     }
     // Rules written as `/etc/**` have no drive letter; on Windows expose the
     // drive-root-relative form as well so they still match their intended tree.
@@ -373,7 +405,7 @@ fn is_rfc3986_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
-pub(super) fn normalize_url_path_for_prefix(path: &str) -> String {
+fn normalize_url_path_for_prefix(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -468,7 +500,7 @@ pub(super) fn normalize_shell_whitespace_preserving_quotes(
                         out.push(' ');
                         pending_space = false;
                     }
-                    if c == '\'' || c == '"' {
+                    if c == '"' || (c == '\'' && dialect != mehh_execpolicy::ShellDialect::Cmd) {
                         quote = Some(c);
                     }
                     out.push(c);
@@ -477,6 +509,41 @@ pub(super) fn normalize_shell_whitespace_preserving_quotes(
         }
     }
     out
+}
+
+/// Lexically normalizes a path `arg_prefix` for scope comparison: `./src`,
+/// `src/` and `src` all become `src`, and interior `.`/`..` segments resolve
+/// without touching the filesystem.
+fn normalize_path_prefix_lexical(pfx: &str) -> String {
+    let slash = slashify(pfx);
+    let is_abs = slash.starts_with('/');
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in slash.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => match segs.last().copied() {
+                Some("..") | None if !is_abs => segs.push(seg),
+                Some(_) => {
+                    segs.pop();
+                }
+                None => {}
+            },
+            _ => segs.push(seg),
+        }
+    }
+    let joined = segs.join("/");
+    let out = if is_abs {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    };
+    if cfg!(windows) {
+        out.to_ascii_lowercase()
+    } else {
+        out
+    }
 }
 
 pub(super) fn normalize_rule_arg_prefix(tool_name: &str, pfx: &str) -> String {
@@ -510,7 +577,13 @@ pub(super) fn normalize_rule_arg_prefix(tool_name: &str, pfx: &str) -> String {
             } else {
                 let joined = pairs
                     .into_iter()
-                    .map(|(k, v)| format!("{k}={v}"))
+                    .map(|(k, v)| {
+                        format!(
+                            "{}={}",
+                            mehh_ai::http_safety::percent_encode(&k),
+                            mehh_ai::http_safety::percent_encode(&v)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("&");
                 format!("?{joined}")
@@ -518,10 +591,13 @@ pub(super) fn normalize_rule_arg_prefix(tool_name: &str, pfx: &str) -> String {
             return format!("{}://{}{}{}{}", u.scheme(), host, port, canonical_path, query);
         }
     }
+    if is_path_bearing_tool(tool_name) {
+        return normalize_path_prefix_lexical(trimmed);
+    }
     trimmed.to_string()
 }
 
-pub(super) fn normalize_rule_path_glob(glob: &str) -> String {
+fn normalize_rule_path_glob(glob: &str) -> String {
     let trimmed = glob.trim();
     if cfg!(windows) {
         trimmed.replace('\\', "/").to_ascii_lowercase()

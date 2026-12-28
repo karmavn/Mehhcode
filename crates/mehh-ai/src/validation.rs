@@ -119,10 +119,12 @@ fn resolve_json_pointer<'a>(root_schema: &'a Value, ref_str: &str) -> Result<&'a
     let Some(pointer) = ref_str.strip_prefix("#/") else {
         return Err(format!("Unsupported or non-local $ref \"{ref_str}\""));
     };
-    let decoded = percent_decode_ascii(pointer);
     let mut cur = root_schema;
-    for raw_seg in decoded.split('/') {
-        let seg = unescape_json_pointer_segment(raw_seg)?;
+    // RFC 6901 §6: split on '/' before percent-decoding, so an encoded
+    // "%2F" stays inside its segment instead of becoming a separator.
+    for raw_seg in pointer.split('/') {
+        let decoded_seg = percent_decode_ascii(raw_seg);
+        let seg = unescape_json_pointer_segment(&decoded_seg)?;
         cur = match cur {
             Value::Object(map) => map
                 .get(&seg)
@@ -191,7 +193,9 @@ fn schema_allows_null(
         schema,
         &Value::Null,
         "",
-        depth.saturating_add(1),
+        // Cap at MAX so a nullable-required check at exactly MAX depth
+        // validates the leaf instead of spuriously failing Fatal.
+        depth.saturating_add(1).min(MAX_SCHEMA_DEPTH),
         steps_remaining,
     ) {
         Ok(()) => Ok(true),
@@ -735,10 +739,30 @@ fn validate_schema_node(
                 if let Some(req_name) = req.as_str() {
                     let present = match obj.get(req_name) {
                         None => false,
-                        Some(Value::Null) => match nested_props.and_then(|props| props.get(req_name)) {
-                            Some(s) => schema_allows_null(root_schema, s, depth, steps_remaining)?,
-                            None => false,
-                        },
+                        Some(Value::Null) => {
+                            // Fall back to the root object's properties at
+                            // the root path: `required` inside an
+                            // anyOf/oneOf branch has no local `properties`,
+                            // but the property schema lives on the root.
+                            let prop_schema = nested_props
+                                .and_then(|props| props.get(req_name))
+                                .or_else(|| {
+                                    if is_root {
+                                        root_schema
+                                            .get("properties")
+                                            .and_then(Value::as_object)
+                                            .and_then(|props| props.get(req_name))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            match prop_schema {
+                                Some(s) => {
+                                    schema_allows_null(root_schema, s, depth, steps_remaining)?
+                                }
+                                None => false,
+                            }
+                        }
                         Some(_) => true,
                     };
                     if !present {
@@ -1007,8 +1031,14 @@ fn coerce_value_node(
     if !matches_type("string") {
         if matches_type("integer") {
             if let Value::String(s) = val {
-                if let Ok(i) = s.trim().parse::<i64>() {
+                let trimmed = s.trim();
+                if let Ok(i) = trimmed.parse::<i64>() {
                     *val = Value::Number(i.into());
+                    return Ok(());
+                }
+                // Positive integers above i64::MAX are valid JSON integers.
+                if let Ok(u) = trimmed.parse::<u64>() {
+                    *val = Value::Number(u.into());
                     return Ok(());
                 }
             }
@@ -2079,5 +2109,40 @@ mod tests {
         )
         .unwrap_err();
         assert!(enum_err.contains("[\"a\",\"b\"]"), "{enum_err}");
+    }
+
+    #[test]
+    fn json_pointer_percent_encoded_slash_stays_in_segment() {
+        // RFC 6901 §6: %2F is data inside one segment ("foo/bar"), not a separator.
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "v": { "$ref": "#/$defs/foo%2Fbar" } },
+            "$defs": { "foo/bar": { "type": "integer" } }
+        });
+        let ok = call_with("t", schema.clone(), serde_json::json!({ "v": 7 }))
+            .expect("ref to key containing '/' must resolve");
+        assert_eq!(ok.get("v").and_then(Value::as_i64), Some(7));
+        assert!(
+            call_with("t", schema, serde_json::json!({ "v": "text" })).is_err(),
+            "resolved integer schema must still reject strings"
+        );
+    }
+
+    #[test]
+    fn integer_coercion_accepts_u64_above_i64_max() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "n": { "type": "integer" } }
+        });
+        let coerced = call_with(
+            "t",
+            schema,
+            serde_json::json!({ "n": "18446744073709551615" }),
+        )
+        .expect("u64::MAX string must coerce to integer");
+        assert_eq!(
+            coerced.get("n").and_then(Value::as_u64),
+            Some(u64::MAX)
+        );
     }
 }

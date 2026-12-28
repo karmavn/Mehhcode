@@ -85,14 +85,7 @@ fn core4_shell_name(pool: &[Arc<dyn AgentTool>]) -> Option<&'static str> {
 }
 
 fn strip_mcp_tools(tools: &mut Vec<Arc<dyn AgentTool>>) {
-    tools.retain(|t| {
-        !t.name().starts_with("mcp__")
-            && t.name() != "list_mcp_resources"
-            && t.name() != "list_mcp_resource_templates"
-            && t.name() != "read_mcp_resource"
-            && t.name() != "tool_search"
-            && t.name() != "call_deferred_tool"
-    });
+    tools.retain(|t| !is_mcp_tool_name(t.name()) && !is_deferred_proxy_name(t.name()));
 }
 
 impl AgentSession {
@@ -139,24 +132,9 @@ impl AgentSession {
                     || matches_mcp_server_prefix(name, &policy.force_eager_servers));
             let is_always_load = self.trusted && policy.always_load_tools.contains(name);
 
-            let should_defer = if global_exceeded {
-                if force_eager {
-                    false
-                } else if is_always_load {
-                    let tokens = crate::compaction::estimate_tool_definitions_tokens(
-                        std::slice::from_ref(&tool),
-                    );
-                    if always_load_tokens.saturating_add(tokens) <= DEFERRED_MCP_ALWAYS_LOAD_TOKEN_CAP
-                    {
-                        always_load_tokens = always_load_tokens.saturating_add(tokens);
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    true
-                }
-            } else if force_defer {
+            let should_defer = if force_eager {
+                false
+            } else if global_exceeded || force_defer {
                 if is_always_load {
                     let tokens = crate::compaction::estimate_tool_definitions_tokens(
                         std::slice::from_ref(&tool),
@@ -296,7 +274,6 @@ impl AgentSession {
         // Refreshing here would update `self.tools` (old vec) and the source
         // slots, but the subsequent `self.tools = eager` assignment (built
         // from pre-refresh clones) would silently restore the stale Arc.
-        let mcp_allowed = |name: &str| allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name);
         let mut combined_deferred = Vec::new();
         let mut deferred_seen = std::collections::HashSet::new();
         for tool in self
@@ -308,12 +285,9 @@ impl AgentSession {
             if is_deferred_proxy_name(name) {
                 continue;
             }
-            if is_mcp_tool_name(name) && !mcp_allowed(name) {
-                continue;
-            }
-            if !is_mcp_tool_name(name)
-                && !allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name)
-            {
+            // Same reload filter gates both builtin and MCP deferred tools;
+            // `mcp_allowed` (defined above) is exactly that filter.
+            if !mcp_allowed(name) {
                 continue;
             }
             if !eager.iter().any(|e| e.name() == name) && deferred_seen.insert(name.to_string()) {
@@ -572,6 +546,7 @@ impl AgentSession {
         } else {
             self.eager_builtin_source.push(Arc::clone(&updated));
         }
+        let mut rebuilt_exposure = false;
         if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == "subagent") {
             *slot = updated;
         } else if self.session_policy.tool_exposure
@@ -580,8 +555,12 @@ impl AgentSession {
             self.tools.push(updated);
         } else {
             self.rebuild_tool_exposure();
+            rebuilt_exposure = true;
         }
-        self.rebuild_system_prompt_if_ready();
+        // rebuild_tool_exposure already ends with rebuild_system_prompt_if_ready.
+        if !rebuilt_exposure {
+            self.rebuild_system_prompt_if_ready();
+        }
     }
 
     /// Returns the explicit child tool slice configured for subagents, if any.
@@ -629,12 +608,8 @@ impl AgentSession {
         }
     }
 
-    pub(super) fn refresh_subagent_tool(&mut self) {
-        self.refresh_subagent_tool_only();
-    }
-
     pub fn set_cache_retention(&mut self, retention: Option<mehh_ai::CacheRetention>) {
         self.settings.cache_retention = retention;
-        self.refresh_subagent_tool();
+        self.refresh_subagent_tool_only();
     }
 }

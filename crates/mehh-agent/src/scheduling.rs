@@ -222,19 +222,23 @@ pub struct ReadPermit {
     web_hosts: Option<WebHostSemMap>,
 }
 
+fn prune_idle_host(map: &mut HashMap<Option<String>, Arc<Semaphore>>, key: &Option<String>) {
+    if let Some(sem) = map.get(key) {
+        if Arc::strong_count(sem) == 1
+            && sem.available_permits() == MAX_WEB_PER_HOST_CONCURRENCY
+        {
+            map.remove(key);
+        }
+    }
+}
+
 impl Drop for ReadPermit {
     fn drop(&mut self) {
         // Release host permit first so `available_permits()` reflects release before pruning.
         let _ = self._host.take();
         if let (Some(key), Some(hosts)) = (self.host_key.take(), self.web_hosts.take()) {
             let mut map = mehh_ai::lock_recover(&hosts);
-            if let Some(sem) = map.get(&key) {
-                if Arc::strong_count(sem) == 1
-                    && sem.available_permits() == MAX_WEB_PER_HOST_CONCURRENCY
-                {
-                    map.remove(&key);
-                }
-            }
+            prune_idle_host(&mut map, &key);
         }
     }
 }
@@ -293,14 +297,12 @@ impl ReadLimits {
     }
 
     fn cleanup_host(&self, host_key: &Option<String>) {
-        let mut map = mehh_ai::lock_recover(&self.web_hosts);
-        if let Some(sem) = map.get(host_key) {
-            if Arc::strong_count(sem) == 1
-                && sem.available_permits() == MAX_WEB_PER_HOST_CONCURRENCY
-            {
-                map.remove(host_key);
-            }
+        // No per-host bucket was created for host-less Web calls.
+        if host_key.is_none() {
+            return;
         }
+        let mut map = mehh_ai::lock_recover(&self.web_hosts);
+        prune_idle_host(&mut map, host_key);
     }
 
     fn get_or_insert_host_sem(&self, host_key: Option<String>) -> Arc<Semaphore> {
@@ -383,16 +385,23 @@ impl ReadLimits {
             }
             ConcurrencyBucket::Web(raw_host) => {
                 // Acquire host -> web_total -> global to stay in lockstep with acquire_owned.
+                // Host-less Web calls skip the per-host semaphore entirely; otherwise
+                // they would all share the single `None` bucket capped at 2,
+                // silently lowering the web-total cap of 4.
                 let host_key = raw_host
                     .as_deref()
                     .and_then(|h| normalize_web_host(Some(h)));
-                let host_sem = self.get_or_insert_host_sem(host_key.clone());
-                let host_permit = match host_sem.try_acquire_owned() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        self.cleanup_host(&host_key);
-                        return Err(TryAcquireError);
+                let host_permit = if let Some(key) = &host_key {
+                    let host_sem = self.get_or_insert_host_sem(Some(key.clone()));
+                    match host_sem.try_acquire_owned() {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            self.cleanup_host(&host_key);
+                            return Err(TryAcquireError);
+                        }
                     }
+                } else {
+                    None
                 };
                 let web_total = match self.web_total.clone().try_acquire_owned() {
                     Ok(p) => p,
@@ -411,12 +420,13 @@ impl ReadLimits {
                         return Err(TryAcquireError);
                     }
                 };
+                let has_host = host_key.is_some();
                 Ok(Some(ReadPermit {
-                    _host: Some(host_permit),
+                    _host: host_permit,
                     _bucket: Some(web_total),
                     _global: global,
-                    host_key: Some(host_key),
-                    web_hosts: Some(Arc::clone(&self.web_hosts)),
+                    host_key: has_host.then_some(host_key),
+                    web_hosts: has_host.then(|| Arc::clone(&self.web_hosts)),
                 }))
             }
             ConcurrencyBucket::Other => unreachable!(),
@@ -463,16 +473,21 @@ impl ReadLimits {
                 }))
             }
             ConcurrencyBucket::Web(raw_host) => {
+                // Host-less Web calls skip the per-host semaphore (see try_acquire_owned).
                 let host_key = raw_host
                     .as_deref()
                     .and_then(|h| normalize_web_host(Some(h)));
-                let host_sem = self.get_or_insert_host_sem(host_key.clone());
-                let host_permit = match acquire_or_cancel(host_sem, cancel).await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.cleanup_host(&host_key);
-                        return Err(e);
+                let host_permit = if let Some(key) = &host_key {
+                    let host_sem = self.get_or_insert_host_sem(Some(key.clone()));
+                    match acquire_or_cancel(host_sem, cancel).await {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            self.cleanup_host(&host_key);
+                            return Err(e);
+                        }
                     }
+                } else {
+                    None
                 };
                 let web_total = match acquire_or_cancel(Arc::clone(&self.web_total), cancel).await {
                     Ok(p) => p,
@@ -491,12 +506,13 @@ impl ReadLimits {
                         return Err(e);
                     }
                 };
+                let has_host = host_key.is_some();
                 Ok(Some(ReadPermit {
-                    _host: Some(host_permit),
+                    _host: host_permit,
                     _bucket: Some(web_total),
                     _global: global,
-                    host_key: Some(host_key),
-                    web_hosts: Some(Arc::clone(&self.web_hosts)),
+                    host_key: has_host.then_some(host_key),
+                    web_hosts: has_host.then(|| Arc::clone(&self.web_hosts)),
                 }))
             }
             ConcurrencyBucket::Other => unreachable!(),
@@ -508,8 +524,8 @@ async fn acquire_or_cancel(
     sem: Arc<Semaphore>,
     cancel: &CancellationToken,
 ) -> Result<OwnedSemaphorePermit, String> {
-    let cancel_fut = Box::pin(cancel.cancelled());
-    let acq_fut = Box::pin(sem.acquire_owned());
+    let cancel_fut = std::pin::pin!(cancel.cancelled());
+    let acq_fut = std::pin::pin!(sem.acquire_owned());
     match select(cancel_fut, acq_fut).await {
         Either::Left(_) => Err("Tool call aborted because operation was cancelled".to_string()),
         Either::Right((permit, _)) => Ok(permit),
@@ -597,6 +613,28 @@ mod tests {
         drop(p2);
         assert_eq!(limits.available_global(), 8);
         assert_eq!(limits.tracked_web_hosts(), 0);
+    }
+
+    #[test]
+    fn web_without_host_uses_web_total_not_per_host_cap() {
+        let limits = ReadLimits::new(16);
+        let mut held = Vec::new();
+        for _ in 0..MAX_WEB_TOTAL_CONCURRENCY {
+            held.push(
+                limits
+                    .try_acquire_owned(&ConcurrencyBucket::Web(None))
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert!(
+            limits
+                .try_acquire_owned(&ConcurrencyBucket::Web(None))
+                .is_err(),
+            "5th host-less web call must hit MAX_WEB_TOTAL_CONCURRENCY"
+        );
+        assert_eq!(limits.tracked_web_hosts(), 0, "no per-host bucket for None");
+        drop(held);
     }
 
     #[test]

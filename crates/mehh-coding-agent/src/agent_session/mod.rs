@@ -162,22 +162,44 @@ mod recent_files {
             );
             self.push_entries(entries);
         }
+
+        pub(crate) fn snapshot_for_hydration(
+            &self,
+        ) -> Option<(String, Vec<RecentFileEntry>)> {
+            let cid = self.pending_compaction_id()?.to_string();
+            if self.entries.is_empty() {
+                return None;
+            }
+            Some((cid, self.entries.iter().cloned().collect()))
+        }
     }
 
-    pub(crate) fn collect_recent_file_entries_blocking(
-        cwd: &Path,
+    fn resolve_within_cwd(
+        canon_cwd: &Path,
         path_policy: &PathPolicy,
-        tool_name: &str,
-        args: &serde_json::Map<String, serde_json::Value>,
-        details: Option<&serde_json::Value>,
-    ) -> Vec<RecentFileEntry> {
-        RecentFilesTracker::collect_recent_file_entries_blocking(
-            cwd,
-            path_policy,
-            tool_name,
-            args,
-            details,
+        target: &Path,
+    ) -> Option<(PathBuf, String, String)> {
+        let canon_target = std::fs::canonicalize(target).ok()?;
+        let norm_cwd = normalize_path_for_comparison(canon_cwd);
+        let norm_target = normalize_path_for_comparison(&canon_target);
+        if !norm_target.starts_with(&norm_cwd) {
+            return None;
+        }
+        if path_policy.validate(&canon_target).is_err() {
+            return None;
+        }
+        let clean_str = crate::settings::strip_windows_verbatim_prefix(
+            &canon_target.to_string_lossy(),
         )
+        .into_owned();
+        if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
+            return None;
+        }
+        let clean_cwd_str = crate::settings::strip_windows_verbatim_prefix(
+            &canon_cwd.to_string_lossy(),
+        )
+        .into_owned();
+        Some((canon_target, clean_str, clean_cwd_str))
     }
 
     fn resolve_recent_entry(
@@ -198,26 +220,11 @@ mod recent_files {
             cwd.join(p)
         };
         let canon_cwd = std::fs::canonicalize(cwd).ok()?;
-        let canon_target = std::fs::canonicalize(&joined).ok()?;
-        let norm_cwd = normalize_path_for_comparison(&canon_cwd);
-        let norm_target = normalize_path_for_comparison(&canon_target);
-        if !norm_target.starts_with(&norm_cwd) || !canon_target.is_file() {
+        let (canon_target, clean_str, clean_cwd_str) =
+            resolve_within_cwd(&canon_cwd, path_policy, &joined)?;
+        if !canon_target.is_file() {
             return None;
         }
-        if path_policy.validate(&canon_target).is_err() {
-            return None;
-        }
-        let clean_str = crate::settings::strip_windows_verbatim_prefix(
-            &canon_target.to_string_lossy(),
-        )
-        .into_owned();
-        if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
-            return None;
-        }
-        let clean_cwd_str = crate::settings::strip_windows_verbatim_prefix(
-            &canon_cwd.to_string_lossy(),
-        )
-        .into_owned();
         let rel = PathBuf::from(&clean_str)
             .strip_prefix(PathBuf::from(&clean_cwd_str))
             .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -231,18 +238,6 @@ mod recent_files {
             last_action: action.to_string(),
             range_hint,
         })
-    }
-
-    impl RecentFilesTracker {
-        pub(crate) fn snapshot_for_hydration(
-            &self,
-        ) -> Option<(String, Vec<RecentFileEntry>)> {
-            let cid = self.pending_compaction_id()?.to_string();
-            if self.entries.is_empty() {
-                return None;
-            }
-            Some((cid, self.entries.iter().cloned().collect()))
-        }
     }
 
     pub(crate) const RECENT_FILES_HEADER: &str =
@@ -260,7 +255,6 @@ mod recent_files {
             return None;
         }
         let canon_cwd = std::fs::canonicalize(cwd).ok()?;
-        let norm_cwd = normalize_path_for_comparison(&canon_cwd);
 
         let mut lines = Vec::new();
         for entry in entries {
@@ -270,23 +264,11 @@ mod recent_files {
             if crate::skills::is_link_metadata(&meta) || !meta.is_file() {
                 continue;
             }
-            let Ok(canon_target) = std::fs::canonicalize(&entry.path) else {
+            let Some((canon_target, _clean_str, _)) =
+                resolve_within_cwd(&canon_cwd, path_policy, &entry.path)
+            else {
                 continue;
             };
-            let norm_target = normalize_path_for_comparison(&canon_target);
-            if !norm_target.starts_with(&norm_cwd) {
-                continue;
-            }
-            if path_policy.validate(&canon_target).is_err() {
-                continue;
-            }
-            let clean_str = crate::settings::strip_windows_verbatim_prefix(
-                &canon_target.to_string_lossy(),
-            )
-            .into_owned();
-            if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
-                continue;
-            }
             let Ok(mut file) = std::fs::File::open(&canon_target) else {
                 continue;
             };
@@ -500,10 +482,6 @@ pub fn can_retry_overflow_from_scratch(messages: &[Message]) -> bool {
         && matches!(messages[1], Message::Assistant(_))
 }
 
-/// RAII guard for `AgentSession::active_cancel`.
-///
-/// Unless disarmed, dropping the guard cancels its `CancellationToken` and
-/// clears the `active_cancel` slot (if the slot was owned by this guard).
 /// Outcome of asynchronously refreshing provider credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiKeyRefreshOutcome {
@@ -513,6 +491,10 @@ pub enum ApiKeyRefreshOutcome {
     Resolved(Option<String>),
 }
 
+/// RAII guard for `AgentSession::active_cancel`.
+///
+/// Unless disarmed, dropping the guard cancels its `CancellationToken` and
+/// clears the `active_cancel` slot (if the slot was owned by this guard).
 struct ActiveCancelGuard {
     slot: Arc<Mutex<Option<CancellationToken>>>,
     gen_slot: Arc<AtomicU64>,
@@ -686,7 +668,6 @@ struct ReloadInputs {
 
 struct PreparedReload {
     settings: Settings,
-    settings_load_meta: crate::settings::SettingsLoadMeta,
     global_l1_authority: crate::harness_policy::GlobalL1Authority,
     skills: Vec<Skill>,
     prompt_templates: Vec<PromptTemplate>,
@@ -751,7 +732,6 @@ pub struct AgentSession {
     persist_gate: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     #[cfg(test)]
     pre_cancel_tx: Option<tokio::sync::oneshot::Sender<CancellationToken>>,
-    pub active_bash_cancel: Arc<Mutex<Option<CancellationToken>>>,
     pub scoped_models: Vec<Model>,
     pub trusted: bool,
     pub auth_file: Option<PathBuf>,
@@ -781,7 +761,7 @@ pub struct AgentSession {
     auxiliary_target: Arc<RwLock<Option<AuxiliaryTarget>>>,
     pub subagent_control: Arc<SubagentControl>,
     /// Custom child toolset set by CLI (`--tools subagent`); preserved across
-    /// `refresh_subagent_tool` (e.g. `set_tools`, `sync_mcp_tools`, `reload`).
+    /// `refresh_subagent_tool_only` (e.g. `set_tools`, `sync_mcp_tools`, `reload`).
     subagent_child_tools: Option<Vec<Arc<dyn AgentTool>>>,
     /// Tool reload filter recorded by `set_tools` or `set_tools_with_filter`
     /// so `reload()` preserves CLI `--tools` / `--exclude-tools` / `--no-tools` intent
@@ -819,7 +799,6 @@ pub struct AgentSession {
     sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
     /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
     pub cli_session_overrides: CliSessionOverrides,
-    settings_load_meta: Option<crate::settings::SettingsLoadMeta>,
     global_l1_authority: Option<crate::harness_policy::GlobalL1Authority>,
     session_policy: crate::harness_policy::SessionHarnessPolicy,
     turn_policy: Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
@@ -1257,7 +1236,6 @@ impl AgentSession {
             persist_gate: None,
             #[cfg(test)]
             pre_cancel_tx: None,
-            active_bash_cancel: Arc::new(Mutex::new(None)),
             scoped_models: Vec::new(),
             trusted,
             auth_file: None,
@@ -1304,7 +1282,6 @@ impl AgentSession {
                 skip_prompt_templates: options.skip_prompt_templates,
                 ..CliSessionOverrides::default()
             },
-            settings_load_meta: None,
             global_l1_authority: None,
             session_policy: initial_session_policy,
             turn_policy: Arc::new(Mutex::new(initial_turn_policy)),
@@ -1780,8 +1757,8 @@ impl AgentSession {
         self.recompute_effective_sandbox_config();
     }
 
-    /// Stores the pre-merge global settings snapshot and resolves [`GlobalL1Authority`]
-    /// strictly from global settings + CLI overrides + `registry`.
+    /// Resolves [`GlobalL1Authority`] strictly from the pre-merge global
+    /// settings snapshot + CLI overrides + `registry`.
     pub fn set_settings_load_meta(
         &mut self,
         meta: crate::settings::SettingsLoadMeta,
@@ -1792,7 +1769,6 @@ impl AgentSession {
             &self.cli_session_overrides,
             registry,
         );
-        self.settings_load_meta = Some(meta);
         self.global_l1_authority = Some(authority);
         if self.system_prompt_deferred {
             self.refresh_session_policy_from_current_overrides();
@@ -1886,21 +1862,7 @@ impl AgentSession {
         self.cli_session_overrides.harness_profile = None;
         if let Some(ref mut auth) = self.global_l1_authority {
             auth.global_profile = profile;
-            auth.main_ceiling = crate::harness_policy::l1_ceiling(
-                profile,
-                auth.global_auto_verify,
-                auth.main_tier,
-                None,
-            );
-            auth.worker_ceiling = auth.worker_tier.map(|wt| {
-                crate::harness_policy::l1_ceiling(profile, auth.global_auto_verify, wt, None)
-            });
-            auth.combined = crate::harness_policy::l1_ceiling(
-                profile,
-                auth.global_auto_verify,
-                auth.main_tier,
-                auth.worker_tier,
-            );
+            auth.recompute_ceilings();
         }
         let filter = self.active_cli_tool_filter();
         self.session_policy =
@@ -1914,24 +1876,10 @@ impl AgentSession {
         self.settings.auto_verify = auto_verify;
         if let Some(ref mut auth) = self.global_l1_authority {
             auth.global_auto_verify = auto_verify;
-            auth.main_ceiling = crate::harness_policy::l1_ceiling(
-                auth.global_profile,
-                auto_verify,
-                auth.main_tier,
-                None,
-            );
-            auth.worker_ceiling = auth.worker_tier.map(|wt| {
-                crate::harness_policy::l1_ceiling(auth.global_profile, auto_verify, wt, None)
-            });
-            auth.combined = crate::harness_policy::l1_ceiling(
-                auth.global_profile,
-                auto_verify,
-                auth.main_tier,
-                auth.worker_tier,
-            );
+            auth.recompute_ceilings();
         }
         self.refresh_turn_policy_for_active_model();
-        self.refresh_subagent_tool();
+        self.refresh_subagent_tool_only();
     }
 
     pub fn no_approve(&self) -> bool {
@@ -2264,8 +2212,12 @@ impl AgentSession {
         self.audit_log
             .set_session_id(self.session.session_id().to_string());
         self.refresh_session_policy_from_current_overrides();
+        // refresh_web_tools already rebuilt exposure once above, but
+        // rotate_spill_registry only swaps shell tools in-place and does
+        // not rebuild exposure — rebuild again so the swapped tools
+        // propagate. rebuild_tool_exposure ends with
+        // rebuild_system_prompt_if_ready, so no second prompt rebuild here.
         self.rebuild_tool_exposure();
-        self.rebuild_system_prompt_if_ready();
     }
 
     /// Clears all ephemeral per-session state (`queues`, `todo_state`, `undo_store`,
@@ -2551,7 +2503,7 @@ impl AgentSession {
         self.auth_file = auth_file;
         self.models_file = models_file;
         self.refresh_auxiliary_target();
-        self.refresh_subagent_tool();
+        self.refresh_subagent_tool_only();
     }
 
     pub fn auxiliary_target(&self) -> Option<AuxiliaryTarget> {
@@ -2911,7 +2863,6 @@ impl AgentSession {
 
         Ok(PreparedReload {
             settings,
-            settings_load_meta,
             global_l1_authority,
             skills,
             prompt_templates,
@@ -2929,11 +2880,7 @@ impl AgentSession {
         let was_disk_off = self.settings.sandbox.as_ref().and_then(|s| s.network)
             == Some(mehh_sandbox::NetworkMode::Off);
         self.settings = prepared.settings;
-        self.settings_load_meta = Some(prepared.settings_load_meta);
         self.global_l1_authority = Some(prepared.global_l1_authority);
-        if let Some(hp) = self.cli_session_overrides.harness_profile {
-            self.settings.harness_profile = Some(hp);
-        }
         if self.settings.sandbox.as_ref().and_then(|s| s.network)
             == Some(mehh_sandbox::NetworkMode::Off)
         {
@@ -3220,8 +3167,9 @@ impl AgentSession {
             sync_web(child_tools, self.subagent_reload_filter.as_ref(), false);
         }
 
+        // rebuild_tool_exposure already ends with rebuild_system_prompt_if_ready,
+        // which respects system_prompt_deferred during bootstrap.
         self.rebuild_tool_exposure();
-        self.rebuild_system_prompt();
     }
 
 
@@ -3234,7 +3182,11 @@ impl AgentSession {
 
     /// Sets or updates the provider API key (clearing any explicit CLI override marker).
     pub fn set_api_key(&mut self, api_key: Option<String>) {
-        self.has_explicit_api_key = false;
+        self.apply_api_key(api_key, false);
+    }
+
+    fn apply_api_key(&mut self, api_key: Option<String>, has_explicit_api_key: bool) {
+        self.has_explicit_api_key = has_explicit_api_key;
         self.api_key = api_key.clone();
         {
             let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
@@ -3351,25 +3303,8 @@ impl AgentSession {
 
     /// Sets an explicit CLI `--api-key` override that must not be clobbered on same-provider switches.
     pub fn set_explicit_api_key(&mut self, api_key: Option<String>) {
-        self.has_explicit_api_key = api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
-        self.api_key = api_key.clone();
-        {
-            let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
-            mgr.set_lead_api_key(api_key.clone());
-            if mgr
-                .worker_model()
-                .is_some_and(|w| w.provider.eq_ignore_ascii_case(&self.model.provider))
-            {
-                mgr.set_worker_api_key(api_key.clone());
-            }
-        }
-        if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target)
-            .as_mut()
-            .filter(|a| a.model.provider.eq_ignore_ascii_case(&self.model.provider))
-        {
-            aux.api_key = api_key;
-        }
-        self.clear_subagent_api_key_cache();
+        let has_explicit_api_key = api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+        self.apply_api_key(api_key, has_explicit_api_key);
     }
 
     /// Returns whether the active key was explicitly pinned by CLI `--api-key`.
@@ -3423,6 +3358,12 @@ impl AgentSession {
         self.model = model;
         self.provider = provider;
         {
+            // NOTE: SubagentTool is intentionally NOT rebuilt here. It holds
+            // the shared lead_worker manager, whose lead_model/lead_provider
+            // (updated here) and api keys (updated by the key setters) are
+            // re-resolved per child run; rebuilding would also break Arc
+            // identity for in-flight references. Locked by
+            // set_approval_handler_and_set_model_take_effect_in_existing_subagent_without_rebuilding.
             let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
             mgr.lead_model = self.model.clone();
             mgr.lead_provider = self.provider.clone();
@@ -3695,21 +3636,11 @@ impl Drop for AgentSession {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    mehh_ai::sha256_bytes(input)
-        .iter()
-        .fold(String::with_capacity(64), |mut out, b| {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-            out
-        })
-}
-
 fn new_session_spill_registry(
     session_id: &str,
     cwd: &std::path::Path,
 ) -> Option<Arc<mehh_tools::SessionSpillRegistry>> {
-    let hash = sha256_hex(session_id.as_bytes());
+    let hash = mehh_ai::sha256_hex(session_id.as_bytes());
     mehh_tools::SessionSpillRegistry::new(hash, cwd)
         .ok()
         .map(Arc::new)

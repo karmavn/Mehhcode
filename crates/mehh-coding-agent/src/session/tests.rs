@@ -38,29 +38,12 @@ fn cyclic_session() -> SessionManager {
 }
 
 #[test]
-fn test_default_session_path() {
-    let _env_lock = crate::ENV_MUTEX.blocking_lock();
-    let temp = crate::TempTestDir::new("default_session_path");
-    let _home = crate::HomeGuard::enter(temp.path(), &_env_lock);
-    let cwd = temp.path().join("ws");
-    create_dir_all(&cwd).unwrap();
-    let path = default_session_path(&cwd).unwrap();
-    let path_str = path.to_string_lossy();
-    assert!(path_str.contains(".mehh"));
-    assert!(path_str.contains("sessions"));
-    assert!(path_str.ends_with(".jsonl"));
-    // Check Windows safe filename: no colons in filename
-    let file_name = path.file_name().unwrap().to_string_lossy();
-    assert!(!file_name.contains(':'));
-}
-
-#[test]
 fn test_new_session_and_active_path_entries() {
-    let temp_dir = std::env::temp_dir().join(format!("mehh_session_test_{}", Uuid::now_v7()));
-    create_dir_all(&temp_dir).unwrap();
+    let temp = crate::TempTestDir::new("mehh_session_test");
+    let temp_dir = temp.path();
     let session_file = temp_dir.join("test_session.jsonl");
 
-    let mut session = SessionManager::open_file(&session_file, &temp_dir).unwrap();
+    let mut session = SessionManager::open_file(&session_file, temp_dir).unwrap();
     let initial_id = session.session_id().to_string();
 
     let m1 = session
@@ -89,16 +72,15 @@ fn test_new_session_and_active_path_entries() {
     assert!(session.leaf_id().is_none());
     assert_eq!(session.active_path_entries().len(), 0);
 
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[test]
 fn test_build_tree_and_fork_and_clone() {
-    let temp_dir = std::env::temp_dir().join(format!("mehh_tree_test_{}", Uuid::now_v7()));
-    create_dir_all(&temp_dir).unwrap();
+    let temp = crate::TempTestDir::new("mehh_tree_test");
+    let temp_dir = temp.path();
     let session_file = temp_dir.join("main_session.jsonl");
 
-    let mut session = SessionManager::open_file(&session_file, &temp_dir).unwrap();
+    let mut session = SessionManager::open_file(&session_file, temp_dir).unwrap();
 
     // Entry 1: User prompt
     let m1 = session
@@ -180,7 +162,6 @@ fn test_build_tree_and_fork_and_clone() {
     assert_eq!(cloned.header().parent_session, None);
     assert_ne!(cloned.session_id(), session.session_id());
 
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[test]
@@ -239,12 +220,12 @@ fn test_list_sessions() {
 
 #[test]
 fn test_session_persists_branch_selection_and_recovers_from_corrupt_line() {
-    let dir = std::env::temp_dir().join(format!("mehh_session_recover_{}", Uuid::now_v7()));
-    create_dir_all(&dir).unwrap();
+    let temp = crate::TempTestDir::new("mehh_session_recover");
+    let dir = temp.path();
     let file = dir.join("branch_recover.jsonl");
 
     let (m1, m3) = {
-        let mut s = SessionManager::open_file(&file, &dir).unwrap();
+        let mut s = SessionManager::open_file(&file, dir).unwrap();
         let m1 = s
             .append_message(Message::User(UserMessage {
                 content: UserContent::Text("root".to_string()),
@@ -275,7 +256,7 @@ fn test_session_persists_branch_selection_and_recovers_from_corrupt_line() {
         writeln!(f, "{{corrupt-trailing-line").unwrap();
     }
 
-    let reopened = SessionManager::open_file(&file, &dir).unwrap();
+    let reopened = SessionManager::open_file(&file, dir).unwrap();
     assert_eq!(reopened.leaf_id(), Some(m1.as_str()));
     assert_eq!(reopened.build_context_messages().len(), 1);
     assert!(reopened.entries().iter().any(|e| e.id == m3));
@@ -284,7 +265,6 @@ fn test_session_persists_branch_selection_and_recovers_from_corrupt_line() {
     let ts = parse_iso8601_or_now("2026-11-12T10:00:00.äöüZ");
     assert!(ts > 0);
 
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -744,13 +724,13 @@ fn test_list_sessions_skips_empty_user_message_for_first_prompt_and_trims_whites
 
 #[test]
 fn truncated_tail_does_not_corrupt_appended_entry() {
-    let dir = std::env::temp_dir().join(format!("mehh_trunc_tail_{}", Uuid::now_v7()));
-    create_dir_all(&dir).unwrap();
+    let temp = crate::TempTestDir::new("mehh_trunc_tail");
+    let dir = temp.path();
     let file = dir.join("truncated.jsonl");
 
     // A valid session with one real entry.
     let real_id = {
-        let mut s = SessionManager::open_file(&file, &dir).unwrap();
+        let mut s = SessionManager::open_file(&file, dir).unwrap();
         s.append_message(Message::User(UserMessage {
             content: UserContent::Text("real entry".to_string()),
             timestamp: now_ms(),
@@ -765,7 +745,7 @@ fn truncated_tail_does_not_corrupt_appended_entry() {
     }
 
     // Reopen: the fragment is skipped, the real entry survives.
-    let mut reopened = SessionManager::open_file(&file, &dir).unwrap();
+    let mut reopened = SessionManager::open_file(&file, dir).unwrap();
     assert!(reopened.get_entry(&real_id).is_some());
     assert_eq!(reopened.entries().len(), 1);
 
@@ -779,7 +759,7 @@ fn truncated_tail_does_not_corrupt_appended_entry() {
         }))
         .unwrap();
 
-    let final_session = SessionManager::open_file(&file, &dir).unwrap();
+    let final_session = SessionManager::open_file(&file, dir).unwrap();
     assert!(
         final_session.get_entry(&new_id).is_some(),
         "the appended entry must survive reopening a file with a truncated tail"
@@ -789,7 +769,6 @@ fn truncated_tail_does_not_corrupt_appended_entry() {
         "the earlier valid entry must also survive"
     );
 
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -808,11 +787,12 @@ fn cyclic_parent_ids_do_not_overflow_tree_builders() {
         let s = cyclic_session();
         s.build_tree()
     });
-    assert!(
-        tree.len() <= 2,
-        "tree traversal must terminate on a parentId cycle, got {} nodes",
-        tree.len()
+    assert_eq!(
+        tree.len(),
+        2,
+        "nodes trapped in a detached parentId cycle must still appear in the tree, got {tree:?}"
     );
+    assert!(tree.iter().any(|n| n.depth == 0 && n.entry_id == "A"));
 }
 
 #[test]
@@ -911,7 +891,7 @@ fn open_file_skips_duplicate_entry_ids() {
 }
 
 #[test]
-fn build_tree_and_rpc_tree_handle_rooted_cycles_and_deep_chains() {
+fn build_tree_handles_deep_chains_and_detached_cycles() {
     let mut s = SessionManager::in_memory(std::env::temp_dir());
     let mk = |id: &str, parent: Option<&str>| SessionEntry {
         id: id.to_string(),
@@ -924,21 +904,24 @@ fn build_tree_and_rpc_tree_handle_rooted_cycles_and_deep_chains() {
             }),
         },
     };
-    // Root R -> A -> B -> A (cycle attached to a root)
+    // Rooted chain R -> A -> B plus a detached cycle C <-> D that no root
+    // reaches, plus a deep linear chain below (no stack overflow).
     s.entries = vec![
         mk("R", None),
         mk("A", Some("R")),
         mk("B", Some("A")),
+        mk("C", Some("D")),
+        mk("D", Some("C")),
     ];
-    // Point A's parentId into a cycle? Actually R -> A, B -> A, and add C -> B with A also parented or B -> R:
-    // Wait: if R.parentId = None, A.parentId = Some("R"), and another node C has parentId = Some("D") and D has parentId = Some("C"),
-    // plus we test deep linear chain (5000 entries) without stack overflow!
     s.by_id.insert("R".into(), 0);
     s.by_id.insert("A".into(), 1);
     s.by_id.insert("B".into(), 2);
+    s.by_id.insert("C".into(), 3);
+    s.by_id.insert("D".into(), 4);
     s.leaf_id = Some("B".into());
     let tree = run_with_timeout(move || s.build_tree());
-    assert_eq!(tree.len(), 3);
+    assert_eq!(tree.len(), 5, "detached cycle nodes must not be dropped: {tree:?}");
+    assert!(tree.iter().any(|n| n.depth == 0 && n.entry_id == "C"));
 
     let mut deep = SessionManager::in_memory(std::env::temp_dir());
     for i in 0..5000usize {
@@ -1022,7 +1005,7 @@ fn context_edit_cleans_up_orphaned_tool_calls_and_tool_results() {
 }
 
 #[test]
-fn open_existing_file_and_export_session_resolve_relative_to_cwd_without_creating_missing() {
+fn open_existing_file_and_export_to_target_resolve_relative_to_cwd_without_creating_missing() {
     let dir = crate::TempTestDir::new("session_rel_cwd");
     let existing_path = dir.path().join("saved.jsonl");
     let mut sm = SessionManager::open_file(&existing_path, dir.path()).unwrap();
@@ -1036,18 +1019,18 @@ fn open_existing_file_and_export_session_resolve_relative_to_cwd_without_creatin
         .expect("relative existing session should resolve against cwd");
     assert_eq!(opened.session_id(), sm.session_id());
 
-    export_session(
+    export_session_to_target(
         Path::new("saved.jsonl"),
         Some(Path::new("exported.jsonl")),
         dir.path(),
     )
-    .expect("export_session should resolve both input and output relative to cwd");
+    .expect("export_session_to_target should resolve both input and output relative to cwd");
     assert!(dir.path().join("exported.jsonl").exists());
 
     let missing = Path::new("does_not_exist.jsonl");
     assert!(
-        export_session(missing, Some(Path::new("out.jsonl")), dir.path()).is_err(),
-        "export_session must fail on missing input"
+        export_session_to_target(missing, Some(Path::new("out.jsonl")), dir.path()).is_err(),
+        "export_session_to_target must fail on missing input"
     );
     assert!(
         !dir.path().join(missing).exists(),
@@ -2117,6 +2100,133 @@ fn list_sessions_handles_large_tool_result_subsequent_rename_branch_and_reordere
 }
 
 #[test]
+fn clone_at_leaf_with_unreachable_leaf_does_not_write_empty_file() {
+    let dir = crate::TempTestDir::new("clone_lazy_unreachable");
+    let mut sm = SessionManager::create_file_in_dir(dir.path(), dir.path()).unwrap();
+    // Entries exist but no leaf reaches them (leaf_id stays None), so the
+    // derived session has no path to persist.
+    sm.entries.push(SessionEntry {
+        id: "orphan".to_string(),
+        parent_id: None,
+        timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("orphan".to_string()),
+                timestamp: now_ms(),
+            }),
+        },
+    });
+    sm.by_id.insert("orphan".to_string(), 0);
+
+    let cloned = sm.clone_at_leaf().unwrap();
+    let cloned_path = cloned.file_path().expect("file-backed clone keeps a derived path");
+    assert!(
+        !cloned_path.exists(),
+        "clone with an empty active path must stay lazy instead of writing a header-only file: {}",
+        cloned_path.display()
+    );
+    assert!(!cloned.header_persisted);
+}
+
+#[test]
+fn list_sessions_skips_duplicate_ids_and_corrupt_large_lines() {
+    let dir = crate::TempTestDir::new("list_dup_corrupt");
+    let sess_dir = dir.path().join("sessions");
+    create_dir_all(&sess_dir).unwrap();
+    let header = SessionHeader {
+        kind: "session".to_string(),
+        version: 3,
+        id: "sess-list-dedup".to_string(),
+        timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        cwd: "ws".to_string(),
+        parent_session: None,
+    };
+    let user = |id: &str, parent: Option<&str>, text: &str| SessionEntry {
+        id: id.to_string(),
+        parent_id: parent.map(str::to_string),
+        timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text(text.to_string()),
+                timestamp: now_ms(),
+            }),
+        },
+    };
+    let info = |name: &str| SessionEntry {
+        id: "info".to_string(),
+        parent_id: Some("u1".to_string()),
+        timestamp: "2026-01-01T00:00:02.000Z".to_string(),
+        kind: SessionEntryKind::SessionInfo {
+            name: Some(name.to_string()),
+        },
+    };
+    let mut dup_u1 = user("u1", Some("info"), "duplicate");
+    dup_u1.timestamp = "2026-01-01T00:00:03.000Z".to_string();
+    let big = user("big", Some("u2"), &"b".repeat(4500));
+    let corrupt_large = format!(
+        r#"{{"id":"bad","parentId":"big","timestamp":"2026-01-01T00:00:04.000Z","type":"message","pad":"{}","broken":invalid}}"#,
+        "q".repeat(4500)
+    );
+    assert!(
+        super::storage::parse_fast_session_prefix(&corrupt_large).is_none(),
+        "a >4KiB line with corrupt JSON in its body must not be accepted by the fast prefix"
+    );
+
+    let lines = [
+        serde_json::to_string(&header).unwrap(),
+        serde_json::to_string(&user("u1", None, "first prompt here")).unwrap(),
+        serde_json::to_string(&info("First Name")).unwrap(),
+        serde_json::to_string(&user("u2", Some("info"), "second")).unwrap(),
+        serde_json::to_string(&big).unwrap(),
+        serde_json::to_string(&dup_u1).unwrap(),
+        serde_json::to_string(&info("Second Name")).unwrap(),
+        corrupt_large,
+    ];
+    std::fs::write(sess_dir.join("s.jsonl"), lines.join("\n")).unwrap();
+
+    let listed = list_sessions_in_dir(&sess_dir).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].entry_count, 4, "duplicate ids and corrupt lines must not be counted");
+    assert_eq!(listed[0].name.as_deref(), Some("First Name"), "the first SessionInfo for an id wins");
+    assert_eq!(listed[0].first_prompt.as_deref(), Some("first prompt here"));
+}
+
+#[test]
+fn branch_summary_replacement_overrides_summary_text() {
+    let mut s = SessionManager::in_memory(std::env::temp_dir());
+    let branch_id = s
+        .append_entry(SessionEntryKind::BranchSummary {
+            from_id: "somewhere".to_string(),
+            summary: "original summary".to_string(),
+        })
+        .unwrap();
+    s.append_context_edit(
+        branch_id,
+        Some(ContextEditReplacement {
+            content: ContextEditableContent::Text("edited summary".to_string()),
+        }),
+    )
+    .unwrap();
+
+    let texts: Vec<String> = s
+        .build_context_messages()
+        .iter()
+        .map(|m| match m {
+            Message::User(u) => u.content.text(),
+            _ => String::new(),
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("edited summary")),
+        "BranchSummary replacement must override the summary text: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("original summary")),
+        "original BranchSummary text must be replaced: {texts:?}"
+    );
+}
+
+#[test]
 fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
     let _env_lock = crate::ENV_MUTEX.blocking_lock();
     let temp = crate::TempTestDir::new("open_session_checked");
@@ -2133,7 +2243,7 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
     let _ = SessionManager::open_file(&default_sess_file, &ws).unwrap();
     let ws_policy = mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![ws.clone()]);
     assert!(
-        SessionManager::open_session_checked(&default_sess_file, &ws, None, &ws_policy, false)
+        SessionManager::open_session_checked(&default_sess_file, &ws, None, &ws_policy)
             .is_ok(),
         "direct .jsonl in session_dir_for_cwd must be allowed"
     );
@@ -2148,8 +2258,7 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
             &custom_file,
             &ws,
             Some(&custom_dir),
-            &ws_policy,
-            false
+            &ws_policy
         )
         .is_ok(),
         "direct .jsonl in custom active_session_dir must be allowed"
@@ -2166,13 +2275,12 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
             &ws,
             Some(&agent_dir),
             &mehh_tools::core::context::PathPolicy::Unrestricted,
-            true,
         )
         .is_err(),
         "files under ~/.mehh/agent must always be rejected"
     );
 
-    // 4. Protected .env inside workspace is rejected even when trusted.
+    // 4. Protected .env inside workspace is rejected.
     let env_file = ws.join(".env");
     std::fs::write(&env_file, "{\"type\":\"session\",\"version\":3,\"id\":\"x\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\".\"}\n").unwrap();
     assert!(
@@ -2181,7 +2289,6 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
             &ws,
             None,
             &mehh_tools::core::context::PathPolicy::Unrestricted,
-            true,
         )
         .is_err(),
         "protected .env file must fail closed"
@@ -2210,13 +2317,29 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
                 &default_sess_dir.join("sneaky.jsonl"),
                 &ws,
                 None,
-                &ws_policy,
-                false
+                &ws_policy
             )
             .is_err(),
             "symlink inside session_dir pointing to protected file must be rejected"
         );
     }
+
+    // 6. A protected directory passed as active_session_dir must not bypass
+    // the protected-component check.
+    let ssh_dir = fake_home.join(".ssh");
+    create_dir_all(&ssh_dir).unwrap();
+    let ssh_file = ssh_dir.join("s3.jsonl");
+    let _ = SessionManager::open_file(&ssh_file, &ws).unwrap();
+    assert!(
+        SessionManager::open_session_checked(
+            &ssh_file,
+            &ws,
+            Some(&ssh_dir),
+            &mehh_tools::core::context::PathPolicy::Unrestricted,
+        )
+        .is_err(),
+        "files under a protected active_session_dir must be rejected"
+    );
 }
 
 #[test]

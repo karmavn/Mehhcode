@@ -905,18 +905,18 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
     let _ = SessionManager::open_file(&custom_sess, &ws).unwrap();
     let ws_policy = mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![ws.clone()]);
 
-    assert!(SessionManager::open_session_checked(&ok_sess, &ws, None, &ws_policy, false).is_ok());
-    assert!(SessionManager::open_session_checked(&custom_sess, &ws, Some(&custom_dir), &ws_policy, false).is_ok());
-    assert!(SessionManager::open_session_checked(&auth_file, &ws, Some(&agent_dir), &mehh_tools::core::context::PathPolicy::Unrestricted, true).is_err());
-    assert!(SessionManager::open_session_checked(&env_file, &ws, None, &mehh_tools::core::context::PathPolicy::Unrestricted, true).is_err());
-    assert!(SessionManager::open_session_checked(&outside_sess, &ws, None, &ws_policy, false).is_err());
+    assert!(SessionManager::open_session_checked(&ok_sess, &ws, None, &ws_policy).is_ok());
+    assert!(SessionManager::open_session_checked(&custom_sess, &ws, Some(&custom_dir), &ws_policy).is_ok());
+    assert!(SessionManager::open_session_checked(&auth_file, &ws, Some(&agent_dir), &mehh_tools::core::context::PathPolicy::Unrestricted).is_err());
+    assert!(SessionManager::open_session_checked(&env_file, &ws, None, &mehh_tools::core::context::PathPolicy::Unrestricted).is_err());
+    assert!(SessionManager::open_session_checked(&outside_sess, &ws, None, &ws_policy).is_err());
 
     #[cfg(unix)]
     let linked = std::os::unix::fs::symlink(&auth_file, sess_dir.join("link_auth.jsonl")).is_ok();
     #[cfg(windows)]
     let linked = std::os::windows::fs::symlink_file(&auth_file, sess_dir.join("link_auth.jsonl")).is_ok();
     if linked {
-        assert!(SessionManager::open_session_checked(&sess_dir.join("link_auth.jsonl"), &ws, None, &ws_policy, false).is_err());
+        assert!(SessionManager::open_session_checked(&sess_dir.join("link_auth.jsonl"), &ws, None, &ws_policy).is_err());
     }
 
     // 3. Interactive (/mode auto, /import protected, /export protected)

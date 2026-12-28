@@ -23,7 +23,7 @@ static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)context window exceeds limit",
         r"(?i)exceeded model token limit",
         r"(?i)too large for model with \d+ maximum context length",
-        r"(?i)model_context_window_exceeded",
+        // Also covers "model_context_window_exceeded" as a substring.
         r"(?i)context[_ ]window[_ ]exceeded",
         r"(?i)context[_ ]length[_ ]exceeded",
         r"(?i)too many tokens",

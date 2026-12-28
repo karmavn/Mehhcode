@@ -1,17 +1,15 @@
 //! Session management with JSONL v3 format, tree branching, and compaction.
 
-pub(crate) mod projection;
+mod projection;
 mod storage;
 mod types;
 #[cfg(test)]
 mod tests;
 
 pub use storage::{
-    export_session, export_session_to_target, latest_session_path, latest_session_path_in_dir,
-    list_sessions, list_sessions_in_dir, session_dir_for_cwd,
+    export_session_to_target, latest_session_path, latest_session_path_in_dir, list_sessions,
+    list_sessions_in_dir, session_dir_for_cwd,
 };
-#[cfg(test)]
-pub(crate) use storage::default_session_path;
 pub(crate) use storage::{
     scan_safe_session_jsonl_files, SafeSessionDirError,
 };
@@ -48,6 +46,12 @@ pub struct SessionManager {
     needs_leading_newline: bool,
     /// Malformed lines encountered while loading; surfaced via `skipped_entries()`.
     skipped_entries: usize,
+}
+
+pub(crate) fn clean_session_name(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 impl SessionManager {
@@ -141,20 +145,14 @@ impl SessionManager {
 
     /// Sets or clears the session name via a SessionInfo entry.
     pub fn set_session_name(&mut self, name: Option<&str>) -> Result<()> {
-        let trimmed = name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
+        let trimmed = clean_session_name(name);
         self.append_entry(SessionEntryKind::SessionInfo { name: trimmed })?;
         Ok(())
     }
 
     /// Async counterpart to [`Self::set_session_name`] that offloads disk persistence.
     pub async fn set_session_name_async(&mut self, name: Option<&str>) -> Result<()> {
-        let trimmed = name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
+        let trimmed = clean_session_name(name);
         let prepared =
             self.prepare_append_entries(std::iter::once(SessionEntryKind::SessionInfo {
                 name: trimmed,
@@ -168,11 +166,7 @@ impl SessionManager {
         let path = self.active_path_entries();
         for entry in path.into_iter().rev() {
             if let SessionEntryKind::SessionInfo { name } = &entry.kind {
-                return name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
+                return clean_session_name(name.as_deref());
             }
         }
         None

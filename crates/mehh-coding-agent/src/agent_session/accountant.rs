@@ -29,9 +29,7 @@ pub(crate) struct ContextAccountant {
     synced_len: usize,
     pub(crate) assistant_turns: usize,
     pub(crate) total_cost: f64,
-    pub(crate) total_input: u64,
     pub(crate) total_cached: u64,
-    pub(crate) total_output: u64,
     /// `(anchor_idx, prompt_used + estimate_message_tokens(msg), fingerprint)`
     /// The fingerprint guards against in-place mutation of the anchor
     /// message that bypasses `record_replacement`.
@@ -99,10 +97,12 @@ impl ContextAccountant {
             self.unanchored_msg_tokens = self.unanchored_msg_tokens.saturating_add(est);
             if let Message::Assistant(a) = msg {
                 self.assistant_turns = self.assistant_turns.saturating_add(1);
-                self.total_cost += a.usage.cost.total;
-                self.total_input = self.total_input.saturating_add(a.usage.input);
+                // Usage costs should already be sanitized upstream, but guard
+                // against NaN/negative poison values corrupting the total.
+                if a.usage.cost.total.is_finite() && a.usage.cost.total >= 0.0 {
+                    self.total_cost += a.usage.cost.total;
+                }
                 self.total_cached = self.total_cached.saturating_add(a.usage.cache_read);
-                self.total_output = self.total_output.saturating_add(a.usage.output);
                 if !a.stop_reason.is_terminal_failure() {
                     let prompt_used = a
                         .usage

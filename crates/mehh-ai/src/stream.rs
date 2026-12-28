@@ -79,7 +79,9 @@ impl AssistantEventSender {
     }
 
     /// Drains and sends all queued events while retaining `events`'s backing allocation.
-    pub async fn send_drain(&self, events: &mut Vec<AssistantMessageEvent>) -> bool {
+    /// Test-only: runtime drives use `send_drain_cancellable`.
+    #[cfg(test)]
+    pub(crate) async fn send_drain(&self, events: &mut Vec<AssistantMessageEvent>) -> bool {
         for event in events.drain(..) {
             if self.sender.send(event).await.is_err() {
                 return false;
@@ -104,12 +106,31 @@ impl AssistantEventSender {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(ev)) => {
+                    let is_terminal = matches!(
+                        ev,
+                        AssistantMessageEvent::Done { .. }
+                            | AssistantMessageEvent::Error { .. }
+                    );
                     if cancel.is_cancelled() {
-                        return false;
+                        if is_terminal {
+                            // Cancel still preempts a blocked drain (the
+                            // consumer synthesizes its own Aborted fallback
+                            // when the stream closes); do not hang forever
+                            // waiting for a slot. Non-terminal events are
+                            // dropped so a later terminal event can still
+                            // take a slot freed in the meantime.
+                            return false;
+                        }
+                        continue;
                     }
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => return false,
+                        _ = cancel.cancelled() => {
+                            if is_terminal {
+                                return false;
+                            }
+                            continue;
+                        }
                         res = self.sender.send(ev) => {
                             if res.is_err() {
                                 return false;

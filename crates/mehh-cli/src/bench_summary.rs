@@ -100,49 +100,29 @@ pub(crate) fn build_summary(
     })
 }
 
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 /// Writes `value` as JSON to a newly created file at `path`.
-/// Refuses to overwrite existing files or follow symlinks/reparse points.
+/// Refuses to overwrite existing files or follow a symlink at the target.
+///
+/// The parent directory is canonicalized first: walking ancestors with
+/// `symlink_metadata` rejects legitimate system symlinks (macOS
+/// `/var -> private/var`, `/tmp -> private/tmp`) and made every write
+/// fail there. The target itself is protected atomically by
+/// `create_new` (+ `O_NOFOLLOW` on Unix / restricted create on Windows),
+/// which also refuses dangling symlinks without a racy pre-check.
 pub(crate) fn write_summary(path: &Path, value: &Value) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        for ancestor in parent.ancestors() {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            match std::fs::symlink_metadata(ancestor) {
-                Ok(meta) => {
-                    if is_symlink_or_reparse(&meta) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "refusing to write benchmark summary through symlink/reparse parent",
-                        ));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    if std::fs::symlink_metadata(path).is_ok() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "refusing to overwrite existing benchmark summary path",
-        ));
-    }
+    let owned_parent_target: Option<std::path::PathBuf> =
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let file_name = path.file_name().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "benchmark summary path must name a file",
+                )
+            })?;
+            Some(parent.canonicalize()?.join(file_name))
+        } else {
+            None
+        };
+    let path: &Path = owned_parent_target.as_deref().unwrap_or(path);
     #[cfg(windows)]
     let mut file = mehh_tools::create_restricted_file(path)?;
     #[cfg(not(windows))]
