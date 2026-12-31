@@ -24,10 +24,10 @@ pub struct PublicFetch {
 
 fn is_html_media_type(mime: Option<&str>) -> bool {
     mime.is_some_and(|raw| {
-        let lower = raw.trim().to_ascii_lowercase();
-        lower == "text/html"
-            || lower == "application/xhtml+xml"
-            || (lower.ends_with("+xml") && lower.contains("html"))
+        let base = raw.split(';').next().unwrap_or(raw).trim().to_ascii_lowercase();
+        base == "text/html"
+            || base == "application/xhtml+xml"
+            || (base.ends_with("+xml") && base.contains("html"))
     })
 }
 
@@ -60,8 +60,19 @@ pub async fn fetch_public(
             rendered,
             ..
         } => {
-            let is_html = is_html_media_type(media_type.as_deref());
+            let is_html = if media_type
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+            {
+                super::fetch_tool::looks_like_html_document(&body)
+            } else {
+                is_html_media_type(media_type.as_deref())
+            };
             let base = reqwest::Url::parse(&final_url).ok();
+            let mime_base = media_type
+                .as_deref()
+                .map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase())
+                .unwrap_or_default();
             let (out_body, out_mime) = match (format, is_html) {
                 (FetchFormat::Markdown, true) => {
                     let task = tokio::task::spawn_blocking(move || {
@@ -84,6 +95,20 @@ pub async fn fetch_public(
                         _ = cancel.cancelled() => return Err("Web fetch aborted".to_string()),
                         _ = tokio::time::sleep_until(deadline_at) => return Err("Web fetch timed out".to_string()),
                         res = task => res.map_err(|e| format!("Failed joining HTML text task: {e}"))?,
+                    };
+                    (text, Some("text/plain".to_string()))
+                }
+                (FetchFormat::Text, false)
+                    if matches!(mime_base.as_str(), "text/markdown" | "text/x-markdown") =>
+                {
+                    let task = tokio::task::spawn_blocking(move || {
+                        super::html_markdown::strip_markdown_to_text(&body)
+                    });
+                    let text = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("Web fetch aborted".to_string()),
+                        _ = tokio::time::sleep_until(deadline_at) => return Err("Web fetch timed out".to_string()),
+                        res = task => res.map_err(|e| format!("Failed joining markdown strip task: {e}"))?,
                     };
                     (text, Some("text/plain".to_string()))
                 }

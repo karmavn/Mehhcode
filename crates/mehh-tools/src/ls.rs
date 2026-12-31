@@ -96,22 +96,33 @@ impl AgentTool for LsTool {
             .unwrap_or(".")
             .to_string();
 
-        let limit = params
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(500)
-            .max(1) as usize;
+        let limit = match params.get("limit").filter(|v| !v.is_null()) {
+            None => 500usize,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| "Invalid 'limit' parameter: expected integer >= 1".to_string())?;
+                n.min(LS_MAX_ENTRIES as i64) as usize
+            }
+        };
 
         let dir_path = self.resolve_path(&path_str)?;
         let explicit_protected = context::path_targets_protected_credential(&self.cwd, &dir_path);
         let cancel_clone = cancel.clone();
 
         tokio::task::spawn_blocking(move || {
-            if !dir_path.exists() {
-                return Err(format!("Path not found: {}", path_str));
-            }
+            let meta = match std::fs::metadata(&dir_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("Path not found: {}", path_str));
+                }
+                Err(e) => {
+                    return Err(format!("Failed to stat {}: {}", path_str, e));
+                }
+            };
 
-            if !dir_path.is_dir() {
+            if !meta.is_dir() {
                 return Err(format!("Not a directory: {}", path_str));
             }
 

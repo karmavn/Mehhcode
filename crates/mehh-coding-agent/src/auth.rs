@@ -207,15 +207,6 @@ fn non_empty_trimmed_key(key: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn is_key_like_env_name(name: &str) -> bool {
-    let upper = name.trim().to_ascii_uppercase();
-    upper.ends_with("_KEY")
-        || upper.ends_with("_TOKEN")
-        || upper.ends_with("_SECRET")
-        || upper.ends_with("_ACCESS_KEY_ID")
-        || matches!(upper.as_str(), "KEY" | "TOKEN" | "SECRET")
-}
-
 fn resolve_stored_api_key(
     provider: &str,
     key: Option<&str>,
@@ -245,31 +236,10 @@ fn resolve_stored_api_key(
         return None;
     }
     let dynamic_api_key_var = format!("{provider_prefix}API_KEY");
-    if let Some(v) = env_map
+    env_map
         .iter()
         .find(|(k, _)| k.trim().eq_ignore_ascii_case(&dynamic_api_key_var))
         .and_then(|(_, v)| non_empty_trimmed_key(Some(v.as_str())))
-    {
-        return Some(v);
-    }
-    let mut candidates: Vec<(&str, &str)> = env_map
-        .iter()
-        .filter_map(|(k, v)| {
-            let k_trim = k.trim();
-            let v_trim = v.trim();
-            if k_trim.is_empty()
-                || v_trim.is_empty()
-                || !is_key_like_env_name(k_trim)
-                || !k_trim.to_ascii_uppercase().starts_with(&provider_prefix)
-            {
-                None
-            } else {
-                Some((k_trim, v_trim))
-            }
-        })
-        .collect();
-    candidates.sort_by(|a, b| a.0.cmp(b.0));
-    candidates.first().map(|(_, v)| (*v).to_string())
 }
 
 /// File-backed credential store for auth.json with process-safe advisory file locking.

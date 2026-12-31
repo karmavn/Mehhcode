@@ -19,10 +19,6 @@ pub async fn read_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<O
     Ok(Some(buf))
 }
 
-/// Write `bytes` to a temporary file in the same directory, copy the target's
-/// permissions when it exists, then replace the target in one rename. A failed
-/// write leaves the original file untouched, which lets callers record undo
-/// snapshots only after a confirmed successful write.
 /// Resolve a symlink target relative to the link's own directory.
 fn resolve_link_target(link_path: &Path, target: &Path) -> PathBuf {
     if target.is_absolute() {
@@ -431,14 +427,23 @@ pub async fn atomic_case_rename_with_bytes(
 
     temp_guard.disarm();
     hop_guard.mark_committed();
-    Ok(())
+    let rm_res = remove_file_clearing_readonly_checked(&hop_path).await;
+    hop_guard.mark_inactive();
+    match rm_res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Case-only rename committed but failed to remove hop file {}: {e}",
+            hop_path.display()
+        )),
+    }
 }
 
 pub(crate) enum RollbackStep {
     RestoreFile {
         req: PathBuf,
         expected_target: PathBuf,
-        bytes: std::sync::Arc<Vec<u8>>,
+        bytes: std::sync::Arc<[u8]>,
         permissions: Option<std::fs::Permissions>,
     },
     RemoveCreatedFile {
@@ -450,7 +455,7 @@ pub(crate) enum RollbackStep {
         from_expected: PathBuf,
         to_req: PathBuf,
         to_expected: PathBuf,
-        bytes: std::sync::Arc<Vec<u8>>,
+        bytes: std::sync::Arc<[u8]>,
     },
     RemoveEmptyDir(PathBuf),
     UnrestorableOversized(PathBuf),
@@ -951,7 +956,7 @@ mod tests {
         assert!(run_rollback(vec![RollbackStep::RestoreFile {
             req: rb_file.clone(),
             expected_target: rb_exp,
-            bytes: std::sync::Arc::new(b"restored".to_vec()),
+            bytes: std::sync::Arc::from(&b"restored"[..]),
             permissions: Some(ro_perms),
         }])
         .await

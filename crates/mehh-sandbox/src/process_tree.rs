@@ -5,6 +5,63 @@ use std::time::Duration;
 
 use tokio::process::Child;
 
+/// Returns `true` when `pid` refers to a live process (or cannot be confirmed dead).
+/// On Unix, sends signal `0` via `kill(pid, 0)` and treats only `ESRCH` (`3`) as dead.
+/// On Windows, opens the process with `PROCESS_QUERY_LIMITED_INFORMATION` and checks
+/// `GetExitCodeProcess == STILL_ACTIVE` (treating `ERROR_ACCESS_DENIED` as alive).
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` is the standard POSIX libc symbol taking `(i32, i32) -> i32`.
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const ESRCH: i32 = 3;
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: signal `0` performs a liveness/permission check without delivering a signal.
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        if pid == 0 || (pid & 3) != 0 {
+            return false;
+        }
+        // SAFETY: `OpenProcess` takes a PID and returns a process handle or null on failure.
+        let handle = unsafe {
+            crate::backend::windows::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is a valid non-null process handle returned by `OpenProcess`.
+        let ok = unsafe { crate::backend::windows::GetExitCodeProcess(handle, &mut exit_code) };
+        // SAFETY: `handle` is owned exclusively by this function and closed exactly once.
+        let _ = unsafe { crate::backend::windows::CloseHandle(handle) };
+        if ok == 0 {
+            return true;
+        }
+        exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 #[cfg(windows)]
 mod win_job {
     use std::ffi::c_void;

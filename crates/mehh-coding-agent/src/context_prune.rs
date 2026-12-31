@@ -225,13 +225,6 @@ impl ContextPruneState {
                     continue;
                 }
                 let stub = prune_stub(&pending.summary);
-                let already_exact = tr.content.iter().any(|b| match b {
-                    ToolResultContentBlock::Text(t) => t.text.starts_with(&stub),
-                    ToolResultContentBlock::Image(_) => false,
-                });
-                if already_exact {
-                    continue;
-                }
                 let (next_blocks, raw, sent) =
                     replace_tool_result_text_preserving_images_and_moim(&tr.content, &stub);
                 if next_blocks != tr.content {

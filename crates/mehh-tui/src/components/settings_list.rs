@@ -320,15 +320,15 @@ impl SettingsList {
                 theme.fg(&theme.dim, &clean_v)
             };
             let gap = if has_chip_on_line { 2 } else { 0 };
-            if !has_chip_on_line && cur_width + plain_len > width && width > 4 {
+            if !has_chip_on_line && cur_width + plain_len > width {
                 let header = format!("  {}", theme.fg(&theme.muted, "Options:"));
                 lines.push(if width < 10 {
                     truncate_to_width(&header, width, "...", false)
                 } else {
                     header
                 });
-                active_cont_prefix = "    ";
-                active_cont_width = 4;
+                active_cont_prefix = if width > 4 { "    " } else { "" };
+                active_cont_width = active_cont_prefix.len();
                 current = format!("{active_cont_prefix}{styled}");
                 cur_width = active_cont_width + plain_len;
                 has_chip_on_line = true;
@@ -360,10 +360,6 @@ impl SettingsList {
         lines
     }
 
-    fn visible_bounds(selected: usize, max_visible: usize, total: usize) -> (usize, usize) {
-        super::visible_bounds(selected, max_visible, total)
-    }
-
     fn precompute_inspector(
         &self,
         item: &SettingItem,
@@ -380,7 +376,7 @@ impl SettingsList {
             .as_deref()
             .map(|desc| {
                 let clean_desc = sanitize_terminal_text_cow(desc, false);
-                let wrap_w = width.saturating_sub(4).clamp(1, width.saturating_sub(2).max(1));
+                let wrap_w = width.saturating_sub(4).max(1);
                 wrap_text_with_ansi(&clean_desc, wrap_w)
                     .into_iter()
                     .map(|w| {
@@ -398,7 +394,7 @@ impl SettingsList {
             .current_value_description()
             .map(|val_desc| {
                 let clean_val_desc = sanitize_terminal_text_cow(val_desc, false);
-                let wrap_w = width.saturating_sub(6).clamp(1, width.saturating_sub(4).max(1));
+                let wrap_w = width.saturating_sub(6).max(1);
                 wrap_text_with_ansi(&clean_val_desc, wrap_w)
                     .into_iter()
                     .enumerate()
@@ -479,7 +475,7 @@ impl SettingsList {
         let total = filtered.len();
         let selected = self.selected.min(total - 1);
         let max_vis = max_visible.max(1).min(total);
-        let (start, end) = Self::visible_bounds(selected, max_vis, total);
+        let (start, end) = super::visible_bounds(selected, max_vis, total);
 
         let show_categories = include_categories && !filter_active;
         let mut last_category: Option<&str> = None;
@@ -660,7 +656,6 @@ impl SettingsList {
 
     fn layout_line_count(
         &self,
-        _width: usize,
         max_visible: usize,
         include_categories: bool,
         filtered: &[usize],
@@ -670,7 +665,7 @@ impl SettingsList {
         let total = filtered.len();
         let selected = self.selected.min(total.saturating_sub(1));
         let max_vis = max_visible.max(1).min(total);
-        let (start, end) = Self::visible_bounds(selected, max_vis, total);
+        let (start, end) = super::visible_bounds(selected, max_vis, total);
 
         let show_categories = include_categories && self.filter.trim().is_empty();
         let mut count = end - start;
@@ -705,6 +700,26 @@ impl SettingsList {
         self.with_filtered_indices(|filtered| {
             self.render_with_row_map_themed_filtered(width, theme, max_height, filtered)
         })
+    }
+
+    fn truncate_to_budget(lines: &mut Vec<String>, row_map: &mut SettingsListRowMap, budget: usize) {
+        if lines.len() <= budget {
+            return;
+        }
+        if budget == 1 {
+            lines.truncate(1);
+            row_map.truncate(1);
+        } else {
+            let last_line = lines.pop();
+            let last_map = row_map.pop();
+            let keep = budget.saturating_sub(usize::from(last_line.is_some()));
+            lines.truncate(keep);
+            row_map.truncate(keep);
+            if let (Some(c), Some(m)) = (last_line, last_map) {
+                lines.push(c);
+                row_map.push(m);
+            }
+        }
     }
 
     fn render_with_row_map_themed_filtered(
@@ -751,22 +766,7 @@ impl SettingsList {
                 theme,
                 None,
             );
-            if lines.len() > budget {
-                if budget == 1 {
-                    lines.truncate(1);
-                    row_map.truncate(1);
-                } else {
-                    let last_line = lines.pop();
-                    let last_map = row_map.pop();
-                    let keep = budget.saturating_sub(usize::from(last_line.is_some()));
-                    lines.truncate(keep);
-                    row_map.truncate(keep);
-                    if let (Some(c), Some(m)) = (last_line, last_map) {
-                        lines.push(c);
-                        row_map.push(m);
-                    }
-                }
-            }
+            Self::truncate_to_budget(&mut lines, &mut row_map, budget);
             return (lines, row_map, total);
         }
 
@@ -797,7 +797,7 @@ impl SettingsList {
                 (footer_no_desc, 0)
             };
             for vis in (1..=start_vis).rev() {
-                if self.layout_line_count(width, vis, cats, filtered, f_base, d_rows) <= budget {
+                if self.layout_line_count(vis, cats, filtered, f_base, d_rows) <= budget {
                     let (lines, row_map) = self.render_with_layout_and_map(
                         width,
                         vis,
@@ -822,22 +822,7 @@ impl SettingsList {
             theme,
             Some(precomputed),
         );
-        if lines.len() > budget {
-            if budget == 1 {
-                lines.truncate(1);
-                row_map.truncate(1);
-            } else {
-                let last_line = lines.pop();
-                let last_map = row_map.pop();
-                let keep = budget.saturating_sub(usize::from(last_line.is_some()));
-                lines.truncate(keep);
-                row_map.truncate(keep);
-                if let (Some(c), Some(m)) = (last_line, last_map) {
-                    lines.push(c);
-                    row_map.push(m);
-                }
-            }
-        }
+        Self::truncate_to_budget(&mut lines, &mut row_map, budget);
         (lines, row_map, total)
     }
 

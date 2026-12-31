@@ -464,6 +464,35 @@ fn read_from_platform_clipboard() -> Result<ClipboardContent> {
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn is_supported_text_mime(line: &str) -> bool {
+    let trimmed = line.trim();
+    if matches!(trimmed, "UTF8_STRING" | "STRING") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.split(';').next().unwrap_or("").trim();
+    if base != "text/plain" {
+        return false;
+    }
+    lower.split(';').skip(1).all(|param| {
+        let p = param.trim();
+        if p.is_empty() {
+            return true;
+        }
+        let Some((k, v)) = p.split_once('=') else {
+            return false;
+        };
+        let key: String = k.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let val: String = v.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&val);
+        key == "charset" && unquoted == "utf-8"
+    })
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn read_from_platform_clipboard() -> Result<ClipboardContent> {
     if let Ok(types_raw) = read_clipboard_command(
         "wl-paste",
@@ -493,12 +522,7 @@ fn read_from_platform_clipboard() -> Result<ClipboardContent> {
                 return Ok(ClipboardContent::Files(files));
             }
         }
-        let has_text = types.lines().any(|t| {
-            matches!(
-                t.trim(),
-                "text/plain" | "text/plain;charset=utf-8" | "UTF8_STRING" | "STRING"
-            )
-        });
+        let has_text = types.lines().any(is_supported_text_mime);
         if !has_text {
             return Ok(ClipboardContent::Empty);
         }
@@ -544,12 +568,7 @@ fn read_from_platform_clipboard() -> Result<ClipboardContent> {
                 return Ok(ClipboardContent::Files(files));
             }
         }
-        let has_text = types.lines().any(|t| {
-            matches!(
-                t.trim(),
-                "text/plain" | "text/plain;charset=utf-8" | "UTF8_STRING" | "STRING"
-            )
-        });
+        let has_text = types.lines().any(is_supported_text_mime);
         if !has_text {
             return Ok(ClipboardContent::Empty);
         }

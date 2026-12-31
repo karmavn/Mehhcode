@@ -2298,3 +2298,24 @@ async fn dc_compact_with_provider_handoff_preserves_state_under_long_instruction
     let read_idx = out.find("<read-files>").unwrap();
     assert!(ver_idx < read_idx, "sections must precede <read-files>/<modified-files>: {out}");
 }
+
+#[test]
+fn split_compaction_file_trailer_ignores_body_mentions() {
+    let summary = "Body mentions:\n\n<read-files>\nexample.rs\n\nMore body.\n\n<modified-files>\nsrc/real.rs\n</modified-files>";
+    let (body, trailer) = super::split_compaction_file_trailer(summary);
+    assert_eq!(body, "Body mentions:\n\n<read-files>\nexample.rs\n\nMore body.");
+    assert_eq!(trailer, "\n\n<modified-files>\nsrc/real.rs\n</modified-files>");
+
+    let both = "Summary\n\n<read-files>\nsrc/a.rs\n</read-files>\n\n<modified-files>\nsrc/b.rs\n</modified-files>";
+    let (body2, trailer2) = super::split_compaction_file_trailer(both);
+    assert_eq!(body2, "Summary");
+    assert_eq!(
+        trailer2,
+        "\n\n<read-files>\nsrc/a.rs\n</read-files>\n\n<modified-files>\nsrc/b.rs\n</modified-files>"
+    );
+
+    let unclosed = "Summary mentioning\n\n<read-files>\nsrc/a.rs";
+    let (body3, trailer3) = super::split_compaction_file_trailer(unclosed);
+    assert_eq!(body3, unclosed);
+    assert_eq!(trailer3, "");
+}

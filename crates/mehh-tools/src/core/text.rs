@@ -98,8 +98,8 @@ pub fn parse_line_anchor(s: &str) -> Option<(usize, [u8; 2])> {
 /// including trailing horizontal whitespace/CR runs spanning 64 KiB read chunks.
 #[derive(Debug, Clone)]
 pub struct StreamingLineHasher {
-    hash: u32,
-    pending_ws: Vec<(u8, usize)>,
+    committed_hash: u32,
+    speculative_hash: u32,
 }
 
 impl Default for StreamingLineHasher {
@@ -111,41 +111,32 @@ impl Default for StreamingLineHasher {
 impl StreamingLineHasher {
     pub fn new() -> Self {
         Self {
-            hash: FNV1A_OFFSET_BASIS,
-            pending_ws: Vec::new(),
+            committed_hash: FNV1A_OFFSET_BASIS,
+            speculative_hash: FNV1A_OFFSET_BASIS,
         }
     }
 
     pub fn reset(&mut self) {
-        self.hash = FNV1A_OFFSET_BASIS;
-        self.pending_ws.clear();
+        self.committed_hash = FNV1A_OFFSET_BASIS;
+        self.speculative_hash = FNV1A_OFFSET_BASIS;
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if matches!(b, b' ' | b'\t' | b'\r') {
-                if let Some((last_b, count)) = self.pending_ws.last_mut() {
-                    if *last_b == b {
-                        *count += 1;
-                        continue;
-                    }
-                }
-                self.pending_ws.push((b, 1));
+                self.speculative_hash ^= u32::from(b);
+                self.speculative_hash = self.speculative_hash.wrapping_mul(FNV1A_PRIME);
             } else {
-                for (ws_b, count) in self.pending_ws.drain(..) {
-                    for _ in 0..count {
-                        self.hash ^= u32::from(ws_b);
-                        self.hash = self.hash.wrapping_mul(FNV1A_PRIME);
-                    }
-                }
-                self.hash ^= u32::from(b);
-                self.hash = self.hash.wrapping_mul(FNV1A_PRIME);
+                self.committed_hash = self.speculative_hash;
+                self.committed_hash ^= u32::from(b);
+                self.committed_hash = self.committed_hash.wrapping_mul(FNV1A_PRIME);
+                self.speculative_hash = self.committed_hash;
             }
         }
     }
 
     pub fn finish_line(&mut self) -> [u8; 2] {
-        let tag = fold_fnv1a_to_tag(self.hash);
+        let tag = fold_fnv1a_to_tag(self.committed_hash);
         self.reset();
         tag
     }
@@ -154,10 +145,14 @@ impl StreamingLineHasher {
 fn has_anchor_prefix(line: &str) -> bool {
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    let mut any_nonzero = false;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
+        if bytes[i] != b'0' {
+            any_nonzero = true;
+        }
         i += 1;
     }
-    if i == 0 {
+    if i == 0 || !any_nonzero {
         return false;
     }
     bytes.get(i) == Some(&b'#')
@@ -176,19 +171,23 @@ pub(crate) fn looks_like_echoed_anchors(text: &str, original_file: &str) -> bool
     if text.is_empty() || original_file.lines().any(has_anchor_prefix) {
         return false;
     }
-    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    if non_empty.is_empty() {
-        return false;
+    let mut total = 0usize;
+    let mut matched = 0usize;
+    let mut first_matched = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let is_match = has_anchor_prefix(line);
+        if total == 0 {
+            first_matched = is_match;
+        }
+        total += 1;
+        if is_match {
+            matched += 1;
+        }
     }
-    let matched = non_empty.iter().filter(|&&l| has_anchor_prefix(l)).count();
-    if matched == 0 {
-        return false;
-    }
-    if non_empty.len() == 1 {
-        matched == 1
-    } else {
-        has_anchor_prefix(non_empty[0]) || matched.saturating_mul(2) >= non_empty.len()
-    }
+    matched > 0 && (first_matched || matched.saturating_mul(2) >= total)
 }
 
 pub(crate) fn split_bom(s: &str) -> (&str, &str) {
@@ -282,10 +281,24 @@ pub(crate) fn apply_replacements_to_original(
                     }
                 }
                 b'/' if next == Some(b'*') => {
-                    block_comment = true;
+                    let limit = bytes.len().min(i + 4096);
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j + 1 < limit {
+                        if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                            closed = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if closed {
+                        block_comment = true;
+                    }
                     i += 2;
                 }
-                b'#' if i == line_start || bytes[i - 1].is_ascii_whitespace() => {
+                b'#' if (i == line_start || bytes[i - 1].is_ascii_whitespace())
+                    && !matches!(next, Some(b'[' | b'!')) =>
+                {
                     while i < bytes.len() && bytes[i] != b'\n' {
                         i += 1;
                     }
@@ -308,9 +321,24 @@ pub(crate) fn apply_replacements_to_original(
                             j += 1;
                         }
                         if bytes.get(j) == Some(&b'"') {
-                            raw_hashes = Some(j - start_hashes);
-                            i = j + 1;
-                            continue;
+                            let hashes = j - start_hashes;
+                            let limit = bytes.len().min(j + 1 + 4096);
+                            let mut k = j + 1;
+                            let mut closed = false;
+                            while k < limit {
+                                if bytes[k] == b'"'
+                                    && (1..=hashes).all(|h| bytes.get(k + h) == Some(&b'#'))
+                                {
+                                    closed = true;
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            if closed {
+                                raw_hashes = Some(hashes);
+                                i = j + 1;
+                                continue;
+                            }
                         }
                     }
                     i += 1;
@@ -520,7 +548,7 @@ pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if haystack.len() < nlen {
         return false;
     }
-    let first = needle_lower[0];
+    let first = needle_lower[0].to_ascii_lowercase();
     let limit = haystack.len() - nlen;
     let mut i = 0;
     while i <= limit {
@@ -718,9 +746,7 @@ mod tests {
         assert_eq!(tied_appended, "a\nlet s = \"\r\n\";\nb\nc\n");
 
         // Unmatched '"' in a comment line must NOT swallow '\n' into a later CRLF line.
-        let comment_quote_crlf = "a\r\n// unmatched \" quote in comment\r\nTARGET = 1\nnext\n";
         let comment_quote = "// unmatched \" quote in comment\nTARGET = 1\r\nb\r\n";
-        let _ = comment_quote_crlf;
         let start = comment_quote.find("TARGET").unwrap();
         let end = start + "TARGET = 1".len();
         let edited = apply_replacements_to_original(
@@ -732,8 +758,6 @@ mod tests {
             }],
         )
         .unwrap();
-        // Comment line used LF so the line containing '//' ended with LF; TARGET line ends with CRLF.
-        // Wait: test line ABOVE target having unmatched '"' before LF when TARGET has no EOL or wait:
         assert!(edited.contains("X\r\nY\r\n"), "got: {edited:?}");
 
         // Specifically: edit starts ON the line with unmatched '"' and file is predominantly CRLF:

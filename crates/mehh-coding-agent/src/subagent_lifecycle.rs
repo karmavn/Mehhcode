@@ -313,22 +313,60 @@ pub fn write_subagent_artifact(cwd: &Path, agent_id: &str, content: &str) -> Res
         .map_err(|err| format!("failed to create {}: {err}", store.display()))?;
     ensure_safe_store_dir(&store)?;
     let artifact_dir = store.join(agent_id);
-    if let Ok(meta) = std::fs::symlink_metadata(&artifact_dir) {
-        if crate::skills::is_link_metadata(&meta) || !meta.is_dir() {
+    match std::fs::symlink_metadata(&artifact_dir) {
+        Ok(meta) => {
+            if crate::skills::is_link_metadata(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write artifact into non-directory or symlink '{}'",
+                    artifact_dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&artifact_dir)
+                .map_err(|err| format!("failed to create {}: {err}", artifact_dir.display()))?;
+        }
+        Err(err) => {
             return Err(format!(
-                "refusing to write artifact into non-directory or symlink '{}'",
+                "failed to inspect artifact directory '{}': {err}",
                 artifact_dir.display()
             ));
         }
-    } else {
-        std::fs::create_dir_all(&artifact_dir)
-            .map_err(|err| format!("failed to create {}: {err}", artifact_dir.display()))?;
+    }
+    let dir_meta = std::fs::symlink_metadata(&artifact_dir)
+        .map_err(|err| format!("failed to inspect artifact directory '{}': {err}", artifact_dir.display()))?;
+    if crate::skills::is_link_metadata(&dir_meta) || !dir_meta.is_dir() {
+        return Err(format!(
+            "refusing to write artifact into non-directory or symlink '{}'",
+            artifact_dir.display()
+        ));
+    }
+    let canon_store = std::fs::canonicalize(&store)
+        .map_err(|err| format!("failed to resolve store directory '{}': {err}", store.display()))?;
+    let canon_dir = std::fs::canonicalize(&artifact_dir)
+        .map_err(|err| format!("failed to resolve artifact directory '{}': {err}", artifact_dir.display()))?;
+    if !mehh_tools::core::context::normalize_path_for_comparison(&canon_dir)
+        .starts_with(mehh_tools::core::context::normalize_path_for_comparison(&canon_store))
+    {
+        return Err(format!(
+            "refusing to write artifact outside store directory '{}'",
+            artifact_dir.display()
+        ));
     }
     let artifact_path = artifact_dir.join("artifact.md");
-    if let Ok(meta) = std::fs::symlink_metadata(&artifact_path) {
-        if crate::skills::is_link_metadata(&meta) {
+    match std::fs::symlink_metadata(&artifact_path) {
+        Ok(meta) => {
+            if crate::skills::is_link_metadata(&meta) {
+                return Err(format!(
+                    "refusing to overwrite symlink artifact '{}'",
+                    artifact_path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
             return Err(format!(
-                "refusing to overwrite symlink artifact '{}'",
+                "failed to inspect artifact '{}': {err}",
                 artifact_path.display()
             ));
         }
@@ -346,12 +384,18 @@ pub fn write_manifest(dir: &Path, manifest: &SubagentManifest) -> Result<PathBuf
         .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     ensure_safe_store_dir(dir)?;
     let path = dir.join(format!("{}.json", manifest.agent_id));
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if crate::skills::is_link_metadata(&meta) {
-            return Err(format!(
-                "refusing to write manifest through symlink {}",
-                path.display()
-            ));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if crate::skills::is_link_metadata(&meta) {
+                return Err(format!(
+                    "refusing to write manifest through symlink {}",
+                    path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed to inspect {}: {err}", path.display()));
         }
     }
     let json = serde_json::to_string_pretty(manifest)

@@ -328,7 +328,14 @@ fn check_rust_char_literal_len(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&b'\'') {
         return None;
     }
-    let rest = std::str::from_utf8(bytes.get(start + 1..)?).ok()?;
+    let window_start = start + 1;
+    let window_end = window_start.saturating_add(64).min(bytes.len());
+    let window = bytes.get(window_start..window_end)?;
+    let rest = match std::str::from_utf8(window) {
+        Ok(s) => s,
+        Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&window[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
     let mut it = rest.chars();
     let first = it.next()?;
     let second = it.next()?;

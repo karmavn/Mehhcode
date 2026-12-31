@@ -247,28 +247,7 @@ fn format_truncated_fetch_output(
 
 /// Formats fetched page text; if over 20,000 chars, keeps 15k head + 5k tail and spills full UTF-8 to disk.
 pub fn format_fetch_content(content: &str, extension: &str) -> Result<FormattedOutput, String> {
-    if content.len() <= FETCH_INLINE_MAX_CHARS {
-        return Ok(FormattedOutput {
-            text: content.to_string(),
-            truncated: false,
-            spilled_path: None,
-        });
-    }
-    let total_chars = content.chars().count();
-    if total_chars <= FETCH_INLINE_MAX_CHARS {
-        return Ok(FormattedOutput {
-            text: content.to_string(),
-            truncated: false,
-            spilled_path: None,
-        });
-    }
-
-    let spilled_path = write_spill_file(content, extension)?;
-    Ok(format_truncated_fetch_output(
-        content,
-        total_chars,
-        spilled_path,
-    ))
+    format_fetch_content_with_url(content.to_string(), extension, None, None)
 }
 
 const INTENT_EXTRACT_MIN_CHARS: usize = 8_000;
@@ -365,8 +344,10 @@ fn format_fetch_content_with_options(
         .map(str::to_string);
 
     if let Some(ref line_spec) = lines_trimmed {
-        let (start, end, sliced) = extract_line_range(&content, line_spec)?;
-        let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
+        let (start, end, sliced, was_clipped, total_lines) = extract_line_range(&content, line_spec)?;
+        let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS
+            && content.chars().count() > FETCH_INLINE_MAX_CHARS
+        {
             Some(reuse_or_write_spill(&content, &extension, source_url, spill)?)
         } else {
             None
@@ -377,15 +358,19 @@ fn format_fetch_content_with_options(
             .unwrap_or_default();
         return Ok(FormattedOutput {
             text: format!("[Lines {start}-{end}{spill_note}]\n\n{sliced}"),
-            truncated: sliced.len() < content.len(),
+            truncated: was_clipped || start > 1 || end < total_lines,
             spilled_path,
         });
     }
 
     let mut missing_section_note: Option<String> = None;
     if let Some(ref sec_query) = section_trimmed {
-        if let Some((start, end, sliced)) = extract_section_slice(&content, sec_query) {
-            let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
+        if let Some((start, end, sliced, was_clipped, total_lines)) =
+            extract_section_slice(&content, sec_query)
+        {
+            let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS
+                && content.chars().count() > FETCH_INLINE_MAX_CHARS
+            {
                 Some(reuse_or_write_spill(&content, &extension, source_url, spill)?)
             } else {
                 None
@@ -398,13 +383,11 @@ fn format_fetch_content_with_options(
                 text: format!(
                     "[Section \"{sec_query}\" (L{start}-L{end}){spill_note}]\n\n{sliced}"
                 ),
-                truncated: sliced.len() < content.len(),
+                truncated: was_clipped || start > 1 || end < total_lines,
                 spilled_path,
             });
         }
-        missing_section_note = Some(format!(
-            "[Section \"{sec_query}\" not found; showing full page preview/map]"
-        ));
+        missing_section_note = Some(format!("[Section \"{sec_query}\" not found]"));
     }
 
     if allow_intent_extract
@@ -537,15 +520,16 @@ pub(crate) fn build_structural_map(content: &str) -> Option<String> {
 pub(crate) fn extract_section_slice(
     content: &str,
     section_query: &str,
-) -> Option<(usize, usize, String)> {
-    let query_lower = section_query.trim().to_ascii_lowercase();
+) -> Option<(usize, usize, String, bool, usize)> {
+    let query_lower = section_query.trim().to_lowercase();
     if query_lower.is_empty() {
         return None;
     }
     let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
     let mut in_fence = false;
     let mut match_start: Option<(usize, usize)> = None;
-    let mut match_end = lines.len();
+    let mut match_end = total_lines;
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -562,7 +546,7 @@ pub(crate) fn extract_section_slice(
                     match_end = idx;
                     break;
                 }
-            } else if title.to_ascii_lowercase().contains(&query_lower) {
+            } else if title.to_lowercase().contains(&query_lower) {
                 match_start = Some((idx, level));
             }
         }
@@ -570,18 +554,19 @@ pub(crate) fn extract_section_slice(
 
     let (start_idx, _) = match_start?;
     let mut joined = lines[start_idx..match_end].join("\n");
-    if joined.chars().count() > FETCH_INLINE_MAX_CHARS {
+    let was_clipped = joined.chars().count() > FETCH_INLINE_MAX_CHARS;
+    if was_clipped {
         let cut = byte_index_at_char(&joined, FETCH_INLINE_MAX_CHARS);
         joined.truncate(cut);
         joined.push_str("\n... [section truncated]");
     }
-    Some((start_idx + 1, match_end, joined))
+    Some((start_idx + 1, match_end, joined, was_clipped, total_lines))
 }
 
 pub(crate) fn extract_line_range(
     content: &str,
     spec: &str,
-) -> Result<(usize, usize, String), String> {
+) -> Result<(usize, usize, String, bool, usize), String> {
     let trimmed = spec.trim();
     let (start, end) = if let Some((a, b)) = trimmed.split_once('-') {
         let s = a
@@ -605,20 +590,21 @@ pub(crate) fn extract_line_range(
         ));
     }
     let all_lines: Vec<&str> = content.lines().collect();
-    if all_lines.is_empty() || start > all_lines.len() {
+    let total_lines = all_lines.len();
+    if all_lines.is_empty() || start > total_lines {
         return Err(format!(
-            "Line range {start}-{end} is out of bounds (page has {} lines)",
-            all_lines.len()
+            "Line range {start}-{end} is out of bounds (page has {total_lines} lines)"
         ));
     }
-    let clamped_end = end.min(all_lines.len());
+    let clamped_end = end.min(total_lines);
     let mut joined = all_lines[start - 1..clamped_end].join("\n");
-    if joined.chars().count() > FETCH_INLINE_MAX_CHARS {
+    let was_clipped = joined.chars().count() > FETCH_INLINE_MAX_CHARS;
+    if was_clipped {
         let cut = byte_index_at_char(&joined, FETCH_INLINE_MAX_CHARS);
         joined.truncate(cut);
         joined.push_str("\n... [line range truncated]");
     }
-    Ok((start, clamped_end, joined))
+    Ok((start, clamped_end, joined, was_clipped, total_lines))
 }
 
 fn format_fetch_content_with_url(
@@ -828,10 +814,6 @@ fn spill_slug_from_url(url: &str) -> Option<String> {
     } else {
         Some(trimmed)
     }
-}
-
-fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
-    write_spill_file_with_url(content, extension, None)
 }
 
 fn reuse_or_write_spill(content: &str, extension: &str, source_url: Option<&str>, slot: Option<&FetchSpillSlot>) -> Result<PathBuf, String> {

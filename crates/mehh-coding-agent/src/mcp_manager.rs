@@ -910,6 +910,12 @@ impl McpManager {
                     tool_count: 0,
                     error: Some("Server is disabled".to_string()),
                 });
+            } else {
+                self.upsert_summary_in_order(McpConnectionSummary {
+                    server: name,
+                    tool_count: 0,
+                    error: Some("Server configuration changed; reconnect required".to_string()),
+                });
             }
         }
         self.configs = fresh;

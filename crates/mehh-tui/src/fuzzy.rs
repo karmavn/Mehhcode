@@ -2,6 +2,8 @@
 //! Matches if all query characters appear in order (not necessarily consecutive).
 //! Lower score = better match.
 
+use std::cell::OnceCell;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FuzzyMatch {
     pub matches: bool,
@@ -24,110 +26,7 @@ fn is_word_sep_char(c: char) -> bool {
     )
 }
 
-fn score_positions_ascii(text: &[u8], positions: &[usize]) -> f64 {
-    let mut score = 0.0;
-    let mut last_match_index: isize = -1;
-    let mut consecutive_matches: usize = 0;
-
-    for &i in positions {
-        if last_match_index == i as isize - 1 {
-            consecutive_matches += 1;
-            score -= (consecutive_matches as f64) * 5.0;
-        } else {
-            consecutive_matches = 0;
-            if last_match_index >= 0 {
-                score += ((i as isize - last_match_index - 1) as f64) * 2.0;
-            }
-        }
-
-        if i == 0 || is_word_sep_byte(text[i - 1]) {
-            score -= 10.0;
-        }
-
-        score += (i as f64) * 0.1;
-        last_match_index = i as isize;
-    }
-
-    score
-}
-
-#[inline]
-fn score_contiguous_ascii(text: &[u8], start: usize, q_len: usize) -> f64 {
-    let q = q_len as f64;
-    let s = start as f64;
-    let consec_sum = if start == 0 {
-        q * (q + 1.0) * 0.5
-    } else {
-        (q - 1.0) * q * 0.5
-    };
-    let mut score = -5.0 * consec_sum + 0.1 * (q * s + (q - 1.0) * q * 0.5);
-    for i in start..start + q_len {
-        if i == 0 || is_word_sep_byte(text[i - 1]) {
-            score -= 10.0;
-        }
-    }
-    score
-}
-
-fn match_prepared_ascii(
-    query: &[u8],
-    text: &[u8],
-    positions: &mut Vec<usize>,
-) -> FuzzyMatch {
-    if query.is_empty() {
-        return FuzzyMatch {
-            matches: true,
-            score: 0.0,
-        };
-    }
-
-    if query.len() > text.len() {
-        return FuzzyMatch {
-            matches: false,
-            score: 0.0,
-        };
-    }
-
-    positions.clear();
-    let mut start_idx = 0usize;
-    for &qb in query {
-        let Some(offset) = text[start_idx..].iter().position(|&tb| tb == qb) else {
-            return FuzzyMatch {
-                matches: false,
-                score: 0.0,
-            };
-        };
-        let idx = start_idx + offset;
-        positions.push(idx);
-        start_idx = idx + 1;
-    }
-
-    let mut score = score_positions_ascii(text, positions);
-
-    let q_len = query.len();
-    let first_pos = positions[0];
-    if !(first_pos == 0 && positions[q_len - 1] == q_len - 1) {
-        for (rel_start, window) in text[first_pos..].windows(q_len).enumerate() {
-            if window == query {
-                let contig_score = score_contiguous_ascii(text, first_pos + rel_start, q_len);
-                if contig_score < score {
-                    score = contig_score;
-                }
-            }
-        }
-    }
-
-    if query == text {
-        score -= 100.0;
-    }
-
-    FuzzyMatch {
-        matches: true,
-        score,
-    }
-}
-
-fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
+fn score_positions<T: Copy>(text: &[T], positions: &[usize], is_sep: fn(T) -> bool) -> f64 {
     let mut score = 0.0;
     let mut last_match_index: isize = -1;
     let mut consecutive_matches: usize = 0;
@@ -146,7 +45,7 @@ fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
         }
 
         // Reward word boundary matches
-        if i == 0 || is_word_sep_char(text_chars[i - 1]) {
+        if i == 0 || is_sep(text[i - 1]) {
             score -= 10.0;
         }
 
@@ -160,7 +59,12 @@ fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
 }
 
 #[inline]
-fn score_contiguous(text_chars: &[char], start: usize, q_len: usize) -> f64 {
+fn score_contiguous<T: Copy>(
+    text: &[T],
+    start: usize,
+    q_len: usize,
+    is_sep: fn(T) -> bool,
+) -> f64 {
     let q = q_len as f64;
     let s = start as f64;
     let consec_sum = if start == 0 {
@@ -170,69 +74,59 @@ fn score_contiguous(text_chars: &[char], start: usize, q_len: usize) -> f64 {
     };
     let mut score = -5.0 * consec_sum + 0.1 * (q * s + (q - 1.0) * q * 0.5);
     for i in start..start + q_len {
-        if i == 0 || is_word_sep_char(text_chars[i - 1]) {
+        if i == 0 || is_sep(text[i - 1]) {
             score -= 10.0;
         }
     }
     score
 }
 
-fn match_prepared_chars(
-    normalized_query: &str,
-    query_chars: &[char],
-    text_lower: &str,
-    text_chars: &[char],
+fn match_prepared_slices<T: Copy + Eq>(
+    query: &[T],
+    text: &[T],
+    is_sep: fn(T) -> bool,
+    exact_eq: bool,
     positions: &mut Vec<usize>,
 ) -> FuzzyMatch {
-    if query_chars.is_empty() {
+    if query.is_empty() {
         return FuzzyMatch {
             matches: true,
             score: 0.0,
         };
     }
 
-    if query_chars.len() > text_chars.len() {
+    if query.len() > text.len() {
         return FuzzyMatch {
             matches: false,
             score: 0.0,
         };
     }
 
-    // Greedy alignment: each query character at its first occurrence after the previous one.
+    // Greedy alignment: each query element at its first occurrence after the previous one.
     positions.clear();
-    let mut last_match_index: isize = -1;
-
-    for &qc in query_chars {
-        let start_idx = (last_match_index + 1) as usize;
-        let found = text_chars[start_idx..]
-            .iter()
-            .position(|&tc| tc == qc)
-            .map(|offset| start_idx + offset);
-
-        match found {
-            Some(idx) => {
-                positions.push(idx);
-                last_match_index = idx as isize;
-            }
-            None => {
-                return FuzzyMatch {
-                    matches: false,
-                    score: 0.0,
-                };
-            }
-        }
+    let mut start_idx = 0usize;
+    for &q in query {
+        let Some(offset) = text[start_idx..].iter().position(|&t| t == q) else {
+            return FuzzyMatch {
+                matches: false,
+                score: 0.0,
+            };
+        };
+        let idx = start_idx + offset;
+        positions.push(idx);
+        start_idx = idx + 1;
     }
 
-    let mut score = score_positions(text_chars, positions);
+    let mut score = score_positions(text, positions, is_sep);
 
     // The greedy alignment can scatter the query over an earlier, unrelated part of the text.
     // Also score every contiguous occurrence and keep the best alignment.
-    let q_len = query_chars.len();
+    let q_len = query.len();
     let first_pos = positions[0];
     if !(first_pos == 0 && positions[q_len - 1] == q_len - 1) {
-        for (rel_start, window) in text_chars[first_pos..].windows(q_len).enumerate() {
-            if window == query_chars {
-                let contig_score = score_contiguous(text_chars, first_pos + rel_start, q_len);
+        for (rel_start, window) in text[first_pos..].windows(q_len).enumerate() {
+            if window == query {
+                let contig_score = score_contiguous(text, first_pos + rel_start, q_len, is_sep);
                 if contig_score < score {
                     score = contig_score;
                 }
@@ -240,7 +134,7 @@ fn match_prepared_chars(
         }
     }
 
-    if normalized_query == text_lower {
+    if exact_eq {
         score -= 100.0;
     }
 
@@ -252,36 +146,30 @@ fn match_prepared_chars(
 
 struct PreparedToken {
     lower: String,
-    chars: Vec<char>,
+    chars: OnceCell<Vec<char>>,
     is_ascii: bool,
-    swapped: Option<(String, Vec<char>)>,
+    swapped: Option<(String, OnceCell<Vec<char>>)>,
 }
 
 impl PreparedToken {
     fn new(token: &str) -> Self {
         let lower = token.to_lowercase();
         let is_ascii = lower.is_ascii();
-        let chars: Vec<char> = if is_ascii {
-            Vec::new()
-        } else {
-            lower.chars().collect()
+        let chars = OnceCell::new();
+        if !is_ascii {
+            let _ = chars.set(lower.chars().collect());
+        }
+        let make_swapped = |s: String| {
+            let sc = OnceCell::new();
+            if !is_ascii {
+                let _ = sc.set(s.chars().collect());
+            }
+            (s, sc)
         };
         let swapped = if let Some((letters, digits)) = split_letters_digits(&lower) {
-            let s = format!("{digits}{letters}");
-            let sc: Vec<char> = if is_ascii {
-                Vec::new()
-            } else {
-                s.chars().collect()
-            };
-            Some((s, sc))
+            Some(make_swapped(format!("{digits}{letters}")))
         } else if let Some((digits, letters)) = split_digits_letters(&lower) {
-            let s = format!("{letters}{digits}");
-            let sc: Vec<char> = if is_ascii {
-                Vec::new()
-            } else {
-                s.chars().collect()
-            };
-            Some((s, sc))
+            Some(make_swapped(format!("{letters}{digits}")))
         } else {
             None
         };
@@ -302,15 +190,28 @@ impl PreparedToken {
         text_lower_bytes: &[u8],
         positions: &mut Vec<usize>,
     ) -> FuzzyMatch {
-        let primary = match_prepared_ascii(self.lower.as_bytes(), text_lower_bytes, positions);
+        let q = self.lower.as_bytes();
+        let primary = match_prepared_slices(
+            q,
+            text_lower_bytes,
+            is_word_sep_byte,
+            q == text_lower_bytes,
+            positions,
+        );
         if primary.matches {
             return primary;
         }
         let Some((ref swapped_lower, _)) = self.swapped else {
             return primary;
         };
-        let swapped_match =
-            match_prepared_ascii(swapped_lower.as_bytes(), text_lower_bytes, positions);
+        let sq = swapped_lower.as_bytes();
+        let swapped_match = match_prepared_slices(
+            sq,
+            text_lower_bytes,
+            is_word_sep_byte,
+            sq == text_lower_bytes,
+            positions,
+        );
         if !swapped_match.matches {
             return primary;
         }
@@ -329,38 +230,26 @@ impl PreparedToken {
         if self.is_ascii && text_lower.is_ascii() {
             return self.match_ascii(text_lower.as_bytes(), positions);
         }
-        let owned_chars;
-        let query_chars = if self.chars.is_empty() && !self.lower.is_empty() {
-            owned_chars = self.lower.chars().collect::<Vec<char>>();
-            &owned_chars
-        } else {
-            &self.chars
-        };
-        let primary = match_prepared_chars(
-            &self.lower,
+        let query_chars = self.chars.get_or_init(|| self.lower.chars().collect());
+        let primary = match_prepared_slices(
             query_chars,
-            text_lower,
             text_chars,
+            is_word_sep_char,
+            self.lower == text_lower,
             positions,
         );
         if primary.matches {
             return primary;
         }
-        let Some((ref swapped_lower, ref swapped_chars)) = self.swapped else {
+        let Some((ref swapped_lower, ref swapped_chars_cell)) = self.swapped else {
             return primary;
         };
-        let owned_swapped;
-        let swapped_q_chars = if swapped_chars.is_empty() && !swapped_lower.is_empty() {
-            owned_swapped = swapped_lower.chars().collect::<Vec<char>>();
-            &owned_swapped
-        } else {
-            swapped_chars
-        };
-        let swapped_match = match_prepared_chars(
-            swapped_lower,
+        let swapped_q_chars = swapped_chars_cell.get_or_init(|| swapped_lower.chars().collect());
+        let swapped_match = match_prepared_slices(
             swapped_q_chars,
-            text_lower,
             text_chars,
+            is_word_sep_char,
+            swapped_lower == text_lower,
             positions,
         );
         if !swapped_match.matches {
@@ -568,8 +457,8 @@ fn damerau_levenshtein_ci(a: &str, b: &str) -> usize {
             byte.to_ascii_lowercase()
         });
     }
-    let a_chars: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let b_chars: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let a_chars: Vec<char> = a.to_lowercase().chars().collect();
+    let b_chars: Vec<char> = b.to_lowercase().chars().collect();
     damerau_levenshtein_slices(&a_chars, &b_chars, |ch| ch)
 }
 
@@ -785,8 +674,8 @@ mod tests {
     }
 
     fn reference_damerau_levenshtein_full_matrix(a: &str, b: &str) -> usize {
-        let a_chars: Vec<char> = a.to_ascii_lowercase().chars().collect();
-        let b_chars: Vec<char> = b.to_ascii_lowercase().chars().collect();
+        let a_chars: Vec<char> = a.to_lowercase().chars().collect();
+        let b_chars: Vec<char> = b.to_lowercase().chars().collect();
         let n = a_chars.len();
         let m = b_chars.len();
         if n == 0 {
@@ -832,6 +721,11 @@ mod tests {
         assert_eq!(damerau_levenshtein_ci("abc", "ac"), 1);
         assert_eq!(damerau_levenshtein_ci("ac", "abc"), 1);
         assert_eq!(damerau_levenshtein_ci("ti\u{1ebf}ng", "tieng"), 1);
+        assert_eq!(damerau_levenshtein_ci("TI\u{1EBE}NG", "ti\u{1ebf}ng"), 0);
+        assert_eq!(
+            damerau_levenshtein_ci("Ti\u{1ebf}ng Vi\u{1ec7}t", "ti\u{1ebf}ng vi\u{1ec7}t"),
+            0
+        );
         assert_eq!(
             damerau_levenshtein_ci("\u{65e5}\u{672c}", "\u{672c}\u{65e5}"),
             1

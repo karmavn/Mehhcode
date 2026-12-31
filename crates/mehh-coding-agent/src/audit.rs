@@ -216,7 +216,11 @@ impl SecurityAuditLog {
 
     /// Records a security-relevant event, redacting `target_summary` and appending to JSONL when enabled.
     pub fn record(&self, mut entry: AuditEntry) {
-        let write_job: Option<(PathBuf, Vec<u8>)> = {
+        let mut flush_sync = false;
+        let spawn_handle = {
+            // Lock order is strictly `inner` -> `pending` so `recent` ordering
+            // matches JSONL FIFO order and `set_session_id` cannot race between
+            // updating `log_path` and enqueuing a write for the previous session.
             let mut guard = mehh_ai::lock_recover(&self.inner);
             if !guard.enabled {
                 return;
@@ -248,13 +252,32 @@ impl SecurityAuditLog {
             } else if let Some(log_path) = guard.log_path.clone() {
                 if let Ok(mut line) = serde_json::to_vec(&entry) {
                     line.push(b'\n');
-                    if guard.written_bytes.saturating_add(line.len() as u64) > MAX_AUDIT_FILE_BYTES
-                    {
+                    let line_len = line.len() as u64;
+                    if guard.written_bytes.saturating_add(line_len) > MAX_AUDIT_FILE_BYTES {
                         guard.capped = true;
                         None
                     } else {
-                        guard.written_bytes = guard.written_bytes.saturating_add(line.len() as u64);
-                        Some((log_path, line))
+                        let mut pend = mehh_ai::lock_recover(&self.pending);
+                        if pend.queue.len() >= MAX_PENDING_WRITES {
+                            None
+                        } else {
+                            guard.written_bytes = guard.written_bytes.saturating_add(line_len);
+                            pend.queue.push_back((log_path, line));
+                            match tokio::runtime::Handle::try_current() {
+                                Ok(handle) => {
+                                    if pend.draining {
+                                        None
+                                    } else {
+                                        pend.draining = true;
+                                        Some(handle)
+                                    }
+                                }
+                                Err(_) => {
+                                    flush_sync = true;
+                                    None
+                                }
+                            }
+                        }
                     }
                 } else {
                     None
@@ -264,47 +287,15 @@ impl SecurityAuditLog {
             }
         };
 
-        if let Some((log_path, line)) = write_job {
-            let line_len = line.len() as u64;
-            let mut dropped_overflow = false;
-            let spawn_handle = {
-                let mut pend = mehh_ai::lock_recover(&self.pending);
-                if pend.queue.len() >= MAX_PENDING_WRITES {
-                    dropped_overflow = true;
-                    None
-                } else {
-                    pend.queue.push_back((log_path.clone(), line));
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle) => {
-                            if pend.draining {
-                                None
-                            } else {
-                                pend.draining = true;
-                                Some(handle)
-                            }
-                        }
-                        Err(_) => {
-                            drop(pend);
-                            self.flush_blocking();
-                            return;
-                        }
-                    }
-                }
-            };
-            if dropped_overflow {
-                let mut guard = mehh_ai::lock_recover(&self.inner);
-                if guard.log_path.as_deref() == Some(log_path.as_path()) {
-                    guard.written_bytes = guard.written_bytes.saturating_sub(line_len);
-                    guard.capped = guard.written_bytes >= MAX_AUDIT_FILE_BYTES;
-                }
-                return;
-            }
-            if let Some(handle) = spawn_handle {
-                let inner = Arc::clone(&self.inner);
-                let pending = Arc::clone(&self.pending);
-                let io_lock = Arc::clone(&self.io_lock);
-                handle.spawn_blocking(move || drain_pending_writes(&inner, &pending, &io_lock));
-            }
+        if flush_sync {
+            self.flush_blocking();
+            return;
+        }
+        if let Some(handle) = spawn_handle {
+            let inner = Arc::clone(&self.inner);
+            let pending = Arc::clone(&self.pending);
+            let io_lock = Arc::clone(&self.io_lock);
+            handle.spawn_blocking(move || drain_pending_writes(&inner, &pending, &io_lock));
         }
     }
 
@@ -331,20 +322,24 @@ impl SecurityAuditLog {
     }
 
     pub fn set_session_id(&self, session_id: String) {
+        // Flip the session under `inner` first so no subsequent `record()` can
+        // enqueue writes for the previous session after flush starts.
+        {
+            let mut guard = mehh_ai::lock_recover(&self.inner);
+            guard.session_id = session_id;
+            guard.recent.clear();
+            guard.total_events = 0;
+            guard.blocked_count = 0;
+            guard.violation_count = 0;
+            guard.redaction_count = 0;
+            guard.update_log_path();
+        }
         match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| self.flush_blocking());
             }
             _ => self.flush_blocking(),
         }
-        let mut guard = mehh_ai::lock_recover(&self.inner);
-        guard.session_id = session_id;
-        guard.recent.clear();
-        guard.total_events = 0;
-        guard.blocked_count = 0;
-        guard.violation_count = 0;
-        guard.redaction_count = 0;
-        guard.update_log_path();
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -501,7 +496,21 @@ fn append_jsonl_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                OpenOptions::new().append(true).open(path)?
+                // Retry briefly when another process still holds `share_mode(0)`
+                // while applying the Windows ACL to the newly created file.
+                let mut attempts = 0u32;
+                loop {
+                    match OpenOptions::new().append(true).open(path) {
+                        Ok(f) => break f,
+                        Err(open_err)
+                            if open_err.raw_os_error() == Some(32) && attempts < 20 =>
+                        {
+                            attempts += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(open_err) => return Err(open_err),
+                    }
+                }
             }
             Err(e) => return Err(e),
         }
@@ -1051,10 +1060,21 @@ fn record_executed_audit(log: &SecurityAuditLog, ctx: ExecutedAuditContext<'_>) 
     let (mut target_summary, summary_redacted) =
         summarize_tool_args_for_tool_with_count(Some(ctx.tool_name), ctx.args, false);
     if ctx.injection_flagged {
+        const MARKER: &str = "[prompt_injection_probe]";
+        const SUFFIX: &str = " [prompt_injection_probe]";
         if target_summary.is_empty() {
-            target_summary = "[prompt_injection_probe]".to_string();
+            target_summary = MARKER.to_string();
         } else {
-            target_summary.push_str(" [prompt_injection_probe]");
+            let (sanitized, _) = sanitize_and_redact_summary_with_count(&target_summary);
+            let max_prefix = MAX_SUMMARY_CHARS.saturating_sub(SUFFIX.len());
+            let mut prefix: String = sanitized.chars().take(max_prefix).collect();
+            let trimmed_len = prefix.trim_end().len();
+            prefix.truncate(trimmed_len);
+            target_summary = if prefix.is_empty() {
+                MARKER.to_string()
+            } else {
+                format!("{prefix}{SUFFIX}")
+            };
         }
     }
     log.record(AuditEntry {

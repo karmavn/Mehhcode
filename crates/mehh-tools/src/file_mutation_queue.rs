@@ -1,18 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Mutex as TokioMutex;
 
 type QueueMap = HashMap<String, Weak<TokioMutex<()>>>;
 
 static QUEUES: std::sync::LazyLock<Mutex<QueueMap>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// A poisoned queue map must not abort the process during cleanup; the data
-/// inside is only a lock registry, so recovering the inner value is safe.
-fn lock_queues() -> MutexGuard<'static, QueueMap> {
-    QUEUES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 pub fn get_mutation_queue_key(file_path: &Path) -> String {
     let canonical = crate::core::context::canonicalize_lossy(file_path);
@@ -26,7 +20,7 @@ struct QueueCleanupGuard {
 
 impl Drop for QueueCleanupGuard {
     fn drop(&mut self) {
-        let mut map = lock_queues();
+        let mut map = mehh_ai::lock_recover(&QUEUES);
         if map
             .get(&self.key)
             .is_some_and(|weak| weak.strong_count() == 0)
@@ -64,7 +58,7 @@ where
     // Declared before `lock` so unwinding drops lock (and its guard) first.
     let cleanup = QueueCleanupGuard { key: key.clone() };
     let lock = {
-        let mut map = lock_queues();
+        let mut map = mehh_ai::lock_recover(&QUEUES);
         get_or_insert_lock(&mut map, &key)
     };
 
@@ -110,7 +104,7 @@ where
         .map(|k| QueueCleanupGuard { key: k.clone() })
         .collect();
     let locks: Vec<Arc<TokioMutex<()>>> = {
-        let mut map = lock_queues();
+        let mut map = mehh_ai::lock_recover(&QUEUES);
         unique_keys
             .iter()
             .map(|k| get_or_insert_lock(&mut map, k))
@@ -419,7 +413,7 @@ mod tests {
 
         let key_a = get_mutation_queue_key(&a);
         let key_b = get_mutation_queue_key(&b);
-        let map = lock_queues();
+        let map = mehh_ai::lock_recover(&QUEUES);
         assert!(!map.contains_key(&key_a), "key_a leaked: {key_a}");
         assert!(!map.contains_key(&key_b), "key_b leaked: {key_b}");
     }

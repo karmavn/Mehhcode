@@ -353,10 +353,20 @@ async fn batch_join_error_manifest_retains_started_event() {
         Some(true),
         "a panicked batch child must mark the batch as failed"
     );
-    let details = res.details.expect("batch details must be set");
+    let details = res.details.as_ref().expect("batch details must be set");
     assert_eq!(details["subagent"]["status"], "failed");
     let files = manifest_files(&dir);
     assert_eq!(files.len(), 1);
+    assert_eq!(
+        details["subagent"]["children"][0]["manifest"].as_str(),
+        Some(files[0].to_string_lossy().as_ref()),
+        "panicked batch child manifest pointer must not be null when manifest write succeeded"
+    );
+    let body = result_text(&res);
+    assert!(
+        !body.contains("\nError:"),
+        "panic join error must not duplicate an extra Error: line: {body}"
+    );
     let m: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
     assert_eq!(m["status"], "failed");
@@ -385,7 +395,7 @@ async fn batch_result_details_status_is_terminal() {
         )
         .await
         .unwrap();
-    let details = res.details.expect("batch details must be set");
+    let details = res.details.as_ref().expect("batch details must be set");
     assert_eq!(details["subagent"]["status"], "completed");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -435,7 +445,7 @@ async fn mixed_batch_details_status_is_aggregate_failed() {
         Some(true),
         "a batch containing a failed child must be an is_error result"
     );
-    let details = res.details.expect("batch details must be set");
+    let details = res.details.as_ref().expect("batch details must be set");
     assert_eq!(
         details["subagent"]["status"], "failed",
         "mixed batch must aggregate to failed regardless of child order"
@@ -506,7 +516,7 @@ async fn panicking_child_manifest_retains_started_and_tool_started_events() {
         .await
         .unwrap();
 
-    let details = res.details.expect("batch details must be set");
+    let details = res.details.as_ref().expect("batch details must be set");
     assert_eq!(details["subagent"]["status"], "failed");
 
     let files = manifest_files(&dir);
@@ -526,6 +536,16 @@ async fn panicking_child_manifest_retains_started_and_tool_started_events() {
         "in-task events must survive a child panic, got {kinds:?}"
     );
     assert_eq!(kinds.last(), Some(&"aborted"), "got {kinds:?}");
+    assert_eq!(
+        details["subagent"]["children"][0]["manifest"].as_str(),
+        Some(files[0].to_string_lossy().as_ref()),
+        "panicked batch child manifest pointer must not be null when manifest write succeeded"
+    );
+    let body = result_text(&res);
+    assert!(
+        !body.contains("\nError:"),
+        "panic join error must not duplicate an extra Error: line: {body}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

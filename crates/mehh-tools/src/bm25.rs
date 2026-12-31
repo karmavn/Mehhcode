@@ -56,8 +56,10 @@ impl Bm25Index {
         let mut total_len = 0.0;
 
         for (tf_map, doc_len) in &docs {
-            for term in tf_map.keys() {
-                *df_map.entry(term.clone()).or_insert(0.0) += 1.0;
+            for (term, &tf) in tf_map {
+                if tf > 0.0 {
+                    *df_map.entry(term.clone()).or_insert(0.0) += 1.0;
+                }
             }
             total_len += *doc_len;
         }
@@ -96,8 +98,10 @@ impl Bm25Index {
 
         let num_docs = self.docs.len() as f64;
         let avgdl = self.avgdl.max(f64::EPSILON);
+        let mut seen = std::collections::HashSet::with_capacity(query_tokens.len());
         let idfs: Vec<(&String, f64)> = query_tokens
             .iter()
+            .filter(|q_term| seen.insert(q_term.as_str()))
             .filter_map(|q_term| {
                 let df = self.df_map.get(q_term).copied().unwrap_or(0.0);
                 if df > 0.0 {

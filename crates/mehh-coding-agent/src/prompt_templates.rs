@@ -280,7 +280,7 @@ pub fn load_prompt_templates_with_trust(cwd: &Path, trusted: bool) -> Vec<Prompt
         let mut global_templates = Vec::new();
         load_templates_from_dir(&global_dir, &mut global_templates);
         for t in global_templates {
-            template_map.insert(t.name.clone(), t);
+            template_map.insert(t.name.to_ascii_lowercase(), t);
         }
     }
 
@@ -289,12 +289,17 @@ pub fn load_prompt_templates_with_trust(cwd: &Path, trusted: bool) -> Vec<Prompt
         let mut local_templates = Vec::new();
         load_templates_from_dir(&local_dir, &mut local_templates);
         for t in local_templates {
-            template_map.insert(t.name.clone(), t);
+            template_map.insert(t.name.to_ascii_lowercase(), t);
         }
     }
 
     let mut result: Vec<PromptTemplate> = template_map.into_values().collect();
-    result.sort_by(|a, b| a.name.cmp(&b.name));
+    result.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     result
 }
 

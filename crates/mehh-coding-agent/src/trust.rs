@@ -109,7 +109,7 @@ fn trust_ancestors(cwd: &Path) -> (Vec<PathBuf>, bool) {
     let mut dirs = Vec::new();
     loop {
         if let Some(ref hk) = home_key {
-            if normalize_project_key(&current) == *hk {
+            if format_project_key(&current) == *hk {
                 break;
             }
         }

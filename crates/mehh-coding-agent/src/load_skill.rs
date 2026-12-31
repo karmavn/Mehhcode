@@ -143,7 +143,25 @@ fn read_confined_skill_file(skill: &Skill, raw_resource: Option<&str>) -> Result
             })?;
             let norm_target =
                 mehh_tools::core::context::normalize_path_for_comparison(&canon_target);
-            if !norm_target.starts_with(&norm_base) {
+            // Match `skills.rs`: a symlinked default `SKILL.md` is valid as long
+            // as it resolves within the registered skill root; all other skill
+            // resources must stay strictly inside the skill's own base directory.
+            let allowed_container = if is_default_skill_md && is_link_metadata(&meta) {
+                let target_is_skill_md = canon_target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("skill.md"));
+                if !target_is_skill_md {
+                    return Err(format!(
+                        "Access denied: symlink '{rel_norm}' in skill '{}' must target SKILL.md",
+                        skill.name
+                    ));
+                }
+                &norm_root
+            } else {
+                &norm_base
+            };
+            if !norm_target.starts_with(allowed_container) {
                 return Err(if is_link_metadata(&meta) {
                     format!(
                         "Access denied: symlink '{rel_norm}' escapes skill '{}' directory",
@@ -156,7 +174,7 @@ fn read_confined_skill_file(skill: &Skill, raw_resource: Option<&str>) -> Result
                     )
                 });
             }
-            if let Ok(resolved_rel) = norm_target.strip_prefix(&norm_base) {
+            if let Ok(resolved_rel) = norm_target.strip_prefix(allowed_container) {
                 let resolved_rel_norm = resolved_rel.to_string_lossy().replace('\\', "/");
                 if is_protected_skill_relative_path(&resolved_rel_norm) {
                     return Err(format!(

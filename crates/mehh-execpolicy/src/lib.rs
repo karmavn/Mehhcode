@@ -662,10 +662,21 @@ pub fn classify_verification(command: &str, dialect: ShellDialect) -> Verificati
             while let Some(word) = words.next() {
                 if word == "2>&1" { continue; }
                 if matches!(word, ">" | ">>" | "2>" | "2>>") {
-                    if words.next().is_none_or(|target| target.contains([';', '&', '>'])) {
-                        return NonVerification;
+                    match words.next() {
+                        Some("/dev/null") => continue,
+                        Some(target)
+                            if !target.contains([';', '&', '>', '*', '?', '['])
+                                && !target.contains("..")
+                                && !target.contains("//")
+                                && target.starts_with("/tmp/")
+                                && (target.ends_with(".txt")
+                                    || target.ends_with(".log")
+                                    || target.ends_with(".out")) =>
+                        {
+                            continue;
+                        }
+                        _ => return NonVerification,
                     }
-                    continue;
                 }
                 if word.contains([';', '&', '>']) { return NonVerification; }
                 args.push(word);
@@ -830,10 +841,11 @@ impl PosixCaseTracker {
                 self.at_cmd_pos = false;
             }
             "esac"
-                if matches!(
-                    self.stack.last(),
-                    Some(PosixCaseState::InPattern | PosixCaseState::InBody)
-                ) =>
+                if self.at_cmd_pos
+                    && matches!(
+                        self.stack.last(),
+                        Some(PosixCaseState::InPattern | PosixCaseState::InBody)
+                    ) =>
             {
                 self.stack.pop();
                 self.at_cmd_pos = false;
@@ -886,6 +898,7 @@ fn consume_param_expansion(
     out: &mut String,
     mut embedded: Option<&mut Vec<Vec<String>>>,
     depth: usize,
+    mut overflowed: Option<&mut bool>,
 ) {
     let mut brace_depth = 1usize;
     if dialect.is_powershell() {
@@ -930,17 +943,46 @@ fn consume_param_expansion(
                         if let Some(open) = chars.next() {
                             out.push(open);
                         }
-                        let nested = collect_balanced_parens(chars, dialect, depth + 1);
+                        let nested = collect_balanced_parens(
+                            chars,
+                            dialect,
+                            depth + 1,
+                            overflowed.as_deref_mut(),
+                        );
                         if let Some(ref mut emb) = embedded {
-                            emb.extend(best_effort_segments_for_dialect(&nested, dialect, depth + 1));
+                            let mut local_ov = false;
+                            emb.extend(best_effort_segments_for_dialect(
+                                &nested,
+                                dialect,
+                                depth + 1,
+                                &mut local_ov,
+                            ));
+                            if local_ov {
+                                if let Some(ov) = overflowed.as_deref_mut() {
+                                    *ov = true;
+                                }
+                            }
                         }
                         out.push_str(&nested);
                         out.push(')');
+                    } else if let Some(ov) = overflowed.as_deref_mut() {
+                        *ov = true;
                     }
                 } else if c == '`' && dialect == ShellDialect::Posix {
                     let nested = collect_until_backtick(chars);
                     if let Some(ref mut emb) = embedded {
-                        emb.extend(best_effort_segments_for_dialect(&nested, dialect, depth + 1));
+                        let mut local_ov = false;
+                        emb.extend(best_effort_segments_for_dialect(
+                            &nested,
+                            dialect,
+                            depth + 1,
+                            &mut local_ov,
+                        ));
+                        if local_ov {
+                            if let Some(ov) = overflowed.as_deref_mut() {
+                                *ov = true;
+                            }
+                        }
                     }
                     out.push_str(&nested);
                     out.push('`');
@@ -974,18 +1016,47 @@ fn consume_param_expansion(
                         if let Some(open) = chars.next() {
                             out.push(open);
                         }
-                        let nested = collect_balanced_parens(chars, dialect, depth + 1);
+                        let nested = collect_balanced_parens(
+                            chars,
+                            dialect,
+                            depth + 1,
+                            overflowed.as_deref_mut(),
+                        );
                         if let Some(ref mut emb) = embedded {
-                            emb.extend(best_effort_segments_for_dialect(&nested, dialect, depth + 1));
+                            let mut local_ov = false;
+                            emb.extend(best_effort_segments_for_dialect(
+                                &nested,
+                                dialect,
+                                depth + 1,
+                                &mut local_ov,
+                            ));
+                            if local_ov {
+                                if let Some(ov) = overflowed.as_deref_mut() {
+                                    *ov = true;
+                                }
+                            }
                         }
                         out.push_str(&nested);
                         out.push(')');
+                    } else if let Some(ov) = overflowed.as_deref_mut() {
+                        *ov = true;
                     }
                 }
                 '`' if dialect == ShellDialect::Posix => {
                     let nested = collect_until_backtick(chars);
                     if let Some(ref mut emb) = embedded {
-                        emb.extend(best_effort_segments_for_dialect(&nested, dialect, depth + 1));
+                        let mut local_ov = false;
+                        emb.extend(best_effort_segments_for_dialect(
+                            &nested,
+                            dialect,
+                            depth + 1,
+                            &mut local_ov,
+                        ));
+                        if local_ov {
+                            if let Some(ov) = overflowed.as_deref_mut() {
+                                *ov = true;
+                            }
+                        }
                     }
                     out.push_str(&nested);
                     out.push('`');
@@ -1010,6 +1081,7 @@ fn collect_balanced_parens(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     dialect: ShellDialect,
     parse_depth: usize,
+    mut overflowed: Option<&mut bool>,
 ) -> String {
     let mut inner = String::new();
     let mut depth = 1usize;
@@ -1045,9 +1117,16 @@ fn collect_balanced_parens(
                         inner.push(open);
                     }
                     if parse_depth < MAX_SHELL_PARSE_DEPTH {
-                        let nested = collect_balanced_parens(chars, dialect, parse_depth + 1);
+                        let nested = collect_balanced_parens(
+                            chars,
+                            dialect,
+                            parse_depth + 1,
+                            overflowed.as_deref_mut(),
+                        );
                         inner.push_str(&nested);
                         inner.push(')');
+                    } else if let Some(ov) = overflowed.as_deref_mut() {
+                        *ov = true;
                     }
                     continue;
                 }
@@ -1056,7 +1135,17 @@ fn collect_balanced_parens(
                         if let Some(open) = chars.next() {
                             inner.push(open);
                         }
-                        consume_param_expansion(chars, dialect, true, &mut inner, None, parse_depth + 1);
+                        consume_param_expansion(
+                            chars,
+                            dialect,
+                            true,
+                            &mut inner,
+                            None,
+                            parse_depth + 1,
+                            overflowed.as_deref_mut(),
+                        );
+                    } else if let Some(ov) = overflowed.as_deref_mut() {
+                        *ov = true;
                     }
                     continue;
                 }
@@ -1259,7 +1348,17 @@ fn collect_balanced_parens(
                         if let Some(open) = chars.next() {
                             inner.push(open);
                         }
-                        consume_param_expansion(chars, dialect, false, &mut inner, None, parse_depth + 1);
+                        consume_param_expansion(
+                            chars,
+                            dialect,
+                            false,
+                            &mut inner,
+                            None,
+                            parse_depth + 1,
+                            overflowed.as_deref_mut(),
+                        );
+                    } else if let Some(ov) = overflowed.as_deref_mut() {
+                        *ov = true;
                     }
                     at_word_start = false;
                 }
@@ -1313,8 +1412,10 @@ fn best_effort_segments_for_dialect(
     input: &str,
     dialect: ShellDialect,
     depth: usize,
+    overflowed: &mut bool,
 ) -> Vec<Vec<String>> {
     if depth > MAX_SHELL_PARSE_DEPTH {
+        *overflowed = true;
         return Vec::new();
     }
     let mut segments: Vec<Vec<String>> = Vec::new();
@@ -1323,8 +1424,20 @@ fn best_effort_segments_for_dialect(
     let mut token = String::new();
     let mut has_token = false;
     let mut at_word_start = true;
+    let mut skip_redir_target = false;
     let mut quote: Option<BestEffortQuote> = None;
     let mut chars = input.chars().peekable();
+    let flush_tok = |current: &mut Vec<String>,
+                     token: &mut String,
+                     skip_redir: &mut bool,
+                     dialect: ShellDialect| {
+        if *skip_redir {
+            token.clear();
+            *skip_redir = false;
+        } else {
+            push_best_effort_token(current, token, dialect);
+        }
+    };
 
     while let Some(ch) = chars.next() {
         match quote {
@@ -1366,8 +1479,8 @@ fn best_effort_segments_for_dialect(
                     }
                 } else if ch == '$' && !dialect.is_cmd() && chars.peek() == Some(&'(') {
                     let _ = chars.next();
-                    let inner = collect_balanced_parens(&mut chars, dialect, depth + 1);
-                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1));
+                    let inner = collect_balanced_parens(&mut chars, dialect, depth + 1, Some(overflowed));
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1, overflowed));
                 } else if ch == '$' && !dialect.is_cmd() && chars.peek() == Some(&'{') {
                     token.push('$');
                     if let Some(open) = chars.next() {
@@ -1380,10 +1493,11 @@ fn best_effort_segments_for_dialect(
                         &mut token,
                         Some(&mut embedded_segments),
                         depth + 1,
+                        Some(overflowed),
                     );
                 } else if ch == '`' && dialect == ShellDialect::Posix {
                     let inner = collect_until_backtick(&mut chars);
-                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1));
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1, overflowed));
                 } else if ch == '`' && dialect.is_powershell() {
                     if let Some(next) = chars.next() {
                         if matches!(next, '\n' | '\r') {
@@ -1414,7 +1528,7 @@ fn best_effort_segments_for_dialect(
             None => match ch {
                 '<' if dialect.is_powershell() && chars.peek() == Some(&'#') => {
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token, dialect);
+                        flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
                     }
                     chars.next();
@@ -1433,12 +1547,13 @@ fn best_effort_segments_for_dialect(
                         at_word_start = false;
                     } else {
                         if has_token {
-                            push_best_effort_token(&mut current, &mut token, dialect);
+                            flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                             has_token = false;
                         }
                         if !current.is_empty() {
                             segments.push(std::mem::take(&mut current));
                         }
+                        skip_redir_target = false;
                         for c in chars.by_ref() {
                             if c == '\n' || c == '\r' {
                                 break;
@@ -1503,7 +1618,7 @@ fn best_effort_segments_for_dialect(
                 }
                 '`' if dialect == ShellDialect::Posix => {
                     let inner = collect_until_backtick(&mut chars);
-                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1));
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1, overflowed));
                     token.push('`');
                     token.push_str(&inner);
                     token.push('`');
@@ -1523,7 +1638,7 @@ fn best_effort_segments_for_dialect(
                 }
                 ',' | '=' | ';' if dialect.is_cmd() => {
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token, dialect);
+                        flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
                     }
                     at_word_start = true;
@@ -1544,8 +1659,8 @@ fn best_effort_segments_for_dialect(
                 }
                 '$' if !dialect.is_cmd() && chars.peek() == Some(&'(') => {
                     let _ = chars.next();
-                    let inner = collect_balanced_parens(&mut chars, dialect, depth + 1);
-                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1));
+                    let inner = collect_balanced_parens(&mut chars, dialect, depth + 1, Some(overflowed));
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect, depth + 1, overflowed));
                     token.push_str("$(");
                     token.push_str(&inner);
                     token.push(')');
@@ -1564,33 +1679,66 @@ fn best_effort_segments_for_dialect(
                         &mut token,
                         Some(&mut embedded_segments),
                         depth + 1,
+                        Some(overflowed),
                     );
                     has_token = true;
                     at_word_start = false;
                 }
                 ')' => {
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token, dialect);
+                        flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
                     }
                     if !current.is_empty() {
                         segments.push(std::mem::take(&mut current));
                     }
+                    skip_redir_target = false;
                     at_word_start = false;
                 }
-                ';' | '&' | '|' | '\n' | '\r' | '(' | '{' | '}' | '`' | '<' | '>' => {
+                '<' | '>' => {
+                    // Drop fd-prefix digits attached directly to a redirection
+                    // (e.g. `2>/dev/null`), and skip the redirection target
+                    // without splitting the surrounding command segment.
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token, dialect);
+                        if !skip_redir_target
+                            && !token.is_empty()
+                            && token.chars().all(|c| c.is_ascii_digit())
+                        {
+                            token.clear();
+                        } else {
+                            flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
+                        }
+                        has_token = false;
+                    }
+                    let single_gt = ch == '>' && !matches!(chars.peek(), Some('<' | '>' | '&'));
+                    if single_gt && dialect == ShellDialect::Posix && chars.peek() == Some(&'|') {
+                        let _ = chars.next();
+                    } else {
+                        while let Some(&next) = chars.peek() {
+                            if matches!(next, '<' | '>' | '&') {
+                                let _ = chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    skip_redir_target = true;
+                    at_word_start = true;
+                }
+                ';' | '&' | '|' | '\n' | '\r' | '(' | '{' | '}' => {
+                    if has_token {
+                        flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
                     }
                     if !current.is_empty() {
                         segments.push(std::mem::take(&mut current));
                     }
+                    skip_redir_target = false;
                     at_word_start = true;
                 }
                 c if c.is_whitespace() => {
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token, dialect);
+                        flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
                     }
                     at_word_start = true;
@@ -1605,7 +1753,7 @@ fn best_effort_segments_for_dialect(
     }
 
     if has_token {
-        push_best_effort_token(&mut current, &mut token, dialect);
+        flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
     }
     if !current.is_empty() {
         segments.push(current);
@@ -1637,6 +1785,7 @@ pub struct ParsedCommand {
     dialect: ShellDialect,
     subcommands: Option<Vec<(String, Vec<String>)>>,
     fallback_segments: Vec<(String, Vec<String>)>,
+    parse_overflow: bool,
 }
 
 impl ParsedCommand {
@@ -1652,12 +1801,23 @@ impl ParsedCommand {
                 dialect,
                 subcommands: Some(map_exec_keys(c)),
                 fallback_segments: Vec::new(),
+                parse_overflow: false,
             },
-            None => Self {
-                dialect,
-                subcommands: None,
-                fallback_segments: map_exec_keys(best_effort_segments_for_dialect(command, dialect, 0)),
-            },
+            None => {
+                let mut overflowed = false;
+                let fallback_segments = map_exec_keys(best_effort_segments_for_dialect(
+                    command,
+                    dialect,
+                    0,
+                    &mut overflowed,
+                ));
+                Self {
+                    dialect,
+                    subcommands: None,
+                    fallback_segments,
+                    parse_overflow: overflowed,
+                }
+            }
         }
     }
 
@@ -1670,14 +1830,19 @@ impl ParsedCommand {
         match &self.subcommands {
             Some(commands) => PrefixEval::from_parsed_subcommands(rule, commands, self.dialect),
             None => {
-                let matched = if rule.is_empty() {
-                    false
-                } else {
-                    let rule_exec = executable_key_cow(rule[0].as_ref());
-                    self.fallback_segments.iter().any(|(seg_exec, seg)| {
-                        prefix_matches_tokens(rule, rule_exec.as_ref(), seg_exec, seg, self.dialect)
-                    })
-                };
+                let matched = self.parse_overflow
+                    || (!rule.is_empty() && {
+                        let rule_exec = executable_key_cow(rule[0].as_ref());
+                        self.fallback_segments.iter().any(|(seg_exec, seg)| {
+                            prefix_matches_tokens(
+                                rule,
+                                rule_exec.as_ref(),
+                                seg_exec,
+                                seg,
+                                self.dialect,
+                            )
+                        })
+                    });
                 PrefixEval {
                     matched,
                     all_covered: false,
@@ -3175,7 +3340,9 @@ mod tests {
         for _ in 0..10_000 {
             cmd.push(')');
         }
-        let segments = best_effort_segments_for_dialect(&cmd, ShellDialect::Posix, 0);
+        let mut overflowed = false;
+        let segments = best_effort_segments_for_dialect(&cmd, ShellDialect::Posix, 0, &mut overflowed);
+        assert!(overflowed, "deeply nested command must signal parse overflow");
         assert!(!segments.is_empty());
     }
 
@@ -3192,7 +3359,61 @@ mod tests {
         for i in (0..units).rev() {
             cmd.push_str(if i % 2 == 0 { "}\"" } else { ")" });
         }
-        let segments = best_effort_segments_for_dialect(&cmd, ShellDialect::Posix, 0);
+        let mut overflowed = false;
+        let segments = best_effort_segments_for_dialect(&cmd, ShellDialect::Posix, 0, &mut overflowed);
+        assert!(overflowed, "deeply nested alternating expansion must signal parse overflow");
         assert!(!segments.is_empty());
+    }
+
+    #[test]
+    fn cmd_redir_target_terminated_by_comma_and_posix_noclobber_and_tmp_globs() {
+        let mut overflowed = false;
+        let segs = best_effort_segments_for_dialect("cmd >out,rm", ShellDialect::Cmd, 0, &mut overflowed);
+        assert!(!overflowed);
+        assert_eq!(segs, vec![vec!["cmd".to_string(), "rm".to_string()]]);
+
+        let mut posix_ov = false;
+        let posix_segs = best_effort_segments_for_dialect(
+            "git >|/dev/null push --force",
+            ShellDialect::Posix,
+            0,
+            &mut posix_ov,
+        );
+        assert!(!posix_ov);
+        assert_eq!(
+            posix_segs,
+            vec![vec!["git".to_string(), "push".to_string(), "--force".to_string()]]
+        );
+
+        let depth_boundary = format!(
+            "echo \"{}\"",
+            "$(echo \"".repeat(MAX_SHELL_PARSE_DEPTH + 2)
+                + "x"
+                + &"\")".repeat(MAX_SHELL_PARSE_DEPTH + 2)
+        );
+        let mut boundary_ov = false;
+        let _ = best_effort_segments_for_dialect(
+            &depth_boundary,
+            ShellDialect::Posix,
+            0,
+            &mut boundary_ov,
+        );
+        assert!(
+            boundary_ov,
+            "nested $(...) hitting MAX_SHELL_PARSE_DEPTH inside collect_balanced_parens must set overflow"
+        );
+
+        for bad in [
+            "cargo test > /tmp/*.txt",
+            "cargo test > /tmp/a?.log",
+            "cargo test > /tmp/[a].out",
+            "cargo test > /tmp//out.txt",
+        ] {
+            assert_eq!(
+                classify_verification(bad, ShellDialect::Posix),
+                VerificationClass::NonVerification,
+                "{bad}"
+            );
+        }
     }
 }

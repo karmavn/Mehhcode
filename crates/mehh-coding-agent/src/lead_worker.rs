@@ -210,15 +210,17 @@ impl LeadWorkerManager {
 
     /// Resolves the effective context window for an assistant response produced by `(model_id, provider)`.
     pub fn context_window_for(&self, model_id: &str, provider: &str) -> u64 {
-        if let Some(worker) = self
+        if let Some(worker) = self.worker_model.as_ref().filter(|w| {
+            w.id.eq_ignore_ascii_case(model_id) && w.provider.eq_ignore_ascii_case(provider)
+        }) {
+            worker.context_window
+        } else if self.lead_model.id.eq_ignore_ascii_case(model_id) {
+            self.lead_model.context_window
+        } else if let Some(worker) = self
             .worker_model
             .as_ref()
-            .filter(|w| w.id == model_id && w.provider.eq_ignore_ascii_case(provider))
+            .filter(|w| w.id.eq_ignore_ascii_case(model_id))
         {
-            worker.context_window
-        } else if self.lead_model.id == model_id && self.lead_model.provider.eq_ignore_ascii_case(provider) {
-            self.lead_model.context_window
-        } else if let Some(worker) = self.worker_model.as_ref().filter(|w| w.id == model_id) {
             worker.context_window
         } else {
             self.lead_model.context_window

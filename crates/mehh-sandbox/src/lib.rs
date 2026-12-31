@@ -25,6 +25,7 @@ pub use policy::{
     intersect_domain_allowlists, normalize_domain_pattern, NetworkMode, SandboxBackendPreference,
     SandboxConfig, SandboxPolicy, SandboxStatus,
 };
+pub use process_tree::is_pid_alive;
 pub use prepare::{
     build_sandbox_plan, build_sandbox_plan_for_os, is_public_env_template_name, is_secret_env_entry,
     is_secret_env_key, probe_status_for_config, probe_status_for_sandbox_config, PreparedSandbox,

@@ -5,7 +5,23 @@ use tokio_util::sync::CancellationToken;
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 
 const SCRATCHPAD_MAX_KEYS: usize = 64;
+const SCRATCHPAD_MAX_KEY_CHARS: usize = 128;
 const SCRATCHPAD_MAX_VALUE_CHARS: usize = 4096;
+
+fn parse_key(params: &Map<String, Value>) -> Result<&str, String> {
+    let key = params
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required 'key' parameter".to_string())?;
+    if key.chars().count() > SCRATCHPAD_MAX_KEY_CHARS {
+        return Err(format!(
+            "Scratchpad key exceeds maximum length ({SCRATCHPAD_MAX_KEY_CHARS} chars)"
+        ));
+    }
+    Ok(key)
+}
 
 /// Publishes a short note to the batch scratchpad. Memory-only: no workspace
 /// side effects, hence annotated read-only so research/review children get it.
@@ -41,18 +57,7 @@ impl AgentTool for NoteWriteTool {
         _cancel: CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        const SCRATCHPAD_MAX_KEY_CHARS: usize = 128;
-        let key = params
-            .get("key")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Missing required 'key' parameter".to_string())?;
-        if key.chars().count() > SCRATCHPAD_MAX_KEY_CHARS {
-            return Err(format!(
-                "Scratchpad key exceeds maximum length ({SCRATCHPAD_MAX_KEY_CHARS} chars)"
-            ));
-        }
+        let key = parse_key(&params)?;
         let value = params
             .get("value")
             .and_then(|v| v.as_str())
@@ -99,18 +104,7 @@ impl AgentTool for NoteReadTool {
         _cancel: CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        const SCRATCHPAD_MAX_KEY_CHARS: usize = 128;
-        let key = params
-            .get("key")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Missing required 'key' parameter".to_string())?;
-        if key.chars().count() > SCRATCHPAD_MAX_KEY_CHARS {
-            return Err(format!(
-                "Scratchpad key exceeds maximum length ({SCRATCHPAD_MAX_KEY_CHARS} chars)"
-            ));
-        }
+        let key = parse_key(&params)?;
         let pad = self.pad.read().await;
         match pad.get(key) {
             Some(v) => Ok(AgentToolResult::text(v.clone())),

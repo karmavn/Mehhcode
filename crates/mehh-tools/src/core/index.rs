@@ -37,26 +37,23 @@ struct CachedWorkspaceIndex {
     truncated: bool,
 }
 
-fn index_cache() -> &'static Mutex<HashMap<(PathBuf, bool), CachedWorkspaceIndex>> {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, bool), CachedWorkspaceIndex>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct IndexCacheState {
+    map: HashMap<(PathBuf, bool), CachedWorkspaceIndex>,
+    generation: u64,
+}
+
+fn index_cache() -> &'static Mutex<IndexCacheState> {
+    static CACHE: OnceLock<Mutex<IndexCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(IndexCacheState {
+            map: HashMap::new(),
+            generation: 0,
+        })
+    })
 }
 
 fn normalize_root_key(path: &Path) -> PathBuf {
-    let resolved = context::canonicalize_lossy(path);
-    #[cfg(windows)]
-    {
-        PathBuf::from(
-            resolved
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_ascii_lowercase(),
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        resolved
-    }
+    context::normalize_path_for_comparison(&context::canonicalize_lossy(path))
 }
 
 /// Builds a sorted workspace `WalkBuilder` that includes dotfiles (except `.git`),
@@ -102,9 +99,9 @@ pub fn get_or_build_workspace_index(
     let cache_key = (key_path.clone(), include_protected);
     let now = Instant::now();
 
-    {
-        let mut cache = mehh_ai::lock_recover(index_cache());
-        if let Some(cached) = cache.get(&cache_key) {
+    let gen_before = {
+        let mut state = mehh_ai::lock_recover(index_cache());
+        if let Some(cached) = state.map.get(&cache_key) {
             if now.saturating_duration_since(cached.built_at) < WORKSPACE_INDEX_TTL {
                 return Ok(WorkspaceFileIndexSnapshot {
                     root: cached.root.clone(),
@@ -112,9 +109,10 @@ pub fn get_or_build_workspace_index(
                     truncated: cached.truncated,
                 });
             }
-            cache.remove(&cache_key);
+            state.map.remove(&cache_key);
         }
-    }
+        state.generation
+    };
 
     let walker = build_workspace_walker(root, include_protected);
 
@@ -136,6 +134,10 @@ pub fn get_or_build_workspace_index(
         if rel_path.is_empty() {
             continue;
         }
+        if built.len() >= WORKSPACE_INDEX_MAX_FILES {
+            truncated = true;
+            break;
+        }
         let rel_lower = rel_path.to_ascii_lowercase();
         let file_name_start = rel_lower.rfind('/').map_or(0, |pos| pos + 1);
         built.push(WorkspaceFileEntry {
@@ -144,37 +146,38 @@ pub fn get_or_build_workspace_index(
             file_name_start,
             abs_path,
         });
-        if built.len() >= WORKSPACE_INDEX_MAX_FILES {
-            truncated = true;
-            break;
-        }
     }
 
     let entries = Arc::new(built);
     let snapshot_root = root.to_path_buf();
     let finish_now = Instant::now();
     {
-        let mut cache = mehh_ai::lock_recover(index_cache());
-        cache.retain(|_, v| finish_now.saturating_duration_since(v.built_at) < WORKSPACE_INDEX_TTL);
-        while cache.len() >= MAX_CACHED_ROOTS {
-            let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, v)| v.built_at)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            cache.remove(&oldest);
+        let mut state = mehh_ai::lock_recover(index_cache());
+        if state.generation == gen_before {
+            state
+                .map
+                .retain(|_, v| finish_now.saturating_duration_since(v.built_at) < WORKSPACE_INDEX_TTL);
+            while state.map.len() >= MAX_CACHED_ROOTS {
+                let Some(oldest) = state
+                    .map
+                    .iter()
+                    .min_by_key(|(_, v)| v.built_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                state.map.remove(&oldest);
+            }
+            state.map.insert(
+                cache_key,
+                CachedWorkspaceIndex {
+                    built_at: finish_now,
+                    root: snapshot_root.clone(),
+                    entries: Arc::clone(&entries),
+                    truncated,
+                },
+            );
         }
-        cache.insert(
-            cache_key,
-            CachedWorkspaceIndex {
-                built_at: finish_now,
-                root: snapshot_root.clone(),
-                entries: Arc::clone(&entries),
-                truncated,
-            },
-        );
     }
 
     Ok(WorkspaceFileIndexSnapshot {
@@ -187,8 +190,11 @@ pub fn get_or_build_workspace_index(
 /// Invalidates cached workspace file indexes whose root contains (or lies within) `path`.
 pub fn invalidate_workspace_index_for_path(path: &Path) {
     let key = normalize_root_key(path);
-    let mut cache = mehh_ai::lock_recover(index_cache());
-    cache.retain(|(root_key, _), _| !(key.starts_with(root_key) || root_key.starts_with(&key)));
+    let mut state = mehh_ai::lock_recover(index_cache());
+    state.generation = state.generation.wrapping_add(1);
+    state
+        .map
+        .retain(|(root_key, _), _| !(key.starts_with(root_key) || root_key.starts_with(&key)));
 }
 
 #[cfg(test)]

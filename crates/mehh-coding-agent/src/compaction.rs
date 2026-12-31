@@ -422,22 +422,53 @@ pub(crate) fn summarization_prompt_template(
     }
 }
 
-fn split_compaction_file_trailer(summary: &str) -> (&str, &str) {
-    let mut earliest: Option<usize> = None;
-    for needle in [
-        "\n\n<read-files>\n",
-        "\n\n<modified-files>\n",
-        "<read-files>\n",
-        "<modified-files>\n",
-    ] {
-        if let Some(pos) = summary.find(needle) {
-            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+fn strip_trailing_file_block<'a>(
+    text: &'a str,
+    open_tag: &str,
+    close_tag: &str,
+) -> Option<&'a str> {
+    let close_suffix = format!("\n{close_tag}");
+    let before_close = text.strip_suffix(&close_suffix)?;
+    let spaced_open = format!("\n\n{open_tag}\n");
+    if let Some(pos) = before_close.rfind(&spaced_open) {
+        let body = &before_close[pos + spaced_open.len()..];
+        if !body.contains("<read-files>")
+            && !body.contains("</read-files>")
+            && !body.contains("<modified-files>")
+            && !body.contains("</modified-files>")
+        {
+            return Some(&before_close[..pos]);
+        }
+        return None;
+    }
+    let bare_open = format!("{open_tag}\n");
+    if let Some(body) = before_close.strip_prefix(&bare_open) {
+        if !body.contains("<read-files>")
+            && !body.contains("</read-files>")
+            && !body.contains("<modified-files>")
+            && !body.contains("</modified-files>")
+        {
+            return Some("");
         }
     }
-    match earliest {
-        Some(pos) => (&summary[..pos], &summary[pos..]),
-        None => (summary, ""),
+    None
+}
+
+fn split_compaction_file_trailer(summary: &str) -> (&str, &str) {
+    // Peel only well-formed appended `<read-files>` / `<modified-files>` trailer
+    // blocks from the end so body mentions never truncate the summary.
+    let mut split_at = summary.len();
+    if let Some(rest) =
+        strip_trailing_file_block(&summary[..split_at], "<modified-files>", "</modified-files>")
+    {
+        split_at = rest.len();
     }
+    if let Some(rest) =
+        strip_trailing_file_block(&summary[..split_at], "<read-files>", "</read-files>")
+    {
+        split_at = rest.len();
+    }
+    (&summary[..split_at], &summary[split_at..])
 }
 
 fn strip_and_collect_handoff_heading(body: &str, heading: &str) -> (String, Vec<String>) {
