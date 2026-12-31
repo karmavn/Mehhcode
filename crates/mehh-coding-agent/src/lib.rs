@@ -35,6 +35,7 @@ pub mod tool_search;
 pub mod trust;
 pub mod usage_ledger;
 pub mod verification_state;
+pub mod workflow;
 
 pub use agent_session::*;
 pub use audit::*;

@@ -130,6 +130,38 @@ class RunnerTests(unittest.TestCase):
             "missing_data": missing_data,
         }
 
+    def test_workflow_pairs_require_verifier_and_pricing(self):
+        from run import summarize_workflow_pairs as compare
+
+        def trials(name, rewards):
+            lock = dict(name=name, config_digest='sha256:' + ('a' if name == 'default' else 'b') * 64)
+            return [dict(self._trial(task_id=str(i), rounds=1, cost_usd=0.3, solved=bool(reward),
+                                     behavior_argv=['--workflow', name]),
+                         workflow_lock=lock, workflow=dict(lock, unpriced_calls=0, extra_calls=0, skip_reason=None),
+                         effective_harness_profile='guided', wall_ms=30, timed_out=False,
+                         reward=reward, verifier_ok=True) for i, reward in enumerate(rewards)]
+
+        ref, cand = trials('default', [0, 0]), trials('adaptive', [1, 0])
+        result = compare(ref, cand)
+        self.assertAlmostEqual(result['candidate']['cost_per_solved'], 0.60)
+        self.assertIsNone(result['reference']['cost_per_solved'])
+        self.assertEqual((result['wins'], result['ties'], result['solve_rate_delta']), (1, 1, .5))
+        for change in (dict(solved=None), dict(reward=None), dict(verifier_ok=False), dict(model='other'),
+                       dict(tier='compact'), dict(incomplete_calls=1), dict(rounds=3),
+                       dict(effective_harness_profile='minimal'), dict(timed_out=True)):
+            self.assertRaises(ValueError, compare, ref, [dict(cand[0], **change), cand[1]])
+        self.assertRaises(ValueError, compare, ref, cand[:1])
+        self.assertRaises(ValueError, compare, ref, cand + cand[:1])
+        cand[0]['workflow']['unpriced_calls'] = 1
+        asymmetric_cand = compare(ref, cand)
+        self.assertIsNone(asymmetric_cand['candidate']['cost_per_solved'])
+        self.assertTrue(asymmetric_cand['pricing_asymmetry'])
+        self.assertFalse(result['pricing_asymmetry'])
+        ref[0]['workflow']['unpriced_calls'] = 1
+        self.assertFalse(compare(ref, cand)['pricing_asymmetry'])
+        cand[0]['workflow']['unpriced_calls'] = 0
+        self.assertTrue(compare(ref, cand)['pricing_asymmetry'])
+
     def test_pairing_rejects_drift(self):
         from run import gate, pair_trials
 

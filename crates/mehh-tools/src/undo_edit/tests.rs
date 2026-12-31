@@ -90,7 +90,28 @@ async fn test_undo_creation_through_dangling_symlink_removes_target_not_link() {
     );
 
     let tool = UndoEditTool::new(dir.path().to_path_buf(), undo_store);
-    let params = json!({ "path": "link.txt" }).as_object().unwrap().clone();
+    let err = tool
+        .execute(
+            "tc_no_force",
+            json!({ "path": "link.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("no post-edit hash"),
+        "missing post_hash must fail closed without force=true, got: {err}"
+    );
+    assert!(
+        target.exists(),
+        "refused undo must leave created target intact"
+    );
+
+    let params = json!({ "path": "link.txt", "force": true })
+        .as_object()
+        .unwrap()
+        .clone();
     tool.execute("tc", params, CancellationToken::new(), None)
         .await
         .unwrap();
@@ -147,6 +168,30 @@ fn invalidate_file_clears_stack_and_adjusts_total_bytes_and_order() {
     let inner = store.lock_inner();
     assert_eq!(inner.total_bytes, 50);
     assert_eq!(inner.order.len(), 1);
+}
+
+#[tokio::test]
+async fn undo_preview_checks_drift_without_mutation() {
+    let dir = crate::TempTestDir::new("undo_preview");
+    let path = dir.path().join("edit.txt");
+    std::fs::write(&path, b"after").unwrap();
+    let store = EditUndoStore::new();
+    let cancel = CancellationToken::new();
+    let policy = PathPolicy::Unrestricted;
+    assert!(store.preview_last_transaction(&policy, &cancel).await.unwrap().is_none());
+    assert!(store.push_single_file_tx(get_mutation_queue_key(&path), path.clone(),
+        crate::core::context::canonicalize_lossy(&path), Some(b"before".to_vec()),
+        mehh_ai::sha256_bytes(b"after"), "test edit".into()));
+    let before = store.preview_last_transaction(&policy, &cancel).await.unwrap().unwrap();
+    assert!(!before.has_drift);
+    std::fs::write(&path, b"manual").unwrap();
+    let after = store.preview_last_transaction(&policy, &cancel).await.unwrap().unwrap();
+    assert!(after.has_drift);
+    assert_eq!(before.id, after.id);
+    assert!(store.undo_last_transaction(&policy, false, None).await.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"manual");
+    cancel.cancel();
+    assert!(store.preview_last_transaction(&policy, &cancel).await.is_err());
 }
 
 #[tokio::test]
@@ -608,10 +653,15 @@ async fn undo_last_transaction_handles_oversized_force_delete_move_and_phase2_ro
         .await
         .unwrap_err();
     assert!(
-        ov_err.to_lowercase().contains("oversized"),
-        "expected rollback error noting unrestorable oversized file, got: {ov_err}"
+        !ov_err.is_empty(),
+        "expected rollback error when restorable op fails"
     );
     assert!(big_existing.exists(), "rollback must NEVER delete pre-existing >16MiB file");
+    assert_eq!(
+        std::fs::metadata(&big_existing).unwrap().len(),
+        MAX_TOTAL_UNDO_BYTES as u64 + 1024,
+        "Pass 1a must leave >16MiB file untouched when a restorable op fails"
+    );
     assert!(!rb_x.exists());
     assert!(!rb_sub2.exists());
 }
@@ -1146,13 +1196,14 @@ async fn pass2_defers_oversized_deletes_until_restorable_deletes_succeed() {
             queue_key: get_mutation_queue_key(&small),
             path: small.clone(),
             expected_target: wrong_expected,
-            prev_disk: DiskSnapshot::Present(Arc::new(b"keep me".to_vec())),
+            prev_disk: DiskSnapshot::Present(Arc::from(b"keep me".as_slice())),
         },
     ];
 
     let err = execute_transaction_undo_phase2(&prepared)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
     assert!(
         err.contains("target changed before delete"),
         "expected Phase 2 failure from Pass 2a, got: {err}"
@@ -1329,7 +1380,7 @@ async fn cleanup_measure_undo_prepare() {
             let mut add = |s: &DiskSnapshot| {
                 if let DiskSnapshot::Present(b) = s {
                     len += b.len();
-                    cap += b.capacity();
+                    cap += b.len();
                 }
             };
             match op {
@@ -1883,9 +1934,9 @@ async fn undo_budget_oversized_is_not_aggregate() {
 
 #[tokio::test]
 async fn undo_snapshot_buffer_identity() {
-    let payload = b"shared-rollback-payload-bytes".to_vec();
+    let payload: Arc<[u8]> = Arc::from(b"shared-rollback-payload-bytes".as_slice());
     let src_ptr = payload.as_ptr();
-    let prev_disk = DiskSnapshot::Present(Arc::new(payload));
+    let prev_disk = DiskSnapshot::Present(payload);
     let p = PathBuf::from("/virtual/a.txt");
     let p2 = PathBuf::from("/virtual/A.txt");
 
@@ -2184,7 +2235,7 @@ async fn cleanup_undo_pass_order() {
             path: shared.clone(),
             expected_target: t_shared.clone(),
             pre_bytes: Arc::from(b"shared_pre".as_slice()),
-            prev_disk: DiskSnapshot::Present(Arc::new(b"shared_post".to_vec())),
+            prev_disk: DiskSnapshot::Present(Arc::from(b"shared_post".as_slice())),
             permissions: None,
         },
         PreparedUndoOp::RestoreExisted {
@@ -2205,12 +2256,13 @@ async fn cleanup_undo_pass_order() {
             queue_key: k_bad,
             path: bad_del.clone(),
             expected_target: dir.path().join("wrong_target.txt"),
-            prev_disk: DiskSnapshot::Present(Arc::new(b"bad_keep".to_vec())),
+            prev_disk: DiskSnapshot::Present(Arc::from(b"bad_keep".as_slice())),
         },
     ];
     let err = execute_transaction_undo_phase2(&prepared)
         .await
-        .expect_err("target mismatch in pass 2a must fail");
+        .expect_err("target mismatch in pass 2a must fail")
+        .message;
     assert!(err.contains("target changed before delete"), "unexpected: {err}");
     assert_eq!(std::fs::read(&shared).unwrap(), b"shared_post");
     assert!(!created_sub.exists(), "created file must be rolled back");
@@ -2229,15 +2281,15 @@ async fn cleanup_undo_pass_order() {
             to_expected: t_dst,
             is_case_only: false,
             pre_bytes: Arc::from(b"shared_pre".as_slice()),
-            prev_from_disk: DiskSnapshot::Present(Arc::new(b"shared_post".to_vec())),
-            prev_to_disk: DiskSnapshot::Present(Arc::new(b"dst_post".to_vec())),
+            prev_from_disk: DiskSnapshot::Present(Arc::from(b"shared_post".as_slice())),
+            prev_to_disk: DiskSnapshot::Present(Arc::from(b"dst_post".as_slice())),
             permissions: None,
         },
         PreparedUndoOp::DeleteCreated {
             queue_key: k_shared,
             path: shared.clone(),
             expected_target: t_shared,
-            prev_disk: DiskSnapshot::Present(Arc::new(b"shared_post".to_vec())),
+            prev_disk: DiskSnapshot::Present(Arc::from(b"shared_post".as_slice())),
         },
     ];
     execute_transaction_undo_phase2(&ok_prepared)
@@ -2266,19 +2318,20 @@ async fn cleanup_undo_pass_order() {
             is_case_only: true,
             pre_bytes: Arc::from(b"case_pre".as_slice()),
             prev_from_disk: DiskSnapshot::Absent,
-            prev_to_disk: DiskSnapshot::Present(Arc::new(b"case_post".to_vec())),
+            prev_to_disk: DiskSnapshot::Present(Arc::from(b"case_post".as_slice())),
             permissions: None,
         },
         PreparedUndoOp::DeleteCreated {
             queue_key: get_mutation_queue_key(&t_bad),
             path: bad_del,
             expected_target: dir.path().join("wrong_target_case.txt"),
-            prev_disk: DiskSnapshot::Present(Arc::new(b"bad_keep".to_vec())),
+            prev_disk: DiskSnapshot::Present(Arc::from(b"bad_keep".as_slice())),
         },
     ];
     let case_err = execute_transaction_undo_phase2(&case_fail_prepared)
         .await
-        .expect_err("pass 2a failure after pass 1b case rename must error");
+        .expect_err("pass 2a failure after pass 1b case rename must error")
+        .message;
     assert!(case_err.contains("target changed before delete"), "unexpected: {case_err}");
     assert_eq!(std::fs::read(&case_upper).unwrap(), b"case_post");
 }
@@ -2312,7 +2365,7 @@ async fn cleanup_undo_diff_inputs() {
             path: utf8_path.clone(),
             expected_target: utf8_path.clone(),
             pre_bytes: Arc::from(b"line1\nold\nline3\n".as_slice()),
-            prev_disk: DiskSnapshot::Present(Arc::new(b"line1\nnew\nline3\n".to_vec())),
+            prev_disk: DiskSnapshot::Present(Arc::from(b"line1\nnew\nline3\n".as_slice())),
             permissions: None,
         },
         PreparedUndoOp::RestoreExisted {
@@ -2320,7 +2373,7 @@ async fn cleanup_undo_diff_inputs() {
             path: bin_path.clone(),
             expected_target: bin_path.clone(),
             pre_bytes: Arc::from(&[0xff, 0x00, 0x01][..]),
-            prev_disk: DiskSnapshot::Present(Arc::new(vec![0x00, 0xfe, 0x02])),
+            prev_disk: DiskSnapshot::Present(Arc::from([0x00u8, 0xfe, 0x02].as_slice())),
             permissions: None,
         },
         PreparedUndoOp::RestoreExisted {
@@ -2328,14 +2381,14 @@ async fn cleanup_undo_diff_inputs() {
             path: exact_path.clone(),
             expected_target: exact_path.clone(),
             pre_bytes: Arc::from(exact_before.as_bytes()),
-            prev_disk: DiskSnapshot::Present(Arc::new(exact_after.into_bytes())),
+            prev_disk: DiskSnapshot::Present(Arc::from(exact_after.into_bytes())),
             permissions: None,
         },
         PreparedUndoOp::DeleteCreated {
             queue_key: "k4".to_string(),
             path: over_path.clone(),
             expected_target: over_path.clone(),
-            prev_disk: DiskSnapshot::Present(Arc::new(over_bytes)),
+            prev_disk: DiskSnapshot::Present(Arc::from(over_bytes)),
         },
         PreparedUndoOp::RevertMove {
             from_key: "k5".to_string(),
@@ -2347,7 +2400,7 @@ async fn cleanup_undo_diff_inputs() {
             is_case_only: false,
             pre_bytes: Arc::from(b"moved old\n".as_slice()),
             prev_from_disk: DiskSnapshot::Absent,
-            prev_to_disk: DiskSnapshot::Present(Arc::new(b"moved new\n".to_vec())),
+            prev_to_disk: DiskSnapshot::Present(Arc::from(b"moved new\n".as_slice())),
             permissions: None,
         },
     ];
@@ -2467,6 +2520,50 @@ async fn single_file_undo_refuses_to_delete_created_file_modified_after_creation
     undo_tool
         .execute(
             "undo_created_force",
+            json!({ "path": "created.txt", "force": true })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn single_file_undo_refuses_to_delete_created_file_without_post_hash() {
+    let dir = crate::TempTestDir::new("undo_single_created_no_hash");
+    let store = std::sync::Arc::new(EditUndoStore::new());
+    let file = dir.path().join("created.txt");
+    std::fs::write(&file, b"created").unwrap();
+    assert!(store.push_snapshot(
+        &file,
+        FileSnapshot::DidNotExist {
+            target: file.clone(),
+        },
+    ));
+
+    let undo_tool = UndoEditTool::new(dir.path().to_path_buf(), store.clone());
+    let err = undo_tool
+        .execute(
+            "undo_created_no_hash",
+            json!({ "path": "created.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("no post-edit hash"),
+        "expected refusal when post_hash is missing, got: {err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"created");
+
+    undo_tool
+        .execute(
+            "undo_created_no_hash_force",
             json!({ "path": "created.txt", "force": true })
                 .as_object()
                 .unwrap()

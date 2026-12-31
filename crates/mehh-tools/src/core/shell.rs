@@ -118,6 +118,18 @@ const PRIORITY_LINE_MAX_BYTES: usize = 2 * 1024;
 const PRIORITY_FOLLOWUP_LINES: u8 = 3;
 const COMPRESS_SINGLE_LINE_MAX_CHARS: usize = 2_000;
 
+const BUILD_NOISE_PREFIXES: &[&str] = &[
+    "Compiling ",
+    "Downloading ",
+    "Downloaded ",
+    "Fetching ",
+    "Checking ",
+    "Fresh ",
+    "Updating ",
+    "Locking ",
+    "Adding ",
+];
+
 fn line_has_error_marker(cleaned_line: &str) -> bool {
     const MARKERS: [&str; 14] = [
         "error[",
@@ -139,16 +151,16 @@ fn line_has_error_marker(cleaned_line: &str) -> bool {
 }
 
 fn is_build_noise_line(cleaned_line: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
-        "Compiling ",
-        "Downloading ",
-        "Fetching ",
-        "Checking ",
-        "Fresh ",
-        "Updating ",
-    ];
     let trimmed = cleaned_line.trim_start();
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+    BUILD_NOISE_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn effective_network_mode(cfg: &mehh_sandbox::SandboxConfig) -> mehh_sandbox::NetworkMode {
+    if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+        mehh_sandbox::NetworkMode::Full
+    } else {
+        cfg.network
+    }
 }
 
 fn truncate_line_chars(line: &str, max_chars: usize, suffix: &str) -> String {
@@ -206,19 +218,17 @@ fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) -> String {
 
     if error_indices.is_empty() {
         let half = max_chars / 2;
-        let head_byte_target = pass1
+        let head_end = pass1
             .char_indices()
             .nth(half)
             .map(|(i, _)| i)
             .unwrap_or(pass1.len());
-        let head_end = head_byte_target;
-        let tail_byte_target = pass1
+        let tail_start = pass1
             .char_indices()
             .rev()
             .nth(half.saturating_sub(1))
             .map(|(i, _)| i)
             .unwrap_or(0);
-        let tail_start = tail_byte_target;
         if head_end >= tail_start {
             return pass1;
         }
@@ -355,8 +365,10 @@ struct HeadTailCapture {
     head_cap: usize,
     total_bytes: usize,
     priority_lines: Vec<u8>,
-    cur_line_buf: Vec<u8>,
-    priority_followup_remaining: u8,
+    cur_stdout_line_buf: Vec<u8>,
+    cur_stderr_line_buf: Vec<u8>,
+    stdout_followup_remaining: u8,
+    stderr_followup_remaining: u8,
     spill_buf: Option<Vec<u8>>,
     spill_stderr_buf: Option<Vec<u8>>,
     spill_cap: usize,
@@ -372,8 +384,10 @@ impl HeadTailCapture {
             head_cap,
             total_bytes: 0,
             priority_lines: Vec::new(),
-            cur_line_buf: Vec::new(),
-            priority_followup_remaining: 0,
+            cur_stdout_line_buf: Vec::new(),
+            cur_stderr_line_buf: Vec::new(),
+            stdout_followup_remaining: 0,
+            stderr_followup_remaining: 0,
             spill_buf: None,
             spill_stderr_buf: None,
             spill_cap: 0,
@@ -414,40 +428,64 @@ impl HeadTailCapture {
         }
     }
 
-    fn process_completed_line(&mut self, record_priority: bool) {
+    fn process_completed_line(&mut self, is_stderr: bool, record_priority: bool) {
+        let (line_buf, followup) = if is_stderr {
+            (&mut self.cur_stderr_line_buf, &mut self.stderr_followup_remaining)
+        } else {
+            (&mut self.cur_stdout_line_buf, &mut self.stdout_followup_remaining)
+        };
         if record_priority && self.priority_lines.len() < PRIORITY_CAPTURE_MAX_BYTES {
-            let raw = String::from_utf8_lossy(&self.cur_line_buf);
+            let raw = String::from_utf8_lossy(line_buf);
             let cleaned = clean_terminal_output(&raw);
             if line_has_error_marker(&cleaned) {
                 Self::push_priority_line(&mut self.priority_lines, &cleaned);
-                self.priority_followup_remaining = PRIORITY_FOLLOWUP_LINES;
-            } else if self.priority_followup_remaining > 0 {
+                *followup = PRIORITY_FOLLOWUP_LINES;
+            } else if *followup > 0 {
                 Self::push_priority_line(&mut self.priority_lines, &cleaned);
-                self.priority_followup_remaining = self.priority_followup_remaining.saturating_sub(1);
+                *followup = followup.saturating_sub(1);
             }
         }
-        self.cur_line_buf.clear();
+        line_buf.clear();
     }
 
-    fn scan_lines(&mut self, mut slice: &[u8], record_priority: bool) {
+    fn scan_lines(&mut self, is_stderr: bool, mut slice: &[u8], record_priority: bool) {
         while !slice.is_empty() {
             if record_priority && self.priority_lines.len() >= PRIORITY_CAPTURE_MAX_BYTES {
-                self.cur_line_buf.clear();
+                if is_stderr {
+                    self.cur_stderr_line_buf.clear();
+                } else {
+                    self.cur_stdout_line_buf.clear();
+                }
                 return;
             }
+            let cur_len = if is_stderr {
+                self.cur_stderr_line_buf.len()
+            } else {
+                self.cur_stdout_line_buf.len()
+            };
             if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
-                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(self.cur_line_buf.len());
+                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(cur_len);
                 let take = nl.min(avail);
                 if take > 0 {
-                    self.cur_line_buf.extend_from_slice(&slice[..take]);
+                    let line_buf = if is_stderr {
+                        &mut self.cur_stderr_line_buf
+                    } else {
+                        &mut self.cur_stdout_line_buf
+                    };
+                    line_buf.extend_from_slice(&slice[..take]);
                 }
-                self.process_completed_line(record_priority);
+                self.process_completed_line(is_stderr, record_priority);
                 slice = &slice[nl + 1..];
             } else {
-                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(self.cur_line_buf.len());
+                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(cur_len);
                 let take = slice.len().min(avail);
                 if take > 0 {
-                    self.cur_line_buf.extend_from_slice(&slice[..take]);
+                    let line_buf = if is_stderr {
+                        &mut self.cur_stderr_line_buf
+                    } else {
+                        &mut self.cur_stdout_line_buf
+                    };
+                    line_buf.extend_from_slice(&slice[..take]);
                 }
                 break;
             }
@@ -483,15 +521,15 @@ impl HeadTailCapture {
         if self.head.len() < self.head_cap {
             let take = chunk.len().min(self.head_cap - self.head.len());
             self.head.extend_from_slice(&chunk[..take]);
-            self.scan_lines(&chunk[..take], false);
+            self.scan_lines(is_stderr, &chunk[..take], false);
             if take < chunk.len() {
                 let rest = &chunk[take..];
                 self.tail.extend(rest);
-                self.scan_lines(rest, true);
+                self.scan_lines(is_stderr, rest, true);
             }
         } else {
             self.tail.extend(chunk);
-            self.scan_lines(chunk, true);
+            self.scan_lines(is_stderr, chunk, true);
         }
     }
 
@@ -978,6 +1016,7 @@ macro_rules! define_shell_tool_struct {
             pub path_policy: crate::core::context::PathPolicy,
             pub sandbox_config: crate::SharedSandboxConfig,
             pub proxy_pool: std::sync::Arc<mehh_sandbox::ProxyPool>,
+            pub shell_jobs: Option<std::sync::Arc<crate::ShellJobs>>,
             pub spill_registry: Option<std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
             pub spill_hint: crate::session_spill::SpillAccessHint,
         }
@@ -991,6 +1030,7 @@ macro_rules! define_shell_tool_struct {
                         mehh_sandbox::SandboxConfig::default(),
                     )),
                     proxy_pool: std::sync::Arc::new(mehh_sandbox::ProxyPool::new()),
+                    shell_jobs: None,
                     spill_registry: None,
                     spill_hint: crate::session_spill::SpillAccessHint::Disabled,
                 }
@@ -1044,18 +1084,55 @@ macro_rules! define_shell_tool_struct {
 
             async fn execute_shell(
                 &self,
+                tool_call_id: &str,
                 params: &serde_json::Map<String, serde_json::Value>,
                 cancel: tokio_util::sync::CancellationToken,
                 on_update: Option<mehh_agent::AgentToolUpdateCallback>,
             ) -> Result<mehh_agent::AgentToolResult, String> {
                 let guard: fn() -> Result<(), String> = $guard_expr;
                 guard()?;
+                if cancel.is_cancelled() { return Err("Command aborted".to_string()); }
+                // Only owned tasks can outlive the caller. Each tool invocation starts once.
+                if cfg!(unix) && self.shell_jobs.is_some()
+                    && mehh_ai::read_recover(&self.sandbox_config).policy == mehh_sandbox::SandboxPolicy::ReadOnly {
+                    let tool = self.clone();
+                    let args = params.clone();
+                    let call = tool_call_id.to_owned();
+                    let signal = tokio_util::sync::CancellationToken::new();
+                    let owner = signal.clone();
+                    let local = tokio_util::sync::CancellationToken::new();
+                    let guard = local.clone().drop_guard();
+                    let stop = local.clone();
+                    let mut task = tokio::spawn(async move {
+                        crate::core::shell::execute_shell_tool(
+                            $kind_expr, &tool.cwd, &tool.path_policy, &tool.sandbox_config,
+                            Some(&tool.proxy_pool), tool.shell_jobs.as_deref().map(|jobs| (jobs, call.as_str())),
+                            Some(owner), tool.spill_registry.as_ref(), tool.spill_hint, &args, local, on_update,
+                        ).await
+                    });
+                    return tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            stop.cancel();
+                            task.await.map_err(|_| "Shell task failed".to_string())?
+                        }
+                        _ = signal.cancelled() => {
+                            guard.disarm();
+                            let mut result = mehh_agent::AgentToolResult::text("Shell running in background. No result yet.");
+                            result.details = Some(serde_json::json!({"shellState":"background"}));
+                            Ok(result)
+                        }
+                        outcome = &mut task => outcome.map_err(|_| "Shell task failed".to_string())?,
+                    };
+                }
                 crate::core::shell::execute_shell_tool(
                     $kind_expr,
                     &self.cwd,
                     &self.path_policy,
                     &self.sandbox_config,
                     Some(&self.proxy_pool),
+                    self.shell_jobs.as_deref().map(|jobs| (jobs, tool_call_id)),
+                    None,
                     self.spill_registry.as_ref(),
                     self.spill_hint,
                     params,
@@ -1076,6 +1153,8 @@ pub(crate) async fn execute_shell_tool(
     path_policy: &crate::core::context::PathPolicy,
     sandbox_config: &crate::SharedSandboxConfig,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    registration: Option<(&crate::ShellJobs, &str)>,
+    promotion: Option<CancellationToken>,
     spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
     spill_hint: crate::session_spill::SpillAccessHint,
     params: &Map<String, Value>,
@@ -1115,30 +1194,52 @@ pub(crate) async fn execute_shell_tool(
         _ => None,
     };
 
-    let (mut outcome, from_readonly_fast_path) = {
-        let fast_opt = if !cancel.is_cancelled() && may_be_readonly_micro_command(kind, command)
-        {
-            let kind_copy = kind;
-            let cwd_copy = cwd.to_path_buf();
-            let policy_copy = path_policy.clone();
-            let sb_shared = std::sync::Arc::clone(sandbox_config);
-            let cmd_copy = command.to_string();
-            tokio::task::spawn_blocking(move || {
-                try_run_readonly_micro_command(
-                    kind_copy,
-                    &cwd_copy,
-                    &policy_copy,
-                    &sb_shared,
-                    &cmd_copy,
-                )
+    let mut job = registration.map(|(jobs, call)| jobs.register(call, &cancel));
+    if let (Some(job), Some(signal)) = (&job, &promotion) {
+        job.set_owner(signal.clone());
+    }
+    let cancel = job.as_ref().map_or(cancel, |job| job.cancel.clone());
+    // Cumulative stream previews can end mid-secret. Registered shells publish
+    // only activity here, with completed, redacted lines available via /jobs.
+    let on_update = if job.is_some() {
+        on_update.map(|cb| -> AgentToolUpdateCallback {
+            std::sync::Arc::new(move |_| {
+                if !promotion.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    cb(mehh_agent::AgentToolResult::text("Shell output received"));
+                }
             })
-            .await
-            .map_err(|e| format!("Micro-command task failed: {e}"))?
+        })
+    } else {
+        on_update
+    };
+    let (mut outcome, from_readonly_fast_path) = {
+        let fast_opt = if !cancel.is_cancelled() {
+            if let Some(tokens) = may_be_readonly_micro_command(kind, command) {
+                let kind_copy = kind;
+                let cwd_copy = cwd.to_path_buf();
+                let policy_copy = path_policy.clone();
+                let sb_shared = std::sync::Arc::clone(sandbox_config);
+                let spill_copy = effective_spill.cloned();
+                tokio::task::spawn_blocking(move || {
+                    try_run_readonly_micro_command(
+                        kind_copy,
+                        &cwd_copy,
+                        &policy_copy,
+                        &sb_shared,
+                        &tokens,
+                        spill_copy.as_ref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("Micro-command task failed: {e}"))?
+            } else {
+                None
+            }
         } else {
             None
         };
-        if let Some(fast_res) = fast_opt {
-            (fast_res?, true)
+        if let Some(fast_out) = fast_opt {
+            (fast_out, true)
         } else {
             let out = run_shell_with_config_and_pool(
                 kind,
@@ -1149,6 +1250,7 @@ pub(crate) async fn execute_shell_tool(
                 on_update,
                 Some(&sandbox_cfg),
                 proxy_pool,
+                job.as_mut(),
                 effective_spill,
             )
             .await?;
@@ -1156,6 +1258,17 @@ pub(crate) async fn execute_shell_tool(
         }
     };
 
+    if let Some(j) = job.as_mut() {
+        j.status = if outcome.aborted_reason.is_some() { "timed out" }
+            else if outcome.exit_status.as_ref().is_some_and(std::process::ExitStatus::success) { "exited" }
+            else { "failed" };
+    }
+    let cancelled = job.is_some_and(|job| job.cancel.is_cancelled());
+    if cancelled {
+        outcome.text = "(no output)".into();
+        outcome.aborted_reason = Some("Command aborted".into());
+        outcome.sent_bytes = 0;
+    }
     if compact && !outcome.text.is_empty() && outcome.text != "(no output)" {
         let folded = fold_compact_shell_output(&outcome.text);
         outcome.sent_bytes = folded.len();
@@ -1179,32 +1292,26 @@ pub(crate) async fn execute_shell_tool(
         crate::core::index::invalidate_workspace_index_for_path(cwd);
     }
 
-    finalize_shell_tool_result(outcome, sandbox_cfg.policy)
+    let mut result = finalize_shell_tool_result(outcome, sandbox_cfg.policy)?;
+    if cancelled {
+        result.details.get_or_insert_with(|| serde_json::json!({}))["cancelled"] = true.into();
+    }
+    Ok(result)
 }
 
 fn is_important_build_line(line: &str) -> bool {
+    if line_has_error_marker(line) {
+        return true;
+    }
     let lower = line.to_ascii_lowercase();
     lower.contains("error")
-        || line.contains("FAILED")
         || line.contains("--- FAIL:")
         || line.trim_start().starts_with("FAIL ")
         || lower.contains("warning:")
-        || lower.contains("panicked at")
-        || lower.contains("test result:")
 }
 
 fn is_build_chatter_line(trimmed: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "Compiling ",
-        "Downloading ",
-        "Downloaded ",
-        "Updating ",
-        "Checking ",
-        "Fresh ",
-        "Locking ",
-        "Adding ",
-    ];
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+    BUILD_NOISE_PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
 fn fold_compact_shell_output(text: &str) -> String {
@@ -1275,17 +1382,19 @@ fn fold_compact_shell_output(text: &str) -> String {
 
 const MAX_MICRO_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-fn may_be_readonly_micro_command(kind: ShellKind, command: &str) -> bool {
+fn may_be_readonly_micro_command(kind: ShellKind, command: &str) -> Option<Vec<String>> {
     if !matches!(kind, ShellKind::PosixSh | ShellKind::WindowsPowerShellCompat) {
-        return false;
+        return None;
     }
-    let Some(tokens) = tokenize_simple_micro_command(command) else {
-        return false;
-    };
-    matches!(
+    let tokens = tokenize_simple_micro_command(command)?;
+    if matches!(
         tokens[0].as_str(),
         "pwd" | "true" | "false" | "basename" | "dirname" | "echo" | "wc" | "head" | "tail" | "cat"
-    )
+    ) {
+        Some(tokens)
+    } else {
+        None
+    }
 }
 
 fn parse_nonneg_digits(s: &str) -> Option<usize> {
@@ -1355,23 +1464,18 @@ fn is_sensitive_micro_path(path: &Path) -> bool {
         if crate::core::context::is_protected_credential_name(&lower) {
             return true;
         }
-        if lower == ".env"
-            || lower.starts_with(".env.")
-            || matches!(
-                lower.as_str(),
-                ".ssh"
-                    | ".mehh"
-                    | ".aws"
-                    | ".gnupg"
-                    | ".kube"
-                    | ".docker"
-                    | ".netrc"
-                    | ".npmrc"
-                    | ".git"
-                    | "id_rsa"
-                    | "id_ed25519"
-            )
-        {
+        if matches!(
+            lower.as_str(),
+            ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".netrc"
+                | ".npmrc"
+                | ".git"
+                | "id_rsa"
+                | "id_ed25519"
+        ) {
             return true;
         }
     }
@@ -1436,6 +1540,7 @@ fn make_micro_outcome(
     raw_text: String,
     sandbox_cfg: &mehh_sandbox::SandboxConfig,
     exit_status: std::process::ExitStatus,
+    spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 ) -> ShellOutcome {
     let raw_bytes = raw_text.len();
     let cleaned = clean_terminal_output(&raw_text);
@@ -1445,10 +1550,24 @@ fn make_micro_outcome(
     } else {
         (cleaned.into_owned(), 0)
     };
+    let was_truncated = redacted.chars().count() > MAX_OUTPUT_CHARS;
     let mut text = compress_shell_output_semantic(&redacted, MAX_OUTPUT_CHARS);
     if text.trim().is_empty() {
         text = "(no output)".to_string();
     }
+    let (spilled_path, spilled_bytes) = if was_truncated {
+        if let Some(reg) = spill_registry {
+            let len = redacted.len();
+            match reg.store(redacted.as_bytes()) {
+                Ok(path) => (Some(path), len),
+                Err(_) => (None, 0),
+            }
+        } else {
+            (None, 0)
+        }
+    } else {
+        (None, 0)
+    };
     let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
     ShellOutcome {
         text,
@@ -1458,17 +1577,13 @@ fn make_micro_outcome(
         aborted_reason: None,
         sandbox: Some(ShellSandboxOutcome {
             policy: sandbox_cfg.policy,
-            network: if sandbox_cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-                mehh_sandbox::NetworkMode::Full
-            } else {
-                sandbox_cfg.network
-            },
+            network: effective_network_mode(sandbox_cfg),
             status: None,
             blocked_network: Vec::new(),
             secrets_redacted,
         }),
-        spilled_path: None,
-        spilled_bytes: 0,
+        spilled_path,
+        spilled_bytes,
     }
 }
 
@@ -1477,15 +1592,15 @@ fn try_run_readonly_micro_command(
     cwd: &Path,
     path_policy: &crate::core::context::PathPolicy,
     sandbox_config: &crate::SharedSandboxConfig,
-    command: &str,
-) -> Option<Result<ShellOutcome, String>> {
+    tokens: &[String],
+    spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
+) -> Option<ShellOutcome> {
     if !matches!(kind, ShellKind::PosixSh | ShellKind::WindowsPowerShellCompat) {
         return None;
     }
-    if !cwd.is_dir() {
+    if tokens.is_empty() || !cwd.is_dir() {
         return None;
     }
-    let tokens = tokenize_simple_micro_command(command)?;
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
     if sandbox_cfg.strict {
         return None;
@@ -1510,11 +1625,12 @@ fn try_run_readonly_micro_command(
             if !args.is_empty() {
                 return None;
             }
-            return Some(Ok(make_micro_outcome(
+            return Some(make_micro_outcome(
                 String::new(),
                 &sandbox_cfg,
                 exit_status_for_code(1),
-            )));
+                spill_registry,
+            ));
         }
         "basename" => {
             if args.len() != 1 || args[0].starts_with('-') {
@@ -1529,17 +1645,21 @@ fn try_run_readonly_micro_command(
             if args.len() != 1 || args[0].starts_with('-') {
                 return None;
             }
-            Path::new(&args[0])
-                .parent()
-                .map(|p| {
-                    let s = p.to_string_lossy().replace('\\', "/");
-                    if s.is_empty() {
-                        ".".to_string()
-                    } else {
-                        s
-                    }
-                })
-                .unwrap_or_else(|| ".".to_string())
+            if !args[0].is_empty() && args[0].bytes().all(|b| b == b'/') {
+                "/".to_string()
+            } else {
+                Path::new(&args[0])
+                    .parent()
+                    .map(|p| {
+                        let s = p.to_string_lossy().replace('\\', "/");
+                        if s.is_empty() {
+                            ".".to_string()
+                        } else {
+                            s
+                        }
+                    })
+                    .unwrap_or_else(|| ".".to_string())
+            }
         }
         "echo" => {
             let (no_nl, rest) = if args.first().is_some_and(|a| a == "-n") {
@@ -1579,12 +1699,19 @@ fn try_run_readonly_micro_command(
                 words_flag = true;
                 bytes_flag = true;
             }
-            let mut out_lines = Vec::with_capacity(files.len());
+            let multi = files.len() > 1;
+            let mut total_lc = 0usize;
+            let mut total_wc = 0usize;
+            let mut total_bc = 0usize;
+            let mut out_lines = Vec::with_capacity(files.len() + usize::from(multi));
             for f in files {
                 let text = read_micro_text_file(cwd, path_policy, sandbox_config, f)?;
                 let lc = text.bytes().filter(|&b| b == b'\n').count();
                 let wc_cnt = text.split_whitespace().count();
                 let bc = text.len();
+                total_lc = total_lc.saturating_add(lc);
+                total_wc = total_wc.saturating_add(wc_cnt);
+                total_bc = total_bc.saturating_add(bc);
                 let mut parts = Vec::new();
                 if lines_flag {
                     parts.push(lc.to_string());
@@ -1596,6 +1723,19 @@ fn try_run_readonly_micro_command(
                     parts.push(bc.to_string());
                 }
                 out_lines.push(format!("{} {f}", parts.join(" ")));
+            }
+            if multi {
+                let mut parts = Vec::new();
+                if lines_flag {
+                    parts.push(total_lc.to_string());
+                }
+                if words_flag {
+                    parts.push(total_wc.to_string());
+                }
+                if bytes_flag {
+                    parts.push(total_bc.to_string());
+                }
+                out_lines.push(format!("{} total", parts.join(" ")));
             }
             out_lines.join("\n")
         }
@@ -1670,11 +1810,12 @@ fn try_run_readonly_micro_command(
         _ => return None,
     };
 
-    Some(Ok(make_micro_outcome(
+    Some(make_micro_outcome(
         output,
         &sandbox_cfg,
         exit_status_for_code(0),
-    )))
+        spill_registry,
+    ))
 }
 
 pub struct ShellOutcome {
@@ -1780,22 +1921,20 @@ fn finalize_shell_tool_result(
         } else {
             format!("{reason}:\nPartial output:\n{}", outcome.text)
         };
-        if sandbox_details.is_some() || violation.is_some() {
-            if let Some(ref v) = violation {
-                body.push('\n');
-                body.push_str(&v.remediation_hint);
-            }
-            let mut res = mehh_agent::AgentToolResult::text(body);
-            res.details = attach_shell_details(
-                sandbox_details,
-                raw_bytes,
-                sent_bytes,
-                outcome.spilled_path.as_deref(),
-            );
-            res.is_error = Some(true);
-            return Ok(res);
+        if let Some(ref v) = violation {
+            body.push('\n');
+            body.push_str(&v.remediation_hint);
         }
-        return Err(body);
+        let mut res = mehh_agent::AgentToolResult::text(body);
+        res.details = attach_shell_details(
+            sandbox_details,
+            raw_bytes,
+            sent_bytes,
+            outcome.spilled_path.as_deref(),
+        );
+        res.details.get_or_insert_with(|| serde_json::json!({}))["shellState"] = "interrupted".into();
+        res.is_error = Some(true);
+        return Ok(res);
     }
 
     match outcome.exit_status {
@@ -1928,11 +2067,7 @@ fn make_aborted_outcome(
     drop(active_proxy);
     let sandbox = sandbox_config.map(|cfg| ShellSandboxOutcome {
         policy: cfg.policy,
-        network: if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-            mehh_sandbox::NetworkMode::Full
-        } else {
-            cfg.network
-        },
+        network: effective_network_mode(cfg),
         status,
         blocked_network,
         secrets_redacted: 0,
@@ -1962,6 +2097,7 @@ async fn run_shell_with_config_and_pool(
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    job: Option<&mut crate::shell_jobs::Job<'_>>,
     spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 ) -> Result<ShellOutcome, String> {
     #[cfg(windows)]
@@ -1969,8 +2105,15 @@ async fn run_shell_with_config_and_pool(
         kind,
         ShellKind::WindowsPowerShellCompat | ShellKind::WindowsPowerShell
     ) {
-        try_build_windows_direct_exec_spec(command, cwd)
-            .unwrap_or_else(|| build_command_spec(kind, command))
+        let cmd_owned = command.to_string();
+        let cwd_owned = cwd.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            try_build_windows_direct_exec_spec(&cmd_owned, &cwd_owned)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| build_command_spec(kind, command))
     } else {
         build_command_spec(kind, command)
     };
@@ -1984,6 +2127,7 @@ async fn run_shell_with_config_and_pool(
         on_update,
         sandbox_config,
         proxy_pool,
+        job,
         spill_registry,
     )
     .await
@@ -2039,6 +2183,7 @@ pub async fn run_program_sandboxed_with_env(
         sandbox_config,
         proxy_pool,
         None,
+        None,
     )
     .await
 }
@@ -2052,6 +2197,7 @@ async fn run_command_spec_with_config(
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    mut job: Option<&mut crate::shell_jobs::Job<'_>>,
     spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 ) -> Result<ShellOutcome, String> {
     let mut active_proxy: Option<mehh_sandbox::PooledProxyLease> = None;
@@ -2119,6 +2265,7 @@ async fn run_command_spec_with_config(
             on_update,
             cfg,
             active_proxy,
+            job,
             spill_registry,
         )
         .await;
@@ -2224,6 +2371,10 @@ async fn run_command_spec_with_config(
     // tokio clears id() and raw_handle() once the child is reaped.
     #[cfg(any(unix, windows))]
     let mut pg_guard = ProcessTreeGuard::new(&child);
+    if let Some(j) = job.as_deref() {
+        j.set_active(cfg!(unix) && initial_status.as_ref().is_some_and(|s| s.is_active())
+            && sandbox_config.is_some_and(|cfg| cfg.policy == mehh_sandbox::SandboxPolicy::ReadOnly));
+    }
     #[cfg(not(any(unix, windows)))]
     let spawn_pid = child.id();
 
@@ -2277,12 +2428,14 @@ async fn run_command_spec_with_config(
             &cancel,
             on_update.as_ref(),
             redact_updates,
+            job.as_deref_mut(),
             spill_registry.is_some(),
             wait_fut,
         )
         .await?
     };
 
+    if let Some(j) = job.as_deref_mut() { j.set_active(false); }
     if action.interrupted() {
         #[cfg(any(unix, windows))]
         terminate_guarded_tree(&mut child, &mut pg_guard).await;
@@ -2293,6 +2446,9 @@ async fn run_command_spec_with_config(
     // Drain chunks already buffered before break (timeout, cancel, or pipe grace)
     // so partial output emitted just before termination is never lost.
     while let Ok((is_stderr, chunk)) = rx.try_recv() {
+        if let Some(job) = job.as_deref_mut() {
+            job.push(is_stderr, &chunk);
+        }
         captured.extend_stream(is_stderr, &chunk);
     }
 
@@ -2377,12 +2533,14 @@ struct SubprocessOutcomeMeta<'a> {
     spill_registry: Option<&'a std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_subprocess_streaming<W>(
     rx: &mut tokio::sync::mpsc::Receiver<(bool, Vec<u8>)>,
     mut deadline: Pin<&mut Sleep>,
     cancel: &CancellationToken,
     on_update: Option<&AgentToolUpdateCallback>,
     redact_updates: bool,
+    mut job: Option<&mut crate::shell_jobs::Job<'_>>,
     enable_spill_buffer: bool,
     wait_fut: W,
 ) -> Result<SubprocessStreamResult, String>
@@ -2424,6 +2582,9 @@ where
             maybe_chunk = rx.recv(), if !rx_closed => {
                 match maybe_chunk {
                     Some((is_stderr, chunk)) => {
+                        if let Some(job) = job.as_deref_mut() {
+                            job.push(is_stderr, &chunk);
+                        }
                         captured.extend_stream(is_stderr, &chunk);
                         if let Some(max_dl) = post_exit_deadline {
                             let next_grace = (tokio::time::Instant::now() + PIPE_GRACE).min(max_dl);
@@ -2538,11 +2699,7 @@ async fn build_subprocess_shell_outcome(
     let sandbox = match (meta.sandbox_config, meta.initial_status) {
         (Some(cfg), Some(status)) => Some(ShellSandboxOutcome {
             policy: cfg.policy,
-            network: if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-                mehh_sandbox::NetworkMode::Full
-            } else {
-                cfg.network
-            },
+            network: effective_network_mode(cfg),
             status: Some(status),
             blocked_network,
             secrets_redacted,
@@ -2592,6 +2749,7 @@ async fn run_shell_windows_sandboxed(
     on_update: Option<AgentToolUpdateCallback>,
     cfg: &mehh_sandbox::SandboxConfig,
     active_proxy: Option<mehh_sandbox::PooledProxyLease>,
+    mut job: Option<&mut crate::shell_jobs::Job<'_>>,
     spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
 ) -> Result<ShellOutcome, String> {
     use std::ffi::OsString;
@@ -2704,6 +2862,7 @@ async fn run_shell_windows_sandboxed(
             &cancel,
             on_update.as_ref(),
             redact_updates,
+            job.as_deref_mut(),
             spill_registry.is_some(),
             wait_fut,
         )
@@ -2725,15 +2884,16 @@ async fn run_shell_windows_sandboxed(
         }
     };
 
-    if action.interrupted() {
-        child_arc.terminate();
-    }
     while let Ok((is_stderr, chunk)) = rx.try_recv() {
+        if let Some(job) = job.as_deref_mut() {
+            job.push(is_stderr, &chunk);
+        }
         captured.extend_stream(is_stderr, &chunk);
     }
     drop(rx);
     // Terminate any detached descendants in the sandbox Job Object and perform
     // bounded teardown of reader threads and wait handle so Win32 handles close promptly.
+    let _ = action.interrupted();
     child_arc.terminate();
     child_guard.disarm();
     if exit_status.is_none() {
@@ -2772,6 +2932,54 @@ async fn run_shell_windows_sandboxed(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn shell_job_timeout_and_cancel_have_one_outcome() {
+        let jobs = crate::ShellJobs::default();
+        let mut job = jobs.register("race", &CancellationToken::new());
+        let token = job.cancel.clone();
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let deadline = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(deadline);
+        deadline.as_mut().await;
+        assert!(jobs.stop(jobs.active()[0].id));
+        let result = drive_subprocess_streaming(
+            &mut rx, deadline, &token, None, true, Some(&mut job), false, std::future::pending(),
+        ).await.unwrap();
+        assert!(matches!(result.action, SelectAction::Cancelled | SelectAction::TimedOut));
+        drop(job);
+        assert!(jobs.active().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_job_stop_reaps_child_holding_pipe() {
+        use mehh_agent::AgentTool;
+        let cwd = crate::TempTestDir::new("shell_job_pipe");
+        let mut tool = crate::BashTool::new(cwd.path().to_path_buf());
+        let jobs = std::sync::Arc::new(crate::ShellJobs::default());
+        tool.shell_jobs = Some(jobs.clone());
+        let params = json!({"command": "(sleep 2; touch survived) & echo ready; wait"});
+        let run = tool.execute("pipe", params.as_object().unwrap().clone(), CancellationToken::new(), None);
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("shell finished before stop"),
+            _ = async {
+                loop {
+                    if let Some(job) = jobs.active().first() {
+                        if jobs.tail(job.id).unwrap().contains("ready") {
+                            assert!(jobs.stop(job.id));
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert_eq!(run.await.unwrap().is_error, Some(true));
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert!(!cwd.path().join("survived").exists());
+    }
 
     #[test]
     fn timeout_is_always_milliseconds() {
@@ -3051,6 +3259,7 @@ mod tests {
         .expect("cancelled sandboxed call returns AgentToolResult preserving sandbox details");
         assert_eq!(cancelled.is_error, Some(true));
         let details = cancelled.details.unwrap();
+        assert_eq!(details["shellState"], "interrupted");
         assert_eq!(details["sandbox"]["blockedNetwork"][0]["host"], "evil.example");
         assert_eq!(details["sandbox"]["violation"]["kind"], "network_blocked");
     }
@@ -3313,40 +3522,25 @@ test result: FAILED. 1 passed; 1 failed\n";
         ));
         let policy = crate::core::context::PathPolicy::WorkspaceOnly(vec![ws.to_path_buf()]);
 
+        let run_micro = |k, c: &str| {
+            let tokens = tokenize_simple_micro_command(c)?;
+            try_run_readonly_micro_command(k, ws, &policy, &sb, &tokens, None)
+        };
         // Safe Bash commands succeed in-process.
-        let pwd_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "pwd")
-            .expect("pwd handled")
-            .expect("pwd ok");
+        let pwd_out = run_micro(ShellKind::PosixSh, "pwd").expect("pwd handled");
         assert!(!pwd_out.text.trim().is_empty());
         assert!(pwd_out.sandbox.is_some());
 
-        let wc_out =
-            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "wc -l hello.txt")
-                .expect("wc -l handled")
-                .expect("wc -l ok");
+        let wc_out = run_micro(ShellKind::PosixSh, "wc -l hello.txt").expect("wc -l handled");
         assert!(wc_out.text.contains("4"), "expected 4 lines: {}", wc_out.text);
 
-        let head_out = try_run_readonly_micro_command(
-            ShellKind::PosixSh,
-            ws,
-            &policy,
-            &sb,
-            "head -n 2 hello.txt",
-        )
-        .expect("head handled")
-        .expect("head ok");
+        let head_out =
+            run_micro(ShellKind::PosixSh, "head -n 2 hello.txt").expect("head handled");
         assert!(head_out.text.contains("line1") && head_out.text.contains("line2"));
         assert!(!head_out.text.contains("line3"));
 
         // Never intercept PowerShell.
-        assert!(try_run_readonly_micro_command(
-            ShellKind::WindowsPowerShell,
-            ws,
-            &policy,
-            &sb,
-            "pwd"
-        )
-        .is_none());
+        assert!(run_micro(ShellKind::WindowsPowerShell, "pwd").is_none());
 
         // Metacharacters / globs / vars / braces / comments fall back (None).
         for cmd in [
@@ -3360,17 +3554,23 @@ test result: FAILED. 1 passed; 1 failed\n";
             "tail -n +2 hello.txt",
             "tail -n+2 hello.txt",
         ] {
-            assert!(
-                try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, cmd).is_none(),
-                "must fall back on `{cmd}`"
-            );
+            assert!(run_micro(ShellKind::PosixSh, cmd).is_none(), "must fall back on `{cmd}`");
         }
 
         // Missing cwd must fall back (None) even for non-file builtins.
         let missing_cwd = ws.join("does_not_exist");
+        let pwd_toks = tokenize_simple_micro_command("pwd").unwrap();
+        let echo_toks = tokenize_simple_micro_command("echo hi").unwrap();
         assert!(
-            try_run_readonly_micro_command(ShellKind::PosixSh, &missing_cwd, &policy, &sb, "pwd")
-                .is_none()
+            try_run_readonly_micro_command(
+                ShellKind::PosixSh,
+                &missing_cwd,
+                &policy,
+                &sb,
+                &pwd_toks,
+                None,
+            )
+            .is_none()
         );
         assert!(
             try_run_readonly_micro_command(
@@ -3378,7 +3578,8 @@ test result: FAILED. 1 passed; 1 failed\n";
                 &missing_cwd,
                 &policy,
                 &sb,
-                "echo hi"
+                &echo_toks,
+                None,
             )
             .is_none()
         );
@@ -3389,15 +3590,12 @@ test result: FAILED. 1 passed; 1 failed\n";
         std::fs::create_dir_all(&sub_ws).unwrap();
         std::fs::write(outside_parent.path().join("outside.txt"), "secret\n").unwrap();
         let unrestricted = crate::core::context::PathPolicy::Unrestricted;
+        let run_sub = |p: &crate::core::context::PathPolicy, c: &str| {
+            let toks = tokenize_simple_micro_command(c)?;
+            try_run_readonly_micro_command(ShellKind::PosixSh, &sub_ws, p, &sb, &toks, None)
+        };
         assert!(
-            try_run_readonly_micro_command(
-                ShellKind::PosixSh,
-                &sub_ws,
-                &unrestricted,
-                &sb,
-                "cat ../outside.txt",
-            )
-            .is_none(),
+            run_sub(&unrestricted, "cat ../outside.txt").is_none(),
             "cat ../outside.txt must not read outside cwd in-process"
         );
 
@@ -3410,27 +3608,13 @@ test result: FAILED. 1 passed; 1 failed\n";
             )
             .unwrap();
             assert!(
-                try_run_readonly_micro_command(
-                    ShellKind::PosixSh,
-                    &sub_ws,
-                    &policy,
-                    &sb,
-                    "cat link_out.txt",
-                )
-                .is_none(),
+                run_sub(&policy, "cat link_out.txt").is_none(),
                 "symlink to outside cwd must fall back"
             );
             std::fs::write(sub_ws.join(".env"), "SECRET=1\n").unwrap();
             std::os::unix::fs::symlink(sub_ws.join(".env"), sub_ws.join("benign.txt")).unwrap();
             assert!(
-                try_run_readonly_micro_command(
-                    ShellKind::PosixSh,
-                    &sub_ws,
-                    &policy,
-                    &sb,
-                    "cat benign.txt",
-                )
-                .is_none(),
+                run_sub(&policy, "cat benign.txt").is_none(),
                 "symlink to .env must fall back"
             );
         }
@@ -3443,14 +3627,7 @@ test result: FAILED. 1 passed; 1 failed\n";
             .is_ok()
             {
                 assert!(
-                    try_run_readonly_micro_command(
-                        ShellKind::PosixSh,
-                        &sub_ws,
-                        &policy,
-                        &sb,
-                        "cat link_out.txt",
-                    )
-                    .is_none(),
+                    run_sub(&policy, "cat link_out.txt").is_none(),
                     "symlink to outside cwd must fall back"
                 );
             }
@@ -3462,38 +3639,23 @@ test result: FAILED. 1 passed; 1 failed\n";
             .is_ok()
             {
                 assert!(
-                    try_run_readonly_micro_command(
-                        ShellKind::PosixSh,
-                        &sub_ws,
-                        &policy,
-                        &sb,
-                        "cat benign.txt",
-                    )
-                    .is_none(),
+                    run_sub(&policy, "cat benign.txt").is_none(),
                     "symlink to .env must fall back"
                 );
             }
         }
 
-        // Protected paths (.env) must not be read in-process (either Err or None fallback).
-        if let Some(res) =
-            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat .env")
-        {
-            assert!(res.is_err(), ".env must fail closed if not falling back");
-        }
+        // Protected paths (.env) must not be read in-process (falls back with None).
+        assert!(
+            run_micro(ShellKind::PosixSh, "cat .env").is_none(),
+            ".env must fall back to OS sandbox"
+        );
 
         // Legitimate project file named settings.json under src/ succeeds in-process.
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::write(ws.join("src").join("settings.json"), "{\"ok\":true}\n").unwrap();
-        let settings_out = try_run_readonly_micro_command(
-            ShellKind::PosixSh,
-            ws,
-            &policy,
-            &sb,
-            "cat src/settings.json",
-        )
-        .expect("src/settings.json must be handled in-process")
-        .expect("src/settings.json must succeed");
+        let settings_out = run_micro(ShellKind::PosixSh, "cat src/settings.json")
+            .expect("src/settings.json must be handled in-process");
         assert!(settings_out.text.contains("\"ok\":true"));
 
         // Out-of-workspace path falls back (None) even when PathPolicy::Unrestricted.
@@ -3501,20 +3663,27 @@ test result: FAILED. 1 passed; 1 failed\n";
         let outside_file = outside_dir.path().join("other.txt");
         std::fs::write(&outside_file, "outside\n").unwrap();
         let unrestricted = crate::core::context::PathPolicy::Unrestricted;
-        let outside_cmd = format!("cat \"{}\"", outside_file.display());
+        let outside_tokens = vec![
+            "cat".to_string(),
+            outside_file.to_string_lossy().into_owned(),
+        ];
         assert!(
-            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &unrestricted, &sb, &outside_cmd)
-                .is_none(),
+            try_run_readonly_micro_command(
+                ShellKind::PosixSh,
+                ws,
+                &unrestricted,
+                &sb,
+                &outside_tokens,
+                None,
+            )
+            .is_none(),
             "out-of-workspace path must fall back to OS sandbox even with PathPolicy::Unrestricted"
         );
 
         // Large file > MAX_OUTPUT_CHARS is compressed/truncated via MAX_OUTPUT_CHARS.
         let big_body = "abcdef0123456789\n".repeat(4000);
         std::fs::write(ws.join("big.txt"), &big_body).unwrap();
-        let big_out =
-            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat big.txt")
-                .expect("big.txt handled")
-                .expect("big.txt ok");
+        let big_out = run_micro(ShellKind::PosixSh, "cat big.txt").expect("big.txt handled");
         assert!(
             big_out.sent_bytes <= MAX_OUTPUT_CHARS + 512 && big_out.raw_bytes > big_out.sent_bytes,
             "large micro-command output must be bounded: raw={}, sent={}",
@@ -3534,20 +3703,18 @@ test result: FAILED. 1 passed; 1 failed\n";
         ));
         let policy = crate::core::context::PathPolicy::WorkspaceOnly(vec![ws.to_path_buf()]);
 
-        let ansi_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat ansi.txt")
-            .expect("ansi.txt handled")
-            .expect("ansi.txt ok");
+        let run_micro = |c: &str| {
+            let tokens = tokenize_simple_micro_command(c)?;
+            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, &tokens, None)
+        };
+        let ansi_out = run_micro("cat ansi.txt").expect("ansi.txt handled");
         assert!(!ansi_out.text.contains('\x1b'), "ANSI escape must be cleaned: {:?}", ansi_out.text);
         assert!(ansi_out.text.contains("red plain"), "got: {}", ansi_out.text);
 
-        let empty_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat empty.txt")
-            .expect("empty.txt handled")
-            .expect("empty.txt ok");
+        let empty_out = run_micro("cat empty.txt").expect("empty.txt handled");
         assert_eq!(empty_out.text, "(no output)");
 
-        let false_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "false")
-            .expect("false handled")
-            .expect("false must return an outcome, not Err");
+        let false_out = run_micro("false").expect("false handled");
         let status = false_out.exit_status.expect("false must carry exit status");
         assert!(!status.success());
         assert_eq!(status.code(), Some(1));
@@ -3576,9 +3743,16 @@ test result: FAILED. 1 passed; 1 failed\n";
                 ..Default::default()
             },
         ));
-        let echo_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb_full, "echo hi")
-            .expect("echo handled")
-            .expect("echo ok");
+        let echo_tokens = tokenize_simple_micro_command("echo hi").unwrap();
+        let echo_out = try_run_readonly_micro_command(
+            ShellKind::PosixSh,
+            ws,
+            &policy,
+            &sb_full,
+            &echo_tokens,
+            None,
+        )
+        .expect("echo handled");
         assert_eq!(
             echo_out.sandbox.as_ref().expect("sandbox details").network,
             mehh_sandbox::NetworkMode::Full
@@ -3602,13 +3776,15 @@ test result: FAILED. 1 passed; 1 failed\n";
                 is_sensitive_micro_path(Path::new(name)),
                 "{name} must be treated as a sensitive micro path"
             );
+            let tokens = tokenize_simple_micro_command(&format!("cat {name}")).unwrap();
             assert!(
                 try_run_readonly_micro_command(
                     ShellKind::PosixSh,
                     ws,
                     &policy,
                     &sb,
-                    &format!("cat {name}"),
+                    &tokens,
+                    None,
                 )
                 .is_none(),
                 "micro fast-path must not read protected credential file {name}"

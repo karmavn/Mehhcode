@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,11 +32,70 @@ const SUBAGENT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// now, so cleanup is best-effort before the loop future is dropped.
 const SUBAGENT_KILL_GRACE: Duration = Duration::from_millis(500);
 
+pub(super) fn is_faux_model(model: &mehh_ai::Model) -> bool {
+    model.provider == "faux" || model.api == "faux"
+}
+
+pub(super) fn configure_lead_worker_for_mode(
+    m: &mut LeadWorkerManager,
+    mode: &str,
+    model_tier: Option<&str>,
+) {
+    match model_tier {
+        Some("lead") => {
+            m.worker_model = None;
+            m.worker_provider = None;
+        }
+        Some("worker") => {
+            m.lead_turns = 0;
+        }
+        _ => match mode {
+            "research" => m.lead_turns = 0,
+            "review" | "planner" => {
+                m.worker_model = None;
+                m.worker_provider = None;
+            }
+            _ => {}
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_api_key_cancellable(
+    cache: &super::ApiKeyCache,
+    inflight: &super::ApiKeyInflightLocks,
+    provider: &str,
+    auth_file: Option<&Path>,
+    models_file: Option<&Path>,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    timeout: Duration,
+) -> Result<Option<String>, ChildRunError> {
+    if cancel.is_cancelled() {
+        return Err(ChildRunError::Aborted);
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ChildRunError::TimedOut(timeout));
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ChildRunError::Aborted),
+        _ = tokio::time::sleep(remaining) => Err(ChildRunError::TimedOut(timeout)),
+        res = SubagentTool::resolve_cached_api_key(cache, inflight, provider, auth_file, models_file) => {
+            res.map_err(ChildRunError::ModelError)
+        }
+    }
+}
+
 struct ChildPrepareNextTurnArgs<'a> {
     budget: usize,
     mode: &'a str,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
     lead_worker: Option<&'a Arc<Mutex<LeadWorkerManager>>>,
-    switch_auth_err: &'a Arc<Mutex<Option<String>>>,
+    active_model_id: &'a Arc<Mutex<String>>,
+    switch_auth_err: &'a Arc<Mutex<Option<ChildRunError>>>,
     child_cancel: &'a CancellationToken,
     turn_policy: &'a Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
     semantic: &'a ChildSemanticTracker,
@@ -67,7 +126,7 @@ pub(super) fn default_subagent_reasoning(
                 None
             }
         }
-        "coding" => {
+        "coding" | "evaluator" => {
             if profile.levels.contains(&mehh_ai::ThinkingLevel::Medium) {
                 Some(mehh_ai::ThinkingLevel::Medium)
             } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Low) {
@@ -85,15 +144,6 @@ pub(super) fn default_subagent_reasoning(
                 Some(mehh_ai::ThinkingLevel::Low)
             } else if profile.default_level != mehh_ai::ThinkingLevel::Off {
                 Some(profile.default_level)
-            } else {
-                None
-            }
-        }
-        "evaluator" => {
-            if profile.levels.contains(&mehh_ai::ThinkingLevel::Medium) {
-                Some(mehh_ai::ThinkingLevel::Medium)
-            } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Low) {
-                Some(mehh_ai::ThinkingLevel::Low)
             } else {
                 None
             }
@@ -314,7 +364,7 @@ pub(super) struct ChildRunParams<'a> {
     pub(super) task_id: Option<usize>,
     pub(super) model_tier: Option<&'a str>,
     pub(super) timeout: Duration,
-    pub(super) steering_queue: Option<Arc<Mutex<VecDeque<Message>>>>,
+    pub(super) steering_queue: Option<Arc<Mutex<mehh_agent::MessageQueue>>>,
     pub(super) parent_handoff: Option<&'a str>,
     pub(super) cache_session_id: Option<&'a str>,
 }
@@ -364,6 +414,7 @@ struct AttemptLoopContext<'a> {
     cancel: &'a CancellationToken,
     child_cancel: &'a CancellationToken,
     lead_worker: Option<&'a Arc<Mutex<LeadWorkerManager>>>,
+    active_model_id: &'a Arc<Mutex<String>>,
     turn_policy: &'a Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
     semantic: &'a ChildSemanticTracker,
     listener: &'a Arc<dyn Fn(AgentEvent) + Send + Sync>,
@@ -376,7 +427,6 @@ struct AttemptLoopOutput {
 
 struct ForceFinalizeInput {
     messages: Vec<Message>,
-    fallback_text: String,
     turns_used: usize,
     budget_reached: bool,
     files_touched: Vec<String>,
@@ -410,6 +460,34 @@ fn assistant_error_from_message(
                 _ => format!("{context_label} ({:?})", msg.stop_reason),
             }),
     )
+}
+
+type ScopedWarning = (Option<String>, String);
+
+fn apply_l1_scope_report(
+    warnings: &Mutex<Vec<ScopedWarning>>,
+    scopes: crate::post_edit_check::L1ScopeReport,
+    clear_only: bool,
+) {
+    if scopes.passed.is_empty() && (clear_only || scopes.failed.is_empty()) {
+        return;
+    }
+    let mut w = warnings.lock().unwrap_or_else(PoisonError::into_inner);
+    if !scopes.passed.is_empty() {
+        w.retain(|(existing, _)| {
+            !existing
+                .as_deref()
+                .is_some_and(|s| scopes.passed.iter().any(|p| p == s))
+        });
+    }
+    if !clear_only {
+        for (scope, note) in scopes.failed {
+            if let Some(ref key) = scope {
+                w.retain(|(existing, _)| existing.as_deref() != Some(key.as_str()));
+            }
+            w.push((scope, note));
+        }
+    }
 }
 
 impl SubagentTool {
@@ -523,73 +601,6 @@ impl SubagentTool {
         crate::subagent_lifecycle::write_subagent_artifact(cwd, agent_id, text).ok()
     }
 
-    pub(super) fn finalize_subagent_run(
-        cwd: &Path,
-        manifest: &mut SubagentManifest,
-        events: &Mutex<Vec<SubagentEvent>>,
-        outcome: Result<String, ChildRunError>,
-        cancel: &CancellationToken,
-        on_update: Option<&AgentToolUpdateCallback>,
-        prefix: &str,
-    ) -> Result<String, String> {
-        let artifact_note = outcome
-            .as_ref()
-            .ok()
-            .and_then(|text| Self::maybe_write_mode_artifact(cwd, &manifest.mode, &manifest.agent_id, text))
-            .map(|artifact_path| {
-                format!(
-                    "\n\n[Artifact saved to {}]",
-                    artifact_path.to_string_lossy().replace('\\', "/")
-                )
-            });
-        Self::finalize_subagent_manifest(
-            cwd, manifest, events, &outcome, cancel, on_update, prefix,
-        )?;
-        outcome
-            .map(|mut text| {
-                if let Some(note) = artifact_note {
-                    text.push_str(&note);
-                }
-                text
-            })
-            .map_err(|e| e.to_string())
-    }
-
-    pub(super) async fn finalize_subagent_run_async(
-        cwd: &Path,
-        manifest: &mut SubagentManifest,
-        events: Arc<Mutex<Vec<SubagentEvent>>>,
-        outcome: Result<String, ChildRunError>,
-        cancel: &CancellationToken,
-        on_update: Option<AgentToolUpdateCallback>,
-        prefix: &str,
-    ) -> Result<String, String> {
-        let cwd_owned = cwd.to_path_buf();
-        let mut manifest_copy = manifest.clone();
-        let cancel_copy = cancel.clone();
-        let prefix_owned = prefix.to_string();
-        let res = tokio::task::spawn_blocking(move || {
-            let out = Self::finalize_subagent_run(
-                &cwd_owned,
-                &mut manifest_copy,
-                &events,
-                outcome,
-                &cancel_copy,
-                on_update.as_ref(),
-                &prefix_owned,
-            );
-            (manifest_copy, out)
-        })
-        .await;
-        match res {
-            Ok((updated_manifest, out)) => {
-                *manifest = updated_manifest;
-                out
-            }
-            Err(join_err) => Err(format!("manifest finalize task failed: {join_err}")),
-        }
-    }
-
     pub(super) async fn finalize_subagent_manifest_async(
         cwd: &Path,
         manifest: &mut SubagentManifest,
@@ -625,7 +636,27 @@ impl SubagentTool {
         }
     }
 
-    fn resolve_child_turn_policy(
+    pub(super) fn runtime_with_policy(
+        base: crate::post_edit_check::AutoVerifyRuntime,
+        p: crate::harness_policy::TurnHarnessPolicy,
+    ) -> crate::post_edit_check::AutoVerifyRuntime {
+        // The resolved role policy already accounts for global restrictions and the
+        // child model. Without authority it also includes the parent's ceiling.
+        // Reapplying the lead's tier here would veto an authorized worker.
+        let allow_l1 = p.post_edit_verify == crate::harness_policy::PostEditVerifyLevel::L0L1;
+        crate::post_edit_check::AutoVerifyRuntime {
+            harness_profile: p.profile,
+            auto_verify: Some(allow_l1),
+            l1_ceiling: if allow_l1 {
+                crate::harness_policy::L1SubprocessCeiling::Allowed
+            } else {
+                crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy
+            },
+            ..base
+        }
+    }
+
+    pub(super) fn resolve_child_turn_policy(
         raw_profile: crate::settings::HarnessProfile,
         model: &mehh_ai::Model,
         auto_verify: Option<crate::post_edit_check::AutoVerifyRuntime>,
@@ -719,23 +750,7 @@ impl SubagentTool {
             self.lead_worker.as_ref().map(|template| {
                 let mut m = template.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 m.reset_for_new_prompt();
-                match params.model_tier {
-                    Some("lead") => {
-                        m.worker_model = None;
-                        m.worker_provider = None;
-                    }
-                    Some("worker") => {
-                        m.lead_turns = 0;
-                    }
-                    _ => match params.mode {
-                        "research" => m.lead_turns = 0,
-                        "review" | "planner" => {
-                            m.worker_model = None;
-                            m.worker_provider = None;
-                        }
-                        _ => {}
-                    },
-                }
+                configure_lead_worker_for_mode(&mut m, params.mode, params.model_tier);
                 Arc::new(Mutex::new(m))
             });
         if let Some(ref lw) = lead_worker {
@@ -855,7 +870,7 @@ impl SubagentTool {
         events: &Arc<Mutex<Vec<SubagentEvent>>>,
         on_update: Option<&AgentToolUpdateCallback>,
         deadline_slot: &Arc<Mutex<Option<tokio::time::Instant>>>,
-        finish_warnings: &Arc<Mutex<Vec<String>>>,
+        finish_warnings: &Arc<Mutex<Vec<ScopedWarning>>>,
         turn_policy: &Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
         semantic: &ChildSemanticTracker,
         initial_gate: crate::verification_state::VerificationState,
@@ -865,7 +880,11 @@ impl SubagentTool {
         let listener_on_update = on_update.cloned();
         let listener_prefix = identity.task_prefix.to_string();
         let listener_agent_id = identity.agent_id.to_string();
+        let control = self.control();
         let listener: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |event| {
+            if let AgentEvent::MessageEnd { message: mehh_ai::Message::Assistant(answer) } = &event {
+                control.record_answer(&listener_agent_id, answer);
+            }
             let mode_str = mode_owned.clone();
             let agent_id = listener_agent_id.clone();
             let events = listener_events.clone();
@@ -908,12 +927,9 @@ impl SubagentTool {
         let coding = identity.mode == "coding";
         let deferred_targets_map: crate::tool_search::DeferredTargetsCache =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        if lead_worker.is_some()
-            || self.sandbox_config.is_some()
-            || self.audit_log.is_some()
-            || self.auto_verify.is_some()
-            || self.usage_ledger.is_some()
-            || coding
+        // Always wire `after_tool_call` so child-local semantic anti-loop
+        // observes passively for every mode/profile and deferred target entries
+        // inserted by `before_tool_call` are always removed.
         {
             let lw = lead_worker.cloned();
             let sb = self.sandbox_config.clone();
@@ -937,26 +953,13 @@ impl SubagentTool {
             let finish_insp = self.inspection_manager.clone();
             let finish_proxy_pool = self.proxy_pool.clone();
             let finish_warnings_slot = Arc::clone(finish_warnings);
+            let after_warnings_slot = Arc::clone(finish_warnings);
             let finish_turn_policy = Arc::clone(turn_policy);
             let after_turn_policy = Arc::clone(turn_policy);
             let after_deferred_catalog = self.deferred_catalog.clone();
             let after_deferred_targets = Arc::clone(&deferred_targets_map);
-            let runtime_with_policy = |base: crate::post_edit_check::AutoVerifyRuntime,
-                                       p: crate::harness_policy::TurnHarnessPolicy| {
-                let allow_l1 = base.l1_ceiling == crate::harness_policy::L1SubprocessCeiling::Allowed
-                    && p.post_edit_verify == crate::harness_policy::PostEditVerifyLevel::L0L1;
-                crate::post_edit_check::AutoVerifyRuntime {
-                    harness_profile: p.profile,
-                    auto_verify: Some(allow_l1),
-                    l1_ceiling: if allow_l1 {
-                        crate::harness_policy::L1SubprocessCeiling::Allowed
-                    } else {
-                        crate::harness_policy::L1SubprocessCeiling::DeniedByGlobalPolicy
-                    },
-                    ..base
-                }
-            };
             let after_gate = Arc::new(Mutex::new(initial_gate));
+            let code_guidance = self.code_guidance;
             let finish_gate = after_gate.clone();
             let after_trusted = self.trusted;
             // Child-local semantic anti-loop state is created once per child
@@ -1009,8 +1012,8 @@ impl SubagentTool {
                                     .as_millis() as u64
                             });
                         if let Some(rt) = finish_auto_verify {
-                            let rt_eff = runtime_with_policy(rt, current_p);
-                            let (flush_note, l1_passed, l1_status) =
+                            let rt_eff = Self::runtime_with_policy(rt, current_p);
+                            let (_flush_note, l1_passed, l1_status, l1_scopes) =
                                 crate::post_edit_check::flush_pending_level1_with_status(
                                     &turn_ctx.assistant_message,
                                     &cwd,
@@ -1023,12 +1026,7 @@ impl SubagentTool {
                                     rem_ms,
                                 )
                                 .await;
-                            if let Some(note) = flush_note {
-                                warnings
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .push(note);
-                            }
+                            apply_l1_scope_report(&warnings, l1_scopes, false);
                             mehh_ai::lock_recover(&gate).record_l1_status(l1_passed, l1_status);
                         }
                         if rescued_to_lead && !cancel.is_cancelled() && rem_ms != Some(0) {
@@ -1043,7 +1041,7 @@ impl SubagentTool {
                         if coding
                             && !cancel.is_cancelled()
                             && rem_ms != Some(0)
-                            && crate::verification_state::enabled(current_p.completion_gate)
+                            && crate::verification_state::enabled(current_p.completion_gate, code_guidance)
                         {
                             let max_nudges = match current_p.completion_gate {
                                 crate::harness_policy::CompletionGatePolicy::SoftNudge {
@@ -1067,6 +1065,7 @@ impl SubagentTool {
                 let child_sid = child_sid.clone();
                 let turn_modified = turn_modified.clone();
                 let after_deadline_slot = Arc::clone(&after_deadline_slot);
+                let after_warnings_slot = Arc::clone(&after_warnings_slot);
                 let after_turn_policy = Arc::clone(&after_turn_policy);
                 let gate = after_gate.clone();
                 let semantic = after_semantic.clone();
@@ -1123,7 +1122,7 @@ impl SubagentTool {
                             "write" | "edit" | "apply_patch"
                         ) {
                             let current_p = *mehh_ai::lock_recover(&after_turn_policy);
-                            let rt_eff = runtime_with_policy(rt, current_p);
+                            let rt_eff = Self::runtime_with_policy(rt, current_p);
                             let rem_ms = after_deadline_slot
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
@@ -1131,7 +1130,7 @@ impl SubagentTool {
                                     dl.saturating_duration_since(tokio::time::Instant::now())
                                         .as_millis() as u64
                                 });
-                            let (verify_note, l1_passed, l1_status) =
+                            let (verify_note, l1_passed, l1_status, l1_scopes) =
                                 crate::post_edit_check::verify_modified_files_with_status(
                                     &after_ctx,
                                     &verify_cwd,
@@ -1145,6 +1144,7 @@ impl SubagentTool {
                                     rem_ms,
                                 )
                                 .await;
+                            apply_l1_scope_report(&after_warnings_slot, l1_scopes, true);
                             mehh_ai::lock_recover(&gate).record_l1_status(l1_passed, l1_status);
                             if let Some(note) = verify_note {
                                 crate::post_edit_check::append_verification_note_to_content(
@@ -1362,6 +1362,9 @@ impl SubagentTool {
         &self,
         base_config: &mut AgentLoopConfig,
         has_lead_worker: bool,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
     ) -> Result<(), ChildRunError> {
         if !has_lead_worker {
             if let Some(ref key) = self.api_key {
@@ -1369,14 +1372,18 @@ impl SubagentTool {
                 return Ok(());
             }
         }
-        if base_config.stream_options.api_key.is_none()
-            && base_config.model.provider != "faux"
-            && base_config.model.api != "faux"
-        {
-            if let Some(key) = self
-                .resolved_api_key(&base_config.model.provider)
-                .await
-                .map_err(ChildRunError::ModelError)?
+        if base_config.stream_options.api_key.is_none() && !is_faux_model(&base_config.model) {
+            if let Some(key) = resolve_api_key_cancellable(
+                &self.api_key_cache,
+                &self.api_key_inflight,
+                &base_config.model.provider,
+                self.auth_file.as_deref(),
+                self.models_file.as_deref(),
+                cancel,
+                deadline,
+                timeout,
+            )
+            .await?
             {
                 base_config.stream_options.api_key = Some(key);
             }
@@ -1384,24 +1391,38 @@ impl SubagentTool {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_lead_worker_target(
         &self,
         target: (mehh_ai::Model, Arc<dyn LlmProvider>, Option<String>, bool),
         mode: &str,
         base_config: &mut AgentLoopConfig,
         manifest: &mut SubagentManifest,
+        active_model_id: &Arc<Mutex<String>>,
         turn_policy: &Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
     ) -> Result<(), ChildRunError> {
         let (next_model, next_provider, active_key, is_worker_role) = target;
         // A different provider may have no key on the manager (auth.json/OAuth
         // only); resolve it before switching `base_config` to that provider.
         let resolved_key = match active_key {
             Some(key) => Some(key),
-            None if next_model.provider == "faux" => None,
-            None => self
-                .resolved_api_key(&next_model.provider)
-                .await
-                .map_err(ChildRunError::ModelError)?,
+            None if is_faux_model(&next_model) => None,
+            None => {
+                resolve_api_key_cancellable(
+                    &self.api_key_cache,
+                    &self.api_key_inflight,
+                    &next_model.provider,
+                    self.auth_file.as_deref(),
+                    self.models_file.as_deref(),
+                    cancel,
+                    deadline,
+                    timeout,
+                )
+                .await?
+            }
         };
         *mehh_ai::lock_recover(turn_policy) = Self::resolve_child_turn_policy(
             self.harness_profile.unwrap_or_default(),
@@ -1420,6 +1441,7 @@ impl SubagentTool {
         base_config.stream_options.api_key = resolved_key;
         base_config.stream_options.reasoning =
             default_subagent_reasoning(&base_config.model, mode);
+        *mehh_ai::lock_recover(active_model_id) = base_config.model.id.clone();
         manifest.model_id = base_config.model.id.clone();
         Ok(())
     }
@@ -1429,8 +1451,11 @@ impl SubagentTool {
         args: ChildPrepareNextTurnArgs<'_>,
     ) -> mehh_agent::PrepareNextTurnHook {
         let budget = args.budget;
+        let timeout = args.timeout;
+        let deadline = args.deadline;
         let semantic_hook = Arc::clone(args.semantic);
         let lw_hook = args.lead_worker.cloned();
+        let active_model_id_hook = Arc::clone(args.active_model_id);
         let api_key_cache_hook = self.api_key_cache.clone();
         let api_key_inflight_hook = self.api_key_inflight.clone();
         let auth_file_hook = self.auth_file.clone();
@@ -1447,6 +1472,7 @@ impl SubagentTool {
         let last_turn_was_worker = Arc::new(AtomicBool::new(args.initial_is_worker));
         Arc::new(move |turn_ctx, _cancel| {
             let lw_hook = lw_hook.clone();
+            let active_model_id_hook = Arc::clone(&active_model_id_hook);
             let api_key_cache_hook = api_key_cache_hook.clone();
             let api_key_inflight_hook = api_key_inflight_hook.clone();
             let auth_file_hook = auth_file_hook.clone();
@@ -1531,13 +1557,16 @@ impl SubagentTool {
                     if let Some((next_model, next_provider, active_key, next_is_worker)) = switch {
                         let next_key = match active_key {
                             Some(key) => Some(key),
-                            None if next_model.provider == "faux" => None,
-                            None => match Self::resolve_cached_api_key(
+                            None if is_faux_model(&next_model) => None,
+                            None => match resolve_api_key_cancellable(
                                 &api_key_cache_hook,
                                 &api_key_inflight_hook,
                                 &next_model.provider,
                                 auth_file_hook.as_deref(),
                                 models_file_hook.as_deref(),
+                                &hook_cancel,
+                                deadline,
+                                timeout,
                             )
                             .await
                             {
@@ -1560,6 +1589,7 @@ impl SubagentTool {
                                 merged_auto_verify_hook,
                                 next_is_worker,
                             );
+                        *mehh_ai::lock_recover(&active_model_id_hook) = next_model.id.clone();
                         update.model = Some(next_model);
                         update.provider = Some(crate::usage_ledger::maybe_meter_provider(
                             next_provider,
@@ -1593,7 +1623,7 @@ impl SubagentTool {
         let mut prompts = vec![initial_prompt];
         let mut history: Vec<Message> = Vec::new();
         let mut turns_used = 0usize;
-        let switch_auth_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let switch_auth_err: Arc<Mutex<Option<ChildRunError>>> = Arc::new(Mutex::new(None));
         let mut current_is_worker = ctx.lead_worker.is_some_and(|lw| {
             lw.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1616,7 +1646,10 @@ impl SubagentTool {
                 ChildPrepareNextTurnArgs {
                     budget: attempt_budget,
                     mode: ctx.mode,
+                    timeout: ctx.timeout,
+                    deadline: ctx.deadline,
                     lead_worker: ctx.lead_worker,
+                    active_model_id: ctx.active_model_id,
                     switch_auth_err: &switch_auth_err,
                     child_cancel: ctx.child_cancel,
                     turn_policy: ctx.turn_policy,
@@ -1642,6 +1675,7 @@ impl SubagentTool {
                     if let Ok(msgs) = tokio::time::timeout(SUBAGENT_KILL_GRACE, &mut loop_fut).await {
                         let _ = accumulate_assistant_usage(&msgs, usage);
                     }
+                    manifest.model_id = mehh_ai::lock_recover(ctx.active_model_id).clone();
                     return Err(ChildRunError::Aborted);
                 }
                 msgs = &mut loop_fut => msgs,
@@ -1653,9 +1687,13 @@ impl SubagentTool {
                     if let Ok(msgs) = tokio::time::timeout(SUBAGENT_CANCEL_GRACE, &mut loop_fut).await {
                         let _ = accumulate_assistant_usage(&msgs, usage);
                     }
+                    manifest.model_id = mehh_ai::lock_recover(ctx.active_model_id).clone();
                     return Err(ChildRunError::TimedOut(ctx.timeout));
                 }
             };
+            // Sync manifest.model_id after every turn-loop exit so mid-run
+            // Lead/Worker switches in `prepare_next_turn` are always reflected.
+            manifest.model_id = mehh_ai::lock_recover(ctx.active_model_id).clone();
             // Cancellation can also arrive after the loop future became
             // ready. Do not finalize that result as Completed, and never
             // re-poll `loop_fut` after it already completed in `select!`.
@@ -1665,7 +1703,7 @@ impl SubagentTool {
                 return Err(ChildRunError::Aborted);
             }
             if let Some(auth_err) = mehh_ai::lock_recover(&switch_auth_err).take() {
-                return Err(ChildRunError::ModelError(auth_err));
+                return Err(auth_err);
             }
             all_messages.extend(messages);
 
@@ -1707,7 +1745,11 @@ impl SubagentTool {
                                 ctx.mode,
                                 base_config,
                                 manifest,
+                                ctx.active_model_id,
                                 ctx.turn_policy,
+                                ctx.cancel,
+                                ctx.deadline,
+                                ctx.timeout,
                             )
                             .await?;
                             current_is_worker = rescued_is_worker;
@@ -1801,7 +1843,11 @@ impl SubagentTool {
                 ctx.mode,
                 base_config,
                 manifest,
+                ctx.active_model_id,
                 ctx.turn_policy,
+                ctx.cancel,
+                ctx.deadline,
+                ctx.timeout,
             )
             .await?;
         }
@@ -1822,7 +1868,16 @@ impl SubagentTool {
                 if ctx.cancel.is_cancelled() {
                     return Err(ChildRunError::Aborted);
                 }
-                return Err(ChildRunError::TimedOut(ctx.timeout));
+                let reported_timeout = if ctx
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .is_zero()
+                {
+                    ctx.timeout
+                } else {
+                    finalize_budget
+                };
+                return Err(ChildRunError::TimedOut(reported_timeout));
             }
             Ok(Ok(fin)) => {
                 usage.saturating_add_assign(&fin.usage);
@@ -1835,12 +1890,8 @@ impl SubagentTool {
                         "Subagent finalization call failed",
                     ));
                 }
-                if !fin.text_content().trim().is_empty() {
-                    turns_used += 1;
-                    fin.text_content()
-                } else {
-                    input.fallback_text
-                }
+                turns_used += 1;
+                fin.text_content()
             }
             Ok(Err(e)) => {
                 if ctx.cancel.is_cancelled() {
@@ -1897,12 +1948,29 @@ impl SubagentTool {
 
         let (mut base_config, lead_worker, child_turn_policy) =
             self.build_child_loop_config(&params, &child_agent_id, manifest);
+        let active_model_id = Arc::new(Mutex::new(manifest.model_id.clone()));
 
         let started_event = SubagentEvent {
             kind: SubagentEventKind::Started,
             at_ms: now_ms(),
-            detail: None,
+            detail: params
+                .task_id
+                .map(|i| format!("Starting task #{}: {}", i + 1, params.prompt)),
         };
+        if let Some(first) = manifest.events.first_mut() {
+            if first.kind == SubagentEventKind::Started {
+                first.detail = started_event.detail.clone();
+            }
+        }
+        if let Some(first) = events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first_mut()
+        {
+            if first.kind == SubagentEventKind::Started {
+                first.detail = started_event.detail.clone();
+            }
+        }
         if let Some(ref cb) = on_update {
             cb(prefixed_update(
                 identity.agent_id,
@@ -1912,37 +1980,35 @@ impl SubagentTool {
             ));
         }
 
-        let deadline_slot = Arc::new(Mutex::new(None));
-        let finish_warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deadline = tokio::time::Instant::now() + params.timeout;
+        let deadline_slot = Arc::new(Mutex::new(Some(deadline)));
+        let finish_warnings: Arc<Mutex<Vec<ScopedWarning>>> = Arc::new(Mutex::new(Vec::new()));
         // One semantic tracker per child run, shared by after_tool_call,
         // finish_turn, and every prepare_next_turn build (Task 16).
         let child_semantic: ChildSemanticTracker =
             Arc::new(Mutex::new(crate::tool_inspection::SemanticAntiLoop::new(8, 3, 5)));
-        let child_initial_gate = if params.mode == "coding"
-            && crate::verification_state::enabled(
+        let (lead_enables_gate, worker_enables_gate) =
+            lead_worker.as_ref().map_or((false, false), |lw| {
+                let m = lw.lock().unwrap_or_else(PoisonError::into_inner);
+                let lead = crate::verification_state::enabled(
+                    self.child_turn_policy_for_model(&m.lead_model, false)
+                        .completion_gate,
+                    self.code_guidance,
+                );
+                let worker = m.worker_model.as_ref().is_some_and(|wm| {
+                    crate::verification_state::enabled(
+                        self.child_turn_policy_for_model(wm, true).completion_gate,
+                        self.code_guidance,
+                    )
+                });
+                (lead, worker)
+            });
+        let needs_git_snapshot = params.mode == "coding"
+            && (crate::verification_state::enabled(
                 mehh_ai::lock_recover(&child_turn_policy).completion_gate,
-            ) {
-            crate::verification_state::VerificationState::snapshot_for_new_prompt(
-                &self.cwd,
-                self.trusted,
-                &cancel,
-            )
-            .await
-        } else {
-            crate::verification_state::VerificationState::default()
-        };
-        let listener = self.wire_child_hooks(
-            &mut base_config,
-            &identity,
-            lead_worker.as_ref(),
-            &events,
-            on_update.as_ref(),
-            &deadline_slot,
-            &finish_warnings,
-            &child_turn_policy,
-            &child_semantic,
-            child_initial_gate,
-        );
+                self.code_guidance,
+            ) || lead_enables_gate
+                || worker_enables_gate);
 
         let user_msg = Message::User(UserMessage {
             content: UserContent::Text(params.prompt.to_string()),
@@ -1951,15 +2017,53 @@ impl SubagentTool {
 
         let mut usage = Usage::default();
         let outcome: Result<ChildOutcome, ChildRunError> = async {
-            self.resolve_initial_child_api_key(&mut base_config, lead_worker.is_some())
-                .await?;
-
             let child_cancel = cancel.child_token();
             let _cancel_guard = child_cancel.clone().drop_guard();
             base_config.cancel = child_cancel.clone();
 
-            let deadline = tokio::time::Instant::now() + params.timeout;
-            *deadline_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(deadline);
+            let child_initial_gate = if needs_git_snapshot {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if cancel.is_cancelled() {
+                    return Err(ChildRunError::Aborted);
+                }
+                if remaining.is_zero() {
+                    return Err(ChildRunError::TimedOut(params.timeout));
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ChildRunError::Aborted),
+                    _ = tokio::time::sleep(remaining) => return Err(ChildRunError::TimedOut(params.timeout)),
+                    snap = crate::verification_state::VerificationState::snapshot_for_new_prompt(
+                        &self.cwd,
+                        self.trusted,
+                        &child_cancel,
+                    ) => snap,
+                }
+            } else {
+                crate::verification_state::VerificationState::default()
+            };
+            let listener = self.wire_child_hooks(
+                &mut base_config,
+                &identity,
+                lead_worker.as_ref(),
+                &events,
+                on_update.as_ref(),
+                &deadline_slot,
+                &finish_warnings,
+                &child_turn_policy,
+                &child_semantic,
+                child_initial_gate,
+            );
+
+            self.resolve_initial_child_api_key(
+                &mut base_config,
+                lead_worker.is_some(),
+                &cancel,
+                deadline,
+                params.timeout,
+            )
+            .await?;
+
             let attempt_ctx = AttemptLoopContext {
                 mode: params.mode,
                 max_turns: params.max_turns,
@@ -1968,6 +2072,7 @@ impl SubagentTool {
                 cancel: &cancel,
                 child_cancel: &child_cancel,
                 lead_worker: lead_worker.as_ref(),
+                active_model_id: &active_model_id,
                 turn_policy: &child_turn_policy,
                 semantic: &child_semantic,
                 listener: &listener,
@@ -1994,9 +2099,12 @@ impl SubagentTool {
             match final_ast {
                 Some(a) => {
                     let text = a.text_content();
-                    let extra_verify = std::mem::take(
+                    let extra_verify: Vec<String> = std::mem::take(
                         &mut *finish_warnings.lock().unwrap_or_else(PoisonError::into_inner),
-                    );
+                    )
+                    .into_iter()
+                    .map(|(_, note)| note)
+                    .collect();
                     let mut res = if !text.trim().is_empty() {
                         Ok(ChildOutcome {
                             summary: text,
@@ -2017,7 +2125,6 @@ impl SubagentTool {
                         self.force_finalize_child_response(
                             ForceFinalizeInput {
                                 messages: attempt.messages,
-                                fallback_text: text,
                                 turns_used: attempt.turns_used,
                                 budget_reached,
                                 files_touched,
@@ -2232,10 +2339,14 @@ mod tests {
 
 #[cfg(test)]
 impl SubagentTool {
-    pub(super) fn wire_child_hooks_for_test(&self, base_config: &mut AgentLoopConfig) {
+    pub(super) fn wire_child_hooks_for_mode_test(
+        &self,
+        mode: &str,
+        base_config: &mut AgentLoopConfig,
+    ) {
         let identity = ChildRunIdentity {
             agent_id: "child_test",
-            mode: "coding",
+            mode,
             task_prefix: "",
         };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -2262,6 +2373,10 @@ impl SubagentTool {
             &child_semantic,
             crate::verification_state::VerificationState::default(),
         );
+    }
+
+    pub(super) fn wire_child_hooks_for_test(&self, base_config: &mut AgentLoopConfig) {
+        self.wire_child_hooks_for_mode_test("coding", base_config);
     }
 
     pub(super) async fn run_before_hook_for_test(

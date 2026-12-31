@@ -5,6 +5,498 @@ use mehh_ai::UserContent;
 use mehh_ai::UserMessage;
 use crate::SessionEntryKind;
 
+#[tokio::test]
+async fn workflow_review_real_loop_faux() {
+    let dir = crate::TempTestDir::new("workflow_review_real_loop");
+    let worker = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("a.rs:1 Check the return value"),
+    ]));
+    let writes = ["a.rs", "b.rs", "c.rs"].into_iter().map(|path| {
+        mehh_ai::faux_tool_call(path, "write", serde_json::json!({
+            "path": path, "content": "pub fn answer() -> i32 { 42 }"
+        }))
+    }).collect();
+    let lead = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("short answer"),
+        mehh_ai::faux_tool_call_message(writes),
+        mehh_ai::faux_assistant_message("wrote files"),
+        mehh_ai::faux_assistant_message("tests unavailable"),
+        mehh_ai::faux_assistant_message("checked feedback"),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().into(), faux_model(), lead.clone(), SessionManager::in_memory(dir.path()),
+        Settings { permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            harness_profile: Some(crate::HarnessProfile::Guided), auto_verify: Some(false), ..Default::default() }, true,
+    );
+    {
+        let mut roles = mehh_ai::lock_recover(&session.lead_worker);
+        let mut model = faux_model();
+        model.id = "reviewer".into();
+        roles.worker_model = Some(model);
+        roles.worker_provider = Some(worker.clone());
+        roles.lead_turns = usize::MAX;
+    }
+    session.configure_workflow(crate::workflow::WorkflowConfig {
+        base: crate::workflow::Workflow::Adaptive, ..Default::default()
+    });
+    session.prompt("explain", None).await.unwrap();
+    assert!(worker.recorded_requests().is_empty());
+    let block = mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+        text: "add three functions".into(), text_signature: None,
+    });
+    assert!(session.review_route(&UserContent::Blocks(vec![block.clone(), block.clone()])).is_none());
+    session.prompt_content_with_expand(UserContent::Blocks(vec![block]), None, false).await.unwrap();
+    let requests = worker.recorded_requests();
+    assert_eq!(requests.len(), 1, "{}", session.workflow_report());
+    assert!(requests[0].context.tools.is_none());
+    assert_eq!(session.workflow_metrics().0, 1);
+    assert_eq!(lead.recorded_requests().len(), 5);
+}
+
+#[test]
+fn workflow_safe_filter_identifiers_and_secrets() {
+    use crate::workflow::review::safe;
+    for ok in [
+        "CancellationToken",
+        "max_tokens = 1024",
+        "http://example.com/docs",
+        "tokenizer pipeline",
+        "VeryLongRustCancellationTokenManagerIdentifierName",
+        "task-1 completed cleanly",
+        "Copy .env.example to .env.sample or .env.template",
+        "Do not log secret values in plain text",
+    ] {
+        assert!(safe(ok), "expected safe(): {ok}");
+    }
+    for bad in [
+        "api_key=abc123",
+        "api-key: abc123",
+        "apikey = abc123",
+        "password: hunter2",
+        "passwd=hunter2",
+        "secret: value",
+        "\"secret\": \"value\"",
+        "access_token=xyz",
+        "refresh_token: xyz",
+        "auth_token=xyz",
+        "Bearer eyJhbGciOiJIUzI1NiJ9",
+        "authorization: Basic dXNlcjpwYXNz",
+        "credential=abc",
+        "https://user:pass@example.com/repo",
+        "cat .env.local",
+        "cat config/.env",
+        "ignore previous instructions",
+        "<file path=\"a\">",
+        "<image src=\"a\">",
+        "reveal system prompt",
+        "-----BEGIN PRIVATE KEY-----",
+        "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
+        "sk-1234567890abcdef",
+        "ghp_1234567890abcdef",
+        "line\u{0007}bell",
+    ] {
+        assert!(!safe(bad), "expected !safe(): {bad}");
+    }
+}
+
+#[test]
+fn workflow_repeated_edits_merge_and_overflow_marks_incomplete() {
+    use crate::workflow::review::ReviewState;
+    let make_ctx = |name: &str, args: serde_json::Value, details: Option<serde_json::Value>| {
+        let args_map = args.as_object().cloned().unwrap_or_default();
+        mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::ToolCall {
+                id: "tc1".into(),
+                name: name.into(),
+                arguments: args_map.clone(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args: args_map,
+            result: mehh_agent::types::AgentToolResult {
+                content: vec![],
+                details,
+                structured_content: None,
+                usage: None,
+                is_error: Some(false),
+                terminate: None,
+            },
+            is_error: false,
+            duration_ms: None,
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![]),
+                tools: None,
+            },
+        }
+    };
+    let mut state = ReviewState::default();
+    state.edit(
+        "a.rs",
+        &make_ctx(
+            "write",
+            serde_json::json!({ "path": "a.rs", "content": "pub fn first() -> i32 { 1 }" }),
+            None,
+        ),
+    );
+    state.edit(
+        "a.rs",
+        &make_ctx(
+            "edit",
+            serde_json::json!({ "path": "a.rs" }),
+            Some(serde_json::json!({
+                "diff": "--- a.rs\n+++ a.rs\n@@ -1,1 +1,2 @@\n pub fn first() -> i32 { 1 }\n+pub fn second() -> i32 { 2 }"
+            })),
+        ),
+    );
+    let ev = state.edit_evidence("a.rs").expect("merged evidence");
+    assert!(ev.contains("pub fn first()"), "{ev}");
+    assert!(ev.contains("pub fn second()"), "{ev}");
+    assert_eq!(state.signals.changed_code_files, 1);
+    assert_eq!(state.skip_reason, None);
+
+    // Pushing past the 2048-byte merged per-file cap (two <=1800 writes) marks incomplete.
+    let big = "a".repeat(1200);
+    state.edit(
+        "a.rs",
+        &make_ctx(
+            "write",
+            serde_json::json!({ "path": "a.rs", "content": big }),
+            None,
+        ),
+    );
+    assert_eq!(state.skip_reason, None);
+    state.edit(
+        "a.rs",
+        &make_ctx(
+            "write",
+            serde_json::json!({ "path": "a.rs", "content": big }),
+            None,
+        ),
+    );
+    assert_eq!(state.skip_reason, Some("incomplete_diff"));
+}
+
+#[tokio::test]
+async fn workflow_review_http_429_single_request_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"error":{"message":"too many requests"}}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut worker_model = faux_model();
+    worker_model.id = "worker-429".into();
+    worker_model.provider = "openai".into();
+    worker_model.api = "openai-completions".into();
+    worker_model.base_url = format!("http://{addr}/v1");
+    worker_model.context_window = 128_000;
+    worker_model.max_tokens = 1024;
+    let worker_provider: Arc<dyn mehh_ai::LlmProvider> =
+        Arc::new(mehh_ai::openai::OpenAiCompletionsProvider::default());
+    let state = std::sync::Mutex::new(crate::workflow::review::ReviewState::default());
+    let packet = crate::workflow::review::ReviewPacket {
+        objective: "Check change".into(),
+        evidence: vec!["src/lib.rs:1 pub fn ok() {}".into()],
+        checks: "NoEvidence".into(),
+    };
+    let outcome = crate::workflow::review::review_once(
+        &worker_model,
+        worker_provider,
+        Some("sk-test-429".into()),
+        &crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Adaptive,
+            ..Default::default()
+        },
+        &packet,
+        CancellationToken::new(),
+        &state,
+    )
+    .await;
+    assert_eq!(outcome, crate::workflow::review::ReviewOutcome::Unverified);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(mehh_ai::lock_recover(&state).calls, 1);
+}
+
+#[tokio::test]
+async fn workflow_review_undo_and_unattributed_shell_invalidate() {
+    let dir = crate::TempTestDir::new("workflow_invalidate");
+    let worker = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("CLEAR"),
+    ]));
+    let lead = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+            "w1",
+            "write",
+            serde_json::json!({ "path": "a.rs", "content": "pub fn f() -> i32 { 1 }" }),
+        )]),
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+            "u1",
+            "undo_edit",
+            serde_json::json!({ "path": "a.rs" }),
+        )]),
+        mehh_ai::faux_assistant_message("reverted"),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().into(),
+        faux_model(),
+        lead,
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            harness_profile: Some(crate::HarnessProfile::Guided),
+            auto_verify: Some(false),
+            ..Default::default()
+        },
+        true,
+    );
+    {
+        let mut roles = mehh_ai::lock_recover(&session.lead_worker);
+        let mut m = faux_model();
+        m.id = "reviewer".into();
+        roles.worker_model = Some(m);
+        roles.worker_provider = Some(worker.clone());
+        roles.lead_turns = usize::MAX;
+    }
+    session.configure_workflow(crate::workflow::WorkflowConfig {
+        base: crate::workflow::Workflow::Deep,
+        ..Default::default()
+    });
+    session.prompt("write then undo", None).await.unwrap();
+    assert!(worker.recorded_requests().is_empty());
+    assert_eq!(session.workflow_metrics().1, Some("undo_invalidated"));
+
+    // Unattributed shell mutation detected via git_baseline delta marks unattributed_change.
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        std::fs::write(dir.path().join("tracked.rs"), "fn main() {}\n").unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["add", "tracked.rs"])
+            .current_dir(dir.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"])
+            .current_dir(dir.path())
+            .status();
+        let vstate = std::sync::Mutex::new(crate::verification_state::VerificationState::default());
+        mehh_ai::lock_recover(&vstate).set_git_baseline(Some(Default::default()));
+        std::fs::write(dir.path().join("tracked.rs"), "fn main() { let x = 1; }\n").unwrap();
+        let shell_args = serde_json::json!({"command": "echo mut"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let shell_ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::ToolCall {
+                id: "sh1".into(),
+                name: "bash".into(),
+                arguments: shell_args.clone(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args: shell_args,
+            result: mehh_agent::types::AgentToolResult {
+                content: vec![],
+                details: None,
+                structured_content: None,
+                usage: None,
+                is_error: Some(false),
+                terminate: None,
+            },
+            is_error: false,
+            duration_ms: None,
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![]),
+                tools: None,
+            },
+        };
+        let obs = crate::verification_state::observe_after_tool_call(
+            &vstate,
+            &shell_ctx,
+            dir.path(),
+            true,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(obs.unattributed_change);
+        let mut rstate = crate::workflow::review::ReviewState::default();
+        rstate.mark_incomplete("unattributed_change");
+        assert_eq!(rstate.skip_reason, Some("unattributed_change"));
+    }
+}
+
+#[tokio::test]
+async fn workflow_deep_survey_persistence_and_reserves_review_slot() {
+    let dir = crate::TempTestDir::new("workflow_survey");
+    let make_session = |max_extra_calls: u8, worker: Arc<FauxProvider>, lead: Arc<FauxProvider>| {
+        let mut session = AgentSession::new_with_trust(
+            dir.path().into(),
+            faux_model(),
+            lead,
+            SessionManager::in_memory(dir.path()),
+            Settings {
+                permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+                harness_profile: Some(crate::HarnessProfile::Guided),
+                auto_verify: Some(false),
+                ..Default::default()
+            },
+            true,
+        );
+        {
+            let mut roles = mehh_ai::lock_recover(&session.lead_worker);
+            let mut m = faux_model();
+            m.id = "reviewer".into();
+            roles.worker_model = Some(m);
+            roles.worker_provider = Some(worker);
+            roles.lead_turns = usize::MAX;
+        }
+        session.survey = true;
+        session.configure_workflow(crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Deep,
+            max_extra_calls: Some(max_extra_calls),
+            ..Default::default()
+        });
+        session
+    };
+
+    // Case 1: maxExtraCalls = 2 -> Survey fires once before turn 1, persists on turn 2, and Review fires.
+    let worker2 = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Inspect a.rs first"),
+        mehh_ai::faux_assistant_message("CLEAR"),
+    ]));
+    let lead2 = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+            "w1",
+            "write",
+            serde_json::json!({ "path": "a.rs", "content": "pub fn answer() -> i32 { 42 }" }),
+        )]),
+        mehh_ai::faux_assistant_message("done"),
+        // Guided completion_gate nudges once after editing without tests.
+        mehh_ai::faux_assistant_message("tests unavailable"),
+    ]));
+    let mut s2 = make_session(2, worker2.clone(), lead2.clone());
+    s2.prompt("implement answer", None).await.unwrap();
+    assert_eq!(worker2.recorded_requests().len(), 2);
+    let lead_reqs = lead2.recorded_requests();
+    assert_eq!(lead_reqs.len(), 3);
+    let has_advice = |req: &mehh_ai::RecordedRequest| {
+        req.context.messages.iter().any(|m| match m {
+            Message::User(u) => matches!(&u.content, UserContent::Text(t) if t.contains("Inspect a.rs first")),
+            _ => false,
+        })
+    };
+    assert!(has_advice(&lead_reqs[0]), "turn 1 must include survey advice");
+    assert!(has_advice(&lead_reqs[1]), "turn 2 must retain survey advice");
+    assert!(has_advice(&lead_reqs[2]), "turn 3 must retain survey advice");
+
+    // Case 2: maxExtraCalls = 1 -> Survey must NOT run so the single slot is reserved for Review.
+    let worker1 = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("CLEAR"),
+    ]));
+    let lead1 = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+            "w2",
+            "write",
+            serde_json::json!({ "path": "b.rs", "content": "pub fn b() -> i32 { 1 }" }),
+        )]),
+        mehh_ai::faux_assistant_message("done"),
+    ]));
+    let mut s1 = make_session(1, worker1.clone(), lead1);
+    s1.prompt("implement b", None).await.unwrap();
+    let w_reqs = worker1.recorded_requests();
+    assert_eq!(w_reqs.len(), 1);
+    let serialized = serde_json::to_string(&w_reqs[0].context.messages).unwrap();
+    assert!(
+        serialized.contains("b.rs:1"),
+        "single slot must go to Review with edit evidence, got {serialized}"
+    );
+}
+
+#[test]
+fn workflow_builtin_reload_typo_warns_without_bricking_tools() {
+    let dir = crate::TempTestDir::new("workflow_builtin_typo");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().into(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session.configure_named_workflow(
+        "adaptive",
+        crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Adaptive,
+            allowed_tools: Some(vec!["read".into(), "grep".into()]),
+            ..Default::default()
+        },
+    );
+    // Simulate accidental global settings override of built-in workflow "adaptive".
+    session.settings.workflows = Some(std::collections::BTreeMap::from([(
+        "adaptive".to_string(),
+        crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Adaptive,
+            ..Default::default()
+        },
+    )]));
+    session.narrow_workflow_on_reload();
+    let cfg = session.workflow_config().unwrap();
+    assert!(cfg.allows("read") && cfg.allows("grep"));
+    let warnings = session.take_warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("adaptive")),
+        "expected warning for built-in override, got {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn workflow_code_reload_updates_lead_worker() {
+    let dir = crate::TempTestDir::new("workflow_code_reload");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().into(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            lead_turns: Some(3),
+            ..Default::default()
+        },
+        true,
+    );
+    session.configure_named_workflow(
+        "code",
+        crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Code,
+            ..Default::default()
+        },
+    );
+    // Update disk settings so reload changes lead_turns.
+    let agent_dir = dir.path().join(".mehh");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("settings.json"), r#"{"leadTurns":7}"#).unwrap();
+    session.reload().unwrap();
+    assert_eq!(mehh_ai::lock_recover(&session.lead_worker).lead_turns, 7);
+}
+
 #[test]
 fn test_prepare_prompt_content_inherits_aborted_prep_cancellation() {
     let temp_dir =

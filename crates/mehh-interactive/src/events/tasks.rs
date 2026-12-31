@@ -819,6 +819,7 @@ pub(crate) fn start_turn_preparation(
 }
 
 pub(crate) fn start_overflow_compaction(
+    stamp: crate::jobs::TurnStamp,
     session: &AgentSession,
     prep: mehh_coding_agent::compaction::CompactionPreparation,
     original_messages: Vec<Message>,
@@ -877,7 +878,7 @@ pub(crate) fn start_overflow_compaction(
                 )));
             }
             Err(_) => {
-                let _ = tx_panic.send(AgentSignal::Failed(
+                let _ = tx_panic.send(AgentSignal::Failed(stamp,
                     "overflow compaction panicked".to_string(),
                 ));
             }
@@ -1055,6 +1056,9 @@ fn start_turn_inner(
     is_new_external_prompt: bool,
 ) {
     state.turn_start_idx = Some(state.items.len());
+    state.branch_label = crate::state::branch_label(session);
+    state.turn_edits = (0, 0);
+    state.turn_output_start = state.total_output_tokens;
     state.last_turn_error = None;
     let mut content_blocks = blocks;
     if (!text.is_empty() || content_blocks.is_empty())
@@ -1083,10 +1087,11 @@ fn start_turn_inner(
         session.prepare_prompt_content_with_expand(UserContent::Blocks(content_blocks), false);
     let snapshot_cancel = config.cancel.clone();
 
+    let stamp = state.jobs.advance_turn();
     let tx_events = agent_tx.clone();
     let tx_done = agent_tx.clone();
     let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |ev| {
-        let _ = tx_events.send(AgentSignal::Event(Box::new(ev)));
+        let _ = tx_events.send(AgentSignal::Event(stamp, Box::new(ev)));
     });
 
     let handle = tokio::spawn(async move {
@@ -1094,7 +1099,7 @@ fn start_turn_inner(
             pending.finish(&snapshot_cancel).await;
         }
         if snapshot_cancel.is_cancelled() {
-            let _ = tx_done.send(AgentSignal::Finished(Vec::new()));
+            let _ = tx_done.send(AgentSignal::Finished(stamp, Vec::new()));
             return;
         }
         // A panic inside the agent loop must not wedge the UI: it is reported as a
@@ -1110,10 +1115,10 @@ fn start_turn_inner(
 
         match outcome {
             Ok(messages) => {
-                let _ = tx_done.send(AgentSignal::Finished(messages));
+                let _ = tx_done.send(AgentSignal::Finished(stamp, messages));
             }
             Err(_) => {
-                let _ = tx_done.send(AgentSignal::Failed("the agent loop panicked".to_string()));
+                let _ = tx_done.send(AgentSignal::Failed(stamp, "the agent loop panicked".to_string()));
             }
         }
     });
@@ -1134,10 +1139,11 @@ pub(super) fn start_continuation_turn(
     let (_unused, history, config) =
         session.prepare_prompt_content_with_expand(UserContent::Text(String::new()), false);
 
+    let stamp = state.jobs.advance_turn();
     let tx_events = agent_tx.clone();
     let tx_done = agent_tx.clone();
     let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |ev| {
-        let _ = tx_events.send(AgentSignal::Event(Box::new(ev)));
+        let _ = tx_events.send(AgentSignal::Event(stamp, Box::new(ev)));
     });
 
     let handle = tokio::spawn(async move {
@@ -1152,10 +1158,10 @@ pub(super) fn start_continuation_turn(
 
         match outcome {
             Ok(messages) => {
-                let _ = tx_done.send(AgentSignal::Finished(messages));
+                let _ = tx_done.send(AgentSignal::Finished(stamp, messages));
             }
             Err(_) => {
-                let _ = tx_done.send(AgentSignal::Failed("the agent loop panicked".to_string()));
+                let _ = tx_done.send(AgentSignal::Failed(stamp, "the agent loop panicked".to_string()));
             }
         }
     });

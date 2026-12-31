@@ -9,10 +9,15 @@ use crate::core::context::PathPolicy;
 
 use super::{UndoOp, UndoTransaction, MAX_TOTAL_UNDO_BYTES};
 
+#[derive(Clone)]
 pub(super) enum DiskSnapshot {
     Absent,
-    Present(Arc<Vec<u8>>),
+    Present(Arc<[u8]>),
     PresentOversized,
+}
+
+fn is_case_only_move(from_key: &str, to_key: &str, from_target: &Path, to_target: &Path) -> bool {
+    from_key == to_key || crate::core::fs::targets_match(from_target, to_target)
 }
 
 pub(super) enum PreparedUndoOp {
@@ -75,6 +80,7 @@ const SNAPSHOT_SCRATCH_BYTES: usize = 64 * 1024;
 pub(super) struct SnapshotBudget {
     pub(super) retained: usize,
     pub(super) scratch: Vec<u8>,
+    cache: HashMap<PathBuf, DiskSnapshot>,
 }
 
 impl SnapshotBudget {
@@ -82,6 +88,7 @@ impl SnapshotBudget {
         Self {
             retained: 0,
             scratch: vec![0u8; SNAPSHOT_SCRATCH_BYTES],
+            cache: HashMap::new(),
         }
     }
 
@@ -95,6 +102,10 @@ impl SnapshotBudget {
         debug_assert_eq!(self.scratch.len(), SNAPSHOT_SCRATCH_BYTES);
         if cancel.is_cancelled() {
             return Err("Tool execution cancelled".to_string());
+        }
+        let cache_key = crate::core::context::normalize_path_for_comparison(path);
+        if let Some(cached) = self.cache.get(&cache_key) {
+            return Ok(cached.clone());
         }
         let mut file = tokio::fs::File::open(path)
             .await
@@ -120,6 +131,8 @@ impl SnapshotBudget {
                 .ok_or_else(|| "undo snapshot probe overflow".to_string())?;
             if remaining_probe == 0 {
                 drop(buf);
+                self.cache
+                    .insert(cache_key, DiskSnapshot::PresentOversized);
                 return Ok(DiskSnapshot::PresentOversized);
             }
             let chunk_cap = self.scratch.len().min(remaining_probe);
@@ -142,13 +155,17 @@ impl SnapshotBudget {
                         "undo snapshot budget exceeded ({MAX_TX_DISK_BYTES} byte transaction limit)"
                     )
                 })?;
-                return Ok(DiskSnapshot::Present(Arc::new(buf)));
+                let snap = DiskSnapshot::Present(Arc::from(buf));
+                self.cache.insert(cache_key, snap.clone());
+                return Ok(snap);
             }
             total_read = total_read
                 .checked_add(n)
                 .ok_or_else(|| "undo snapshot size overflow".to_string())?;
             if total_read > MAX_TOTAL_UNDO_BYTES {
                 drop(buf);
+                self.cache
+                    .insert(cache_key, DiskSnapshot::PresentOversized);
                 return Ok(DiskSnapshot::PresentOversized);
             }
             if !over_budget {
@@ -197,12 +214,14 @@ async fn read_checked_bytes_for_drift(
     display_path: &Path,
     expected_hash: [u8; 32],
     force: bool,
+    drift: &mut bool,
     budget: &mut SnapshotBudget,
     cancel: &CancellationToken,
 ) -> Result<DiskSnapshot, String> {
     match budget.read(target, cancel).await {
         Ok(DiskSnapshot::Present(bytes)) => {
             if !force && sha256_bytes(&bytes) != expected_hash {
+                *drift = true;
                 return Err(format!(
                     "Refusing to undo {}: file was modified externally since the edit (pass force=true to overwrite)",
                     display_path.display()
@@ -235,6 +254,17 @@ pub(super) async fn prepare_transaction_undo(
     inspected_targets: Option<&HashMap<String, PathBuf>>,
     cancel: &CancellationToken,
 ) -> Result<Vec<PreparedUndoOp>, String> {
+    prepare_checked(tx, path_policy, force, inspected_targets, cancel, &mut false).await
+}
+
+pub(super) async fn prepare_checked(
+    tx: &UndoTransaction,
+    path_policy: &PathPolicy,
+    force: bool,
+    inspected_targets: Option<&HashMap<String, PathBuf>>,
+    cancel: &CancellationToken,
+    drift: &mut bool,
+) -> Result<Vec<PreparedUndoOp>, String> {
     let mut vacated_by_tx = HashSet::new();
     for op in &tx.ops {
         match op {
@@ -248,9 +278,7 @@ pub(super) async fn prepare_transaction_undo(
                 to_target,
                 ..
             } => {
-                let is_case_only = from_key == to_key
-                    || crate::core::fs::targets_match(from_target, to_target);
-                if !is_case_only {
+                if !is_case_only_move(from_key, to_key, from_target, to_target) {
                     vacated_by_tx.insert(to_key.clone());
                 }
             }
@@ -303,6 +331,7 @@ pub(super) async fn prepare_transaction_undo(
                                 path,
                                 *expected,
                                 force,
+                                drift,
                                 &mut budget,
                                 cancel,
                             )
@@ -310,6 +339,7 @@ pub(super) async fn prepare_transaction_undo(
                         }
                         None => {
                             if !force && !vacated_by_tx.contains(queue_key) {
+                                *drift = true;
                                 return Err(format!(
                                     "Refusing to undo deletion of {}: file exists on disk (pass force=true to overwrite)",
                                     path.display()
@@ -321,6 +351,7 @@ pub(super) async fn prepare_transaction_undo(
                     },
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         if expected_post_hash.is_some() && !force {
+                            *drift = true;
                             return Err(format!(
                                 "Refusing to undo {}: edited file was deleted externally (pass force=true to recreate)",
                                 path.display()
@@ -380,6 +411,7 @@ pub(super) async fn prepare_transaction_undo(
                             path,
                             *post_hash,
                             force,
+                            drift,
                             &mut budget,
                             cancel,
                         )
@@ -428,9 +460,7 @@ pub(super) async fn prepare_transaction_undo(
                 validate_inspected_entry(inspected_targets, from_key, &current_from, from_path)?;
                 validate_inspected_entry(inspected_targets, to_key, &current_to, to_path)?;
 
-                let is_case_only = from_key == to_key
-                    || (from_path != to_path
-                        && crate::core::fs::targets_match(&current_from, &current_to));
+                let is_case_only = is_case_only_move(from_key, to_key, &current_from, &current_to);
 
                 if is_case_only {
                     match tokio::fs::symlink_metadata(to_path).await {
@@ -446,6 +476,7 @@ pub(super) async fn prepare_transaction_undo(
                                 to_path,
                                 *post_hash,
                                 force,
+                                drift,
                                 &mut budget,
                                 cancel,
                             )
@@ -466,6 +497,7 @@ pub(super) async fn prepare_transaction_undo(
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             if !force {
+                                *drift = true;
                                 return Err(format!(
                                     "Refusing to revert case-only move {} -> {}: moved file is missing (pass force=true to recreate)",
                                     from_path.display(),
@@ -502,6 +534,7 @@ pub(super) async fn prepare_transaction_undo(
                                 to_path,
                                 *post_hash,
                                 force,
+                                drift,
                                 &mut budget,
                                 cancel,
                             )
@@ -509,6 +542,7 @@ pub(super) async fn prepare_transaction_undo(
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             if !force {
+                                *drift = true;
                                 return Err(format!(
                                     "Refusing to revert move {} -> {}: moved file is missing (pass force=true to restore original)",
                                     from_path.display(),
@@ -540,6 +574,7 @@ pub(super) async fn prepare_transaction_undo(
                         }
                         Ok(_) => {
                             if !force && !vacated_by_tx.contains(from_key) {
+                                *drift = true;
                                 return Err(format!(
                                     "Refusing to revert move to {}: source path already exists on disk (pass force=true to overwrite)",
                                     from_path.display()

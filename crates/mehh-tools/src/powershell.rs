@@ -41,12 +41,12 @@ impl AgentTool for PowerShellTool {
 
     async fn execute(
         &self,
-        _tool_call_id: &str,
+        tool_call_id: &str,
         params: serde_json::Map<String, serde_json::Value>,
         cancel: CancellationToken,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        self.execute_shell(&params, cancel, on_update).await
+        self.execute_shell(tool_call_id, &params, cancel, on_update).await
     }
 }
 

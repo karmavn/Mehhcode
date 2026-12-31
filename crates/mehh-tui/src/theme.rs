@@ -24,34 +24,41 @@ impl ColorProfile {
         term: Option<&str>,
         colorterm: Option<&str>,
     ) -> Self {
+        Self::from_env_vars_opt(no_color, term, colorterm).unwrap_or(Self::TrueColor)
+    }
+
+    /// Detect color capability from explicit env values, returning `None` when
+    /// `NO_COLOR`, `TERM`, and `COLORTERM` are all unset/empty.
+    fn from_env_vars_opt(
+        no_color: Option<&str>,
+        term: Option<&str>,
+        colorterm: Option<&str>,
+    ) -> Option<Self> {
         if no_color.is_some_and(|v| !v.trim().is_empty()) {
-            return Self::None;
+            return Some(Self::None);
         }
-        if let Some(t) = term {
-            let trimmed = t.trim();
-            if trimmed.eq_ignore_ascii_case("dumb") {
-                return Self::None;
-            }
+        if term.is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb")) {
+            return Some(Self::None);
         }
         if let Some(ct) = colorterm {
             let lower = ct.to_ascii_lowercase();
             if lower.contains("truecolor") || lower.contains("24bit") {
-                return Self::TrueColor;
+                return Some(Self::TrueColor);
             }
         }
         if let Some(t) = term {
             let lower = t.to_ascii_lowercase();
             if lower.contains("truecolor") || lower.contains("24bit") || lower.contains("kitty") {
-                return Self::TrueColor;
+                return Some(Self::TrueColor);
             }
             if lower.contains("256color") {
-                return Self::Ansi256;
+                return Some(Self::Ansi256);
             }
             if !lower.trim().is_empty() {
-                return Self::Ansi16;
+                return Some(Self::Ansi16);
             }
         }
-        Self::TrueColor
+        None
     }
 
     /// Detect the current terminal color capability from process environment variables.
@@ -59,9 +66,10 @@ impl ColorProfile {
         let no_color = std::env::var("NO_COLOR").ok();
         let term = std::env::var("TERM").ok();
         let colorterm = std::env::var("COLORTERM").ok();
-        let base = Self::from_env_vars(no_color.as_deref(), term.as_deref(), colorterm.as_deref());
-        if base == Self::None || base == Self::TrueColor {
-            return base;
+        let base =
+            Self::from_env_vars_opt(no_color.as_deref(), term.as_deref(), colorterm.as_deref());
+        if let Some(p @ (Self::None | Self::TrueColor)) = base {
+            return p;
         }
         if std::env::var_os("WT_SESSION").is_some_and(|v| !v.is_empty()) {
             return Self::TrueColor;
@@ -75,7 +83,11 @@ impl ColorProfile {
                 return Self::TrueColor;
             }
         }
-        base
+        base.unwrap_or(if cfg!(windows) {
+            Self::Ansi16
+        } else {
+            Self::TrueColor
+        })
     }
 }
 
@@ -126,6 +138,18 @@ impl Default for Theme {
     }
 }
 
+#[test]
+fn mehhcat_palette_uses_theme_tokens() {
+    let dark = Theme::dark();
+    assert_eq!(dark.accent, hex_to_fg_ansi("#B4A1FF").unwrap());
+    assert_eq!(dark.success, hex_to_fg_ansi("#78E6C3").unwrap());
+    assert_eq!(dark.border_accent, dark.accent);
+    assert_eq!(dark.tool_success, dark.success);
+    assert_ne!(Theme::light().accent, dark.accent);
+    let plain = dark.with_color_profile(ColorProfile::None);
+    assert!(plain.accent.is_empty() && plain.success.is_empty());
+}
+
 /// Parse a 3- or 6-digit hex string into (r, g, b) bytes.
 fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
     let clean = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
@@ -159,7 +183,7 @@ pub fn hex_to_bg_ansi(hex: &str) -> Option<String> {
     Some(format!("\x1b[48;2;{r};{g};{b}m"))
 }
 
-fn is_valid_sgr(s: &str) -> bool {
+pub(crate) fn is_valid_sgr(s: &str) -> bool {
     if !s.starts_with("\x1b[") || !s.ends_with('m') {
         return false;
     }
@@ -256,41 +280,145 @@ fn downsample_sgr_token(token: &str, profile: ColorProfile) -> String {
     }
 }
 
+fn push_converted_rgb(out: &mut Vec<String>, bg: bool, r: u8, g: u8, b: u8, profile: ColorProfile) {
+    match profile {
+        ColorProfile::Ansi256 => {
+            out.push(if bg { "48" } else { "38" }.to_string());
+            out.push("5".to_string());
+            out.push(rgb_to_ansi256(r, g, b).to_string());
+        }
+        ColorProfile::Ansi16 => {
+            out.push(rgb_to_ansi16(r, g, b, bg).to_string());
+        }
+        ColorProfile::None | ColorProfile::TrueColor => {}
+    }
+}
+
+fn push_converted_256(out: &mut Vec<String>, bg: bool, idx: u8, profile: ColorProfile) {
+    match profile {
+        ColorProfile::Ansi256 => {
+            out.push(if bg { "48" } else { "38" }.to_string());
+            out.push("5".to_string());
+            out.push(idx.to_string());
+        }
+        ColorProfile::Ansi16 => {
+            let (r, g, b) = ansi256_to_rgb(idx);
+            out.push(rgb_to_ansi16(r, g, b, bg).to_string());
+        }
+        ColorProfile::None | ColorProfile::TrueColor => {}
+    }
+}
+
+fn ansi256_to_rgb(idx: u8) -> (u8, u8, u8) {
+    const ANSI16: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (128, 0, 0),
+        (0, 128, 0),
+        (128, 128, 0),
+        (0, 0, 128),
+        (128, 0, 128),
+        (0, 128, 128),
+        (192, 192, 192),
+        (128, 128, 128),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    if idx < 16 {
+        ANSI16[idx as usize]
+    } else if idx < 232 {
+        let n = idx - 16;
+        (
+            CUBE[(n / 36) as usize],
+            CUBE[((n / 6) % 6) as usize],
+            CUBE[(n % 6) as usize],
+        )
+    } else {
+        let v = 8 + (idx - 232) * 10;
+        (v, v, v)
+    }
+}
+
 fn convert_sgr_params(params: &str, profile: ColorProfile) -> String {
     let parts: Vec<&str> = params.split(';').collect();
     let mut out: Vec<String> = Vec::with_capacity(parts.len());
     let mut i = 0;
     while i < parts.len() {
-        let is_bg = match parts[i] {
+        let part = parts[i];
+        if part.contains(':') {
+            let sub: Vec<&str> = part.split(':').collect();
+            let bg = match sub[0] {
+                "38" => Some(false),
+                "48" => Some(true),
+                _ => None,
+            };
+            if let Some(bg) = bg {
+                match sub.get(1).copied() {
+                    Some("2") => {
+                        // Support both `38:2::R:G:B` (colorspace id slot) and `38:2:R:G:B`.
+                        let (r_i, g_i, b_i) = if sub.len() >= 6 {
+                            (3, 4, 5)
+                        } else {
+                            (2, 3, 4)
+                        };
+                        if let (Ok(r), Ok(g), Ok(b)) = (
+                            sub.get(r_i).copied().unwrap_or("").parse::<u8>(),
+                            sub.get(g_i).copied().unwrap_or("").parse::<u8>(),
+                            sub.get(b_i).copied().unwrap_or("").parse::<u8>(),
+                        ) {
+                            push_converted_rgb(&mut out, bg, r, g, b, profile);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    Some("5") => {
+                        if let Ok(idx) = sub.get(2).copied().unwrap_or("").parse::<u8>() {
+                            push_converted_256(&mut out, bg, idx, profile);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(part.to_string());
+            i += 1;
+            continue;
+        }
+        let is_bg = match part {
             "38" => Some(false),
             "48" => Some(true),
             _ => None,
         };
         if let Some(bg) = is_bg {
-            if parts.get(i + 1).copied() == Some("2") {
-                if let (Ok(r), Ok(g), Ok(b)) = (
-                    parts.get(i + 2).copied().unwrap_or("").parse::<u8>(),
-                    parts.get(i + 3).copied().unwrap_or("").parse::<u8>(),
-                    parts.get(i + 4).copied().unwrap_or("").parse::<u8>(),
-                ) {
-                    match profile {
-                        ColorProfile::Ansi256 => {
-                            let idx = rgb_to_ansi256(r, g, b);
-                            out.push(if bg { "48" } else { "38" }.to_string());
-                            out.push("5".to_string());
-                            out.push(idx.to_string());
-                        }
-                        ColorProfile::Ansi16 => {
-                            out.push(rgb_to_ansi16(r, g, b, bg).to_string());
-                        }
-                        ColorProfile::None | ColorProfile::TrueColor => {}
+            match parts.get(i + 1).copied() {
+                Some("2") => {
+                    if let (Ok(r), Ok(g), Ok(b)) = (
+                        parts.get(i + 2).copied().unwrap_or("").parse::<u8>(),
+                        parts.get(i + 3).copied().unwrap_or("").parse::<u8>(),
+                        parts.get(i + 4).copied().unwrap_or("").parse::<u8>(),
+                    ) {
+                        push_converted_rgb(&mut out, bg, r, g, b, profile);
+                        i += 5;
+                        continue;
                     }
-                    i += 5;
-                    continue;
                 }
+                Some("5") => {
+                    if let Ok(idx) = parts.get(i + 2).copied().unwrap_or("").parse::<u8>() {
+                        push_converted_256(&mut out, bg, idx, profile);
+                        i += 3;
+                        continue;
+                    }
+                }
+                _ => {}
             }
         }
-        out.push(parts[i].to_string());
+        out.push(part.to_string());
         i += 1;
     }
     out.join(";")
@@ -370,32 +498,32 @@ fn rgb_to_ansi16(r: u8, g: u8, b: u8, is_bg: bool) -> u8 {
 }
 
 impl Theme {
-    /// Built-in dark theme: low-saturation truecolor palette with a warm accent.
+    /// Built-in dark theme with MehhCat lavender and mint accents.
     /// Each token is a complete SGR prefix so components never hardcode colors.
     pub fn dark() -> Self {
         Self {
             name: "dark".to_string(),
-            accent: "\x1b[38;2;217;119;87m".to_string(),
+            accent: "\x1b[38;2;180;161;255m".to_string(),
             border: "\x1b[38;2;58;61;69m".to_string(),
-            border_accent: "\x1b[38;2;217;119;87m".to_string(),
+            border_accent: "\x1b[38;2;180;161;255m".to_string(),
             border_muted: "\x1b[38;2;42;45;53m".to_string(),
-            success: "\x1b[38;2;74;222;128m".to_string(),
+            success: "\x1b[38;2;120;230;195m".to_string(),
             error: "\x1b[38;2;248;113;113m".to_string(),
             warning: "\x1b[38;2;251;191;36m".to_string(),
             muted: "\x1b[38;2;161;161;170m".to_string(),
             dim: "\x1b[38;2;142;142;152m".to_string(),
             text: "\x1b[38;2;228;228;231m".to_string(),
             thinking_text: "\x1b[3;38;2;113;113;122m".to_string(),
-            user_prefix: "\x1b[1;38;2;217;119;87m".to_string(),
+            user_prefix: "\x1b[1;38;2;180;161;255m".to_string(),
             user_bg: "\x1b[48;2;35;38;46m".to_string(),
             surface_elevated: "\x1b[48;2;30;32;40m".to_string(),
             diff_add_bg: "\x1b[48;2;22;43;32m".to_string(),
             diff_del_bg: "\x1b[48;2;45;24;28m".to_string(),
             tool_pending: "\x1b[38;2;251;191;36m".to_string(),
-            tool_success: "\x1b[38;2;74;222;128m".to_string(),
+            tool_success: "\x1b[38;2;120;230;195m".to_string(),
             tool_error: "\x1b[38;2;248;113;113m".to_string(),
             selected_bg: "\x1b[48;2;49;53;64m".to_string(),
-            md_heading: "\x1b[1;38;2;217;119;87m".to_string(),
+            md_heading: "\x1b[1;38;2;180;161;255m".to_string(),
             md_code: "\x1b[38;2;167;178;181m".to_string(),
             md_quote: "\x1b[38;2;113;113;122m".to_string(),
             md_link: "\x1b[4;38;2;122;162;247m".to_string(),
@@ -407,27 +535,27 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             name: "light".to_string(),
-            accent: "\x1b[38;2;180;83;9m".to_string(),
+            accent: "\x1b[38;2;104;66;189m".to_string(),
             border: "\x1b[38;2;212;212;216m".to_string(),
-            border_accent: "\x1b[38;2;180;83;9m".to_string(),
+            border_accent: "\x1b[38;2;104;66;189m".to_string(),
             border_muted: "\x1b[38;2;228;228;231m".to_string(),
-            success: "\x1b[38;2;21;128;61m".to_string(),
+            success: "\x1b[38;2;9;113;88m".to_string(),
             error: "\x1b[38;2;185;28;28m".to_string(),
             warning: "\x1b[38;2;161;98;7m".to_string(),
             muted: "\x1b[38;2;113;113;122m".to_string(),
             dim: "\x1b[38;2;100;100;110m".to_string(),
             text: "\x1b[38;2;24;24;27m".to_string(),
             thinking_text: "\x1b[3;38;2;82;82;91m".to_string(),
-            user_prefix: "\x1b[1;38;2;180;83;9m".to_string(),
+            user_prefix: "\x1b[1;38;2;104;66;189m".to_string(),
             user_bg: "\x1b[48;2;244;244;245m".to_string(),
             surface_elevated: "\x1b[48;2;244;244;245m".to_string(),
             diff_add_bg: "\x1b[48;2;220;252;231m".to_string(),
             diff_del_bg: "\x1b[48;2;254;226;226m".to_string(),
             tool_pending: "\x1b[38;2;161;98;7m".to_string(),
-            tool_success: "\x1b[38;2;21;128;61m".to_string(),
+            tool_success: "\x1b[38;2;9;113;88m".to_string(),
             tool_error: "\x1b[38;2;185;28;28m".to_string(),
             selected_bg: "\x1b[48;2;228;228;231m".to_string(),
-            md_heading: "\x1b[1;38;2;180;83;9m".to_string(),
+            md_heading: "\x1b[1;38;2;104;66;189m".to_string(),
             md_code: "\x1b[38;2;63;63;70m".to_string(),
             md_quote: "\x1b[38;2;113;113;122m".to_string(),
             md_link: "\x1b[4;38;2;29;78;216m".to_string(),
@@ -435,12 +563,48 @@ impl Theme {
         }
     }
 
-    /// Resolve built-in theme by name ("light" -> light, else dark).
+    pub const PRESETS: &'static [&'static str] = &[
+        "dark", "light", "catppuccin-mocha", "tokyo-night", "dracula", "nord", "gruvbox", "oled-black",
+    ];
+
+    /// The terminal owns the canvas. Tint the foreground, selection and raised surfaces.
     pub fn from_name(name: &str) -> Self {
-        match name.to_ascii_lowercase().as_str() {
-            "light" => Self::light(),
-            _ => Self::dark(),
-        }
+        let name = name.to_ascii_lowercase();
+        let [accent, text, muted, ok, warn, error, surface, selected] = match name.as_str() {
+            "light" => return Self::light(),
+            "catppuccin-mocha" => ["cba6f7","cdd6f4","a6adc8","a6e3a1","f9e2af","f38ba8","1e1e2e","45475a"],
+            "tokyo-night" => ["7aa2f7","c0caf5","9aa5ce","9ece6a","e0af68","f7768e","1a1b26","283457"],
+            "dracula" => ["ff79c6","f8f8f2","bd93f9","50fa7b","f1fa8c","ff5555","282a36","44475a"],
+            "nord" => ["88c0d0","eceff4","a4b4cd","a3be8c","ebcb8b","bf616a","2e3440","434c5e"],
+            "gruvbox" => ["fabd2f","ebdbb2","bdae93","b8bb26","fe8019","fb4934","282828","504945"],
+            "oled-black" => ["57e7ff","ffffff","a1a1aa","6af5b0","ffcf65","ff6464","000000","193443"],
+            _ => return Self::dark(),
+        };
+        let fg = |hex: &str| hex_to_fg_ansi(&format!("#{hex}")).unwrap_or_default();
+        let bg = |hex: &str| hex_to_bg_ansi(&format!("#{hex}")).unwrap_or_default();
+        let mut t = Self::dark();
+        t.name = name;
+        t.accent = fg(accent);
+        t.border_accent = fg(accent);
+        t.user_prefix = fg(accent);
+        t.md_heading = fg(accent);
+        t.md_link = fg(accent);
+        t.md_code = fg(ok);
+        t.text = fg(text);
+        t.dim = fg(muted);
+        t.muted = fg(muted);
+        t.thinking_text = fg(muted);
+        t.success = fg(ok);
+        t.tool_success = fg(ok);
+        t.warning = fg(warn);
+        t.tool_pending = fg(warn);
+        t.error = fg(error);
+        t.tool_error = fg(error);
+        t.border = fg(selected);
+        t.user_bg = bg(surface);
+        t.surface_elevated = bg(surface);
+        t.selected_bg = bg(selected);
+        t
     }
 
     fn is_explicit_path(name_or_path: &str) -> bool {
@@ -470,7 +634,7 @@ impl Theme {
             match Self::theme_file_path(name_str) {
                 Some(p) => p,
                 None => {
-                    return if matches!(name_str.to_ascii_lowercase().as_str(), "dark" | "light") {
+                    return if Self::PRESETS.contains(&name_str.to_ascii_lowercase().as_str()) {
                         Ok(theme)
                     } else {
                         Err(format!("Theme '{name_str}' not found"))
@@ -482,7 +646,7 @@ impl Theme {
         let content = match std::fs::read_to_string(&file_path) {
             Ok(c) => c,
             Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => {
-                return if matches!(name_str.to_ascii_lowercase().as_str(), "dark" | "light") {
+                return if Self::PRESETS.contains(&name_str.to_ascii_lowercase().as_str()) {
                     Ok(theme)
                 } else {
                     Err(format!("Theme '{name_str}' not found"))
@@ -809,7 +973,7 @@ impl Theme {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -821,25 +985,38 @@ mod tests {
         assert_eq!(Theme::light().surface_elevated, "\x1b[48;2;244;244;245m");
     }
 
+    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) struct TempFileGuard(pub(crate) std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn custom_theme_without_surface_elevated_loads() {
-        let tmp = std::env::temp_dir().join(format!("mehh-theme-test-{}.json", std::process::id()));
-        std::fs::write(&tmp, r##"{"name":"custom","colors":{"dim":"#123456"}}"##).unwrap();
-        let t = Theme::load(Some(tmp.to_str().unwrap()));
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempFileGuard(
+            std::env::temp_dir().join(format!("mehh-theme-test-{}.json", std::process::id())),
+        );
+        std::fs::write(&tmp.0, r##"{"name":"custom","colors":{"dim":"#123456"}}"##).unwrap();
+        let t = Theme::load(Some(tmp.0.to_str().unwrap()));
         assert_eq!(t.name, "custom");
         assert_eq!(t.dim, "\x1b[38;2;18;52;86m");
         assert_eq!(t.surface_elevated, Theme::dark().surface_elevated);
-        let _ = std::fs::remove_file(tmp);
     }
 
     #[test]
     fn theme_load_strips_utf8_bom() {
-        let tmp = std::env::temp_dir().join(format!("mehh-theme-bom-{}.json", std::process::id()));
-        std::fs::write(&tmp, "\u{feff}{\"name\":\"bommed\",\"accent\":\"#112233\"}").unwrap();
-        let t = Theme::load(Some(tmp.to_str().unwrap()));
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempFileGuard(
+            std::env::temp_dir().join(format!("mehh-theme-bom-{}.json", std::process::id())),
+        );
+        std::fs::write(&tmp.0, "\u{feff}{\"name\":\"bommed\",\"accent\":\"#112233\"}").unwrap();
+        let t = Theme::load(Some(tmp.0.to_str().unwrap()));
         assert_eq!(t.name, "bommed");
         assert_eq!(t.accent, "\x1b[38;2;17;34;51m");
-        let _ = std::fs::remove_file(tmp);
     }
 
     #[test]
@@ -855,11 +1032,12 @@ mod tests {
         assert!(err.contains("Failed to read theme"), "{err}");
 
         // Invalid JSON at explicit path returns Err
-        let bad_json = std::env::temp_dir().join(format!("mehh-bad-theme-{}.json", std::process::id()));
-        std::fs::write(&bad_json, "{not valid json").unwrap();
-        let parse_err = Theme::try_load(bad_json.to_str().unwrap()).unwrap_err();
+        let bad_json = TempFileGuard(
+            std::env::temp_dir().join(format!("mehh-bad-theme-{}.json", std::process::id())),
+        );
+        std::fs::write(&bad_json.0, "{not valid json").unwrap();
+        let parse_err = Theme::try_load(bad_json.0.to_str().unwrap()).unwrap_err();
         assert!(parse_err.contains("Failed to parse theme"), "{parse_err}");
-        let _ = std::fs::remove_file(bad_json);
 
         // Unknown non-path name returns Err
         assert!(Theme::try_load("definitely_missing_preset_98765").is_err());
@@ -959,24 +1137,26 @@ mod tests {
 
     #[test]
     fn try_load_sanitizes_theme_name_control_and_escape_sequences() {
-        let p1 = std::env::temp_dir().join(format!("mehh-theme-name-1-{}.json", std::process::id()));
+        let p1 = TempFileGuard(
+            std::env::temp_dir().join(format!("mehh-theme-name-1-{}.json", std::process::id())),
+        );
         std::fs::write(
-            &p1,
+            &p1.0,
             "{\"name\":\"Evil\\u001b]0;pwn\\u0007\\u001b[31mTheme\\u202e\",\"accent\":\"#112233\"}",
         )
         .unwrap();
-        let t1 = Theme::try_load(p1.to_str().unwrap()).unwrap();
-        let _ = std::fs::remove_file(&p1);
+        let t1 = Theme::try_load(p1.0.to_str().unwrap()).unwrap();
         assert_eq!(t1.name, "EvilTheme");
 
-        let p2 = std::env::temp_dir().join(format!("mehh-theme-name-2-{}.json", std::process::id()));
+        let p2 = TempFileGuard(
+            std::env::temp_dir().join(format!("mehh-theme-name-2-{}.json", std::process::id())),
+        );
         std::fs::write(
-            &p2,
+            &p2.0,
             "{\"name\":\"\\u001b]0;only-osc\\u0007\",\"accent\":\"#112233\"}",
         )
         .unwrap();
-        let t2 = Theme::try_load(p2.to_str().unwrap()).unwrap();
-        let _ = std::fs::remove_file(&p2);
+        let t2 = Theme::try_load(p2.0.to_str().unwrap()).unwrap();
         assert!(!t2.name.trim().is_empty());
         assert!(!t2.name.contains("only-osc"));
     }
@@ -1110,8 +1290,7 @@ mod tests {
             assert!(!line.contains("\x1b["), "SettingsList leaked SGR under NO_COLOR: {line:?}");
         }
 
-        static LOCAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _lock = LOCAL_ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct NoColorGuard(Option<String>);
         impl Drop for NoColorGuard {
             fn drop(&mut self) {
@@ -1134,5 +1313,15 @@ mod tests {
         let plain = Theme::dark().with_color_profile(ColorProfile::None);
         assert_eq!(plain.fg("\x1b[31m", "hello"), "hello");
         assert_eq!(plain.bg("\x1b[41m", "world"), "world");
+    }
+
+    #[test]
+    fn convert_sgr_params_downgrades_colon_rgb_and_256_color() {
+        assert_eq!(convert_sgr_params("38:2::255:0:0", ColorProfile::Ansi256), "38;5;196");
+        assert_eq!(convert_sgr_params("48:2:0:255:0", ColorProfile::Ansi256), "48;5;46");
+        assert_eq!(convert_sgr_params("38:5:196", ColorProfile::Ansi16), "91");
+        assert_eq!(convert_sgr_params("38;5;196", ColorProfile::Ansi16), "91");
+        assert_eq!(convert_sgr_params("48;5;21", ColorProfile::Ansi16), "104");
+        assert_eq!(convert_sgr_params("38:2::255:0:0", ColorProfile::Ansi16), "91");
     }
 }

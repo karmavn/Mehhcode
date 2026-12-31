@@ -6,6 +6,389 @@ use mehh_ai::Model;
 use mehh_ai::Usage;
 use mehh_ai::UsageCost;
 
+#[tokio::test]
+async fn jobs_shell_detail_and_confirm_stop() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let cwd = temp_dir("jobs_shell");
+    let session = make_test_session_in(cwd.clone());
+    let mut state = make_test_state();
+    let tools = mehh_tools::select_coding_tools_with_options(
+        cwd, Some(&["bash".into()]), &[], session.tool_runtime_options(),
+    ).unwrap();
+    let cmd = if cfg!(windows) {
+        "1..10 | ForEach-Object { Write-Output ('line' + $_) }; Write-Output 'ready'; [Console]::Out.Flush(); Start-Sleep -Seconds 20"
+    } else {
+        "for i in 1 2 3 4 5 6 7 8 9 10; do echo line$i; done; echo ready; sleep 20"
+    };
+    let parent = tokio_util::sync::CancellationToken::new();
+    let run = tools[0].execute("call", serde_json::json!({"command":cmd}).as_object().unwrap().clone(),
+        parent.clone(), None);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("shell finished before stop: {result:?}"),
+        _ = async {
+            loop {
+                if session.shell_jobs().active().iter().any(|j|
+                    session.shell_jobs().tail(j.id).unwrap().contains("ready")) { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+    apply_agent_event(&mut state, &AgentEvent::ToolExecutionStart {
+        tool_call_id: "call".into(), tool_name: "bash".into(), args: Default::default(),
+    });
+    jobs::open(&mut state, &session);
+    jobs::handle_key("enter", &session, &mut state);
+    let tail_labels: Vec<&str> = state
+        .selector
+        .as_ref()
+        .unwrap()
+        .list
+        .items
+        .iter()
+        .skip(2)
+        .map(|i| i.label.as_str())
+        .collect();
+    assert!(!tail_labels.iter().any(|l| *l == "line1" || *l == "line2" || *l == "line3"), "{tail_labels:?}");
+    let pos_l4 = tail_labels.iter().position(|l| *l == "line4").expect("line4 in tail");
+    let pos_ready = tail_labels.iter().position(|l| *l == "ready").expect("ready in tail");
+    assert!(pos_l4 < pos_ready, "tail must be oldest-of-8 first: {tail_labels:?}");
+    jobs::handle_key("x", &session, &mut state);
+    assert!(!session.shell_jobs().active()[0].stopping);
+    jobs::handle_key("y", &session, &mut state);
+    assert!(session.shell_jobs().active()[0].stopping);
+    assert!(!parent.is_cancelled());
+    // Stopping shells refuse further stop/promote actions.
+    assert!(jobs::job_rows(&state, &session).iter().all(|r| !r.can_stop && !r.can_promote));
+    jobs::handle_key("x", &session, &mut state);
+    jobs::handle_key("b", &session, &mut state);
+    assert!(matches!(state.jobs.view, jobs::View::List));
+    let result = run.await.unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.details.unwrap()["cancelled"], true);
+    assert!(session.shell_jobs().active().is_empty());
+    // Unavailable/pending shells also refuse x/b.
+    apply_agent_event(&mut state, &AgentEvent::ToolExecutionStart {
+        tool_call_id: "orphan".into(), tool_name: "bash".into(), args: Default::default(),
+    });
+    jobs::refresh(&mut state, &session);
+    assert!(jobs::job_rows(&state, &session).iter().all(|r| !r.can_stop && !r.can_promote));
+    jobs::handle_key("x", &session, &mut state);
+    jobs::handle_key("b", &session, &mut state);
+    assert!(matches!(state.jobs.view, jobs::View::List));
+}
+
+#[tokio::test]
+async fn jobs_busy_opens_without_model_request() {
+    use crate::events::{BusySubmitOutcome, handle_busy_submit_or_notice};
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let old = state.jobs.stamp;
+    crate::commands::finish_interactive_session_switch(&mut session, &mut state).await;
+    let control = session.subagent_control();
+    let _a = control.register("a".into(), "coding".into(), Default::default());
+    let _b = control.register("b".into(), "review".into(), Default::default());
+    let mut editor = Editor::new();
+    editor.set_text("bản nháp đang gõ");
+    let draft_before = editor.text();
+    assert!(Keybindings::default_bindings().matches("alt+j", TuiAction::OpenJobs));
+    let result = handle_busy_submit_or_notice("/jobs", false, true, false, &session, &mut state).await;
+    assert_eq!(session.pending_steering_count(), 0);
+    assert!(state.selector.is_some());
+    assert_eq!(result, BusySubmitOutcome::Local);
+    assert_eq!(editor.text(), draft_before);
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let start = AgentEvent::ToolExecutionStart {
+        tool_call_id: "a".into(),
+        tool_name: "bash".into(),
+        args: Default::default(),
+    };
+    for late in [
+        AgentSignal::Event(old, Box::new(start.clone())),
+        AgentSignal::Finished(old, vec![]),
+        AgentSignal::Failed(old, "late".into()),
+    ] {
+        assert!(matches!(handle_agent_signal_async(late, &mut session, &mut state, &tx).await,
+            SignalOutcome::Continuing));
+    }
+    assert_eq!(jobs::job_rows(&state, &session).len(), 2);
+    jobs::handle_key("down", &session, &mut state);
+    apply_agent_event(&mut state, &start);
+    jobs::refresh(&mut state, &session);
+    assert_eq!(jobs::job_rows(&state, &session).len(), 3);
+    // Empty steer enter gives a hint without sending; grapheme backspace removes whole cluster.
+    jobs::handle_key("s", &session, &mut state);
+    jobs::handle_key("enter", &session, &mut state);
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Enter steering message first"))));
+    for key in ["a", "e\u{0301}", "backspace"] {
+        jobs::handle_key(key, &session, &mut state);
+    }
+    assert_eq!(state.selector.as_ref().unwrap().list.items[0].label, "Steer: a▏");
+    jobs::handle_key("backspace", &session, &mut state);
+    // Secret input is masked in View::Steer and blocked on enter.
+    for ch in "sk-ant-123".chars() {
+        jobs::handle_key(&ch.to_string(), &session, &mut state);
+    }
+    let masked_label = &state.selector.as_ref().unwrap().list.items[0].label;
+    assert!(masked_label.contains("[sensitive input blocked]") && !masked_label.contains("sk-ant-123"), "{masked_label}");
+    jobs::handle_key("enter", &session, &mut state);
+    assert_eq!(_b.steering_queue.lock().unwrap().len(), 0);
+    // Normal steering and stop confirmation (`agent/b` remains selected).
+    for key in ["s", "a", "enter", "x"] {
+        jobs::handle_key(key, &session, &mut state);
+    }
+    assert_eq!(_b.steering_queue.lock().unwrap().len(), 1);
+    assert!(!_b.cancel.is_cancelled());
+    jobs::handle_key("y", &session, &mut state);
+    assert!(_b.cancel.is_cancelled());
+    assert!(!_a.cancel.is_cancelled());
+    assert_eq!(editor.text(), draft_before);
+    for text in ["/follow-up /jobs", "/login"] {
+        assert_eq!(
+            handle_busy_submit_or_notice(text, false, true, false, &session, &mut state).await,
+            BusySubmitOutcome::Rejected
+        );
+    }
+    assert_eq!(session.pending_follow_up_count(), 0);
+}
+
+#[tokio::test]
+async fn workflow_inspection_redacts_settings_and_ledger_cost_shown_once_in_tui() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    session.api_key = Some("SECRET_FIXTURE".into());
+    session.configure_workflow(mehh_coding_agent::workflow::WorkflowConfig {
+        base: mehh_coding_agent::workflow::Workflow::Adaptive,
+        timeout_seconds: Some(12),
+        max_output_tokens_per_call: Some(512),
+        ..Default::default()
+    });
+    let meter = session.enable_bench_meter();
+    meter.begin_call();
+    meter.record_terminal(mehh_coding_agent::usage_ledger::CallKind::Main, &Usage::default(), false);
+    for command in ["/workflow", "/session"] {
+        assert_eq!(handle_slash_command(command, &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
+    }
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(text)
+        if text.contains("Worker") && text.contains("512 tokens") && text.contains("12s") && text.contains('\n') && text.lines().count() >= 3)));
+    let frame = render_interactive_frame(&state, &Editor::new(), &session, 120, 24);
+    let footer_plain = mehh_tui::strip_ansi(&frame[23]);
+    assert!(footer_plain.contains("cost unknown") && !footer_plain.contains("$0.0000"), "{footer_plain}");
+    let mut lines = 0;
+    for item in &state.items {
+        if let TranscriptItem::System(text) = item {
+            assert!(!text.contains("SECRET_FIXTURE"));
+            if text.contains("Since opening this session") {
+                assert!(text.contains("known unknown") && text.contains("unpriced calls 1") && text.contains("incomplete calls 1"));
+                lines += 1;
+            }
+        }
+    }
+    assert_eq!(lines, 1);
+    session.finish_session_switch().await;
+    assert_eq!(session.cost_snapshot().unwrap(), Default::default());
+    let frame_after = render_interactive_frame(&state, &Editor::new(), &session, 120, 24);
+    let footer_after = mehh_tui::strip_ansi(&frame_after[23]);
+    assert!(footer_after.contains("$0.0000"), "{footer_after}");
+}
+
+#[test]
+#[ignore = "ten-second input latency measurement"]
+fn jobs_input_under_stream() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.is_busy = true;
+    let mut editor = Editor::new();
+    let partial = mehh_ai::faux_assistant_message("");
+    apply_agent_event(&mut state, &AgentEvent::MessageStart {
+        message: Message::Assistant(partial.clone()),
+    });
+    let start = std::time::Instant::now();
+    let mut latency = Vec::new();
+    let mut expected = String::new();
+    for i in 0..1000 {
+        std::thread::sleep(std::time::Duration::from_millis(i * 10).saturating_sub(start.elapsed()));
+        apply_agent_event(&mut state, &AgentEvent::MessageUpdate {
+            message: partial.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0, delta: "đang chạy ".into(), partial: partial.clone(),
+            },
+        });
+        if i % 33 == 0 && latency.len() < 30 {
+            let then = std::time::Instant::now();
+            editor.insert_text("ế");
+            expected.push('ế');
+            let frame = render_interactive_frame(&state, &editor, &session, 100, 30);
+            latency.push(then.elapsed().as_micros());
+            assert_eq!(editor.text(), expected);
+            assert!(frame.join("\n").contains(&expected));
+        }
+    }
+    latency.sort_unstable();
+    assert_eq!(latency.len(), 30);
+    println!("jobs input p95 {} us", latency[28]);
+}
+
+#[tokio::test]
+async fn queue_cancel_by_identity() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    session.steer("same");
+    session.steer("same");
+    let entries: Vec<u64> = session
+        .steering_queue
+        .lock()
+        .unwrap()
+        .entries()
+        .map(|e| e.id)
+        .collect();
+    let (id, second_id) = (entries[0], entries[1]);
+    for _ in 0..2 {
+        let cmd = format!("/queue   cancel   #{id}");
+        assert_eq!(handle_slash_command(&cmd, &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
+        assert_eq!(session.pending_steering_count(), 1);
+    }
+    // Drained first, cancel second reports no longer queued.
+    session.steering_queue.lock().unwrap().clear();
+    let drained_cmd = format!("/queue cancel {second_id}");
+    assert_eq!(handle_slash_command(&drained_cmd, &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t)
+        if t.contains(&format!("Input #{second_id} is no longer queued")))));
+    // Follow-up queue listing and cancellation.
+    session.follow_up("later");
+    let fu_id = session.follow_up_queue.lock().unwrap().entries().next().unwrap().id;
+    assert_eq!(handle_slash_command("/queue", &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("After turn"))));
+    let fu_cancel = format!("/queue cancel #{fu_id}");
+    assert_eq!(handle_slash_command(&fu_cancel, &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
+    assert_eq!(session.pending_follow_up_count(), 0);
+}
+
+#[tokio::test]
+async fn denial_guidance_escape_empty_sensitive_and_paste() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+    let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".into(), args: serde_json::Map::new(),
+        reason: "test".into(), preview: Some("echo hi".into()), reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![
+            SelectItem::new("allow_once", "Allow once (y/Enter)"),
+            SelectItem::new("deny", "Deny (n/Esc)"),
+        ], 4),
+        settings_list: None,
+    });
+    state.approval_first_rendered_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    let kb = Keybindings::default_bindings();
+
+    // Typing + grapheme backspace + Escape returns to selector without denying.
+    for key in ["g", "n", "o", "e\u{0301}", "backspace"] {
+        crate::events::handle_tool_approval_key(key, &kb, &mut session, &mut state).await;
+    }
+    assert_eq!(state.denial_guidance.as_deref(), Some("no"));
+    assert!(!crate::events::handle_tool_approval_key("escape", &kb, &mut session, &mut state).await);
+    assert!(state.denial_guidance.is_none());
+    assert!(state.has_tool_approval());
+    assert!(matches!(reply_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+
+    // Empty Enter and paste both give hints and keep approval open.
+    crate::events::handle_tool_approval_key("g", &kb, &mut session, &mut state).await;
+    crate::events::handle_tool_approval_key("enter", &kb, &mut session, &mut state).await;
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Enter denial guidance first"))));
+    assert!(crate::events::handle_interactive_paste("ignored paste", &session, &mut state, &mut editor));
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Paste is disabled in denial guidance"))));
+    assert_eq!(state.denial_guidance.as_deref(), Some(""));
+
+    // Sensitive guidance is blocked with zero session rules created.
+    for ch in "sk-ant-secret123".chars() {
+        crate::events::handle_tool_approval_key(&ch.to_string(), &kb, &mut session, &mut state).await;
+    }
+    crate::events::handle_tool_approval_key("enter", &kb, &mut session, &mut state).await;
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Sensitive input was not sent"))));
+    assert!(state.has_tool_approval());
+    assert!(session.inspection_manager.try_snapshot_session_rules().is_empty());
+    assert!(matches!(reply_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+
+    // Ctrl+C still clears guidance and denies.
+    assert!(crate::events::handle_tool_approval_key("ctrl+c", &kb, &mut session, &mut state).await);
+    assert!(state.denial_guidance.is_none());
+    assert!(!reply_rx.await.unwrap());
+    assert!(session.inspection_manager.try_snapshot_session_rules().is_empty());
+}
+
+#[tokio::test]
+async fn jobs_pasted_sticky_clear_notice_usage_and_case_insensitive() {
+    use crate::events::{BusySubmitOutcome, handle_busy_submit_or_notice, handle_interactive_paste, sync_jobs_pasted};
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+
+    // Pasted flag clears when editor becomes empty.
+    assert!(handle_interactive_paste("/jobs", &session, &mut state, &mut editor));
+    assert!(state.jobs.pasted);
+    editor.clear();
+    sync_jobs_pasted(&mut state, &editor);
+    assert!(!state.jobs.pasted);
+
+    // Case-insensitive busy /JOBS opens modal.
+    assert_eq!(
+        handle_busy_submit_or_notice("/JOBS", false, true, false, &session, &mut state).await,
+        BusySubmitOutcome::Local
+    );
+    assert!(jobs::is_open(&state));
+    jobs::handle_key("escape", &session, &mut state);
+
+    // Busy pasted /JOBS and /QUEUE emit rejection notices.
+    state.jobs.pasted = true;
+    assert_eq!(
+        handle_busy_submit_or_notice("/JOBS", false, true, false, &session, &mut state).await,
+        BusySubmitOutcome::Rejected
+    );
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Pasted /jobs is ignored"))));
+    state.jobs.pasted = true;
+    assert_eq!(
+        handle_busy_submit_or_notice("/QUEUE", false, true, false, &session, &mut state).await,
+        BusySubmitOutcome::Rejected
+    );
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Pasted /queue is ignored"))));
+
+    // Unexpected args print Usage: /jobs both busy and idle; idle paste clears sticky flag with notice.
+    assert_eq!(
+        handle_busy_submit_or_notice("/jobs extra", false, true, false, &session, &mut state).await,
+        BusySubmitOutcome::Local
+    );
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t == "Usage: /jobs")));
+    state.clear_items();
+    assert_eq!(handle_slash_command("/jobs extra", &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t == "Usage: /jobs")));
+    state.jobs.pasted = true;
+    assert_eq!(handle_slash_command("/jobs", &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
+    assert!(!state.jobs.pasted);
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Pasted /jobs is ignored"))));
+}
+
+#[tokio::test]
+async fn queue_deny_with_guidance_is_not_approval() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".into(), args: serde_json::Map::new(),
+        reason: "test".into(), preview: None, reply_tx,
+    });
+    state.approval_first_rendered_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    let kb = Keybindings::default_bindings();
+    for key in ["g", "t", "r", "y", "enter"] {
+        crate::events::handle_tool_approval_key(key, &kb, &mut session, &mut state).await;
+    }
+    assert!(!reply_rx.await.unwrap());
+    assert_eq!(session.pending_steering_count(), 1);
+}
+
 #[test]
 fn interrupt_key_denies_pending_tool_approval() {
     let bindings = Keybindings::default_bindings();
@@ -65,7 +448,7 @@ async fn overflow_retry_resends_expanded_file_blocks() {
 
     let mut finished = None;
     while let Some(sig) = agent_rx.recv().await {
-        if let AgentSignal::Finished(messages) = sig {
+        if let AgentSignal::Finished(_, messages) = sig {
             finished = Some(messages);
             break;
         }
@@ -195,12 +578,12 @@ async fn test_started_turn_streams_events_and_persists_messages() {
     let mut finished: Option<Vec<Message>> = None;
     while let Some(sig) = agent_rx.recv().await {
         match sig {
-            AgentSignal::Event(ev) => apply_agent_event(&mut state, &ev),
-            AgentSignal::Finished(messages) => {
+            AgentSignal::Event(_, ev) => apply_agent_event(&mut state, &ev),
+            AgentSignal::Finished(_, messages) => {
                 finished = Some(messages);
                 break;
             }
-            AgentSignal::Failed(message) => {
+            AgentSignal::Failed(_, message) => {
                 panic!("the agent turn failed unexpectedly: {message}");
             }
             _ => {}
@@ -1879,7 +2262,7 @@ async fn c11_overflow_after_drained_steering_uses_case_b_and_does_not_retry_from
 
     let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let outcome = handle_agent_signal_async(
-        AgentSignal::Finished(messages),
+        AgentSignal::Finished(Default::default(), messages),
         &mut session,
         &mut state,
         &agent_tx,
@@ -2097,7 +2480,7 @@ async fn i29_drain_agent_signals_async_updates_turn_timestamps_and_thinking_elap
     });
     let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     agent_tx
-        .send(AgentSignal::Finished(vec![Message::Assistant(
+        .send(AgentSignal::Finished(Default::default(), vec![Message::Assistant(
             mehh_ai::faux_assistant_message("answer"),
         )]))
         .unwrap();
@@ -2834,7 +3217,7 @@ async fn wave4b_2_overflow_truncates_kept_tool_result() {
         timestamp: 3,
     });
     let outcome = handle_agent_signal_async(
-        AgentSignal::Finished(vec![turn_user, overflow_err]),
+        AgentSignal::Finished(Default::default(), vec![turn_user, overflow_err]),
         &mut session,
         &mut state,
         &agent_tx,
@@ -3440,7 +3823,7 @@ async fn interactive_compaction_tasks_fall_back_to_lead_when_worker_key_refresh_
     drop(h1);
 
     // 2. start_overflow_compaction -> falls back to Lead, refreshes Lead key, never calls Worker
-    let h2 = crate::events::start_overflow_compaction(
+    let h2 = crate::events::start_overflow_compaction(Default::default(),
         &session,
         prep,
         Vec::new(),
@@ -3631,7 +4014,7 @@ async fn interactive_compaction_tasks_route_to_worker_when_keyed_and_fits() {
     }
     drop(h1);
 
-    let h2 = crate::events::start_overflow_compaction(
+    let h2 = crate::events::start_overflow_compaction(Default::default(),
         &session,
         prep,
         Vec::new(),
@@ -3865,6 +4248,7 @@ fn incremental_streaming_markdown_falls_back_when_ref_link_arrives_in_tail() {
     let dir = crate::TempTestDir::new("ref_link_tail_e2e");
     let session = make_test_session_in(dir.path().to_path_buf());
     let mut state = make_test_state();
+    state.set_theme(dark.clone());
     let editor = Editor::new();
     let dummy_ast_msg = mehh_ai::faux_assistant_message("");
 
@@ -4446,7 +4830,7 @@ async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual
     assert_eq!(session.api_key.as_deref(), Some("sk-ant-refreshed-1"));
 
     while let Some(sig) = rx.recv().await {
-        if matches!(sig, AgentSignal::Finished(_) | AgentSignal::Failed(_)) {
+        if matches!(sig, AgentSignal::Finished(_, _) | AgentSignal::Failed(_, _)) {
             break;
         }
     }
@@ -4545,7 +4929,7 @@ async fn overflow_retry_streak_allows_bounded_multi_turn_compactions_in_signals(
 
     // Retry #1: Case B turn-0+steering overflow triggers compaction retry
     let o1 = handle_agent_signal_async(
-        AgentSignal::Finished(vec![
+        AgentSignal::Finished(state.jobs.stamp, vec![
             Message::User(mehh_ai::UserMessage {
                 content: UserContent::Text("go".to_string()),
                 timestamp: mehh_ai::now_ms(),
@@ -4591,7 +4975,7 @@ async fn overflow_retry_streak_allows_bounded_multi_turn_compactions_in_signals(
 
     // Retry #2: 1-message immediate Case B continuation overflow must ALSO recover via truncation/compaction
     let o2 = handle_agent_signal_async(
-        AgentSignal::Finished(vec![Message::Assistant(overflow_ast.clone())]),
+        AgentSignal::Finished(state.jobs.stamp, vec![Message::Assistant(overflow_ast.clone())]),
         &mut session,
         &mut state,
         &tx,
@@ -4632,7 +5016,7 @@ async fn overflow_retry_streak_allows_bounded_multi_turn_compactions_in_signals(
         .unwrap();
 
     let o3 = handle_agent_signal_async(
-        AgentSignal::Finished(vec![Message::Assistant(overflow_ast.clone())]),
+        AgentSignal::Finished(state.jobs.stamp, vec![Message::Assistant(overflow_ast.clone())]),
         &mut session,
         &mut state,
         &tx,
@@ -4643,7 +5027,7 @@ async fn overflow_retry_streak_allows_bounded_multi_turn_compactions_in_signals(
 
     // Retry #4 exceeds MAX_OVERFLOW_RETRIES=3 -> must stop retrying and end turn.
     let o4 = handle_agent_signal_async(
-        AgentSignal::Finished(vec![Message::Assistant(overflow_ast)]),
+        AgentSignal::Finished(state.jobs.stamp, vec![Message::Assistant(overflow_ast)]),
         &mut session,
         &mut state,
         &tx,
@@ -4958,7 +5342,7 @@ async fn dc_handoff_offline() {
     let mehh_dir = dir.path().join(".mehh");
     std::fs::create_dir_all(&mehh_dir).unwrap();
     let secret = "sk-proj-TOPSECRET1234567890ABCDEF";
-    std::fs::write(dir.path().join("MOIM.md"), format!("# MOIM\n{secret}\n")).unwrap();
+    std::fs::write(dir.path().join(".mehh/MOIM.md"), format!("# MOIM\n{secret}\n")).unwrap();
 
     let untrusted = crate::commands::collect_handoff_seed_async(
         dir.path(),
@@ -5086,7 +5470,7 @@ async fn dc_handoff_offline() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let _hm = crate::events::start_manual_compaction(&session, 1, prep.clone(), None, None, &tx);
     let _manual_sig = rx.recv().await.expect("manual signal");
-    let _ho = crate::events::start_overflow_compaction(&session, prep, Vec::new(), false, None, &tx);
+    let _ho = crate::events::start_overflow_compaction(Default::default(), &session, prep, Vec::new(), false, None, &tx);
     let _overflow_sig = rx.recv().await.expect("overflow signal");
     let _hp = crate::events::start_turn_preparation(
         &session,

@@ -210,7 +210,8 @@ impl AgentSession {
             if is_deferred_proxy_name(name) || is_mcp_tool_name(name) {
                 continue;
             }
-            if !allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name) {
+            if self.workflow_config().is_some_and(|c| !c.allows(name))
+                || !allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name) {
                 continue;
             }
             if seen.insert(name.to_string()) {
@@ -228,6 +229,21 @@ impl AgentSession {
     }
 
     pub(super) fn rebuild_tool_exposure_inner(&mut self, refresh_subagent: bool) {
+        if matches!(self.workflow, crate::workflow::Workflow::Code | crate::workflow::Workflow::Adaptive | crate::workflow::Workflow::Deep) {
+            let query = self.code_guidance();
+            let policy = self.path_policy();
+            for tool in self.eager_builtin_source.iter_mut()
+                .chain(&mut self.deferred_builtin_tools)
+                .chain(self.subagent_child_tools.iter_mut().flatten())
+                .filter(|tool| tool.name() == "analyze")
+            {
+                let mut analyze = mehh_tools::analyze::AnalyzeTool::new(self.cwd.clone())
+                    .with_path_policy(policy.clone())
+                    .with_sandbox_config(self.sandbox_config.clone());
+                analyze.repo_map_query = query;
+                *tool = Arc::new(analyze);
+            }
+        }
         let allowed_builtins = self.allowed_builtin_tools_pool();
         let mut eager: Vec<Arc<dyn AgentTool>> = Vec::new();
         let mut deferred_builtins: Vec<Arc<dyn AgentTool>> = Vec::new();
@@ -258,7 +274,8 @@ impl AgentSession {
         }
 
         // Append allowed visible MCP tools without duplicates.
-        let mcp_allowed = |name: &str| allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name);
+        let mcp_allowed = |name: &str| self.workflow_config.as_ref().is_none_or(|c| c.allows(name))
+            && allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name);
         for tool in &self.visible_mcp_tools {
             let name = tool.name();
             if is_deferred_proxy_name(name) || !mcp_allowed(name) {
@@ -387,6 +404,7 @@ impl AgentSession {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut filtered: Vec<Arc<dyn AgentTool>> = child_tools
             .into_iter()
+            .filter(|t| self.workflow_config().is_none_or(|c| c.allows(t.name())))
             .filter(|t| {
                 !matches!(
                     t.name(),
@@ -407,6 +425,7 @@ impl AgentSession {
             .collect();
         if !shell_names.is_empty() {
             let mut child_opts = self.tool_runtime_options();
+            child_opts.shell_jobs = None;
             child_opts.spill_registry = None;
             child_opts.spill_hint = mehh_tools::SpillAccessHint::Disabled;
             let fresh = mehh_tools::select_coding_tools_with_options(
@@ -498,10 +517,13 @@ impl AgentSession {
             .with_harness_profile(child_harness_profile)
             .with_deferred_catalog(self.deferred_catalog.clone())
             .with_trusted(self.trusted);
+        sub.code_guidance = self.code_guidance();
         if let Some(ledger) = self.usage_ledger_snapshot() {
             sub = sub.with_usage_ledger(ledger);
         }
-        Arc::new(sub)
+        let tool = Arc::new(sub);
+        *mehh_ai::lock_recover(&self.review_tool) = Arc::downgrade(&tool);
+        tool
     }
 
     /// Attaches or replaces the `subagent` tool on the parent session using an

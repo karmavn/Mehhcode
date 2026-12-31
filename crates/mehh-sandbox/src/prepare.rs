@@ -638,7 +638,7 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
 }
 
 #[inline]
-fn is_public_env_template_name(name_s: &str) -> bool {
+pub fn is_public_env_template_name(name_s: &str) -> bool {
     name_s.eq_ignore_ascii_case(".env.example")
         || name_s.eq_ignore_ascii_case(".env.sample")
         || name_s.eq_ignore_ascii_case(".env.template")

@@ -35,6 +35,51 @@ fn linux_peak_rss_mb() -> Option<f64> {
 
 pub(crate) fn build_summary(
     args: &CliArgs,
+    session: &mehh_coding_agent::agent_session::AgentSession,
+    ledger: &SessionUsageLedger,
+    exit_status: i32,
+    started_at: Instant,
+) -> Value {
+    let mut row = base_summary(
+        args,
+        &session.model,
+        &session.settings,
+        session.session_policy().profile,
+        ledger,
+        exit_status,
+        started_at,
+    );
+    if let Some(name) = &args.workflow {
+        // Hash only the effective resolved typed workflow snapshot. Never serialize session settings into evidence.
+        // Explicit default follows the ordinary bootstrap path without installing an override.
+        let config = session.effective_workflow_config().or_else(|| {
+            (name == "default").then(|| mehh_coding_agent::workflow::WorkflowConfig {
+                lead: Some(format!("{}/{}", session.model.provider, session.model.id)),
+                worker: mehh_ai::lock_recover(&session.lead_worker)
+                    .worker_model
+                    .as_ref()
+                    .map(|w| format!("{}/{}", w.provider, w.id)),
+                ..Default::default()
+            })
+        });
+        let digest = config
+            .as_ref()
+            .and_then(|config| serde_json::to_vec(config).ok())
+            .map(|bytes| format!("sha256:{}", mehh_ai::sha256_hex(&bytes)));
+        let (extra_calls, skip_reason) = session.workflow_metrics();
+        row["workflow"] = json!({
+            "name": name,
+            "config_digest": digest,
+            "extra_calls": extra_calls,
+            "skip_reason": skip_reason,
+            "unpriced_calls": ledger.cost_snapshot().unpriced_calls,
+        });
+    }
+    row
+}
+
+pub(crate) fn base_summary(
+    args: &CliArgs,
     model: &Model,
     settings: &Settings,
     effective_profile: mehh_coding_agent::HarnessProfile,

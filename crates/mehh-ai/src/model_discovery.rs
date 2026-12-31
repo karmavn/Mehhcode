@@ -334,6 +334,12 @@ fn strip_bedrock_claude_prefix(bare_lower: &str) -> &str {
         .unwrap_or(bare_lower)
 }
 
+pub(crate) fn is_glm_reasoning_family(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    is_token_boundary_prefix(bare, "glm-4.5") || is_token_boundary_prefix(bare, "glm-5")
+}
+
 fn is_token_boundary_prefix(s: &str, prefix: &str) -> bool {
     s.strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b'.' | b':' | b' ' | b'@'))
@@ -635,8 +641,7 @@ pub fn infer_reasoning_capability(_provider: &str, model_id: &str) -> bool {
         || is_token_boundary_prefix(bare, "deepseek-flash")
         || is_token_boundary_prefix(bare, "deepseek-v4")
         || is_token_boundary_prefix(bare, "kimi-k2.5")
-        || is_token_boundary_prefix(bare, "glm-4.5")
-        || is_token_boundary_prefix(bare, "glm-5")
+        || is_glm_reasoning_family(bare)
         || is_token_boundary_prefix(bare, "minimax-m2")
         || bare.contains("magistral")
         || bare.starts_with("qwq")
@@ -726,7 +731,7 @@ fn family_defaults(model_id: &str) -> (u64, u64, Vec<String>) {
     if bare.starts_with("kimi-") || bare.starts_with("moonshot-") {
         return (256_000, 32_768, vision);
     }
-    if bare.starts_with("glm-4.5") || bare.starts_with("glm-5") {
+    if is_glm_reasoning_family(bare) {
         return (128_000, 32_768, text_only);
     }
     if bare.starts_with("minimax-") {
@@ -1672,6 +1677,16 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn glm_family_boundaries_match_wire_and_defaults() {
+        for (id, reasoning) in [("zhipu/GLM-5", true), ("glm-4.5-air", true),
+            ("glm-50", false), ("glm-4.50", false), ("custom", false)] {
+            assert_eq!(infer_reasoning_capability("custom", id), reasoning);
+            let (input, output, _) = family_defaults(id);
+            assert_eq!((input, output), (128_000, if reasoning { 32_768 } else { 16_384 }), "{id}");
+        }
+    }
 
     async fn spawn_mock_http_server(
         status: &str,

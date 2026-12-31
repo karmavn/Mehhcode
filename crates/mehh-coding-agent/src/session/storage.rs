@@ -183,6 +183,7 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
 
         let mut header: Option<SessionHeader> = None;
         let mut entry_count = 0usize;
+        let mut recorded_usd = 0.0_f64;
         let mut first_prompt: Option<String> = None;
         let mut parent_map: HashMap<String, Option<String>> = HashMap::new();
         let mut session_infos: HashMap<String, Option<String>> = HashMap::new();
@@ -228,6 +229,9 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
                     last_entry_id = Some(entry.id.clone());
                     parent_map.insert(entry.id.clone(), entry.parent_id.clone());
                     match &entry.kind {
+                        SessionEntryKind::Message { message: Message::Assistant(a) } => {
+                            recorded_usd += a.usage.cost.total.max(0.0);
+                        }
                         SessionEntryKind::SessionInfo { name } => {
                             let clean_name = super::clean_session_name(name.as_deref());
                             session_infos.insert(entry.id, clean_name);
@@ -297,6 +301,22 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
                                     id_owned.clone(),
                                     fast.parent_id.map(|p| p.into_owned()),
                                 );
+                                if kind == "message" && trimmed.contains("\"cost\"") {
+                                    // Skip message content, including any large tool payloads.
+                                    #[derive(serde::Deserialize)]
+                                    struct Row { message: Report }
+                                    #[derive(serde::Deserialize)]
+                                    struct Report { role: String, usage: ReportUsage }
+                                    #[derive(serde::Deserialize)]
+                                    struct ReportUsage { cost: Cost }
+                                    #[derive(serde::Deserialize)]
+                                    struct Cost { total: f64 }
+                                    if let Ok(row) = serde_json::from_str::<Row>(trimmed) {
+                                        if row.message.role == "assistant" {
+                                            recorded_usd += row.message.usage.cost.total.max(0.0);
+                                        }
+                                    }
+                                }
                                 if kind == "session_info" {
                                     let clean_name =
                                         super::clean_session_name(fast.name.as_deref());
@@ -330,6 +350,8 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
 
         if let Some(h) = header {
             summaries.push(SessionSummary {
+                assistant_cost_micros: (recorded_usd.is_finite() && recorded_usd > 0.0)
+                    .then(|| (recorded_usd * 1_000_000.0).round() as u64),
                 path,
                 id: h.id,
                 timestamp: h.timestamp,

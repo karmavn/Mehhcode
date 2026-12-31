@@ -34,6 +34,7 @@ pub(crate) trait SseStreamStateDriver: Send {
 
 /// Request metadata needed by `run_sse_http_stream` to execute and redact an SSE POST request.
 pub(crate) struct SseStreamRequest<'a> {
+    pub max_retries: Option<u32>,
     pub url: String,
     pub headers: reqwest::header::HeaderMap,
     pub body: bytes::Bytes,
@@ -180,6 +181,7 @@ where
         }
         let mut state = make_state(&model, secrets_owned.clone());
         let req = SseStreamRequest {
+            max_retries: options.max_retries,
             url,
             headers: header_map,
             body: body_bytes,
@@ -200,7 +202,10 @@ pub(crate) async fn run_sse_http_stream<D: SseStreamStateDriver>(
     cancel: CancellationToken,
 ) {
     let secret_refs: Vec<&str> = req.secret_values.iter().map(String::as_str).collect();
-    let policy = RetryPolicy::default();
+    let mut policy = RetryPolicy::default();
+    if let Some(cap) = req.max_retries {
+        policy.max_retries = policy.max_retries.min(cap);
+    }
     let resp = tokio::select! {
         biased;
         _ = sender.closed() => return,

@@ -204,6 +204,23 @@ def total_cost_from_usage(usage: Mapping[str, Any] | None) -> float | None:
     return total
 
 
+def validate_workflow_lock(lock):
+    if (not isinstance(lock, dict) or set(lock) != {'name', 'config_digest'}
+            or not isinstance(lock['name'], str) or not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', lock['name'])
+            or not isinstance(lock['config_digest'], str)
+            or not re.fullmatch(r'sha256:[0-9a-f]{64}', lock['config_digest'])):
+        raise ValueError('Invalid workflow lock')
+
+
+def validate_workflow(marker):
+    if (not isinstance(marker, dict)
+            or set(marker) != {'name', 'config_digest', 'extra_calls', 'skip_reason', 'unpriced_calls'}
+            or not _is_nonneg_int(marker['extra_calls']) or not _is_nonneg_int(marker['unpriced_calls'])
+            or marker['skip_reason'] not in (None, 'profile_or_trust', 'no_worker', 'no_eligible_review')):
+        raise ValueError('Invalid workflow metrics')
+    validate_workflow_lock({key: marker[key] for key in ('name', 'config_digest')})
+
+
 def validate_sidecar(sidecar: Mapping[str, Any]) -> dict[str, Any]:
     """Validates a schema-v1 trial sidecar; rejects missing or non-zero incomplete_calls."""
     if not isinstance(sidecar, Mapping):
@@ -224,6 +241,8 @@ def validate_sidecar(sidecar: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Invalid incomplete_calls value: {incomplete!r}")
     if incomplete != 0:
         raise ValueError(f"Trial has {incomplete} incomplete provider call(s); ineligible for freeze")
+    if 'workflow' in sidecar:
+        validate_workflow(sidecar['workflow'])
     validate_usage_map(sidecar.get("usage"))
     if "peak_rss_mb" in sidecar:
         rss = sidecar["peak_rss_mb"]
@@ -261,6 +280,10 @@ def score_harbor_trial(
         try:
             validated_usage = validate_usage_map(sidecar.get("usage"))
             cost_usd = sum(entry["cost_usd"] for entry in validated_usage.values())
+            if 'workflow' in sidecar:
+                validate_workflow(sidecar['workflow'])
+                if sidecar['workflow']['unpriced_calls']:
+                    cost_usd = None
         except ValueError:
             cost_usd = None
             missing_data = True

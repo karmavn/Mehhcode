@@ -16,6 +16,34 @@ import test_bench
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_workflow_roundtrip_and_baseline_isolation(self):
+        lock = dict(name='adaptive', config_digest='sha256:' + 'a' * 64)
+        spec = dict(agent='mehh', profile='auto', tier='standard', task_id='t1', trial=1,
+                    model='m', provider='p', build_variant=None)
+        raw = dict(schema_version=1, task_id='t1', trial=1, model='m', provider='p',
+                   build_variant=None, raw_harness_profile='auto', effective_harness_profile='guided',
+                   solved=None, exit_status=0, incomplete_calls=0, wall_ms=10, peak_rss_mb=None,
+                   usage={'main': dict(input=1, cached=0, cache_write=0, output=1, cost_usd=0.01)},
+                   workflow=dict(lock, unpriced_calls=1, extra_calls=1, skip_reason=None))
+        self.assertRaises(ValueError, run._raw_metrics, raw)
+        self.assertRaises(ValueError, run._join_trial, spec, raw, 1, False)
+        ordinary = {k: v for k, v in raw.items() if k != 'workflow'}
+        self.assertRaises(ValueError, run._raw_metrics, dict(ordinary, behavior_argv=['--workflow=default']))
+        spec.update(workflow_lock=lock, behavior_argv=['--workflow', 'adaptive'])
+        for invalid in (ordinary, dict(raw, workflow=dict(raw['workflow'], name='deep')),
+                        dict(raw, workflow=dict(raw['workflow'], config_digest='sha256:' + 'b'*64))):
+            self.assertRaises(ValueError, run._join_trial, spec, invalid, 1, False)
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / 'raw.jsonl'
+            journal.write_text(json.dumps(run._raw_metrics(raw, lock)), encoding='utf-8')
+            clean = json.loads(journal.read_text(encoding='utf-8'))
+            for reward, timeout, solved, missing in [(1, False, True, False), (0, False, False, False),
+                                                     (None, False, False, True), (1, True, False, False)]:
+                row = run._join_trial(spec, clean, reward, timeout)
+                self.assertEqual(row['workflow'], raw['workflow'])
+                self.assertEqual((row['solved'], row['missing_data']), (solved, missing))
+                self.assertIsNone(row['cost_usd'])
+
     def test_adapter_keeps_instruction_off_shell_and_checks_remote_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / 'mehh'
@@ -494,6 +522,215 @@ class ExecutionTests(unittest.TestCase):
         mpath = root / 'manifest.json'
         mpath.write_text(json.dumps(manifest), encoding='utf-8')
         return mpath
+
+    def test_workflow_command_replays_pinned_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, 'REPO_ROOT', Path(tmp)):
+            root = Path(tmp)
+            manifest = self._make_ready_manifest(root)
+            config = root / 'experiment.json'
+            config.write_text(json.dumps({
+                'reference': dict(name='default', config_digest='sha256:' + 'a' * 64),
+                'candidate': dict(name='adaptive', config_digest='sha256:' + 'b' * 64),
+            }), encoding='utf-8')
+            args = ['workflow', '--config', str(config), '--suite', 'dev', '--tier', 'standard',
+                    '--manifest', str(manifest)]
+
+            async def fake_trial(task, spec):
+                lock = spec['workflow_lock']
+                self.assertEqual(spec['behavior_argv'][-2:], ['--workflow', lock['name']])
+                raw = dict(schema_version=1, task_id=spec['task_id'], trial=spec['trial'],
+                           provider='faux', model=spec['model'], build_variant=None,
+                           raw_harness_profile=spec['profile'], effective_harness_profile='guided',
+                           solved=None, exit_status=0, incomplete_calls=0, wall_ms=10, peak_rss_mb=None,
+                           usage={'main': dict(input=2, output=1, cached=1, cache_write=1, cost_usd=.2)},
+                           workflow=dict(lock, unpriced_calls=0, extra_calls=0, skip_reason=None))
+                return raw, 1.0, False
+
+            with patch.object(harbor_agent, 'run_trial', fake_trial):
+                for side in ('reference', 'candidate'):
+                    self.assertEqual(run.main(args + ['--execute', side]), 0)
+            self.assertFalse((root / 'target/bench/A').exists())
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(run.main(args), 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['pairs'], 60)
+            self.assertEqual(report['candidate']['cache_rate'], .25)
+            journal = next(root.glob('target/bench/workflow-*-candidate/raw.jsonl'))
+            journal.write_text(journal.read_text(encoding='utf-8').replace('adaptive', 'default'), encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(run.main(args), 2)
+
+    def test_workflow_blocks_non_ready_manifest_and_validates_config_and_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, 'REPO_ROOT', Path(tmp)):
+            root = Path(tmp)
+            manifest = self._make_ready_manifest(root)
+            ref_lock = dict(name='default', config_digest='sha256:' + 'a' * 64)
+            cand_lock = dict(name='adaptive', config_digest='sha256:' + 'b' * 64)
+            config = root / 'experiment.json'
+            config.write_text(json.dumps({
+                'reference': ref_lock,
+                'candidate': cand_lock,
+            }), encoding='utf-8')
+
+            # 1. --execute must return 2 with BLOCKED message on non-READY manifest.
+            blocked_manifest = root / 'blocked.json'
+            blocked_manifest.write_text(json.dumps({
+                'status': 'BLOCKED',
+                'blocked_reasons': ['missing approval'],
+            }), encoding='utf-8')
+            for side in ('reference', 'candidate'):
+                err = io.StringIO()
+                with redirect_stderr(err), patch.object(harbor_agent, 'run_trial', side_effect=AssertionError('must not run')):
+                    rc = run.main([
+                        'workflow', '--config', str(config), '--suite', 'dev', '--tier', 'frontier',
+                        '--manifest', str(blocked_manifest), '--execute', side,
+                    ])
+                self.assertEqual(rc, 2)
+                self.assertIn('BLOCKED:', err.getvalue())
+
+            # 2. _workflow_jobs forces profile='guided' on both arms even for tier='frontier'.
+            manifest_data = run.load_manifest(manifest)
+            for lock in (ref_lock, cand_lock):
+                _, spec = next(run._workflow_jobs(manifest_data, manifest, 'dev', 'frontier', lock))
+                self.assertEqual(spec['profile'], 'guided')
+                idx = spec['behavior_argv'].index('--harness-profile')
+                self.assertEqual(spec['behavior_argv'][idx + 1], 'guided')
+                self.assertEqual(spec['behavior_argv'][-2:], ['--workflow', lock['name']])
+
+            # 3. Symlink/reparse check on --config runs before reading it.
+            orig_is_symlink = Path.is_symlink
+
+            def fake_is_symlink(p):
+                if p == config:
+                    return True
+                return orig_is_symlink(p)
+
+            with patch.object(Path, 'is_symlink', fake_is_symlink):
+                with self.assertRaisesRegex(ValueError, 'Symlink or reparse'):
+                    run._cmd_workflow(SimpleNamespace(
+                        config=config, manifest=manifest, suite='dev', tier='standard', execute=None,
+                    ))
+
+            # 4. Extra/missing keys or non-dict workflow config are rejected.
+            for bad_cfg in (
+                {'reference': ref_lock, 'candidate': cand_lock, 'extra': {}},
+                {'reference': ref_lock},
+                [ref_lock, cand_lock],
+            ):
+                bad_path = root / 'bad_experiment.json'
+                bad_path.write_text(json.dumps(bad_cfg), encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    run._cmd_workflow(SimpleNamespace(
+                        config=bad_path, manifest=manifest, suite='dev', tier='standard', execute=None,
+                    ))
+
+            # 5. Replay rejects unexpected keys (including 'harbor_error'), missing keys, and non-dict lines with ValueError (never TypeError).
+            async def fake_trial(task, spec):
+                lock = spec['workflow_lock']
+                raw = dict(schema_version=1, task_id=spec['task_id'], trial=spec['trial'],
+                           provider='faux', model=spec['model'], build_variant=None,
+                           raw_harness_profile=spec['profile'], effective_harness_profile='guided',
+                           solved=None, exit_status=0, incomplete_calls=0, wall_ms=10, peak_rss_mb=None,
+                           usage={'main': dict(input=2, output=1, cached=1, cache_write=1, cost_usd=.2)},
+                           workflow=dict(lock, unpriced_calls=0, extra_calls=0, skip_reason=None))
+                return raw, 1.0, False
+
+            base_args = SimpleNamespace(
+                config=config, manifest=manifest, suite='dev', tier='standard', execute=None,
+            )
+            with patch.object(harbor_agent, 'run_trial', fake_trial):
+                for side in ('reference', 'candidate'):
+                    self.assertEqual(run._cmd_workflow(SimpleNamespace(
+                        config=config, manifest=manifest, suite='dev', tier='standard', execute=side,
+                    )), 0)
+            journal = next(root.glob('target/bench/workflow-*-candidate/raw.jsonl'))
+            original_lines = journal.read_text(encoding='utf-8').splitlines()
+            first_rec = json.loads(original_lines[0])
+            for bad_rec in (
+                {**first_rec, 'harbor_error': 'boom'},
+                {**first_rec, 'unexpected': 1},
+                {'raw': first_rec['raw'], 'reward': first_rec['reward']},
+                ['not-a-dict'],
+            ):
+                journal.write_text('\n'.join([json.dumps(bad_rec), *original_lines[1:]]) + '\n', encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    run._cmd_workflow(base_args)
+
+    def test_execute_jobs_preserves_validated_workflow_on_errors_and_resumes(self):
+        lock = dict(name='adaptive', config_digest='sha256:' + 'b' * 64)
+        valid_wf = dict(lock, unpriced_calls=0, extra_calls=1, skip_reason=None)
+        invalid_wf = dict(lock, unpriced_calls=0, extra_calls=1, skip_reason=None, leak='sk-secret')
+
+        # _sanitize_raw_evidence preserves validated workflow (as a copy) and drops invalid workflow.
+        kept = run._sanitize_raw_evidence({'schema_version': 1, 'workflow': valid_wf})
+        self.assertEqual(kept['workflow'], valid_wf)
+        self.assertIsNot(kept['workflow'], valid_wf)
+        dropped = run._sanitize_raw_evidence({'schema_version': 1, 'workflow': invalid_wf})
+        self.assertNotIn('workflow', dropped)
+
+        def make_spec(task_id: str):
+            return dict(
+                agent='mehh', profile='guided', build_variant=None, tier='standard',
+                suite='dev', task_id=task_id, trial=1, rounds=1, model='m', provider='faux',
+                reasoning='medium', revision='r1', image_digest='sha256:' + '0' * 64,
+                sandbox_digest='sha256:' + '1' * 64, pricing_digest='sha256:' + '2' * 64,
+                timeout_s=30, manifest_digest='sha256:' + '3' * 64,
+                binary='/tmp/mehh', binary_digest='sha256:' + '4' * 64,
+                workflow_lock=lock, extra_argv=['--workflow', lock['name']],
+                behavior_argv=['-p', '--harness-profile', 'guided', '--workflow', lock['name']],
+            )
+
+        def make_raw(spec, *, usage=None, raw_profile='guided', workflow=valid_wf):
+            return dict(
+                schema_version=1, task_id=spec['task_id'], trial=spec['trial'],
+                model=spec['model'], provider=spec['provider'], tier=spec['tier'],
+                build_variant=None, raw_harness_profile=raw_profile,
+                effective_harness_profile='guided', solved=None, exit_status=0,
+                incomplete_calls=0, wall_ms=10, peak_rss_mb=12.0,
+                usage=usage if usage is not None else {
+                    'main': dict(input=1, cached=0, cache_write=0, output=1, cost_usd=0.1),
+                },
+                workflow=workflow,
+            )
+
+        for case in ('harbor_err', 'raw_err', 'join_err'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / 'wf'
+                spec1 = make_spec('t1')
+                spec2 = make_spec('t2')
+
+                async def fail_trial(folder, spec):
+                    if case == 'harbor_err':
+                        raise harbor_agent.HarborTrialError(
+                            'Harbor trial failed: RuntimeError',
+                            raw=make_raw(spec),
+                            reward=None,
+                            timeout=False,
+                        )
+                    if case == 'raw_err':
+                        return make_raw(spec, usage=['bad']), 1.0, False
+                    return make_raw(spec, raw_profile='minimal'), 1.0, False
+
+                async def ok_trial(folder, spec):
+                    return make_raw(spec), 1.0, False
+
+                with patch.object(harbor_agent, 'run_trial', side_effect=fail_trial):
+                    rc1 = asyncio.run(run._execute_jobs([(Path(tmp), spec1)], out, lock))
+                self.assertEqual(rc1, 2)
+                rows = json.loads((out / 'trials.json').read_text(encoding='utf-8'))
+                journal_rec = json.loads((out / 'raw.jsonl').read_text(encoding='utf-8').splitlines()[0])
+                self.assertEqual(rows[0]['workflow'], valid_wf)
+                self.assertEqual(journal_rec['raw']['workflow'], valid_wf)
+                self.assertTrue(rows[0]['missing_data'])
+
+                # Resume with a remaining job passes _check_workflow consistency checks cleanly.
+                with patch.object(harbor_agent, 'run_trial', side_effect=ok_trial):
+                    rc2 = asyncio.run(run._execute_jobs([(Path(tmp), spec2)], out, lock))
+                self.assertEqual(rc2, 0)
+                rows_after = json.loads((out / 'trials.json').read_text(encoding='utf-8'))
+                self.assertEqual(len(rows_after), 2)
+                self.assertEqual(rows_after[0]['workflow'], valid_wf)
+                self.assertEqual(rows_after[1]['workflow'], valid_wf)
 
     def test_execute_a_journals_incomplete_and_malformed_evidence_before_failing(self):
         # Case 1: incomplete_calls > 0 preserves known cost_usd and journals raw.jsonl.

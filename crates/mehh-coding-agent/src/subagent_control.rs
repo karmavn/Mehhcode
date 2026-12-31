@@ -1,6 +1,6 @@
 //! Shared child registry, global concurrency budget, and per-child control.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use mehh_ai::{now_ms, Message, UserContent, UserMessage};
@@ -17,15 +17,19 @@ pub const GLOBAL_DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 16;
 
 /// Handle for one registered subagent child.
 pub struct SubagentHandle {
+    model: Option<String>,
+    usage: mehh_ai::Usage,
     pub agent_id: String,
     pub mode: String,
     pub started_ms: i64,
     pub cancel: CancellationToken,
-    pub steering_queue: Arc<Mutex<VecDeque<Message>>>,
+    pub steering_queue: Arc<Mutex<mehh_agent::MessageQueue>>,
 }
 
 /// Summary of a registered subagent child.
 pub struct SubagentSummary {
+    pub model: Option<String>,
+    pub usage: mehh_ai::Usage,
     pub agent_id: String,
     pub mode: String,
     pub elapsed_ms: i64,
@@ -61,10 +65,12 @@ impl SubagentControl {
         cancel: CancellationToken,
     ) -> SubagentHandle {
         let started_ms = now_ms();
-        let steering_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let steering_queue = Arc::new(Mutex::new(mehh_agent::MessageQueue::default()));
         self.children.lock().unwrap_or_else(PoisonError::into_inner).insert(
             agent_id.clone(),
             SubagentHandle {
+                model: None,
+                usage: Default::default(),
                 agent_id: agent_id.clone(),
                 mode: mode.clone(),
                 started_ms,
@@ -73,11 +79,21 @@ impl SubagentControl {
             },
         );
         SubagentHandle {
+            model: None,
+            usage: Default::default(),
             agent_id,
             mode,
             started_ms,
             cancel,
             steering_queue,
+        }
+    }
+
+    /// Expose reported usage while the job is alive. Never store the answer text.
+    pub fn record_answer(&self, id: &str, answer: &mehh_ai::AssistantMessage) {
+        if let Some(child) = mehh_ai::lock_recover(&self.children).get_mut(id) {
+            child.model = Some(answer.model.clone());
+            child.usage.saturating_add_assign(&answer.usage);
         }
     }
 
@@ -93,9 +109,11 @@ impl SubagentControl {
         children
             .values()
             .map(|h| SubagentSummary {
+                model: h.model.clone(),
+                usage: h.usage.clone(),
                 agent_id: h.agent_id.clone(),
                 mode: h.mode.clone(),
-                elapsed_ms: now - h.started_ms,
+                elapsed_ms: now.saturating_sub(h.started_ms),
             })
             .collect()
     }

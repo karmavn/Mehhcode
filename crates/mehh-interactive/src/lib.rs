@@ -34,6 +34,7 @@ use mehh_coding_agent::settings::{Settings, SettingsManager};
 
 mod commands;
 mod events;
+mod jobs;
 mod render;
 mod state;
 #[cfg(test)]

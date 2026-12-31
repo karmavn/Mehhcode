@@ -64,18 +64,22 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/fork", "Fork session into a new one"),
     ("/clone", "Clone the current session"),
     ("/name", "Set or view session name"),
+    ("/workflow", "Inspect the effective workflow and tool limits"),
+    ("/queue", "List queued input or cancel one message by ID"),
     ("/session", "Show session info and context stats"),
     ("/export", "Export session to JSONL file"),
     ("/import", "Import session from JSONL file"),
     ("/tools", "List active tools"),
-    ("/undo", "Revert the last file edit transaction (--force to override drift)"),
+    ("/undo", "Revert the last file edit transaction (--preview or --force)"),
     ("/mcp", "MCP server status, reconnect, and resources"),
     ("/login", "Log in to a provider (OAuth or API key)"),
     ("/logout", "Remove stored provider credential"),
     ("/follow-up", "Queue a follow-up message after current turn"),
     ("/retry", "Retry the last prompt"),
-    ("/copy", "Copy last assistant reply to clipboard"),
+    ("/copy", "Copy last reply or /copy code N for a fenced block"),
+    ("/find", "Search messages and tool previews in this chat"),
     ("/hotkeys", "Show all keyboard shortcuts"),
+    ("/jobs", "Inspect running shells and subagents"),
     ("/reload", "Reload settings, skills, prompts, and theme"),
     ("/clear", "Clear terminal transcript"),
     ("/exit", "Exit interactive mode"),
@@ -104,6 +108,30 @@ pub(crate) fn builtin_slash_command_names() -> Vec<&'static str> {
         .iter()
         .map(|&(name, _)| name)
         .collect()
+}
+
+pub(crate) fn queue_command(session: &AgentSession, arg: Option<&str>) -> String {
+    if let Some(arg) = arg {
+        let mut parts = arg.split_whitespace();
+        let id = match (parts.next(), parts.next(), parts.next()) {
+            (Some(cmd), Some(raw_id), None) if cmd.eq_ignore_ascii_case("cancel") => {
+                raw_id.strip_prefix('#').unwrap_or(raw_id).parse().ok()
+            }
+            _ => None,
+        };
+        return match id {
+            Some(id) if session.cancel_queued(id) => format!("Cancelled queued input #{id}"),
+            Some(id) => format!("Input #{id} is no longer queued"),
+            None => "Usage: /queue [cancel ID]".into(),
+        };
+    }
+    let mut lines = Vec::new();
+    for (when, queue) in [("Next checkpoint", &session.steering_queue), ("After turn", &session.follow_up_queue)] {
+        for item in mehh_ai::lock_recover(queue).entries() {
+            lines.push(format!("{} #{} · {} · {} attachments", when, item.id, item.label, item.attachments));
+        }
+    }
+    if lines.is_empty() { "No queued input".into() } else { lines.join("\n") }
 }
 
 pub(super) async fn format_sandbox_status(session: &AgentSession) -> String {
@@ -458,7 +486,8 @@ pub(super) async fn open_session_switcher(session: &AgentSession, state: &mut In
     });
     let mut matched_current = false;
 
-    let (_, sessions) = list_session_candidates_async(session).await;
+    let (_, mut sessions) = list_session_candidates_async(session).await;
+    sessions.sort_by(|a, b| a.cwd.cmp(&b.cwd));
     for summary in &sessions {
         let sum_norm = mehh_tools::core::context::normalize_path_for_comparison(
             &mehh_tools::core::context::canonicalize_lossy(&summary.path),
@@ -485,17 +514,19 @@ pub(super) async fn open_session_switcher(session: &AgentSession, state: &mut In
         } else {
             base_label
         };
-        let desc = format!(
-            "{} · {} msgs · {}",
-            summary.id.chars().take(8).collect::<String>(),
-            summary.entry_count,
-            summary.timestamp.chars().take(19).collect::<String>()
-        );
+        let project = summary.cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+        let cost = summary.assistant_cost_micros.map(|v| format!("~${:.4}", v as f64 / 1e6))
+            .unwrap_or_else(|| "cost n/a".into());
+        let desc = format!("{} · {} · {} · {} entries · {} · {}",
+            mehh_tui::truncate_to_width(&mehh_tui::sanitize_terminal_text(project,false), 16, "…", false),
+            cost, summary.timestamp.chars().take(16).collect::<String>().replace('T'," "),
+            summary.entry_count, summary.id.chars().take(8).collect::<String>(),
+            summary.first_prompt.as_deref().unwrap_or(""));
         let mut item = SelectItem::new(
             summary.path.to_string_lossy().to_string(),
             label,
         )
-        .with_description(desc);
+        .with_description(mehh_tui::sanitize_terminal_text(&desc, false));
         if is_current {
             item = item.with_label_color(state.theme.accent.clone());
         }
@@ -524,6 +555,79 @@ pub(super) async fn open_session_switcher(session: &AgentSession, state: &mut In
 }
 
 
+/// Extract a one-based, complete fenced block without copying adjacent prose.
+pub(crate) fn code_block(text: &str, index: usize) -> Option<&str> {
+    let mut open: Option<(char, usize, usize)> = None;
+    let mut count = 0;
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_start_matches(' ');
+        if raw.len() - line.len() > 3 || !line.starts_with(['`', '~']) {
+            continue;
+        }
+        let marker = line.chars().next()?;
+        let len = line.chars().take_while(|&ch| ch == marker).count();
+        match open {
+            Some((ch, min, from)) if marker == ch && len >= min && line[len..].trim().is_empty() => {
+                count += 1;
+                if count == index {
+                    return Some(&text[from..start]);
+                }
+                open = None;
+            }
+            None if len >= 3 && (marker != '`' || !line[len..].contains('`')) => {
+                open = Some((marker, len, offset));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_in_chat(items: &[TranscriptItem], query: &str) -> String {
+    let needle = query.to_lowercase();
+    let mut hits = Vec::new();
+    let mut count = 0;
+    // System rows include previous searches. Never surface hidden reasoning here.
+    for item in items.iter().rev() {
+        let (role, body) = match item {
+            TranscriptItem::User(text) => ("You", text.as_str()),
+            TranscriptItem::Assistant { text, .. } => ("MehhCat", text.as_str()),
+            TranscriptItem::ToolCall { output_preview, .. } => {
+                for line in output_preview.iter().rev() {
+                    if line.to_lowercase().contains(&needle) {
+                        count += 1;
+                        if hits.len() < 6 {
+                            hits.push(("Tool", line.as_str()));
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        for line in body.lines().rev() {
+            if line.to_lowercase().contains(&needle) {
+                count += 1;
+                if hits.len() < 6 {
+                    hits.push((role, line));
+                }
+            }
+        }
+    }
+    let mut out = format!("Find · {count} {}", if count == 1 { "match" } else { "matches" });
+    if count > hits.len() {
+        out.push_str(" · latest 6");
+    }
+    for (role, line) in hits {
+        let clean = mehh_tui::sanitize_terminal_text(line.trim(), false);
+        out.push_str(&format!("\n  {role}  {}", mehh_tui::truncate_to_width(&clean, 72, "…", false)));
+    }
+    out
+}
+
 /// Formats active keyboard shortcuts from Keybindings for display.
 pub fn format_hotkeys(keybindings: &Keybindings) -> String {
     let mut out = String::from("Keyboard Shortcuts:\n");
@@ -545,6 +649,8 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         (TuiAction::ScrollBottom, "Jump to bottom"),
         (TuiAction::ToggleThinking, "Toggle thinking expansion"),
         (TuiAction::CycleModel, "Cycle scoped models"),
+        (TuiAction::OpenJobs, "Inspect running jobs"),
+        (TuiAction::ToggleToolOutput, "Expand or fold tool previews and diffs"),
         (TuiAction::HistoryPrev, "Previous history item"),
         (TuiAction::HistoryNext, "Next history item"),
         (TuiAction::HistorySearch, "Reverse search history"),
@@ -614,13 +720,15 @@ Commands:
     /clone                         Clone the current session
     /compact [instructions]        Summarize older session history
     /name [title]                  Set or view session display name
+    /workflow                      Inspect workflow and tool limits
+    /queue [cancel ID]             View or cancel queued input
     /session                       Show session info and context stats
     /export [path]                 Export session to a JSONL file
     /import <path>                 Import a JSONL session
 
   Tools, Auth & Queue:
     /tools                         List all active tools
-    /undo [--force]                Revert the last edit transaction
+    /undo [--preview|--force]      Preview or revert the last edit transaction
     /mcp [status|reconnect|resources]
                                    Inspect and manage MCP servers
     /connect [provider]            Connect a provider (OAuth, API key, or custom URL)
@@ -632,7 +740,9 @@ Commands:
   Transcript & App:
     /help                          Show this help message
     /hotkeys                       Show all keyboard shortcuts
-    /copy                          Copy last assistant reply to clipboard
+    /jobs                          Inspect running shells and subagents
+    /copy [code N]                 Copy last reply or its Nth code block
+    /find text                     Search chat and tool previews
     /reload                        Reload settings, skills, prompts, and theme
     /clear                         Clear terminal transcript
     /exit or /quit                 Exit interactive mode
@@ -839,6 +949,7 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/new" => {
+            session.shell_jobs().shutdown().await;
             match session.session_mut().new_session() {
                 Ok(()) => {
                     finish_interactive_session_switch(session, state).await;
@@ -871,6 +982,7 @@ Keybindings:
                 task_sections,
             )
             .await;
+            session.shell_jobs().shutdown().await;
             match session.session_mut().new_child_session() {
                 Ok(()) => {
                     finish_interactive_session_switch(session, state).await;
@@ -1220,10 +1332,23 @@ Keybindings:
                 return SlashCommandOutcome::Handled;
             }
             let force = match full_arg {
+                Some("--preview") => {
+                    let message = match session.preview_last_edit().await {
+                        Ok(None) => "No edit transaction in this session.".to_string(),
+                        Ok(Some(preview)) => {
+                            let paths = preview.paths.iter().map(|p| mehh_tui::sanitize_terminal_text(&p.to_string_lossy(), false)).collect::<Vec<_>>().join("\n");
+                            let status = if preview.has_drift { "External changes detected" } else { "No drift detected" };
+                            format!("Last edit #{} · {status}\n{paths}\nShell effects are outside undo. No changes made.", preview.id)
+                        }
+                        Err(e) => format!("Cannot preview undo: {}", mehh_tui::sanitize_terminal_text(&e, false)),
+                    };
+                    state.push_item(TranscriptItem::System(message));
+                    return SlashCommandOutcome::Handled;
+                }
                 None => false,
                 Some("--force") => true,
                 Some(_) => {
-                    state.push_item(TranscriptItem::System("Usage: /undo [--force]".to_string()));
+                    state.push_item(TranscriptItem::System("Usage: /undo [--preview|--force]".to_string()));
                     return SlashCommandOutcome::Handled;
                 }
             };
@@ -1401,6 +1526,7 @@ Keybindings:
                 (target, None) => match session.session().fork_at_async(target).await {
                     Ok(new_session) => {
                         let new_id = new_session.session_id().to_string();
+                        session.shell_jobs().shutdown().await;
                         session.session = new_session;
                         finish_interactive_session_switch(session, state).await;
                         super::state::sync_state_from_session(state, session);
@@ -1419,6 +1545,7 @@ Keybindings:
             match session.session().clone_at_leaf_async().await {
                 Ok(new_session) => {
                     let new_id = new_session.session_id().to_string();
+                    session.shell_jobs().shutdown().await;
                     session.session = new_session;
                     finish_interactive_session_switch(session, state).await;
                     super::state::sync_state_from_session(state, session);
@@ -1483,6 +1610,7 @@ Keybindings:
                         {
                             Ok(new_session) => {
                                 let id = new_session.session_id().to_string();
+                                session.shell_jobs().shutdown().await;
                                 session.session = new_session;
                                 finish_interactive_session_switch(session, state).await;
                                 super::state::sync_state_from_session(state, session);
@@ -1640,6 +1768,14 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/retry" => SlashCommandOutcome::RetryLastPrompt,
+        "/find" => {
+            let result = match full_arg {
+                Some(q) => find_in_chat(&state.items, q),
+                None => "Usage: /find text".into(),
+            };
+            state.push_item(TranscriptItem::System(result));
+            SlashCommandOutcome::Handled
+        }
         "/copy" => {
             let messages = session.session().build_context_messages();
             let last_assistant = messages.iter().rev().find_map(|m| match m {
@@ -1651,6 +1787,25 @@ Keybindings:
             });
             match last_assistant {
                 Some(text) if !text.trim().is_empty() => {
+                    let text = if let Some(spec) = full_arg {
+                        let mut args = spec.split_whitespace();
+                        let id = match (args.next(), args.next(), args.next()) {
+                            (Some("code"), None, None) => Some(1),
+                            (Some("code"), Some(n), None) => n.parse::<usize>().ok().filter(|i| *i > 0),
+                            _ => None,
+                        };
+                        let Some(id) = id else {
+                            state.push_item(TranscriptItem::System("Usage: /copy [code N]".into()));
+                            return SlashCommandOutcome::Handled;
+                        };
+                        let Some(block) = code_block(&text, id).filter(|b| !b.trim().is_empty()) else {
+                            state.push_item(TranscriptItem::System(format!("No complete, nonempty code block #{id}.")));
+                            return SlashCommandOutcome::Handled;
+                        };
+                        block.to_owned()
+                    } else {
+                        text
+                    };
                     match mehh_coding_agent::clipboard::copy_to_clipboard_async(text).await {
                         Ok(mehh_coding_agent::clipboard::ClipboardCopyOutcome::Platform) => {
                             state.push_item(TranscriptItem::System(
@@ -1712,6 +1867,51 @@ Keybindings:
             }
             SlashCommandOutcome::Handled
         }
+        "/jobs" => {
+            let pasted = std::mem::take(&mut state.jobs.pasted);
+            if full_arg.is_some() {
+                state.push_item(TranscriptItem::System("Usage: /jobs".to_string()));
+            } else if pasted {
+                state.push_item(TranscriptItem::System(
+                    "Pasted /jobs is ignored; type /jobs directly.".to_string(),
+                ));
+            } else if state.has_tool_approval() {
+                state.push_item(TranscriptItem::System(
+                    "Resolve the pending tool approval before running /jobs.".to_string(),
+                ));
+            } else {
+                crate::jobs::open(state, session);
+            }
+            SlashCommandOutcome::Handled
+        }
+        "/workflow" => {
+            let cfg = session.workflow_config();
+            state.push_item(TranscriptItem::System(session.workflow_report()));
+            let worker = mehh_ai::lock_recover(&session.lead_worker).worker_model.as_ref()
+                .map(|model| format!("{}/{}", model.provider, model.id))
+                .unwrap_or_else(|| "none".into());
+            let limits = cfg.filter(|c| c.calls() > 0).map(|c| format!(
+                " · review cap {} tokens · {}s per call",
+                c.max_output_tokens_per_call.unwrap_or(1024), c.timeout_seconds.unwrap_or(30)
+            )).unwrap_or_default();
+            let tools = session.tools.iter().map(|tool| tool.name()).collect::<Vec<_>>().join(", ");
+            let info = format!("Workflow {:?} · {:?} · {}/{}\nWorker {worker}{limits}\nSource {} · extra call cap {} · tools {}",
+                session.workflow(), session.session_policy().profile, session.model().provider, session.model().id,
+                if cfg.is_some() { "CLI + global" } else { "default" }, cfg.map_or(0, |c| c.calls()), tools);
+            state.push_item(TranscriptItem::System(mehh_tui::sanitize_terminal_text(&info, true)));
+            SlashCommandOutcome::Handled
+        }
+        "/queue" => {
+            let pasted = std::mem::take(&mut state.jobs.pasted);
+            if pasted {
+                state.push_item(TranscriptItem::System(
+                    "Pasted /queue is ignored; type /queue directly.".to_string(),
+                ));
+            } else {
+                state.push_item(TranscriptItem::System(queue_command(session, full_arg)));
+            }
+            SlashCommandOutcome::Handled
+        }
         "/session" => {
             let s = session.session();
             let entries_count = s.entries().len();
@@ -1763,8 +1963,25 @@ Keybindings:
                 String::new()
             };
             state.push_item(TranscriptItem::System(format!(
-                "Session: {s_id}\nPath: {s_file}\nEntries: {entries_count} ({msg_count} active messages)\nEstimated Context Tokens: {tokens}\nTokens: {total_input} in / {output} out\nCache: {cache_read} read, {cache_write} write ({hit_pct:.1}% hit)\nModel: {m_prov}/{m_id}\nThinking Level: {thinking:?}{savings_line}"
+                "Session: {s_id}\nPath: {s_file}\nEntries: {entries_count} ({msg_count} active messages)\nEstimated Context Tokens: {tokens}\nTokens: {total_input} in / {output} out\nCache: {cache_read} read, {cache_write} write ({hit_pct:.1}% hit)\nModel: {m_prov}/{m_id}\nThinking Level: {thinking:?}{savings_line}\nDirect tests: {:?} | L1: {}",
+                session.check_status(),
+                match session.last_l1_passed() {
+                    Some(true) => "Passed",
+                    Some(false) => "Failed",
+                    None => "No evidence",
+                }
             )));
+            if let Some(cost) = session.cost_snapshot() {
+                let known = if cost.known_usd == 0.0 && cost.unpriced_calls > 0 {
+                    "unknown".to_string()
+                } else {
+                    format!("${:.6}", cost.known_usd)
+                };
+                state.push_item(TranscriptItem::System(format!(
+                    "Since opening this session · known {known} · unpriced calls {} · incomplete calls {}",
+                    cost.unpriced_calls, cost.incomplete_calls
+                )));
+            }
             SlashCommandOutcome::Handled
         }
         "/hotkeys" => {
@@ -1924,6 +2141,14 @@ Keybindings:
             } else {
                 session.cwd.join(raw_path)
             };
+            if let Ok(meta) = std::fs::symlink_metadata(&out_path) {
+                if mehh_coding_agent::skills::is_link_metadata(&meta) {
+                    state.push_item(TranscriptItem::System(
+                        "Failed to export session: refusing to write through a symlink".to_string(),
+                    ));
+                    return SlashCommandOutcome::Handled;
+                }
+            }
             let norm_out = mehh_tools::core::context::normalize_path_for_comparison(
                 &mehh_tools::core::context::canonicalize_lossy(&out_path),
             );
@@ -1978,6 +2203,7 @@ Keybindings:
                                 .file_path()
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| file_path_str.trim().to_string());
+                            session.shell_jobs().shutdown().await;
                             session.session = new_session;
                             finish_interactive_session_switch(session, state).await;
                             super::state::sync_state_from_session(state, session);
@@ -2067,7 +2293,7 @@ pub(crate) async fn collect_handoff_seed_async(
 
     let cwd_owned = cwd.to_path_buf();
     let files_fut = tokio::task::spawn_blocking(move || {
-        let moim = read_handoff_file_bounded(&cwd_owned, "MOIM.md", 8 * 1024, false);
+        let moim = read_handoff_file_bounded(&cwd_owned, ".mehh/MOIM.md", 8 * 1024, false);
         let features =
             read_handoff_file_bounded(&cwd_owned, ".mehh/features.json", 8 * 1024, false);
         let progress =
@@ -2125,6 +2351,10 @@ pub(crate) async fn finish_interactive_session_switch(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) {
+    if crate::jobs::is_open(state) {
+        state.close_modal();
+    }
+    state.jobs.reset_session();
     state.invalidate_autocomplete_caches();
     let sb_before = session.sandbox_mcp_state_snapshot();
     session.finish_session_switch().await;

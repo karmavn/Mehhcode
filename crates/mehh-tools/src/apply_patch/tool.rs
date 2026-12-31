@@ -581,7 +581,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
-                        bytes: Arc::new(orig_bytes.to_vec()),
+                        bytes: Arc::clone(orig_bytes),
                         permissions: Some(orig_permissions.clone()),
                     });
                 }
@@ -639,7 +639,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     from_expected: expected_to.clone(),
                     to_req: full_from.clone(),
                     to_expected: expected_from.clone(),
-                    bytes: Arc::new(orig_bytes.to_vec()),
+                    bytes: Arc::clone(orig_bytes),
                 });
             }
         }
@@ -659,7 +659,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
-                        bytes: Arc::new(bytes.to_vec()),
+                        bytes: Arc::clone(bytes),
                         permissions: Some(orig_permissions.clone()),
                     });
                 }
@@ -676,7 +676,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_from.clone(),
                         expected_target: expected_from.clone(),
-                        bytes: Arc::new(orig_bytes.to_vec()),
+                        bytes: Arc::clone(orig_bytes),
                         permissions: Some(from_permissions.clone()),
                     });
                 }
@@ -812,7 +812,6 @@ fn collect_outputs_and_undo_ops(
                 expected_target,
                 new_bytes,
                 post_hash,
-                ..
             } => {
                 let disp = context::display_relative_path(&full_path, cwd);
                 summary_lines.push(format!("A {disp}"));
@@ -848,19 +847,17 @@ fn collect_outputs_and_undo_ops(
                 files_json.push(json!({ "op": "delete", "path": disp }));
                 match orig_bytes {
                     DeleteBytes::Present(bytes) => {
-                        if record_undo && !*undo_unavailable {
-                            if bytes.len() <= MAX_SNAPSHOT_BYTES {
-                                undo_ops.push(UndoOp::RestoreExisted {
-                                    queue_key,
-                                    path: full_path,
-                                    target: expected_target,
-                                    pre_bytes: Arc::clone(&bytes),
-                                    expected_post_hash: None,
-                                    permissions: Some(orig_permissions),
-                                });
-                            } else {
-                                *undo_unavailable = true;
-                            }
+                        if record_undo && !*undo_unavailable && bytes.len() <= MAX_SNAPSHOT_BYTES {
+                            undo_ops.push(UndoOp::RestoreExisted {
+                                queue_key,
+                                path: full_path,
+                                target: expected_target,
+                                pre_bytes: Arc::clone(&bytes),
+                                expected_post_hash: None,
+                                permissions: Some(orig_permissions),
+                            });
+                        } else if record_undo {
+                            *undo_unavailable = true;
                         }
                         let oversized = bytes.len() > MAX_DIFF_INPUT_BYTES;
                         diff_inputs.push(DiffInput {
@@ -895,26 +892,23 @@ fn collect_outputs_and_undo_ops(
                 orig_bytes,
                 new_bytes,
                 post_hash,
-                ..
             } => {
                 let disp = context::display_relative_path(&full_path, cwd);
                 summary_lines.push(format!("M {disp}"));
                 files_json.push(json!({ "op": "update", "path": disp }));
                 let oversized = orig_bytes.len() > MAX_DIFF_INPUT_BYTES
                     || new_bytes.len() > MAX_DIFF_INPUT_BYTES;
-                if record_undo && !*undo_unavailable {
-                    if orig_bytes.len() <= MAX_SNAPSHOT_BYTES {
-                        undo_ops.push(UndoOp::RestoreExisted {
-                            queue_key,
-                            path: full_path,
-                            target: expected_target,
-                            pre_bytes: Arc::clone(&orig_bytes),
-                            expected_post_hash: Some(post_hash),
-                            permissions: Some(orig_permissions),
-                        });
-                    } else {
-                        *undo_unavailable = true;
-                    }
+                if record_undo && !*undo_unavailable && orig_bytes.len() <= MAX_SNAPSHOT_BYTES {
+                    undo_ops.push(UndoOp::RestoreExisted {
+                        queue_key,
+                        path: full_path,
+                        target: expected_target,
+                        pre_bytes: Arc::clone(&orig_bytes),
+                        expected_post_hash: Some(post_hash),
+                        permissions: Some(orig_permissions),
+                    });
+                } else if record_undo {
+                    *undo_unavailable = true;
                 }
                 diff_inputs.push(DiffInput {
                     kind: "M",
@@ -944,22 +938,20 @@ fn collect_outputs_and_undo_ops(
                 files_json.push(json!({ "op": "move", "from": disp_from, "path": disp_to }));
                 let oversized = orig_bytes.len() > MAX_DIFF_INPUT_BYTES
                     || new_bytes.len() > MAX_DIFF_INPUT_BYTES;
-                if record_undo && !*undo_unavailable {
-                    if orig_bytes.len() <= MAX_SNAPSHOT_BYTES {
-                        undo_ops.push(UndoOp::RevertMove {
-                            from_key,
-                            to_key,
-                            from_path: full_from,
-                            to_path: full_to,
-                            from_target: expected_from,
-                            to_target: expected_to,
-                            pre_bytes: Arc::clone(&orig_bytes),
-                            post_hash,
-                            permissions: Some(from_permissions),
-                        });
-                    } else {
-                        *undo_unavailable = true;
-                    }
+                if record_undo && !*undo_unavailable && orig_bytes.len() <= MAX_SNAPSHOT_BYTES {
+                    undo_ops.push(UndoOp::RevertMove {
+                        from_key,
+                        to_key,
+                        from_path: full_from,
+                        to_path: full_to,
+                        from_target: expected_from,
+                        to_target: expected_to,
+                        pre_bytes: Arc::clone(&orig_bytes),
+                        post_hash,
+                        permissions: Some(from_permissions),
+                    });
+                } else if record_undo {
+                    *undo_unavailable = true;
                 }
                 diff_inputs.push(DiffInput {
                     kind: "R",
@@ -1123,6 +1115,40 @@ impl AgentTool for ApplyPatchTool {
             execute_patch_phase2_with_undo_guard(&prepared, undo_store.as_deref(), &touched_keys)
                 .await?;
             crate::core::index::invalidate_workspace_index_for_path(&self.cwd);
+            for item in &prepared {
+                match item {
+                    PreparedHunk::Add {
+                        full_path,
+                        expected_target,
+                        ..
+                    }
+                    | PreparedHunk::Delete {
+                        full_path,
+                        expected_target,
+                        ..
+                    }
+                    | PreparedHunk::Update {
+                        full_path,
+                        expected_target,
+                        ..
+                    } => {
+                        crate::core::index::invalidate_workspace_index_for_path(full_path);
+                        crate::core::index::invalidate_workspace_index_for_path(expected_target);
+                    }
+                    PreparedHunk::Move {
+                        full_from,
+                        expected_from,
+                        full_to,
+                        expected_to,
+                        ..
+                    } => {
+                        crate::core::index::invalidate_workspace_index_for_path(full_from);
+                        crate::core::index::invalidate_workspace_index_for_path(expected_from);
+                        crate::core::index::invalidate_workspace_index_for_path(full_to);
+                        crate::core::index::invalidate_workspace_index_for_path(expected_to);
+                    }
+                }
+            }
 
             let file_count = prepared.len();
             let (summary_lines, files_json, undo_ops, diff_inputs) =
@@ -1523,21 +1549,7 @@ mod tests {
         let sym_target = dir.path().join("real.txt");
         let sym_link = dir.path().join("link.txt");
         std::fs::write(&sym_target, "keep\n").unwrap();
-        let sym_res = {
-            #[cfg(windows)]
-            {
-                std::os::windows::fs::symlink_file(&sym_target, &sym_link)
-            }
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&sym_target, &sym_link)
-            }
-            #[cfg(not(any(windows, unix)))]
-            {
-                Err::<(), _>(std::io::Error::new(std::io::ErrorKind::Unsupported, "unsupported"))
-            }
-        };
-        if sym_res.is_ok() {
+        if create_file_symlink_if_supported(&sym_target, &sym_link) {
             let del_sym = "*** Begin Patch\n*** Delete File: link.txt\n*** End Patch\n";
             assert!(tool
                 .execute(
@@ -1766,6 +1778,105 @@ mod tests {
             !no_store_text.contains(UNDO_UNAVAILABLE_WARNING),
             "must suppress undo warning when undo_store is None, got: {no_store_text}"
         );
+    }
+
+    #[test]
+    fn collect_outputs_marks_undo_unavailable_for_oversized_delete_update_and_move() {
+        let dir = crate::TempTestDir::new("collect_oversized_undo");
+        let small = dir.path().join("small.txt");
+        let big = dir.path().join("big.txt");
+        let moved = dir.path().join("moved.txt");
+        std::fs::write(&small, "hi\n").unwrap();
+        let perms = std::fs::metadata(&small).unwrap().permissions();
+        let big_bytes: Arc<[u8]> = Arc::from(vec![b'x'; MAX_SNAPSHOT_BYTES + 1]);
+        let small_bytes: Arc<[u8]> = Arc::from(b"hi\n".as_slice());
+
+        let make_small_add = || PreparedHunk::Add {
+            queue_key: "k_small".to_string(),
+            full_path: small.clone(),
+            expected_target: small.clone(),
+            new_bytes: Arc::clone(&small_bytes),
+            post_hash: sha256_bytes(&small_bytes),
+        };
+
+        let cases = [
+            (
+                "delete_present",
+                PreparedHunk::Delete {
+                    raw_path: "big.txt".to_string(),
+                    queue_key: "k_big".to_string(),
+                    full_path: big.clone(),
+                    expected_target: big.clone(),
+                    orig_bytes: DeleteBytes::Present(Arc::clone(&big_bytes)),
+                    orig_permissions: perms.clone(),
+                },
+            ),
+            (
+                "update",
+                PreparedHunk::Update {
+                    queue_key: "k_big".to_string(),
+                    full_path: big.clone(),
+                    expected_target: big.clone(),
+                    orig_permissions: perms.clone(),
+                    orig_bytes: Arc::clone(&big_bytes),
+                    new_bytes: Arc::clone(&small_bytes),
+                    post_hash: sha256_bytes(&small_bytes),
+                },
+            ),
+            (
+                "move",
+                PreparedHunk::Move {
+                    raw_from: "big.txt".to_string(),
+                    from_key: "k_big".to_string(),
+                    to_key: "k_moved".to_string(),
+                    full_from: big.clone(),
+                    full_to: moved.clone(),
+                    expected_from: big.clone(),
+                    expected_to: moved.clone(),
+                    is_case_only: false,
+                    from_permissions: perms.clone(),
+                    orig_bytes: Arc::clone(&big_bytes),
+                    new_bytes: Arc::clone(&small_bytes),
+                    post_hash: sha256_bytes(&small_bytes),
+                },
+            ),
+        ];
+
+        for (label, oversized) in cases {
+            let mut undo_unavailable = false;
+            let _ = collect_outputs_and_undo_ops(
+                dir.path(),
+                vec![make_small_add(), oversized],
+                true,
+                &mut undo_unavailable,
+            );
+            assert!(
+                undo_unavailable,
+                "{label} exceeding MAX_SNAPSHOT_BYTES must set undo_unavailable"
+            );
+        }
+
+        // With record_undo = false, undo_unavailable stays false and no ops are queued.
+        let mut undo_unavailable = false;
+        let (_, _, undo_ops, _) = collect_outputs_and_undo_ops(
+            dir.path(),
+            vec![
+                make_small_add(),
+                PreparedHunk::Update {
+                    queue_key: "k_big".to_string(),
+                    full_path: big.clone(),
+                    expected_target: big,
+                    orig_permissions: perms,
+                    orig_bytes: big_bytes,
+                    new_bytes: small_bytes,
+                    post_hash: [0u8; 32],
+                },
+            ],
+            false,
+            &mut undo_unavailable,
+        );
+        assert!(!undo_unavailable);
+        assert!(undo_ops.is_empty());
     }
 
     #[tokio::test]

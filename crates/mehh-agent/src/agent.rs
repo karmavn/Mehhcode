@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use mehh_ai::{
@@ -53,8 +52,8 @@ pub struct Agent {
     cached_tool_defs: Option<Arc<[mehh_ai::ToolDefinition]>>,
     stream_options: StreamOptions,
     messages: Vec<Message>,
-    steering_queue: Arc<Mutex<VecDeque<Message>>>,
-    follow_up_queue: Arc<Mutex<VecDeque<Message>>>,
+    steering_queue: Arc<Mutex<crate::MessageQueue>>,
+    follow_up_queue: Arc<Mutex<crate::MessageQueue>>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     listeners: Vec<(usize, EventListener)>,
@@ -88,8 +87,8 @@ impl Agent {
             cached_tool_defs: None,
             stream_options: StreamOptions::default(),
             messages: Vec::new(),
-            steering_queue: Arc::new(Mutex::new(VecDeque::new())),
-            follow_up_queue: Arc::new(Mutex::new(VecDeque::new())),
+            steering_queue: Arc::new(Mutex::new(crate::MessageQueue::default())),
+            follow_up_queue: Arc::new(Mutex::new(crate::MessageQueue::default())),
             steering_mode: QueueMode::default(),
             follow_up_mode: QueueMode::default(),
             listeners: Vec::new(),
@@ -240,11 +239,11 @@ impl Agent {
         mehh_ai::write_recover(&self.state).messages.clear();
     }
 
-    pub fn steering_queue(&self) -> Arc<Mutex<VecDeque<Message>>> {
+    pub fn steering_queue(&self) -> Arc<Mutex<crate::MessageQueue>> {
         self.steering_queue.clone()
     }
 
-    pub fn follow_up_queue(&self) -> Arc<Mutex<VecDeque<Message>>> {
+    pub fn follow_up_queue(&self) -> Arc<Mutex<crate::MessageQueue>> {
         self.follow_up_queue.clone()
     }
 
@@ -562,7 +561,7 @@ mod tests {
     }
 
     struct SteeringTriggerTool {
-        steering_queue: Arc<Mutex<VecDeque<Message>>>,
+        steering_queue: Arc<Mutex<crate::MessageQueue>>,
     }
     #[async_trait::async_trait]
     impl AgentTool for SteeringTriggerTool {

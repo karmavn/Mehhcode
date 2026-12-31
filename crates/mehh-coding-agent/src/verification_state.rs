@@ -48,11 +48,23 @@ pub struct VerificationState {
     git_baseline: Option<GitDirtySnapshot>,
 }
 
-fn code_path(path: &str) -> bool {
-    let path = Path::new(path);
-    if path
+pub(crate) fn code_path(path: &str) -> bool {
+    let raw = Path::new(path);
+    let mut normalized = std::path::PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return false;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized
         .components()
-        .find(|c| !matches!(c, std::path::Component::CurDir))
+        .next()
         .is_some_and(|c| {
             c.as_os_str()
                 .to_str()
@@ -61,19 +73,27 @@ fn code_path(path: &str) -> bool {
     {
         return false;
     }
+    let file_name_lower = normalized
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let ext_lower = normalized
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
     matches!(
-        path.file_name().and_then(|s| s.to_str()),
+        file_name_lower.as_deref(),
         Some(
-            "Cargo.lock"
-                | "Makefile"
-                | "Dockerfile"
+            "cargo.lock"
+                | "makefile"
+                | "dockerfile"
                 | "package.json"
                 | "tsconfig.json"
                 | "go.mod"
                 | "go.sum"
         )
     ) || matches!(
-        path.extension().and_then(|s| s.to_str()),
+        ext_lower.as_deref(),
         Some(
             "rs" | "py"
                 | "go"
@@ -86,8 +106,16 @@ fn code_path(path: &str) -> bool {
                 | "mts"
                 | "cts"
                 | "java"
+                | "kt"
+                | "kts"
+                | "swift"
                 | "c"
                 | "h"
+                | "hh"
+                | "hpp"
+                | "hxx"
+                | "cc"
+                | "cxx"
                 | "cpp"
                 | "cs"
                 | "rb"
@@ -276,24 +304,69 @@ pub(crate) async fn snapshot_dirty_code_files(
     if !output.status.success() {
         return None;
     }
+    // `git status --porcelain -z` always emits paths relative to the git repo
+    // root, even when `current_dir` is a subdirectory.
+    let mut top_cmd = tokio::process::Command::new("git");
+    top_cmd
+        .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let repo_root = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        res = tokio::time::timeout(GIT_SNAPSHOT_TIMEOUT, top_cmd.output()) => {
+            match res.ok().and_then(|r| r.ok()) {
+                Some(out) if out.status.success() => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if s.is_empty() {
+                        return None;
+                    }
+                    std::path::PathBuf::from(s)
+                }
+                _ => return None,
+            }
+        }
+    };
     let paths = parse_porcelain_z_code_paths(&output.stdout);
-    let cwd_owned = cwd.to_path_buf();
+    let cancel_blocking = cancel.clone();
     let map = tokio::task::spawn_blocking(move || {
         let mut map = BTreeMap::new();
         for rel in paths {
+            if cancel_blocking.is_cancelled() {
+                return None;
+            }
             // Track `(size, mtime_ms)` instead of hashing contents to keep the
             // hot post-tool path cheap; same-ms, same-size edits could collide.
-            let stat = file_stat_within_cwd(&cwd_owned, &rel);
+            let stat = file_stat_within_cwd(&repo_root, &rel);
             map.insert(rel, stat);
         }
-        map
+        Some(map)
     })
     .await
-    .ok()?;
+    .ok()??;
     Some(map)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckStatus {
+    NoEvidence,
+    NeedsRetest,
+    Failed,
+    Passed,
+}
+
 impl VerificationState {
+    pub fn check_status(&self) -> CheckStatus {
+        match self.test_outcome {
+            Some(TestRunOutcome::Failed) => CheckStatus::Failed,
+            _ if self.unverified_edits_since_test => CheckStatus::NeedsRetest,
+            Some(TestRunOutcome::Passed) => CheckStatus::Passed,
+            None => CheckStatus::NoEvidence,
+        }
+    }
+
     pub(crate) async fn snapshot_for_new_prompt(
         cwd: &Path,
         trusted: bool,
@@ -460,10 +533,10 @@ impl VerificationState {
         &mut self,
         current: GitDirtySnapshot,
         refresh_baseline: bool,
-    ) {
+    ) -> bool {
         if refresh_baseline {
             self.git_baseline = Some(current);
-            return;
+            return false;
         }
         if let Some(ref baseline) = self.git_baseline {
             let changed = current
@@ -474,7 +547,9 @@ impl VerificationState {
                 self.mark_unverified_code_edit();
             }
             self.git_baseline = Some(current);
+            return changed;
         }
+        false
     }
 
     #[cfg(test)]
@@ -482,7 +557,8 @@ impl VerificationState {
         self.observe_in_cwd(ctx, None);
     }
 
-    pub(crate) fn observe_in_cwd(&mut self, ctx: &AfterToolCallContext, cwd: Option<&Path>) {
+    pub(crate) fn observe_in_cwd(&mut self, ctx: &AfterToolCallContext, cwd: Option<&Path>) -> bool {
+        if incomplete_shell(ctx) { return false; }
         if ctx.is_error || ctx.result.is_error == Some(true) {
             if is_shell_tool(&ctx.tool_call.name) {
                 if let Some(command) = ctx.args.get("command").and_then(|c| c.as_str()) {
@@ -493,7 +569,7 @@ impl VerificationState {
                     }
                 }
             }
-            return;
+            return false;
         }
         let is_code_path = |p: &str| code_path_in_cwd(p, cwd);
         match ctx.tool_call.name.as_str() {
@@ -505,6 +581,7 @@ impl VerificationState {
                     .is_some_and(is_code_path)
                 {
                     self.mark_unverified_code_edit();
+                    return true;
                 }
             }
             "undo_edit" => {
@@ -521,6 +598,7 @@ impl VerificationState {
                     .is_some_and(|files| files.iter().filter_map(|f| f.as_str()).any(is_code_path));
                 if arg_hit || details_hit {
                     self.mark_unverified_code_edit();
+                    return true;
                 }
             }
             "apply_patch" => {
@@ -537,6 +615,7 @@ impl VerificationState {
                     })
                 {
                     self.mark_unverified_code_edit();
+                    return true;
                 }
             }
             name if is_shell_tool(name) => {
@@ -552,6 +631,7 @@ impl VerificationState {
             }
             _ => {}
         }
+        false
     }
 
     pub(crate) fn sync_consumed(&mut self) {
@@ -595,17 +675,37 @@ impl VerificationState {
     }
 }
 
+pub(crate) fn incomplete_shell(ctx: &AfterToolCallContext) -> bool {
+    is_shell_tool(&ctx.tool_call.name)
+        && ctx.result.details.as_ref().is_some_and(|d| {
+            matches!(d["shellState"].as_str(), Some("background" | "interrupted"))
+                || d["cancelled"] == true
+        })
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObserveOutcome {
+    pub unattributed_change: bool,
+}
+
 pub(crate) async fn observe_after_tool_call(
     state: &std::sync::Mutex<VerificationState>,
     ctx: &AfterToolCallContext,
     cwd: &Path,
     trusted: bool,
     cancel: &CancellationToken,
-) {
+) -> ObserveOutcome {
+    if incomplete_shell(ctx) {
+        return ObserveOutcome::default();
+    }
     let is_shell = is_shell_tool(&ctx.tool_call.name);
-    let direct_pass = is_shell
-        && !ctx.is_error
+    let is_direct_edit = !ctx.is_error
         && ctx.result.is_error != Some(true)
+        && matches!(
+            ctx.tool_call.name.as_str(),
+            "write" | "edit" | "apply_patch" | "undo_edit"
+        );
+    let is_direct_ver = is_shell
         && ctx
             .args
             .get("command")
@@ -614,33 +714,65 @@ pub(crate) async fn observe_after_tool_call(
                 classify_verification(cmd, ShellDialect::for_tool(&ctx.tool_call.name))
                     == VerificationClass::DirectVerification
             });
-    let need_git_delta = {
+    let tool_failed = ctx.is_error || ctx.result.is_error == Some(true);
+    let direct_pass = is_direct_ver && !tool_failed;
+    let direct_test_failed = is_direct_ver && tool_failed;
+    let (need_git_delta, refresh_after_direct_edit) = {
         let mut st = mehh_ai::lock_recover(state);
-        let need = is_shell && st.has_git_baseline();
-        st.observe_in_cwd(ctx, Some(cwd));
-        need
+        let has_baseline = st.has_git_baseline();
+        let need_delta = is_shell && has_baseline;
+        let marked_code_edit = st.observe_in_cwd(ctx, Some(cwd));
+        let need_refresh = is_direct_edit && has_baseline && marked_code_edit;
+        (need_delta, need_refresh)
     };
+    if refresh_after_direct_edit {
+        // Keep `git_baseline` synchronized after direct file-edit tools so a
+        // subsequent read-only shell command or `cargo test` does not compare
+        // against the stale pre-edit baseline and erase `l1_outcome` / `test_outcome`.
+        let snap = snapshot_dirty_code_files(cwd, trusted, cancel).await;
+        let mut st = mehh_ai::lock_recover(state);
+        if let Some(snap) = snap {
+            st.git_baseline = Some(snap);
+        } else if !cancel.is_cancelled() {
+            st.git_baseline = None;
+        }
+    }
+    let mut unattributed_change = false;
     if need_git_delta {
         let snap = snapshot_dirty_code_files(cwd, trusted, cancel).await;
         let mut st = mehh_ai::lock_recover(state);
         if let Some(snap) = snap {
-            st.apply_git_snapshot_delta(snap, direct_pass);
+            let prev_failed = direct_test_failed.then_some(TestRunOutcome::Failed);
+            if st.apply_git_snapshot_delta(snap, direct_pass) {
+                unattributed_change = true;
+            }
+            if prev_failed.is_some() {
+                st.test_outcome = prev_failed;
+            }
         } else if !cancel.is_cancelled() {
             // Fail closed on snapshot failure after a shell command.
             if !direct_pass {
+                let prev_failed = direct_test_failed.then_some(TestRunOutcome::Failed);
                 st.mark_unverified_code_edit();
-                st.dirty = true;
+                st.git_baseline = None;
+                unattributed_change = true;
+                if prev_failed.is_some() {
+                    st.test_outcome = prev_failed;
+                }
             } else {
                 // Do not retain a stale pre-edit baseline after a direct pass.
                 st.git_baseline = None;
             }
         }
     }
+    ObserveOutcome {
+        unattributed_change,
+    }
 }
 
-pub(crate) fn enabled(policy: CompletionGatePolicy) -> bool {
-    matches!(option_env!("MEHH_BENCH_VARIANT"), Some("verify" | "bundle"))
-        && mehh_tools::bundle_mechanism_selected("verify")
+pub(crate) fn enabled(policy: CompletionGatePolicy, code: bool) -> bool {
+    (code || (matches!(option_env!("MEHH_BENCH_VARIANT"), Some("verify" | "bundle"))
+        && mehh_tools::bundle_mechanism_selected("verify")))
         && matches!(policy, CompletionGatePolicy::SoftNudge { max_nudges: 1.. })
 }
 
@@ -1056,6 +1188,73 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn jobs_promote_never_marks_check_passed() {
+        let make_shell_ctx = |cmd: &str| {
+            let args_map = serde_json::json!({ "command": cmd })
+                .as_object()
+                .unwrap()
+                .clone();
+            AfterToolCallContext {
+                assistant_message: mehh_ai::faux_assistant_message(""),
+                tool_call: mehh_ai::ToolCall {
+                    id: "tc".into(),
+                    name: "bash".into(),
+                    arguments: args_map.clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                },
+                args: args_map,
+                result: mehh_agent::types::AgentToolResult {
+                    content: vec![],
+                    details: None,
+                    structured_content: None,
+                    is_error: Some(false),
+                    usage: None,
+                    terminate: None,
+                },
+                is_error: false,
+                duration_ms: Some(1),
+                context: mehh_agent::AgentContext {
+                    messages: Arc::new(vec![]),
+                    tools: None,
+                },
+            }
+        };
+        let mut ctx = make_shell_ctx("cargo test");
+        ctx.result.details = Some(serde_json::json!({"shellState":"background"}));
+        let mut initial = VerificationState::default();
+        initial.mark_unverified_code_edit();
+        initial.observe(&ctx);
+        assert_eq!(initial.check_status(), CheckStatus::NeedsRetest);
+        let state = std::sync::Mutex::new(initial);
+        observe_after_tool_call(&state, &ctx, Path::new("."), false, &CancellationToken::new()).await;
+        assert_eq!(mehh_ai::lock_recover(&state).check_status(), CheckStatus::NeedsRetest);
+        ctx.result.details = Some(serde_json::json!({"shellState":"interrupted"}));
+        ctx.result.is_error = Some(true);
+        observe_after_tool_call(&state, &ctx, Path::new("."), false, &CancellationToken::new()).await;
+        assert_eq!(mehh_ai::lock_recover(&state).check_status(), CheckStatus::NeedsRetest);
+    }
+
+    #[test]
+    fn workflow_verify_fail_edit_pass_edit() {
+        use CheckStatus::*;
+        let mut state = VerificationState::default();
+        state.record_l1_outcome(Some(true));
+        assert_eq!(state.check_status(), NoEvidence);
+        for _ in 0..2 {
+            state.test_outcome = Some(TestRunOutcome::Failed);
+            assert_eq!(state.check_status(), Failed);
+            state.mark_unverified_code_edit();
+            assert_eq!(state.check_status(), NeedsRetest);
+        }
+        state.test_outcome = Some(TestRunOutcome::Passed);
+        state.unverified_edits_since_test = false;
+        assert_eq!(state.check_status(), Passed);
+        state.mark_unverified_code_edit();
+        assert_eq!(state.check_status(), NeedsRetest);
+    }
+
     #[test]
     fn dc_handoff_offline_sections_determinism_typed_outcomes_and_caps() {
         use crate::post_edit_check::L1Outcome;
@@ -1236,5 +1435,42 @@ mod tests {
         let ver_full = format!("## Verification Status{ver_part}");
         assert!(rej_part.len() <= MAX_HANDOFF_SECTION_BYTES, "rej_len={}", rej_part.len());
         assert!(ver_full.len() <= MAX_HANDOFF_SECTION_BYTES, "ver_len={}", ver_full.len());
+    }
+
+    #[tokio::test]
+    async fn snapshot_returns_none_outside_git_repo_and_cancel_preserves_baseline() {
+        let dir = crate::TempTestDir::new("ver_state_no_git");
+        let cancel = CancellationToken::new();
+        assert!(
+            snapshot_dirty_code_files(dir.path(), true, &cancel).await.is_none(),
+            "missing git repo / rev-parse failure must return None rather than falling back to cwd"
+        );
+
+        let state = std::sync::Mutex::new(VerificationState {
+            git_baseline: Some(BTreeMap::from([(
+                "src/lib.rs".to_string(),
+                Some((10, 1)),
+            )])),
+            ..VerificationState::default()
+        });
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let ctx = AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::faux_tool_call("tc1", "edit", serde_json::json!({"path": "src/lib.rs"})),
+            args: serde_json::json!({"path": "src/lib.rs"}).as_object().unwrap().clone(),
+            result: mehh_agent::AgentToolResult::text("ok"),
+            is_error: false,
+            duration_ms: None,
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        observe_after_tool_call(&state, &ctx, dir.path(), true, &cancelled).await;
+        assert!(
+            mehh_ai::lock_recover(&state).has_git_baseline(),
+            "cancelled refresh_after_direct_edit must preserve existing git_baseline"
+        );
     }
 }

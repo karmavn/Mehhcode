@@ -2,6 +2,91 @@ use crate::*;
 use super::{make_test_session, make_test_session_in, make_test_state, temp_dir};
 
 #[test]
+fn jobs_render_priority_and_width() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let _child = session.subagent_control().register(
+        "中文/Việ̂t/very-long-directory-name".into(), "review".into(), Default::default(),
+    );
+    let mut editor = Editor::new();
+    editor.set_text("bản nháp");
+    let draft_before = editor.text();
+    jobs::open(&mut state, &session);
+    let sizes = [(40, 12), (80, 24), (100, 30), (160, 40)];
+    for (width, height) in sizes {
+        let frame = render_interactive_frame(&state, &editor, &session, width, height);
+        let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+        assert!(plain.contains("Jobs") && plain.contains("review"), "{plain}");
+        assert!(frame.iter().all(|l| mehh_tui::visible_width(l) <= width), "{plain}");
+    }
+    let list_wide = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 100, 24).join("\n"));
+    assert!(list_wide.contains("s Steer") && list_wide.contains("x Stop"), "{list_wide}");
+
+    // Exercise Detail, Stop, and Steer sub-views including narrow tail visibility and secret masking.
+    jobs::handle_key("enter", &session, &mut state);
+    let detail_plain = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 80, 24).join("\n"));
+    assert!(detail_plain.contains("Jobs · Detail") && detail_plain.contains("Enter Back"), "{detail_plain}");
+    jobs::handle_key("x", &session, &mut state);
+    let stop_plain = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 80, 24).join("\n"));
+    assert!(stop_plain.contains("Jobs · Stop") && stop_plain.contains("y Confirm stop"), "{stop_plain}");
+    jobs::handle_key("n", &session, &mut state);
+    jobs::handle_key("s", &session, &mut state);
+    for ch in "long steering message that overflows narrow width TAIL_OK".chars() {
+        jobs::handle_key(&ch.to_string(), &session, &mut state);
+    }
+    for width in [40, 60, 80] {
+        let frame = render_interactive_frame(&state, &editor, &session, width, 24);
+        let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+        assert!(plain.contains("Jobs · Steer") && plain.contains("TAIL_OK") && plain.contains('▏'), "w={width}: {plain}");
+        assert!(plain.contains("Enter Send"), "w={width}: {plain}");
+        assert!(frame.iter().all(|l| mehh_tui::visible_width(l) <= width), "w={width}: {plain}");
+    }
+    state.jobs.view = jobs::View::List;
+    jobs::refresh(&mut state, &session);
+    jobs::handle_key("s", &session, &mut state);
+    for ch in "sk-ant-secret99".chars() {
+        jobs::handle_key(&ch.to_string(), &session, &mut state);
+    }
+    let steer_masked = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 60, 24).join("\n"));
+    assert!(steer_masked.contains("[sensitive input blocked]") && !steer_masked.contains("sk-ant-secret99"), "{steer_masked}");
+
+    jobs::handle_key("escape", &session, &mut state);
+    assert_eq!(editor.text(), draft_before);
+    jobs::open(&mut state, &session);
+    let (reply_tx, _rx) = tokio::sync::oneshot::channel();
+    apply_agent_signal(
+        AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+            tool_name: "bash".into(),
+            args: Default::default(),
+            reason: "permission".into(),
+            preview: None,
+            reply_tx,
+        })),
+        &mut session, &mut state,
+    );
+    jobs::open(&mut state, &session);
+    assert!(state.has_tool_approval());
+    for (width, height) in sizes {
+        let frame = render_interactive_frame(&state, &editor, &session, width, height);
+        assert!(!mehh_tui::strip_ansi(&frame.join("\n")).contains("Jobs"));
+    }
+
+    // Active ToolApproval with denial_guidance keeps tail + cursor visible at 40/60/80 cols.
+    state.denial_guidance = Some("please stop and try a much safer approach END_MARK".into());
+    for width in [40, 60, 80] {
+        for height in [12, 24] {
+            let frame = render_interactive_frame(&state, &editor, &session, width, height);
+            let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+            assert!(plain.contains("Deny + steer") && plain.contains("END_MARK") && plain.contains('▏'), "{width}x{height}: {plain}");
+            assert!(frame.iter().all(|l| mehh_tui::visible_width(l) <= width), "{width}x{height}: {plain}");
+        }
+    }
+    state.denial_guidance = Some("sk-ant-secret99".into());
+    let masked_approval = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 60, 24).join("\n"));
+    assert!(masked_approval.contains("[sensitive input blocked]") && !masked_approval.contains("sk-ant-secret99"), "{masked_approval}");
+}
+
+#[test]
 fn context_formatting_helpers() {
     assert_eq!(crate::compact_count(12_432), "12.4k");
     assert_eq!(crate::compact_count(999), "999");
@@ -125,7 +210,7 @@ async fn minor_fix_start_turn_image_only_has_no_empty_text_block() {
     });
     start_turn(&session, &mut state, "", vec![img], &agent_tx);
     while let Some(sig) = agent_rx.recv().await {
-        if let AgentSignal::Finished(messages) = sig {
+        if let AgentSignal::Finished(_, messages) = sig {
             let Some(Message::User(u)) = messages.first() else {
                 panic!("expected UserMessage");
             };

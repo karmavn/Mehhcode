@@ -435,6 +435,10 @@ impl AgentSession {
         content: UserContent,
         expand_input: bool,
     ) -> (Message, Vec<Message>, AgentLoopConfig) {
+        use crate::workflow::RouteDecision;
+        let review = self.review_route(&content);
+        let finish_review = review.clone();
+        let after_review = review.clone();
         // NOTE: This prepare path is also reused by overflow retries and continuations,
         // so neither lead_worker nor semantic anti-loop state may reset here — resets
         // live only in begin_new_external_user_prompt / on_new_external_user_prompt.
@@ -768,11 +772,13 @@ impl AgentSession {
         let finish_proxy_pool = after_proxy_pool.clone();
         let finish_verify_warnings = Arc::clone(&self.finish_verify_warnings);
         mehh_ai::lock_recover(&self.finish_verify_warnings).clear();
+        let code_guidance = self.code_guidance();
         let finish_gate = self.verification.clone();
         let after_gate = self.verification.clone();
         let finish_semantic = Arc::clone(&self.semantic_anti_loop);
         let finish_lead_worker = self.lead_worker.clone();
         config.finish_turn = Some(Arc::new(move |turn_ctx, cancel| {
+            let review = finish_review.clone();
             let turn_modified = Arc::clone(&finish_turn_modified);
             let cwd = finish_cwd.clone();
             let sb = finish_sb.clone();
@@ -804,7 +810,7 @@ impl AgentSession {
                     );
                     rescued_to_lead = was_worker && !mgr.should_use_worker();
                 }
-                let (flush_note, l1_passed, l1_status) =
+                let (flush_note, l1_passed, l1_status, _) =
                     crate::post_edit_check::flush_pending_level1_with_status(
                         &turn_ctx.assistant_message,
                         &cwd,
@@ -830,16 +836,40 @@ impl AgentSession {
                         inject_consumed: None,
                     });
                 }
-                if !cancel.is_cancelled()
-                    && crate::verification_state::enabled(policy.completion_gate)
-                {
-                    let max_nudges = match policy.completion_gate {
-                        crate::harness_policy::CompletionGatePolicy::SoftNudge { max_nudges } => {
-                            max_nudges
+                if !cancel.is_cancelled() {
+                    if crate::verification_state::enabled(policy.completion_gate, code_guidance) {
+                        let max_nudges = match policy.completion_gate {
+                            crate::harness_policy::CompletionGatePolicy::SoftNudge { max_nudges } => {
+                                max_nudges
+                            }
+                            crate::harness_policy::CompletionGatePolicy::Off => 0,
+                        };
+                        let nudge = mehh_ai::lock_recover(&gate).finish(&turn_ctx, max_nudges);
+                        if nudge.is_some() {
+                            return nudge;
                         }
-                        crate::harness_policy::CompletionGatePolicy::Off => 0,
-                    };
-                    return mehh_ai::lock_recover(&gate).finish(&turn_ctx, max_nudges);
+                    }
+                    if let Some(route) = review {
+                        if turn_ctx.assistant_message.stop_reason == mehh_ai::StopReason::Stop
+                            && turn_ctx.tool_results.is_empty()
+                            && turn_ctx.assistant_message.tool_calls().is_empty()
+                            && turn_ctx.turn_index + 1 < DEFAULT_MAX_AGENT_TURNS
+                        {
+                            let status = mehh_ai::lock_recover(&gate).check_status();
+                            if let Some(text) =
+                                route.run(RouteDecision::Review, status, &cancel).await
+                            {
+                                return Some(mehh_agent::types::FinishTurnDecision {
+                                    action: mehh_agent::types::TurnAction::Continue,
+                                    inject_message: Some(Message::User(mehh_ai::UserMessage {
+                                        content: UserContent::Text(text),
+                                        timestamp: mehh_ai::now_ms(),
+                                    })),
+                                    inject_consumed: Some(Arc::default()),
+                                });
+                            }
+                        }
+                    }
                 }
                 None
             })
@@ -850,6 +880,7 @@ impl AgentSession {
             slot.clone()
         };
         config.after_tool_call = Some(Arc::new(move |after_ctx, cancel| {
+            let review = after_review.clone();
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
             if let Some(savings) = after_ctx
                 .result
@@ -902,7 +933,7 @@ impl AgentSession {
                     }
                 }
                 let mut owned_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
-                crate::verification_state::observe_after_tool_call(
+                let obs = crate::verification_state::observe_after_tool_call(
                     &gate,
                     &owned_ctx,
                     &after_cwd,
@@ -910,18 +941,33 @@ impl AgentSession {
                     &cancel,
                 )
                 .await;
+                if let Some(route) = &review {
+                    let status = mehh_ai::lock_recover(&gate).check_status();
+                    let mut state = mehh_ai::lock_recover(&route.state);
+                    state.observe(&owned_ctx, status);
+                    if obs.unattributed_change {
+                        state.mark_incomplete("unattributed_change");
+                    } else if owned_ctx.tool_call.name == "undo_edit"
+                        && !owned_ctx.is_error
+                        && owned_ctx.result.is_error != Some(true)
+                    {
+                        state.mark_incomplete("undo_invalidated");
+                    }
+                }
+                let is_edit_tool = matches!(
+                    owned_ctx.tool_call.name.as_str(),
+                    "edit" | "write" | "apply_patch"
+                );
                 if !owned_ctx.is_error
-                    && matches!(
-                        owned_ctx.tool_call.name.as_str(),
-                        "read" | "edit" | "write" | "apply_patch"
-                    )
+                    && owned_ctx.result.is_error != Some(true)
+                    && (owned_ctx.tool_call.name == "read" || is_edit_tool)
                 {
                     let rf_cwd = after_cwd.clone();
                     let rf_policy = after_path_policy.clone();
                     let rf_tool_name = owned_ctx.tool_call.name.clone();
                     let rf_args = owned_ctx.args.clone();
                     let rf_details = owned_ctx.result.details.clone();
-                    if let Ok(entries) = tokio::task::spawn_blocking(move || {
+                    match tokio::task::spawn_blocking(move || {
                         super::recent_files::RecentFilesTracker::collect_recent_file_entries_blocking(
                             &rf_cwd,
                             &rf_policy,
@@ -932,9 +978,22 @@ impl AgentSession {
                     })
                     .await
                     {
-                        if !entries.is_empty() {
+                        Ok(entries) if !entries.is_empty() => {
+                            if let Some(route) = &review {
+                                let mut state = mehh_ai::lock_recover(&route.state);
+                                for entry in &entries {
+                                    state.edit(&entry.rel_display, &owned_ctx);
+                                }
+                            }
                             mehh_ai::lock_recover(&after_recent_files).push_entries(entries);
                         }
+                        Ok(_) | Err(_) if is_edit_tool => {
+                            if let Some(route) = &review {
+                                mehh_ai::lock_recover(&route.state)
+                                    .mark_incomplete("missing_edit_evidence");
+                            }
+                        }
+                        Ok(_) | Err(_) => {}
                     }
                 }
                 let mut attached_verify_content = None;
@@ -944,7 +1003,7 @@ impl AgentSession {
                 ) {
                     let current_policy = *mehh_ai::lock_recover(&after_turn_policy);
                     let after_auto_verify = runtime_from_policy(current_policy);
-                    let (verify_note, l1_passed, l1_status) =
+                    let (verify_note, l1_passed, l1_status, _) =
                         crate::post_edit_check::verify_modified_files_with_status(
                             &owned_ctx,
                             &after_cwd,
@@ -1023,6 +1082,7 @@ impl AgentSession {
         let prepare_sandbox_cfg = Arc::clone(&self.sandbox_config);
 
         config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
+            let review = review.clone();
             let todo_state = todo_state.clone();
             let session_cwd = session_cwd_moim.clone();
             let last_moim_file_hash = last_moim_file_hash.clone();
@@ -1065,6 +1125,20 @@ impl AgentSession {
                             Message::Assistant(a) if !a.stop_reason.is_terminal_failure()
                         )
                     });
+                let survey = if let Some(route) = &review {
+                    if !has_new_assistant {
+                        let _ = route
+                            .run(
+                                RouteDecision::Survey,
+                                crate::verification_state::CheckStatus::NoEvidence,
+                                &_cancel,
+                            )
+                            .await;
+                    }
+                    mehh_ai::lock_recover(&route.state).survey_advice.clone()
+                } else {
+                    None
+                };
                 let recent_snapshot = {
                     let mut rf_guard = mehh_ai::lock_recover(&prepare_recent_files);
                     if has_new_assistant {
@@ -1096,6 +1170,12 @@ impl AgentSession {
                     None
                 };
                 let mut changed = false;
+                if let Some(advice) = survey {
+                    Arc::make_mut(&mut ctx.messages).push(Message::User(mehh_ai::UserMessage {
+                        content: UserContent::Text(advice), timestamp: mehh_ai::now_ms(),
+                    }));
+                    changed = true;
+                }
                 let mut prune_applied = false;
                 {
                     let prune_guard = mehh_ai::lock_recover(&prepare_prune_state);
@@ -1926,6 +2006,14 @@ impl AgentSession {
             return None;
         }
         // Fresh external prompt resets the semantic window (Task 16). Overflow
+        let mut review = mehh_ai::lock_recover(&self.review_state);
+        let calls = review.calls;
+        *review = Default::default();
+        review.calls = calls;
+        review.signals.remaining_calls = self.workflow_config().map_or(0, |cfg| cfg.calls());
+        review.signals.has_distinct_worker = self.review_targets.is_some();
+        review.signals.requested_survey = self.survey;
+        drop(review);
         // retries/continuations never reach this hook, so state survives them.
         mehh_ai::lock_recover(&self.semantic_anti_loop).reset();
         // Refresh initial Lead policy before checking gate_enabled so a prior
@@ -1939,7 +2027,7 @@ impl AgentSession {
             let initial_turn_policy =
                 self.compute_turn_policy_for_role(&active_model, using_worker);
             *mehh_ai::lock_recover(&self.turn_policy) = initial_turn_policy;
-            crate::verification_state::enabled(initial_turn_policy.completion_gate)
+            crate::verification_state::enabled(initial_turn_policy.completion_gate, self.code_guidance())
         };
         Some(PendingPromptSnapshot {
             verification: Arc::clone(&self.verification),

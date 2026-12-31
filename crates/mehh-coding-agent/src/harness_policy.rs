@@ -380,7 +380,10 @@ pub fn resolve_global_l1_authority(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
-    let worker_tier = worker_spec.map(|spec| resolve_tier_from_spec(registry, None, Some(spec)));
+    let worker_tier = worker_spec.map(|spec| {
+        resolve_tier_from_spec(registry, global_provider, Some(spec))
+            .or_else(|| resolve_tier_from_spec(registry, None, Some(spec)))
+    });
 
     let combined = l1_ceiling(global_profile, global_auto_verify, main_tier, worker_tier);
     let main_ceiling = l1_ceiling(global_profile, global_auto_verify, main_tier, None);

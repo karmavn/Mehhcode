@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::file_lock::with_file_lock as with_config_file_lock;
 
-fn same_http_endpoint(a: &str, b: &str) -> bool {
+pub(crate) fn same_http_endpoint(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         mehh_ai::normalize_and_validate_http_url(s)
             .map(|u| u.as_str().trim_end_matches('/').to_string())
@@ -61,7 +61,7 @@ fn insert_header_ci(map: &mut HashMap<String, String>, key: &str, value: String)
 }
 
 fn normalize_catalog_provider(provider: &str) -> String {
-    provider.trim().to_ascii_lowercase()
+    canonical_catalog_provider(provider.trim()).to_ascii_lowercase()
 }
 
 fn load_discovered_models_or_heal(
@@ -1152,16 +1152,22 @@ impl ModelRegistry {
                     }
                 }
 
-                merged_for_provider.push(model.clone());
+                // Reject contradictory token limits while allowing partial
+                // discovery metadata where optional fields default to 0/empty.
+                if model.context_window > 0 && model.max_tokens > model.context_window {
+                    continue;
+                }
+
                 let key_pair = (provider_key.clone(), id_lower);
                 if let Some(&idx) = model_index.get(&key_pair) {
                     if !has_explicit_override {
-                        if model.tier.is_none() {
-                            model.tier = models[idx].tier;
-                        }
+                        // Never let cached discovery metadata override a built-in model's tier.
+                        model.tier = models[idx].tier;
+                        merged_for_provider.push(model.clone());
                         models[idx] = model;
                     }
                 } else {
+                    merged_for_provider.push(model.clone());
                     let idx = models.len();
                     models.push(model);
                     model_index.insert(key_pair, idx);
@@ -1389,6 +1395,18 @@ pub fn default_api_for_provider(provider: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glm_config_global_compatible() {
+        let dir = crate::TempTestDir::new("glm_global");
+        let path = dir.path().join("models.json");
+        std::fs::write(&path, r#"{"providers":{"custom-glm":{"baseUrl":"https://glm.invalid/v1","api":"openai-completions","models":[{"id":"glm-5","name":"GLM","contextWindow":77777,"maxTokens":3333,"reasoning":true}]}}}"#).unwrap();
+        let registry = ModelRegistry::load_with_path(&path).unwrap();
+        let model = registry.resolve("custom-glm", Some("glm-5")).unwrap();
+        assert_eq!((model.context_window, model.max_tokens), (77777, 3333));
+        assert_eq!(model.base_url, "https://glm.invalid/v1");
+        assert!(model.reasoning);
+    }
 
     #[test]
     fn test_builtin_registry_resolves_standard_and_rejects_unknown() {
@@ -2252,5 +2270,33 @@ mod tests {
             reg.resolve("anthropic", Some("claude-fable-5-2")).unwrap().tier,
             Some(mehh_ai::ModelTier::Frontier)
         );
+    }
+
+    #[test]
+    fn model_registry_glm_uses_family_defaults_without_explicit_limits() {
+        let dir = crate::TempTestDir::new("glm_family_defaults");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            serde_json::json!({
+                "providers": {
+                    "custom-glm": {
+                        "baseUrl": "https://example.invalid/v1",
+                        "models": [
+                            { "id": "zhipu/GLM-5" },
+                            { "id": "glm-50" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reg = ModelRegistry::load_with_path(&models_path).unwrap();
+        let glm5 = reg.resolve("custom-glm", Some("zhipu/GLM-5")).unwrap();
+        assert_eq!((glm5.context_window, glm5.max_tokens), (128_000, 32_768));
+        let glm50 = reg.resolve("custom-glm", Some("glm-50")).unwrap();
+        assert_eq!((glm50.context_window, glm50.max_tokens), (128_000, 16_384));
     }
 }

@@ -39,6 +39,21 @@ Use a trusted manifest and audited task directories. Harbor must be installed in
 - After the microbench, use `run.py run --stage A --suite dev --variant mehh --execute`, then `--suite harbor` separately for `mehh`, `pi`, `freehand`. `run.py freeze --stage A` rechecks the matrix, raw metrics, joined rows and binaries before exclusively creating `baselines/A.json`. No other stage can execute or freeze yet.
 - Offline tests: `python -B -m unittest discover -s tools/bench -p "test*.py"`.
 
+## Paired workflow experiments
+
+Use the ordinary Linux executable with `MEHH_BENCH_VARIANT` unset and an approved manifest. Pin two entries in a separate JSON file before collecting results. Replace the placeholders with lowercase SHA-256 values from trusted offline `--bench-summary` fixtures for the intended settings. The CLI hashes compact Rust JSON for the typed workflow configuration with the effective worker selection. Pin the primary model separately through the manifest.
+
+```json
+{
+  "reference": {"name": "default", "config_digest": "sha256:<64 hex digits>"},
+  "candidate": {"name": "adaptive", "config_digest": "sha256:<64 hex digits>"}
+}
+```
+
+`python tools/bench/run.py workflow --config experiment.json --suite dev --tier standard` reads and compares completed trials offline. Only for authorized live collection, append `--execute reference` and then `--execute candidate` in separate runs. Both sides explicitly pass `--workflow`. Keep the same trusted sandbox and provision the intended worker in its global settings. Check `extra_calls` and `skip_reason` in the journal to confirm reviews ran. Use a new configuration for a different worker. Set acceptance thresholds before running dev and evaluate Harbor separately afterward.
+
+Evidence lives under `target/bench/workflow-<config hash>-<suite>-<tier>-<side>`. Comparison replays both journals against the pinned matrix. Each win, loss or tie represents one paired trial. Solve-rate change is candidate minus reference. Cache rate divides cache reads by total input including cache reads and writes. Cost per solve includes failed attempts and is null if no trial passed or any call lacks a price. Missing verifier data or incomplete calls invalidate the comparison. These results cannot freeze Baseline A.
+
 ## Harbor Integration Contract
 
 - Pass credentials strictly via environment variables **outside** `manifest.json`.

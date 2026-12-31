@@ -7,6 +7,23 @@ use mehh_ai::UserContent;
 use mehh_ai::UserMessage;
 use crate::SessionEntryKind;
 
+#[test]
+fn workflow_handoff_once_after_profile_change() {
+    if option_env!("MEHH_BENCH_VARIANT").is_some() { return; }
+    let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+    let mut session = AgentSession::new_with_trust(
+        dir.clone(), faux_model(), Arc::new(mehh_ai::FauxProvider::default()),
+        SessionManager::in_memory(&dir), Settings::default(), true,
+    );
+    session.set_harness_profile_explicit(crate::HarnessProfile::Guided);
+    assert!(session.compaction_handoff_options().is_none());
+    session.workflow = crate::workflow::Workflow::Code;
+    let sections = session.compaction_handoff_options().unwrap();
+    assert_eq!(sections.matches("## Verification Status").count(), 1);
+    session.set_harness_profile_explicit(crate::HarnessProfile::Minimal);
+    assert!(session.compaction_handoff_options().is_none());
+}
+
 #[tokio::test]
 async fn test_reactive_overflow_auto_compaction_recovers() {
     let dir =

@@ -956,14 +956,20 @@ fn slice_transcript_segments_returns_exact_viewport_window() {
         Arc::from(["c".to_string(), "d".to_string()]),
     ];
     assert_eq!(
-        crate::slice_transcript_segments(&segments, 1, 4),
+        crate::slice_transcript_segments(&segments, 5, 1, 4),
         vec!["b".to_string(), String::new(), "c".to_string()]
     );
     assert_eq!(
-        crate::slice_transcript_segments(&segments, 3, 5),
+        crate::slice_transcript_segments(&segments, 5, 3, 5),
         vec!["c".to_string(), "d".to_string()]
     );
-    assert!(crate::slice_transcript_segments(&segments, 5, 5).is_empty());
+    let flat = ["a", "b", "", "c", "d"];
+    for start in 0..=flat.len() {
+        for end in start..=flat.len() {
+            assert_eq!(crate::slice_transcript_segments(&segments, flat.len(), start, end),
+                &flat[start..end]);
+        }
+    }
 }
 
 #[test]
@@ -1014,7 +1020,7 @@ fn finished_turn_invalidates_context_cache_after_persisting_messages() {
         timestamp: mehh_ai::now_ms(),
     })];
     assert!(apply_agent_signal(
-        AgentSignal::Finished(messages),
+        AgentSignal::Finished(Default::default(), messages),
         &mut session,
         &mut state,
     ));
@@ -1534,7 +1540,7 @@ fn test_failed_agent_signal_ends_the_turn_and_reports() {
     state.is_busy = true;
 
     let ended = apply_agent_signal(
-        AgentSignal::Failed("the agent loop panicked".to_string()),
+        AgentSignal::Failed(Default::default(), "the agent loop panicked".to_string()),
         &mut session,
         &mut state,
     );
@@ -1554,7 +1560,7 @@ fn test_drain_agent_signals_applies_a_queued_finished_turn() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let _keepalive = tx.clone();
 
-    tx.send(AgentSignal::Finished(vec![Message::User(
+    tx.send(AgentSignal::Finished(Default::default(), vec![Message::User(
         mehh_ai::UserMessage {
             content: mehh_ai::UserContent::Text("queued".to_string()),
             timestamp: mehh_ai::now_ms(),
@@ -2241,10 +2247,12 @@ async fn test_modal_click_and_paste_isolation_blocks_bleed_through() {
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut wheel = WheelScrollAccelerator::default();
 
-    // Baseline: find where footer OpenSettings and header OpenModelPicker sit when no modal is open.
+    // The welcome links move when a modal opens. Use the pinned footer's actual help region.
     render_interactive_frame(&state, &editor, &session, 100, 28);
     let (hdr_r, hdr_c) = find_click_pos(&state, |a| matches!(a, ClickAction::OpenConnectProvider | ClickAction::OpenModelPicker));
-    let (ftr_r, ftr_c) = find_click_pos(&state, |a| matches!(a, ClickAction::OpenSettings));
+    let (ftr_r, ftr_c) = state.click_regions.lock().unwrap().iter()
+        .find(|r| r.row == 27 && r.action == ClickAction::OpenHelp)
+        .map(|r| (r.row, r.col_start)).expect("footer help action");
     let (thk_r, thk_c) = find_click_pos(&state, |a| matches!(a, ClickAction::CycleThinking));
 
     // Open ToolApproval modal: clicks on header/footer must be blocked completely.
@@ -2332,7 +2340,9 @@ async fn test_modal_click_and_paste_isolation_blocks_bleed_through() {
         "right click during modal must not open Thinking picker"
     );
 
-    // Left-clicking footer settings position while Settings modal is open should close modal (backdrop), not reopen or open Help.
+    // The footer must be a backdrop while Settings is open, not a live Help button.
+    assert!(state.click_regions.lock().unwrap().iter().any(|r|
+        r.action == ClickAction::CloseModal && r.row == ftr_r && (r.col_start..r.col_end).contains(&ftr_c)));
     handle_mouse_event(
         mouse_event(
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -4184,6 +4194,11 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
     assert!(added_path.exists());
     assert_eq!(std::fs::read_to_string(&existing_path).unwrap(), "after line\n");
 
+    handle_slash_command("/undo --preview", &mut session, &mut state, None).await;
+    assert!(matches!(state.items.last(), Some(TranscriptItem::System(msg)) if msg.contains("No drift detected")));
+    assert!(session.undo_store().has_transaction());
+    assert_eq!(std::fs::read_to_string(&existing_path).unwrap(), "after line\n");
+
     // 2. Invalid arguments reject cleanly without touching undo_store or files.
     assert_eq!(
         handle_slash_command("/undo --bad", &mut session, &mut state, None).await,
@@ -4192,7 +4207,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
     let Some(TranscriptItem::System(msg)) = state.items.last() else {
         panic!("expected Usage notice");
     };
-    assert!(msg.contains("Usage: /undo [--force]"), "got: {msg}");
+    assert!(msg.contains("Usage: /undo [--preview|--force]"), "got: {msg}");
     assert!(session.undo_store().has_transaction());
 
     // 3. Busy state refuses /undo cleanly (both direct handle_slash_command and queue_busy_submission).
@@ -4641,7 +4656,7 @@ async fn step3_commands_theme_and_sync_mcp_tools() {
 
     // [M8.4] cycling skips corrupt theme file without stalling on it or storing it,
     // while explicit direct selection of the corrupt theme still fails closed.
-    session.settings.theme = Some("light".to_string());
+    session.settings.theme = Some(Theme::PRESETS.last().unwrap().to_string());
     let cycle_res = crate::commands::apply_setting_cycle_dir("theme", true, &mut session, &mut state);
     let cycle_msg = cycle_res.expect(
         "M8.4: cycling forward past a corrupt theme file must skip it cleanly instead of stalling",
@@ -5843,13 +5858,23 @@ fn regression_render_budget_small_terminals_and_utilities() {
         reply_tx: tx,
     });
     let frame = render_interactive_frame(&state, &editor, &session, 60, 12);
-    let plain = frame
+    let plain_lines: Vec<String> = frame.iter().map(|l| mehh_tui::strip_ansi(l)).collect();
+    let plain = plain_lines.join("\n");
+    // Verify choices inside the selector box (excluding the noisy preview lines).
+    let choice_lines: Vec<&str> = plain_lines
         .iter()
-        .map(|l| mehh_tui::strip_ansi(l))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(plain.contains("Allow once"), "approval choice missing: {plain}");
-    assert!(plain.contains("Deny"), "deny choice missing: {plain}");
+        .map(String::as_str)
+        .filter(|l| !l.contains("echo Allow Deny tool line"))
+        .collect();
+    let choices_joined = choice_lines.join("\n");
+    assert!(
+        choices_joined.contains("Allow once"),
+        "approval choice missing from selector box: {plain}"
+    );
+    assert!(
+        choices_joined.contains("Deny"),
+        "deny choice missing from selector box: {plain}"
+    );
     assert!(plain.contains("╭") && plain.contains("╰"), "box border broken: {plain}");
 
     // Toggling hide_thinking_block updates layout_sig so scroll_anchor does not spuriously inflate.
@@ -6794,7 +6819,7 @@ async fn handoff_command_spawns_child_session_with_parent_link_and_clean_seed() 
     let dir = crate::TempTestDir::new("handoff_cmd");
     let mehh_dir = dir.path().join(".mehh");
     std::fs::create_dir_all(&mehh_dir).unwrap();
-    std::fs::write(dir.path().join("MOIM.md"), "# MOIM\n- [ ] Task A\n").unwrap();
+    std::fs::write(dir.path().join(".mehh/MOIM.md"), "# MOIM\n- [ ] Task A\n").unwrap();
     std::fs::write(
         mehh_dir.join("features.json"),
         r#"{"features":[{"id":"f1","passes":false}]}"#,

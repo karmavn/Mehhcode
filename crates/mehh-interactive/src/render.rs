@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 mod dock;
 mod markdown;
+pub(crate) mod mehhcat;
 mod transcript;
 
 use dock::render_bottom_modal_or_dock;
@@ -60,19 +61,27 @@ fn classify_system_severity(text: &str) -> SystemSeverity {
     SystemSeverity::Info
 }
 
+fn contains_http_status_token(text: &str, code: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == code)
+}
+
 fn enrich_system_recovery_hint(text: &str) -> Cow<'_, str> {
     if text.contains("/retry") {
         return Cow::Borrowed(text);
     }
     let lower = text.to_ascii_lowercase();
-    if text.contains("401")
+    if contains_http_status_token(text, "401")
         || lower.contains("unauthorized")
         || lower.contains("invalid api key")
         || lower.contains("authentication failed")
     {
         return Cow::Owned(format!("{text}\nRun /connect or /login, then /retry"));
     }
-    if text.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
+    if contains_http_status_token(text, "429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+    {
         return Cow::Owned(format!("{text}\nWait briefly, then run /retry"));
     }
     Cow::Borrowed(text)
@@ -110,6 +119,15 @@ pub(super) fn tool_duration_label(duration_ms: Option<u64>) -> String {
         Some(ms) => format!(" {ms}ms"),
         None => String::new(),
     }
+}
+
+pub(crate) fn diff_counts(diff: &str) -> (usize, usize) {
+    let mut counts = (0, 0);
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++ ") { counts.0 += 1; }
+        if line.starts_with('-') && !line.starts_with("--- ") { counts.1 += 1; }
+    }
+    counts
 }
 
 pub(super) fn diff_visible_lines(diff: &str) -> (Vec<&str>, usize) {
@@ -160,7 +178,8 @@ pub(super) fn thinking_preview_frame(
     } else {
         let count = thinking.lines().count();
         let secs = elapsed_ms.unwrap_or(0) as f64 / 1000.0;
-        format!("▸ Thought for {secs:.1}s ({count} lines · Ctrl+T to expand)")
+        let unit = if count == 1 { "line" } else { "lines" };
+        format!("▸ Thought for {secs:.1}s ({count} {unit} · Ctrl+T to expand)")
     }
 }
 
@@ -575,100 +594,11 @@ fn render_header(
     no_provider: bool,
 ) -> Vec<RenderedLine> {
     let theme = &state.theme;
-    // 1. Header — a welcome card replaces the status strip on an empty session when space permits.
-    let model_name = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
-    let model_provider = mehh_tui::sanitize_terminal_text_cow(&session.model.provider, false);
-    if state.items.is_empty()
-        && editor.autocomplete.is_none()
-        && state.selector.is_none()
-        && height >= 12
-        && width >= 36
-    {
-        let cwd_raw = session.cwd.to_string_lossy();
-        let cwd_str = mehh_tui::sanitize_terminal_text_cow(&cwd_raw, false);
-        let rule = horizontal_rule(width.saturating_sub(4).max(1));
-
-        let mut row1 = SpanLineBuilder::new();
-        row1.push_plain("  ");
-        row1.push_styled(&theme.accent, "mehh");
-        row1.push_plain(&format!(" v{}", env!("CARGO_PKG_VERSION")));
-
-        let mut row2 = SpanLineBuilder::new();
-        row2.push_plain("  ");
-        if no_provider {
-            row2.push_clickable(
-                &theme.warning,
-                "No provider connected",
-                ClickAction::OpenConnectProvider,
-            );
-        } else {
-            row2.push_clickable(
-                &theme.text,
-                &model_name,
-                ClickAction::OpenModelPicker,
-            );
-        }
-        row2.push_plain(" ");
-        row2.push_clickable_prestyled(
-            &permission_badge(effective_permission_mode(session), theme),
-            ClickAction::OpenModePicker,
-        );
-        row2.push_styled(&theme.dim, &format!(" · {cwd_str}"));
-
-        let mut rows = vec![
-            RenderedLine::plain(String::new()),
-            row1.finish(width),
-            row2.finish(width),
-        ];
-
-        if no_provider {
-            let mut cta = SpanLineBuilder::new();
-            cta.push_plain("  ");
-            cta.push_styled(&theme.warning, "No provider connected · click ");
-            cta.push_clickable(
-                &theme.accent,
-                "[Connect Provider]",
-                ClickAction::OpenConnectProvider,
-            );
-            cta.push_styled(&theme.dim, " or run /connect");
-            rows.push(cta.finish(width));
-        } else {
-            rows.push(RenderedLine::plain(String::new()));
-        }
-
-        let mut quick = SpanLineBuilder::new();
-        quick.push_plain("  ");
-        quick.push_clickable(
-            &theme.accent,
-            "[Connect]",
-            ClickAction::OpenConnectProvider,
-        );
-        quick.push_styled(&theme.dim, " · ");
-        quick.push_clickable(&theme.accent, "[Models]", ClickAction::OpenModelPicker);
-        quick.push_styled(&theme.dim, " · ");
-        quick.push_clickable(
-            &theme.accent,
-            "[Sessions]",
-            ClickAction::OpenSessionSwitcher,
-        );
-        quick.push_styled(&theme.dim, " · ");
-        quick.push_clickable(
-            &theme.accent,
-            "[Settings]",
-            ClickAction::OpenSettings,
-        );
-        quick.push_styled(&theme.dim, " · ");
-        quick.push_clickable(&theme.dim, "/help", ClickAction::OpenHelp);
-        quick.push_styled(&theme.dim, "   @file attach   Shift+Enter newline");
-        rows.push(quick.finish(width));
-
-        rows.push(RenderedLine::plain(truncate_to_width(
-            &theme.fg(&theme.border_muted, &format!("  {rule}")),
-            width,
-            "...",
-            false,
-        )));
-        rows
+    let onboarding = no_provider && state.items.is_empty() && !state.is_busy
+        && state.selector.as_ref().is_some_and(|s| s.kind == SelectorKind::Login)
+        && height >= 23;
+    if width >= 52 && height >= 17 && (mehhcat::show_welcome(state, editor) || onboarding) {
+        mehhcat::welcome(state, session, width, height, no_provider)
     } else {
         let clean_session_id =
             mehh_tui::sanitize_terminal_text_cow(session.session().session_id(), false);
@@ -684,40 +614,39 @@ fn render_header(
             .unwrap_or_else(|| format!("session: {short_id} ▾"));
 
         let mut left = SpanLineBuilder::new();
-        left.push_styled(&theme.accent, "mehh");
-        left.push_plain(" ");
+        let model_name = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
+        let model_provider = mehh_tui::sanitize_terminal_text_cow(&session.model.provider, false);
+        if width >= 24 {
+            left.push_styled(&theme.accent, mehhcat::face(state));
+            left.push_plain(" ");
+        }
+        if width >= 36 {
+            left.push_styled(&theme.accent, "mehh ");
+        }
+        let badge = permission_badge(effective_permission_mode(session), theme);
+        let model_budget = width.saturating_sub(left.col + mehh_tui::visible_width(&badge) + 1);
         if no_provider {
             left.push_clickable(
                 &theme.warning,
-                "No provider connected",
+                if model_budget >= 21 { "No provider connected" } else { "/connect" },
                 ClickAction::OpenConnectProvider,
             );
         } else {
             left.push_clickable(
                 &theme.text,
-                &model_name,
+                &truncate_to_width(&model_name, model_budget.min(32), "…", false),
                 ClickAction::OpenModelPicker,
             );
-            left.push_styled(
-                &theme.dim,
-                &format!(" ({model_provider})"),
-            );
+            if width >= 98 && left.col + mehh_tui::visible_width(&model_provider) + 62 <= width {
+                left.push_styled(&theme.dim, &format!(" ({model_provider})"));
+            }
         }
         left.push_plain(" ");
-        left.push_clickable_prestyled(
-            &permission_badge(effective_permission_mode(session), theme),
-            ClickAction::OpenModePicker,
-        );
-        left.push_plain(" ");
-        left.push_clickable(
-            &theme.accent,
-            "[+ connect]",
-            ClickAction::OpenConnectProvider,
-        );
+        left.push_clickable_prestyled(&badge, ClickAction::OpenModePicker);
 
         let mut right = SpanLineBuilder::new();
         right.push_clickable(
-            &theme.warning,
+            &theme.muted,
             &sess_label,
             ClickAction::OpenSessionSwitcher,
         );
@@ -740,15 +669,48 @@ fn render_header(
                 }
             }
         };
-        right.push_styled(
-            &theme.dim,
-            &format!(" · {cwd_compact}"),
-        );
+        if left.col + right.col + 5 + mehh_tui::visible_width(&cwd_compact) <= width {
+            right.push_styled(&theme.dim, &format!(" · {cwd_compact}"));
+        }
+        if left.col + 2 + right.col > width {
+            right = SpanLineBuilder::new();
+            if left.col + 12 <= width {
+                right.push_clickable(&theme.muted, "/sessions", ClickAction::OpenSessionSwitcher);
+            }
+        }
+        if !no_provider && left.col + right.col + 14 <= width {
+            left.push_plain("  ");
+            left.push_clickable(&theme.accent, "/connect", ClickAction::OpenConnectProvider);
+        }
 
         if height <= 6 {
             vec![left_right_rendered(left, right, width)]
         } else {
-            let sep_line = theme.fg(&theme.border_muted, &horizontal_rule(width));
+            let mut info = Vec::new();
+            if let Some(branch) = &state.branch_label {
+                info.push(theme.fg(&theme.muted, &format!("git {}", truncate_to_width(branch, 24, "…", false))));
+            }
+            let (add, del) = state.turn_edits;
+            if add + del > 0 {
+                info.push(format!("edits {} {}", theme.fg(&theme.tool_success, &format!("+{add}")), theme.fg(&theme.tool_error, &format!("−{del}"))));
+            }
+            if state.is_busy {
+                let n = session.subagent_control().list().len();
+                if n > 0 { info.push(theme.fg(&theme.success, &format!("{n} agents"))); }
+            }
+            let tokens = state.total_output_tokens.saturating_sub(state.turn_output_start);
+            if tokens > 0 {
+                let start = *mehh_ai::lock_recover(&state.turn_started_at);
+                let end = *mehh_ai::lock_recover(&state.turn_completed_at);
+                if let (Some(start), Some(end)) = (start, end) {
+                    let seconds = end.saturating_duration_since(start).as_secs_f64();
+                    if seconds > 0.0 {
+                        info.push(theme.fg(&theme.dim, &format!("turn avg {:.1} tok/s", tokens as f64 / seconds)));
+                    }
+                }
+            }
+            let sep_line = if info.is_empty() { theme.fg(&theme.border_muted, &horizontal_rule(width)) }
+                else { info.join("  ·  ") };
             vec![
                 left_right_rendered(left, right, width),
                 RenderedLine::plain(truncate_to_width(&sep_line, width, "", false)),
@@ -833,25 +795,38 @@ fn render_footer(
     f_left.push_plain(" ");
     f_left.push_prestyled(&ctx_bar(ctx_pct, theme));
 
+    let cost_label = match session.cost_snapshot() {
+        Some(cost) if cost.unpriced_calls > 0 || cost.incomplete_calls > 0 => {
+            if cost.known_usd == 0.0 {
+                "cost unknown".to_string()
+            } else {
+                format!("~${:.4}+", cost.known_usd)
+            }
+        }
+        Some(cost) => format!("${:.4}", cost.known_usd),
+        None => format!("${:.4}", state.total_cost),
+    };
     let mut f_right = SpanLineBuilder::new();
     let usage_label = if state.total_cache_read_tokens > 0 && state.total_input_tokens > 0 {
         let hit_pct =
             (state.total_cache_read_tokens as f64 / state.total_input_tokens as f64) * 100.0;
         format!(
-            "{} in ({hit_pct:.0}% cache) / {} out · ${:.4} · ",
+            "{} in ({hit_pct:.0}% cache) / {} out · {cost_label} · ",
             compact_count(state.total_input_tokens),
             compact_count(state.total_output_tokens),
-            state.total_cost
         )
     } else {
         format!(
-            "{} in / {} out · ${:.4} · ",
+            "{} in / {} out · {cost_label} · ",
             compact_count(state.total_input_tokens),
             compact_count(state.total_output_tokens),
-            state.total_cost
         )
     };
-    f_right.push_styled(&theme.dim, &usage_label);
+    if width >= f_left.col + mehh_tui::visible_width(&usage_label) + 7 {
+        f_right.push_styled(&theme.dim, &usage_label);
+    } else if width >= 40 {
+        f_right.push_styled(&theme.dim, &format!("{cost_label} · "));
+    }
     f_right.push_clickable(&theme.accent, "/help", ClickAction::OpenHelp);
 
     if let Some(sb) = session.try_sandbox_config() {
@@ -876,8 +851,21 @@ fn render_footer(
     vec![left_right_rendered(f_left, f_right, width)]
 }
 
+// Only decode the fixed PNG signature and IHDR prefix, even for multi-MiB images.
+fn png_dimensions(img: &mehh_ai::ImageContent) -> Option<(u32, u32)> {
+    let header = mehh_coding_agent::clipboard::base64_decode(img.data.get(..32)?).ok()?;
+    if !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes(header.get(16..20)?.try_into().ok()?),
+        u32::from_be_bytes(header.get(20..24)?.try_into().ok()?),
+    ))
+}
+
 fn render_busy_and_queue_lines(
     state: &InteractiveState,
+    editor: &Editor,
     session: &AgentSession,
     width: usize,
 ) -> (Vec<RenderedLine>, Option<RenderedLine>) {
@@ -892,7 +880,7 @@ fn render_busy_and_queue_lines(
         let clean_label = mehh_tui::sanitize_terminal_text_cow(&state.loader.label, false);
         let loader_line = format!(
             "{} {} {} · Esc to cancel",
-            theme.fg(&theme.accent, spinner),
+            theme.fg(if state.loader.frame % 8 < 4 { &theme.accent } else { &theme.success }, spinner),
             theme.fg(&theme.text, &clean_label),
             theme.fg(&theme.dim, &elapsed)
         );
@@ -931,15 +919,28 @@ fn render_busy_and_queue_lines(
         let count = state.pending_images.len();
         let kb = state.pending_images_bytes().div_ceil(1024);
         let plural = if count == 1 { "" } else { "s" };
-        let label = format!(
-            "{count} image{plural} attached ({kb} KB) • Enter to send, Backspace/Ctrl+U on empty to remove"
-        );
+        let preview = state.pending_images.last().and_then(png_dimensions)
+            .map(|(w,h)| format!(" · {}PNG {w}×{h}", if count > 1 { "last " } else { "" }))
+            .unwrap_or_default();
+        let label = format!("{count} image{plural} attached ({kb} KB){preview} · Backspace/Ctrl+U on empty to remove");
         busy_lines.push(RenderedLine::plain(truncate_to_width(
             &format!("  {}", theme.fg(&theme.accent, &label)),
             width,
             "...",
             false,
         )));
+    }
+
+    // A mention is a reference, not proof that the file exists. Never read files from a render pass.
+    if let Some(line) = editor.lines.get(editor.cursor_row).filter(|l| l.len() <= 4096 && l.contains('@')) {
+        let line = line.trim_end();
+        if let Some(reference) = mehh_coding_agent::file_complete::extract_at_query(line, line.chars().count())
+            .filter(|r| !r.query.is_empty())
+        {
+            let path = mehh_tui::sanitize_terminal_text(&reference.query, false);
+            let label = format!("  {}  {path}", theme.fg(&theme.accent, "File ref"));
+            busy_lines.push(RenderedLine::plain(truncate_to_width(&label, width, "…", false)));
+        }
     }
 
     // Queue counters are pills: print only the queues that actually hold messages.
@@ -1097,10 +1098,10 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
         let offset = anchored.min(max_scroll);
         let end = total_transcript_lines - offset;
         let start = end.saturating_sub(available_height);
-        slice_transcript_segments(segments, start, end)
+        slice_transcript_segments(segments, total_transcript_lines, start, end)
     } else {
         state.last_max_scroll.store(0, Ordering::Relaxed);
-        slice_transcript_segments(segments, 0, total_transcript_lines)
+        slice_transcript_segments(segments, total_transcript_lines, 0, total_transcript_lines)
     };
 
     if total_transcript_lines > available_height && available_height > 0 && width > 1 {

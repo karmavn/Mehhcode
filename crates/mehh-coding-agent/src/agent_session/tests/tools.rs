@@ -4,6 +4,25 @@ use mehh_agent::AgentTool;
 use mehh_ai::faux_model;
 
 #[test]
+fn workflow_map_schema_prompt_and_execution_agree() {
+    if option_env!("MEHH_BENCH_VARIANT").is_some() { return; }
+    let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+    let mut session = AgentSession::new_with_trust(
+        dir.clone(), faux_model(), Arc::new(mehh_ai::FauxProvider::default()),
+        SessionManager::in_memory(&dir), Settings::default(), true,
+    );
+    use crate::HarnessProfile::{Guided, Minimal};
+    use crate::workflow::Workflow::{Code, Default};
+    for (workflow, profile, query) in [(Default, Guided, false), (Code, Guided, true), (Code, Minimal, false)] {
+        session.workflow = workflow;
+        session.set_harness_profile_explicit(profile);
+        let tool = session.allowed_builtin_tools_pool().into_iter().find(|t| t.name()=="analyze").unwrap();
+        assert_eq!(tool.parameters()["properties"]["query"].is_object(), query);
+        assert_eq!(session.system_prompt.contains("with `query`"), query && session.tools.iter().any(|t| t.name()=="analyze"));
+    }
+}
+
+#[test]
 fn test_sync_mcp_tools_preserves_catalog_handle() {
     let temp_dir =
         std::env::temp_dir().join(format!("agent_session_sync_{}", uuid::Uuid::now_v7()));

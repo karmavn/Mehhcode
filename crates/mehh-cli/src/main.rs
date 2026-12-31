@@ -141,6 +141,7 @@ pub(crate) fn configure_cli_subagent(
         && child_include.is_none()
     {
         let mut child_opts = agent_session.tool_runtime_options();
+        child_opts.shell_jobs = None;
         child_opts.spill_registry = None;
         child_opts.spill_hint = mehh_tools::SpillAccessHint::Disabled;
         for tool in mehh_tools::select_coding_tools_with_options(
@@ -815,9 +816,7 @@ async fn run_async_cli(
         };
         let value = bench_summary::build_summary(
             &args,
-            &boot.session.model,
-            &boot.session.settings,
-            boot.session.session_policy().profile,
+            &boot.session,
             ledger,
             exit_status,
             started_at,
@@ -927,6 +926,7 @@ mod tests {
 
     fn make_session_summary(id: &str, path: &str) -> SessionSummary {
         SessionSummary {
+            assistant_cost_micros: None,
             path: PathBuf::from(path),
             id: id.to_string(),
             timestamp: "2026-01-01T00:00:00.000Z".to_string(),
@@ -2135,6 +2135,7 @@ mod tests {
 
         let sessions = vec![
             SessionSummary {
+                assistant_cost_micros: None,
                 id: "alpha-1234".to_string(),
                 path: PathBuf::from("alpha-1234.jsonl"),
                 timestamp: "2026-12-12T00:00:00Z".to_string(),
@@ -2144,6 +2145,7 @@ mod tests {
                 first_prompt: None,
             },
             SessionSummary {
+                assistant_cost_micros: None,
                 id: "beta-9999".to_string(),
                 path: PathBuf::from("beta-9999.jsonl"),
                 timestamp: "2026-12-12T01:00:00Z".to_string(),
@@ -2308,9 +2310,7 @@ mod tests {
 
         let row = bench_summary::build_summary(
             &args,
-            &session.model,
-            &session.settings,
-            session.session_policy().profile,
+            &session,
             &ledger,
             0,
             std::time::Instant::now(),
@@ -2324,6 +2324,23 @@ mod tests {
         assert_eq!(parsed["effective_harness_profile"], "guided");
         assert_eq!(parsed["semantic_loop_events"], 0);
         assert!(parsed["solved"].is_null());
+        assert!(parsed.get("workflow").is_none());
+        let mut args = args;
+        args.workflow = Some("default".into());
+        let marked = bench_summary::build_summary(
+            &args,
+            &session,
+            &ledger,
+            0,
+            std::time::Instant::now(),
+        );
+        assert_eq!(marked["workflow"]["name"], "default");
+        assert!(marked["workflow"]["config_digest"].is_string());
+        assert_eq!(marked["workflow"]["extra_calls"], 0);
+        assert_eq!(
+            marked["workflow"]["unpriced_calls"],
+            ledger.cost_snapshot().unpriced_calls
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2343,7 +2360,7 @@ mod tests {
         let ledger = Arc::new(mehh_coding_agent::usage_ledger::SessionUsageLedger::new());
         let model = mehh_ai::faux_model();
         let settings = Settings::default();
-        let cancelled = bench_summary::build_summary(
+        let cancelled = bench_summary::base_summary(
             &args,
             &model,
             &settings,
@@ -2361,21 +2378,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn dc_summary_incomplete_retry() {
+    #[tokio::test]
+    async fn dc_summary_incomplete_retry() {
+        use mehh_ai::LlmProvider;
+        use mehh_coding_agent::usage_ledger::{CallKind, UsageMeterProvider};
         let args = CliArgs::try_parse_from(["mehh", "--provider", "faux"]).unwrap();
         let ledger = Arc::new(mehh_coding_agent::usage_ledger::SessionUsageLedger::new());
-        let mut usage = mehh_ai::Usage::default();
-        usage.cost.total = 0.25;
-        // First Done missing usage, then retry Done complete.
+        // The first attempt has no usage. The retry has a known input rate.
         ledger.begin_call();
-        ledger.record_terminal(mehh_coding_agent::usage_ledger::CallKind::Main, &mehh_ai::Usage::default(), false);
-        ledger.begin_call();
-        ledger.record_terminal(mehh_coding_agent::usage_ledger::CallKind::Main, &usage, true);
-
-        let model = mehh_ai::faux_model();
+        ledger.record_terminal(CallKind::Main, &mehh_ai::Usage::default(), false);
+        let mut model = mehh_ai::faux_model();
+        model.cost.input = 25_000.0;
+        let mut reply = mehh_ai::faux_assistant_message("ok");
+        reply.usage.input = 10;
+        reply.usage.total_tokens = 10;
+        let provider = UsageMeterProvider::new(
+            Arc::new(mehh_ai::FauxProvider::with_responses(vec![reply])),
+            Arc::clone(&ledger),
+            CallKind::Main,
+        );
+        let context = mehh_ai::Context { system_prompt: None, messages: vec![], tools: None };
+        provider.stream(&model, &context, &Default::default(), Default::default())
+            .collect_final_message().await.unwrap();
         let settings = Settings::default();
-        let row = bench_summary::build_summary(
+        let row = bench_summary::base_summary(
             &args,
             &model,
             &settings,
@@ -2385,7 +2411,8 @@ mod tests {
             std::time::Instant::now(),
         );
         assert_eq!(row["incomplete_calls"], 1);
-        assert!(row["usage"]["main"]["cost_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(row["usage"]["main"]["cost_usd"], 0.25);
+        assert_eq!(ledger.cost_snapshot().unpriced_calls, 1);
     }
 
     #[test]
@@ -2422,7 +2449,7 @@ mod tests {
         let settings = Settings::default();
         for (raw, expected) in [("abc", 0), ("0", 0), ("-1", 0), ("3", 3), ("", 1)] {
             std::env::set_var("MEHH_BENCH_TRIAL", raw);
-            let row = bench_summary::build_summary(
+            let row = bench_summary::base_summary(
                 &args,
                 &model,
                 &settings,

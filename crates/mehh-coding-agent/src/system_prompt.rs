@@ -195,6 +195,7 @@ fn build_system_prompt_with_context_slice(
     skills: &[Skill],
     date: &str,
     harness_profile: crate::settings::HarnessProfile,
+    code_guidance: bool,
 ) -> String {
     let mut sections = Vec::new();
 
@@ -244,7 +245,7 @@ fn build_system_prompt_with_context_slice(
     }
     if tool_names.contains(&"analyze") {
         if harness_profile == crate::settings::HarnessProfile::Guided
-            && mehh_tools::analyze::repo_map_query_enabled()
+                && (code_guidance || mehh_tools::analyze::repo_map_query_enabled())
         {
             rules.push(
                 "Prefer `analyze` (`repo_map` with `query`, `symbols`, or `focus`) to locate relevant modules or inspect symbol definitions before reading entire large files",
@@ -255,7 +256,13 @@ fn build_system_prompt_with_context_slice(
             );
         }
     }
-    match (has_web_search, has_web_fetch, has_web_research) {
+        if code_guidance {
+            if ["analyze", "grep", "read"].iter().all(|t| tool_names.contains(t)) {
+                rules.push("For multi-file changes locate definitions, grep callers and tests, read each relevant site and list scope and acceptance checks");
+            }
+            rules.push("When debugging, start with the smallest failing case and record rejected hypotheses");
+        }
+        match (has_web_search, has_web_fetch, has_web_research) {
         (true, true, true) => rules.push(
             "You have live internet access via web_search, web_fetch, and web_research. Do not claim you lack internet access; use web_search for quick external queries, web_fetch for URLs, and web_research when several sources must be compared or verified.",
         ),
@@ -399,6 +406,7 @@ fn build_system_prompt_inner(
         skills,
         &date,
         crate::settings::HarnessProfile::Auto,
+        false,
     )
 }
 
@@ -413,6 +421,7 @@ pub(crate) fn build_system_prompt_with_profile(
     context_files: &[(PathBuf, String)],
     date: &str,
     harness_profile: crate::settings::HarnessProfile,
+    code_guidance: bool,
 ) -> String {
     build_system_prompt_with_context_slice(
         cwd,
@@ -423,6 +432,7 @@ pub(crate) fn build_system_prompt_with_profile(
         skills,
         date,
         harness_profile,
+        code_guidance,
     )
 }
 
@@ -486,6 +496,7 @@ pub(crate) fn build_system_prompt_with_skills_and_preloaded_context_and_date(
         skills,
         date,
         crate::settings::HarnessProfile::Auto,
+        false,
     )
 }
 
@@ -838,6 +849,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Minimal,
+            false,
         );
         let auto = build_system_prompt_with_profile(
             Path::new("/tmp/ws"),
@@ -848,6 +860,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Auto,
+            false,
         );
         let guided = build_system_prompt_with_profile(
             Path::new("/tmp/ws"),
@@ -858,6 +871,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Guided,
+            false,
         );
 
         assert!(minimal.contains("600000ms"), "{minimal}");
@@ -881,6 +895,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Minimal,
+            false,
         );
         let runtime = minimal
             .split("<project_context>")
@@ -913,6 +928,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Minimal,
+            false,
         );
         assert!(!bash_only.to_lowercase().contains("grep"), "{bash_only}");
         assert!(!bash_only.to_lowercase().contains("read"), "{bash_only}");
@@ -932,6 +948,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Minimal,
+            false,
         );
         assert!(
             with_search.contains("Additional tools may be available."),
@@ -953,6 +970,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Guided,
+            false,
         );
         let guided_without_analyze = build_system_prompt_with_profile(
             Path::new("/tmp/ws"),
@@ -963,6 +981,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Guided,
+            false,
         );
         assert!(!guided_without_analyze.contains("with `query`"));
         let minimal_with_analyze = build_system_prompt_with_profile(
@@ -974,6 +993,7 @@ mod tests {
             &[],
             "2026-01-01",
             crate::settings::HarnessProfile::Minimal,
+            false,
         );
         assert!(!minimal_with_analyze.contains("with `query`"));
         if mehh_tools::analyze::repo_map_query_enabled() {

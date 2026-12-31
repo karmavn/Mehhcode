@@ -49,6 +49,7 @@ impl CrosstermTerminal {
                 crossterm::terminal::EnterAlternateScreen,
                 crossterm::cursor::Hide,
                 crossterm::event::EnableBracketedPaste,
+                crossterm::event::EnableFocusChange,
                 crossterm::event::EnableMouseCapture
             )?;
             let is_dumb = std::env::var("TERM")
@@ -96,6 +97,7 @@ impl Drop for CrosstermTerminal {
                     std::io::stdout(),
                     crossterm::event::DisableMouseCapture,
                     crossterm::event::DisableBracketedPaste,
+                    crossterm::event::DisableFocusChange,
                     crossterm::cursor::Show,
                     crossterm::terminal::LeaveAlternateScreen
                 );
@@ -203,12 +205,12 @@ pub fn composite_tui_line(
     };
 
     let mut res = String::with_capacity(
-        before.len() + before_pad + 4 + overlay_slice.len() + overlay_pad + 4 + after.len(),
+        before.len() + before_pad + overlay_slice.len() + overlay_pad + 4 + after.len(),
     );
     res.push_str(&before);
     res.extend(std::iter::repeat_n(' ', before_pad));
-    res.push_str("\x1b[0m");
     res.push_str(&overlay_slice);
+    crate::ansi::close_trailing_hyperlink(&overlay_slice, &mut res);
     res.extend(std::iter::repeat_n(' ', overlay_pad));
     res.push_str("\x1b[0m");
     res.push_str(&after);
@@ -230,13 +232,7 @@ fn find_last_visible_grapheme(prefix: &str) -> Option<(usize, usize, bool)> {
                 continue;
             }
         }
-        let mut chunk_end = i;
-        while chunk_end < bytes.len() {
-            if bytes[chunk_end] == 0x1b && ansi_code_len(prefix, chunk_end) > 0 {
-                break;
-            }
-            chunk_end += 1;
-        }
+        let chunk_end = crate::ansi::next_ansi_pos(prefix, i);
         for (rel_s, g) in prefix[i..chunk_end].grapheme_indices(true) {
             if visible_width(g) > 0 {
                 last = Some((i + rel_s, i + rel_s + g.len(), tracker.inverse));
@@ -262,13 +258,7 @@ fn byte_pos_for_col(line: &str, target_col: usize) -> usize {
                 continue;
             }
         }
-        let mut chunk_end = i;
-        while chunk_end < bytes.len() {
-            if bytes[chunk_end] == 0x1b && ansi_code_len(line, chunk_end) > 0 {
-                break;
-            }
-            chunk_end += 1;
-        }
+        let chunk_end = crate::ansi::next_ansi_pos(line, i);
         for (rel_s, g) in line[i..chunk_end].grapheme_indices(true) {
             let w = visible_width(g);
             if w > 0 && col + w > target_col {
@@ -391,8 +381,32 @@ impl TuiRenderer {
                     }
                     let style = &line[byte_pos..style_end];
                     let rest = &line[style_end..];
-                    let grapheme = rest.graphemes(true).next().unwrap_or("");
-                    if grapheme.is_empty() && visible_width(line) >= width {
+                    let mut zw_len = 0usize;
+                    let mut target_g = "";
+                    while zw_len < rest.len() {
+                        if rest.as_bytes()[zw_len] == 0x1b {
+                            let code_len = ansi_code_len(rest, zw_len);
+                            if code_len > 0 {
+                                zw_len += code_len;
+                                continue;
+                            }
+                        }
+                        let chunk_end = crate::ansi::next_ansi_pos(rest, zw_len);
+                        let mut found = false;
+                        for (rel_s, g) in rest[zw_len..chunk_end].grapheme_indices(true) {
+                            if visible_width(g) > 0 {
+                                zw_len += rel_s;
+                                target_g = g;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if found {
+                            break;
+                        }
+                        zw_len = chunk_end;
+                    }
+                    if target_g.is_empty() && visible_width(line) >= width {
                         // Line is already full-width with cursor at EOL: invert the last visible grapheme
                         // instead of appending an extra space that would overflow `width`.
                         if let Some((last_idx, last_end, is_inverse)) =
@@ -413,17 +427,19 @@ impl TuiRenderer {
                         }
                     } else {
                         let mut tracker = AnsiCodeTracker::default();
-                        process_ansi_in_str(&line[..style_end], &mut tracker);
+                        process_ansi_in_str(&line[..style_end + zw_len], &mut tracker);
                         let (on_inv, off_inv) = if tracker.inverse {
                             ("\x1b[27m", "\x1b[7m")
                         } else {
                             ("\x1b[7m", "\x1b[27m")
                         };
-                        let after = &rest[grapheme.len()..];
-                        let cursor_char = if grapheme.is_empty() { " " } else { grapheme };
+                        let zw_prefix = &rest[..zw_len];
+                        let after = &rest[zw_len + target_g.len()..];
+                        let cursor_char = if target_g.is_empty() { " " } else { target_g };
                         let mut rebuilt = String::with_capacity(line.len() + 12);
                         rebuilt.push_str(&line[..byte_pos]);
                         rebuilt.push_str(style);
+                        rebuilt.push_str(zw_prefix);
                         rebuilt.push_str(on_inv);
                         rebuilt.push_str(cursor_char);
                         rebuilt.push_str(off_inv);
@@ -448,13 +464,17 @@ impl TuiRenderer {
         out.reserve(needed);
         out.push_str("\x1b[?2026h"); // Synchronized output begin
         let mut hid_cursor_during_frame = false;
+        let hw_cursor_visible = self.hardware_cursor_visible;
+        let mut hide_cursor = |buf: &mut String| {
+            if hw_cursor_visible && !hid_cursor_during_frame {
+                buf.push_str("\x1b[?25l");
+                hid_cursor_during_frame = true;
+            }
+        };
         let mut wrote_diff = full_redraw || has_shrunk;
 
         if full_redraw {
-            if self.hardware_cursor_visible {
-                out.push_str("\x1b[?25l");
-                hid_cursor_during_frame = true;
-            }
+            hide_cursor(&mut out);
             out.push_str("\x1b[H\r");
             for (i, line) in lines.iter().enumerate() {
                 if i > 0 {
@@ -462,34 +482,26 @@ impl TuiRenderer {
                 }
                 out.push_str("\x1b[0m\x1b[2K");
                 out.push_str(line);
+                crate::ansi::close_trailing_hyperlink(line, &mut out);
                 out.push_str("\x1b[0m");
             }
             if lines.len() < rows as usize {
                 let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[J", lines.len() + 1);
             }
         } else {
-            let max_len = lines.len().max(self.previous_lines.len());
-            for i in 0..max_len {
+            for (i, line) in lines.iter().enumerate() {
                 let old_l = self.previous_lines.get(i).map(|s| s.as_str()).unwrap_or("");
-                let new_l = lines.get(i).map(|s| s.as_str()).unwrap_or("");
-                if old_l != new_l {
-                    if let Some(line) = lines.get(i) {
-                        if self.hardware_cursor_visible && !hid_cursor_during_frame {
-                            out.push_str("\x1b[?25l");
-                            hid_cursor_during_frame = true;
-                        }
-                        let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[2K", i + 1);
-                        out.push_str(line);
-                        out.push_str("\x1b[0m");
-                        wrote_diff = true;
-                    }
+                if old_l != line.as_str() {
+                    hide_cursor(&mut out);
+                    let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[2K", i + 1);
+                    out.push_str(line);
+                    crate::ansi::close_trailing_hyperlink(line, &mut out);
+                    out.push_str("\x1b[0m");
+                    wrote_diff = true;
                 }
             }
             if has_shrunk && lines.len() < rows as usize {
-                if self.hardware_cursor_visible && !hid_cursor_during_frame {
-                    out.push_str("\x1b[?25l");
-                    hid_cursor_during_frame = true;
-                }
+                hide_cursor(&mut out);
                 let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[J", lines.len() + 1);
             }
         }
@@ -498,39 +510,26 @@ impl TuiRenderer {
         // or when no cursor marker exists).
         let mut next_cursor_visible = self.hardware_cursor_visible;
         let next_cursor_pos;
-        if show_hardware_cursor {
-            if let Some((target_row, target_col)) = cursor_pos {
-                let target_row = target_row
-                    .min(height.saturating_sub(1))
-                    .min(lines.len().saturating_sub(1));
-                let target_col = target_col.min(width.saturating_sub(1));
-                next_cursor_pos = Some((target_row, target_col));
-                if full_redraw
-                    || wrote_diff
-                    || hid_cursor_during_frame
-                    || !self.hardware_cursor_visible
-                    || self.previous_cursor_pos != next_cursor_pos
-                {
-                    let _ = write!(out, "\x1b[{};{}H\x1b[?25h", target_row + 1, target_col + 1);
-                    wrote_diff = true;
-                }
-                next_cursor_visible = true;
-            } else {
-                next_cursor_pos = None;
-                if self.hardware_cursor_visible {
-                    if !hid_cursor_during_frame {
-                        out.push_str("\x1b[?25l");
-                    }
-                    next_cursor_visible = false;
-                    wrote_diff = true;
-                }
+        if let (true, Some((target_row, target_col))) = (show_hardware_cursor, cursor_pos) {
+            let target_row = target_row
+                .min(height.saturating_sub(1))
+                .min(lines.len().saturating_sub(1));
+            let target_col = target_col.min(width.saturating_sub(1));
+            next_cursor_pos = Some((target_row, target_col));
+            if full_redraw
+                || wrote_diff
+                || hid_cursor_during_frame
+                || !self.hardware_cursor_visible
+                || self.previous_cursor_pos != next_cursor_pos
+            {
+                let _ = write!(out, "\x1b[{};{}H\x1b[?25h", target_row + 1, target_col + 1);
+                wrote_diff = true;
             }
+            next_cursor_visible = true;
         } else {
             next_cursor_pos = None;
             if self.hardware_cursor_visible {
-                if !hid_cursor_during_frame {
-                    out.push_str("\x1b[?25l");
-                }
+                hide_cursor(&mut out);
                 next_cursor_visible = false;
                 wrote_diff = true;
             }
@@ -908,6 +907,54 @@ mod tests {
         let row_pos = diff_out.find("\x1b[2;1H").expect("diff row write expected");
         let show_pos = diff_out.rfind("\x1b[?25h").expect("must re-show cursor after diff");
         assert!(hide_pos < row_pos && row_pos < show_pos, "{diff_out:?}");
+    }
+
+    #[test]
+    fn composite_and_render_frame_close_open_osc8_hyperlinks() {
+        let overlay = "\x1b]8;;https://example.com\x07hi";
+        let comp = composite_tui_line("abcdef", overlay, 1, 6);
+        let osc_open = comp.find("\x1b]8;;https://example.com\x07").unwrap();
+        let osc_close = comp[osc_open..].find("\x1b]8;;\x07").unwrap() + osc_open;
+        let def_pos = comp.rfind("def").unwrap();
+        assert!(osc_close < def_pos, "OSC 8 leaked past overlay: {comp:?}");
+
+        let mut term = MockTerminal::new(10, 2);
+        let mut renderer = TuiRenderer::new();
+        renderer
+            .render_frame(&mut term, vec![overlay.to_string()], false)
+            .unwrap();
+        let out = term.full_output();
+        assert!(out.contains("\x1b]8;;\x07\x1b[0m"), "{out:?}");
+
+        // Fake cursor skips zero-width grapheme instead of wrapping it in inverse.
+        let mut zw_term = MockTerminal::new(10, 2);
+        let mut zw_renderer = TuiRenderer::new();
+        zw_renderer
+            .render_frame(
+                &mut zw_term,
+                vec![format!("a{CURSOR_MARKER}\u{200b}b")],
+                false,
+            )
+            .unwrap();
+        let zw_out = zw_term.full_output();
+        assert!(!zw_out.contains("\x1b[7m\u{200b}\x1b[27m"), "{zw_out:?}");
+        assert!(zw_out.contains("\x1b[7mb\x1b[27m"), "{zw_out:?}");
+
+        // Zero-width grapheme followed by ANSI escape must not split ESC from `[`.
+        let mut zw_ansi_term = MockTerminal::new(10, 2);
+        let mut zw_ansi_renderer = TuiRenderer::new();
+        zw_ansi_renderer
+            .render_frame(
+                &mut zw_ansi_term,
+                vec![format!("a{CURSOR_MARKER}\u{200b}\x1b[31mb\x1b[0m")],
+                false,
+            )
+            .unwrap();
+        let zw_ansi_out = zw_ansi_term.full_output();
+        assert!(
+            zw_ansi_out.contains("\u{200b}\x1b[31m\x1b[7mb\x1b[27m\x1b[0m"),
+            "ANSI split after zero-width grapheme: {zw_ansi_out:?}"
+        );
     }
 }
 

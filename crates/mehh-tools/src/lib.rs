@@ -11,6 +11,8 @@ pub mod ls;
 pub mod powershell;
 pub mod read;
 pub mod session_spill;
+pub use shell_jobs::{ActiveShell, ShellJobs};
+mod shell_jobs;
 pub mod undo_edit;
 pub mod web;
 pub mod write;
@@ -81,12 +83,14 @@ pub type SharedSandboxConfig = Arc<RwLock<mehh_sandbox::SandboxConfig>>;
 
 #[derive(Clone)]
 pub struct ToolRuntimeOptions {
+    pub repo_map_query: bool,
     pub web: WebConfig,
     pub undo_store: Arc<EditUndoStore>,
     pub path_policy: crate::core::context::PathPolicy,
     pub sandbox_config: SharedSandboxConfig,
     pub sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
     pub proxy_pool: Arc<mehh_sandbox::ProxyPool>,
+    pub shell_jobs: Option<Arc<ShellJobs>>,
     pub spill_registry: Option<Arc<SessionSpillRegistry>>,
     pub spill_hint: SpillAccessHint,
 }
@@ -94,12 +98,14 @@ pub struct ToolRuntimeOptions {
 impl Default for ToolRuntimeOptions {
     fn default() -> Self {
         Self {
+            repo_map_query: analyze::repo_map_query_enabled(),
             web: WebConfig::default(),
             undo_store: Arc::new(EditUndoStore::new()),
             path_policy: crate::core::context::PathPolicy::Unrestricted,
             sandbox_config: Arc::new(RwLock::new(mehh_sandbox::SandboxConfig::default())),
             sandbox_explicit_network_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
+            shell_jobs: None,
             spill_registry: None,
             spill_hint: SpillAccessHint::Disabled,
         }
@@ -175,12 +181,14 @@ pub fn select_coding_tools_with_options(
     options: ToolRuntimeOptions,
 ) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
     let ToolRuntimeOptions {
+        repo_map_query,
         mut web,
         undo_store,
         path_policy,
         sandbox_config,
         sandbox_explicit_network_off,
         proxy_pool,
+        shell_jobs,
         spill_registry,
         spill_hint,
     } = options;
@@ -270,6 +278,7 @@ pub fn select_coding_tools_with_options(
             .with_sandbox_config(sandbox_config.clone())
             .with_proxy_pool(Arc::clone(&proxy_pool))
             .with_spill_hint(spill_hint);
+        tool.shell_jobs = shell_jobs.clone();
         if let Some(ref reg) = spill_registry {
             tool = tool.with_spill_registry(Arc::clone(reg));
         }
@@ -302,6 +311,7 @@ pub fn select_coding_tools_with_options(
             .with_sandbox_config(sandbox_config.clone())
             .with_proxy_pool(Arc::clone(&proxy_pool))
             .with_spill_hint(spill_hint);
+        tool.shell_jobs = shell_jobs.clone();
         if let Some(ref reg) = spill_registry {
             tool = tool.with_spill_registry(Arc::clone(reg));
         }
@@ -309,7 +319,7 @@ pub fn select_coding_tools_with_options(
     }
     if wants("analyze") {
         selected.push(Arc::new(
-            AnalyzeTool::new(cwd)
+            AnalyzeTool { repo_map_query, ..AnalyzeTool::new(cwd) }
                 .with_path_policy(path_policy)
                 .with_sandbox_config(sandbox_config.clone()),
         ));
@@ -1169,8 +1179,10 @@ mod tests {
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
                 proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
+                shell_jobs: None,
                 spill_registry: None,
                 spill_hint: SpillAccessHint::Disabled,
+                repo_map_query: false,
             },
         )
         .unwrap();
@@ -1188,8 +1200,10 @@ mod tests {
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
                 proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
+                shell_jobs: None,
                 spill_registry: None,
                 spill_hint: SpillAccessHint::Disabled,
+                repo_map_query: false,
             },
         )
         .unwrap();

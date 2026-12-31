@@ -162,8 +162,8 @@ pub struct AgentLoopConfig {
     pub cached_tool_defs: Option<Arc<[ToolDefinition]>>,
     pub dynamic_tools: Option<DynamicToolsList>,
     pub max_turns: Option<usize>,
-    pub steering_queue: Arc<Mutex<VecDeque<Message>>>,
-    pub follow_up_queue: Arc<Mutex<VecDeque<Message>>>,
+    pub steering_queue: Arc<Mutex<MessageQueue>>,
+    pub follow_up_queue: Arc<Mutex<MessageQueue>>,
     pub steering_mode: QueueMode,
     pub follow_up_mode: QueueMode,
     pub before_tool_call: Option<BeforeToolCallHook>,
@@ -188,8 +188,8 @@ impl AgentLoopConfig {
             cached_tool_defs: None,
             dynamic_tools: None,
             max_turns: Some(DEFAULT_MAX_AGENT_TURNS),
-            steering_queue: Arc::new(Mutex::new(VecDeque::new())),
-            follow_up_queue: Arc::new(Mutex::new(VecDeque::new())),
+            steering_queue: Arc::new(Mutex::new(MessageQueue::default())),
+            follow_up_queue: Arc::new(Mutex::new(MessageQueue::default())),
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
             before_tool_call: None,
@@ -222,33 +222,67 @@ fn resolve_tools(config: &AgentLoopConfig) -> Vec<Arc<dyn AgentTool>> {
     tools
 }
 
-fn drain_queue(queue: &Mutex<VecDeque<Message>>, mode: QueueMode) -> Vec<Message> {
+#[derive(Clone, Debug)]
+pub struct QueuedMessage {
+    pub id: u64,
+    pub message: Message,
+    pub label: String,
+    pub attachments: usize,
+}
+
+#[derive(Default, Debug)]
+pub struct MessageQueue(VecDeque<QueuedMessage>);
+
+impl MessageQueue {
+    pub fn push_back(&mut self, message: Message) {
+        self.enqueue(message, String::new(), 0);
+    }
+
+    pub fn enqueue(&mut self, message: Message, label: String, attachments: usize) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.push_back(QueuedMessage { id, message, label, attachments });
+    }
+
+    pub fn cancel(&mut self, id: u64) -> bool {
+        self.0.iter().position(|m| m.id == id).and_then(|i| self.0.remove(i)).is_some()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &QueuedMessage> { self.0.iter() }
+    pub fn iter(&self) -> impl Iterator<Item = &Message> { self.0.iter().map(|m| &m.message) }
+    pub fn pop_back(&mut self) -> Option<Message> { self.0.pop_back().map(|m| m.message) }
+    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn len(&self) -> usize { self.0.len() }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+}
+
+fn drain_queue(queue: &Mutex<MessageQueue>, mode: QueueMode) -> Vec<QueuedMessage> {
     let mut q = mehh_ai::lock_recover(queue);
     match mode {
-        QueueMode::All => q.drain(..).collect(),
-        QueueMode::OneAtATime => q.pop_front().into_iter().collect(),
+        QueueMode::All => q.0.drain(..).collect(),
+        QueueMode::OneAtATime => q.0.pop_front().into_iter().collect(),
     }
 }
 
 #[derive(Clone)]
 enum PendingSource {
-    Steering,
-    FollowUp,
+    Steering(u64, String, usize),
+    FollowUp(u64, String, usize),
     HarnessGate(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>),
 }
 
 fn restore_pending_messages(
     pending_messages: &mut Vec<(PendingSource, Message)>,
-    steering_queue: &Mutex<VecDeque<Message>>,
-    follow_up_queue: &Mutex<VecDeque<Message>>,
+    steering_queue: &Mutex<MessageQueue>,
+    follow_up_queue: &Mutex<MessageQueue>,
 ) {
     for (source, msg) in pending_messages.drain(..).rev() {
-        let queue = match source {
-            PendingSource::Steering => steering_queue,
-            PendingSource::FollowUp => follow_up_queue,
+        let (queue, id, label, attachments) = match source {
+            PendingSource::Steering(id, label, attachments) => (steering_queue, id, label, attachments),
+            PendingSource::FollowUp(id, label, attachments) => (follow_up_queue, id, label, attachments),
             PendingSource::HarnessGate(_) => continue,
         };
-        mehh_ai::lock_recover(queue).push_front(msg);
+        mehh_ai::lock_recover(queue).0.push_front(QueuedMessage { id, message: msg, label, attachments });
     }
 }
 
@@ -400,7 +434,7 @@ pub async fn run_agent_loop(
     let mut pending_messages: Vec<(PendingSource, Message)> =
         drain_queue(&config.steering_queue, config.steering_mode)
             .into_iter()
-            .map(|m| (PendingSource::Steering, m))
+            .map(|m| (PendingSource::Steering(m.id, m.label, m.attachments), m.message))
             .collect();
     let mut last_completed_turn: Option<crate::types::AgentTurnContext> = None;
     let mut consecutive_truncated_turns: usize = 0;
@@ -467,7 +501,7 @@ pub async fn run_agent_loop(
                     pending_messages.extend(
                         extra_steering
                             .into_iter()
-                            .map(|m| (PendingSource::Steering, m)),
+                            .map(|m| (PendingSource::Steering(m.id, m.label, m.attachments), m.message)),
                     );
                 }
             }
@@ -476,10 +510,10 @@ pub async fn run_agent_loop(
             // queued with user input, even in OneAtATime mode.
             if matches!(pending_messages.first(), Some((PendingSource::HarnessGate(_), _))) {
                 let steering = drain_queue(&config.steering_queue, config.steering_mode);
-                pending_messages.extend(steering.into_iter().map(|m| (PendingSource::Steering, m)));
+                pending_messages.extend(steering.into_iter().map(|m| (PendingSource::Steering(m.id, m.label, m.attachments), m.message)));
                 if pending_messages.len() == 1 {
                     let follow = drain_queue(&config.follow_up_queue, config.follow_up_mode);
-                    pending_messages.extend(follow.into_iter().map(|m| (PendingSource::FollowUp, m)));
+                    pending_messages.extend(follow.into_iter().map(|m| (PendingSource::FollowUp(m.id, m.label, m.attachments), m.message)));
                 }
                 if pending_messages.len() > 1 {
                     pending_messages.remove(0);
@@ -498,7 +532,7 @@ pub async fn run_agent_loop(
                             pending_gate_consumed = consumed.clone();
                             true
                         }
-                        PendingSource::Steering | PendingSource::FollowUp => false,
+                        PendingSource::Steering(..) | PendingSource::FollowUp(..) => false,
                     };
                     drained_emit_messages.push(msg.clone());
                     push_msg(msgs_mut, msg.clone());
@@ -830,7 +864,7 @@ pub async fn run_agent_loop(
 
             pending_messages = drain_queue(&config.steering_queue, config.steering_mode)
                 .into_iter()
-                .map(|m| (PendingSource::Steering, m))
+                .map(|m| (PendingSource::Steering(m.id, m.label, m.attachments), m.message))
                 .collect();
 
             if let Some(msg) = injection {
@@ -846,12 +880,12 @@ pub async fn run_agent_loop(
             }
         }
 
-        let follow_up_messages: Vec<Message> = drain_queue(&config.follow_up_queue, config.follow_up_mode);
+        let follow_up_messages: Vec<QueuedMessage> = drain_queue(&config.follow_up_queue, config.follow_up_mode);
 
         if !follow_up_messages.is_empty() {
             pending_messages = follow_up_messages
                 .into_iter()
-                .map(|m| (PendingSource::FollowUp, m))
+                .map(|m| (PendingSource::FollowUp(m.id, m.label, m.attachments), m.message))
                 .collect();
             if config.cancel.is_cancelled() {
                 break 'outer;

@@ -415,9 +415,56 @@ pub(crate) async fn bootstrap_session(
     model_registry: &ModelRegistry,
     is_interactive: bool,
 ) -> anyhow::Result<BootstrappedSession> {
-    let (trusted, settings, cli_sandbox_overrides, cli_session_overrides, settings_load_meta) =
+    let (trusted, mut settings, cli_sandbox_overrides, mut cli_session_overrides, settings_load_meta) =
         resolve_trust_and_settings_with_meta(args, &cwd, is_interactive)?;
+    use mehh_coding_agent::workflow::{resolve_workflow, Workflow};
+    let name = args.workflow.as_deref().unwrap_or("default");
+    let global = &settings_load_meta.global;
+    let workflow = resolve_workflow(name, global).map_err(anyhow::Error::msg)?;
+    if args.survey && workflow.base != Workflow::Deep {
+        anyhow::bail!("--survey requires a deep workflow");
+    }
+    if name != "default" {
+        settings.default_model = global.default_model.clone();
+        settings.default_provider = global.default_provider.clone();
+        settings.worker_model = args.worker_model.clone().or_else(|| workflow.worker.clone()).or_else(|| global.worker_model.clone());
+        if let Some(lead) = &workflow.lead {
+            if args.model.is_some() != args.provider.is_some() {
+                anyhow::bail!("Specify both --provider and --model when overriding workflow lead");
+            }
+            if args.model.is_none() && args.provider.is_none() {
+                let (provider, id) = lead.split_once('/').ok_or_else(|| anyhow::anyhow!("Expected provider/model for workflow lead"))?;
+                let lead = model_registry.resolve_exact(provider, id).ok_or_else(|| anyhow::anyhow!("Unknown workflow lead"))?;
+                settings.default_model = Some(lead.id);
+                settings.default_provider = Some(lead.provider);
+            }
+        }
+        if workflow.base == Workflow::Economy {
+            settings.worker_model = None;
+        }
+        if matches!(workflow.base, Workflow::Adaptive | Workflow::Deep) {
+            settings.lead_turns = Some(usize::MAX);
+            cli_session_overrides.lead_turns = settings.lead_turns;
+        }
+    }
     let (model, provider) = resolve_startup_model_and_provider(args, &settings, model_registry)?;
+    if name != "default" {
+        if let Some(worker) = settings.worker_model.as_deref() {
+            let (provider, id) = worker.split_once('/').unwrap_or((&model.provider, worker));
+            let target = model_registry.resolve_exact(provider, id).ok_or_else(|| anyhow::anyhow!("Unknown workflow worker"))?;
+            if !mehh_coding_agent::workflow::provider_pair_allowed(
+                &model.provider,
+                &target.provider,
+                &workflow.allowed_provider_pairs,
+            ) {
+                settings.worker_model = None;
+                eprintln!("Worker disabled because this workflow does not allow that provider pair");
+            } else {
+                settings.worker_model = Some(format!("{}/{}", target.provider, target.id));
+            }
+        }
+        cli_session_overrides.worker_model = settings.worker_model.clone();
+    }
     let session_mgr = resolve_session_manager(args, &cwd)?;
 
     let skip_default_tools = args.no_tools
@@ -431,6 +478,8 @@ pub(crate) async fn bootstrap_session(
             .and_then(|wm| AgentSession::resolve_worker_model_from_registry(wm, model_registry)),
     );
     let init_opts = mehh_coding_agent::SessionInitOptions {
+        workflow: workflow.base,
+        disable_shell_jobs: !is_interactive,
         skip_default_tools,
         skip_skills: args.no_skills,
         skip_prompt_templates: args.no_prompt_templates,
@@ -450,10 +499,20 @@ pub(crate) async fn bootstrap_session(
         init_opts,
     );
     agent_session.set_cli_sandbox_overrides(cli_sandbox_overrides);
+    if name != "default" {
+        agent_session.configure_named_workflow(name, workflow);
+        agent_session.survey = args.survey;
+    }
     agent_session.set_cli_session_overrides(cli_session_overrides);
     agent_session.set_settings_load_meta(settings_load_meta, Some(model_registry));
-    let (bench_ledger, bench_started_at) = if !is_interactive && args.bench_summary.is_some() {
-        (Some(agent_session.enable_bench_meter()), Some(std::time::Instant::now()))
+    let (bench_ledger, bench_started_at) = if is_interactive || args.bench_summary.is_some() {
+        let ledger = agent_session.enable_bench_meter();
+        ledger.set_prices(model_registry);
+        if is_interactive {
+            (None, None)
+        } else {
+            (Some(ledger), Some(std::time::Instant::now()))
+        }
     } else {
         (None, None)
     };
@@ -755,6 +814,7 @@ pub(crate) mod tests {
             .unwrap();
 
             assert!(boot.mcp_manager.is_none());
+            assert_eq!(boot.session.tool_runtime_options().shell_jobs.is_some(), is_interactive, "{mode_flag}");
             assert_eq!(
                 boot.session.inspection_manager.mode().await,
                 mehh_coding_agent::PermissionMode::Chat
@@ -837,6 +897,37 @@ pub(crate) mod tests {
         let report = boot.session.undo_last_edit(false).await.unwrap();
         assert_eq!(report.files_reverted.len(), 1);
         assert!(!env.cwd.join("cli_added.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn workflow_reload_can_only_narrow_the_original_preset() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("workflow_reload", None);
+        let dir = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".mehh/agent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |tools: &[&str], seconds: u64| {
+            let config = serde_json::json!({"workflows":{"local":{
+                "base":"adaptive", "allowedTools":tools, "timeoutSeconds":seconds
+            }}});
+            std::fs::write(dir.join("settings.json"), config.to_string()).unwrap();
+        };
+        save(&["read", "grep"], 20);
+        let args = CliArgs::try_parse_from([
+            "mehh", "--trust", "--provider", "faux", "--no-mcp", "--no-session",
+            "--workflow", "local",
+        ]).unwrap();
+        let registry = ModelRegistry::builtin_only();
+        let mut boot = bootstrap_session(&args, CliMode::Text, None, env.cwd.clone(), &registry, false)
+            .await.unwrap();
+        assert!(boot.session.tools().iter().any(|t| t.name() == "read"));
+        save(&["grep", "edit"], 10);
+        boot.session.reload().unwrap();
+        save(&["read", "grep", "edit"], 30);
+        boot.session.reload_async().await.unwrap();
+        let cfg = boot.session.workflow_config().unwrap();
+        assert!(!cfg.allows("read") && !cfg.allows("edit") && cfg.allows("grep"));
+        assert_eq!(cfg.timeout_seconds, Some(10));
+        assert!(boot.session.tools().iter().all(|t| t.name() == "grep"));
     }
 
     #[tokio::test]

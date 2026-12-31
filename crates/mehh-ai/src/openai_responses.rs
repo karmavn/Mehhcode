@@ -170,6 +170,28 @@ pub fn normalize_responses_tool_call_id(
     format!("{normalized_call_id}|{normalized_item_id}")
 }
 
+fn item_phase(item: &serde_json::Value) -> Option<&'static str> {
+    match item.get("phase")?.as_str()? {
+        "commentary" => Some("commentary"),
+        "final_answer" => Some("final_answer"),
+        _ => None,
+    }
+}
+
+fn responses_phase(signature: &str) -> Option<&'static str> {
+    if !signature.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(signature).ok()?;
+    if value.get("v")?.as_u64()? != 1
+        || value.get("id").is_some_and(|id| !id.is_string())
+        || value.as_object()?.keys().any(|k| !matches!(k.as_str(), "v" | "id" | "phase"))
+    {
+        return None;
+    }
+    item_phase(&value)
+}
+
 /// Builds the JSON request payload for OpenAI Responses API.
 pub fn build_openai_responses_request(
     model: &Model,
@@ -287,7 +309,7 @@ pub(crate) fn build_openai_responses_request_ref(
                             }
                         }
                         AssistantContentBlock::Text(tc) => {
-                            input_items.push(serde_json::json!({
+                            let mut message = serde_json::json!({
                                 "type": "message",
                                 "role": "assistant",
                                 "content": [{
@@ -295,7 +317,13 @@ pub(crate) fn build_openai_responses_request_ref(
                                     "text": sanitize_surrogates_cow(&tc.text),
                                 }],
                                 "status": "completed",
-                            }));
+                            });
+                            if is_same_provider_and_api && !is_different_model {
+                                if let Some(phase) = tc.text_signature.as_deref().and_then(responses_phase) {
+                                    message["phase"] = phase.into();
+                                }
+                            }
+                            input_items.push(message);
                         }
                         AssistantContentBlock::ToolCall(tc) => {
                             let (call_id, item_id_raw) = if let Some((c, i)) = tc.id.split_once('|') {
@@ -546,6 +574,7 @@ enum OutputSlot {
     Text {
         content_index: usize,
         id: String,
+        phase: Option<&'static str>,
     },
     ToolCall {
         content_index: usize,
@@ -832,6 +861,7 @@ impl OpenAiResponsesStreamState {
                                 OutputSlot::Text {
                                     content_index,
                                     id: item_id,
+                                    phase: item_phase(item),
                                 },
                             );
                             events.push(AssistantMessageEvent::TextStart {
@@ -1198,7 +1228,7 @@ impl OpenAiResponsesStreamState {
                     partial: self.output.clone(),
                 });
             }
-            OutputSlot::Text { content_index, id } => {
+            OutputSlot::Text { content_index, id, phase } => {
                 let mut refusal_to_mark: Option<String> = None;
                 if let Some(item_obj) = item {
                     if let Some(AssistantContentBlock::Text(tc)) =
@@ -1232,19 +1262,23 @@ impl OpenAiResponsesStreamState {
                                 refusal_to_mark = Some(refusal_parts.join(""));
                             }
                         }
-                        let effective_sig = if !id.is_empty() {
-                            Some(id)
-                        } else {
-                            item_obj
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                        };
-                        if let Some(sig) = effective_sig {
-                            tc.text_signature = Some(sig);
-                        }
                     }
+                }
+                if let Some(AssistantContentBlock::Text(tc)) = self.output.content.get_mut(content_index) {
+                    let id = if id.is_empty() {
+                        item.and_then(|v| v.get("id")?.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
+                    } else {
+                        Some(id)
+                    };
+                    tc.text_signature = if let Some(phase) = item.and_then(item_phase).or(phase) {
+                        let mut signature = serde_json::json!({"v": 1, "phase": phase});
+                        if let Some(id) = id {
+                            signature["id"] = id.into();
+                        }
+                        Some(signature.to_string())
+                    } else {
+                        id.filter(|s| responses_phase(s).is_none())
+                    };
                 }
                 if let Some(refusal_text) = refusal_to_mark {
                     if !self.output.stop_reason.is_terminal_failure() {
@@ -1587,6 +1621,100 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["name"], "factorize");
+    }
+
+    #[test]
+    fn responses_phase_replay_roundtrip() {
+        let model = test_responses_model();
+        let (tx, _rx) = create_event_stream();
+        let mut stream = OpenAiResponsesStreamState::new(&model);
+        for item in [
+            serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"a","phase":"commentary"}}),
+            serde_json::json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"b"}}),
+            serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":"checking"}),
+            serde_json::json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}}),
+            serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","phase":"unknown"}}),
+            serde_json::json!({"type":"response.output_item.added","output_index":2,"item":{"type":"reasoning","id":"rs_1"}}),
+            serde_json::json!({"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"gAAAAAB_enc","summary":[{"type":"summary_text","text":"thinking"}]}}),
+            serde_json::json!({"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read"}}),
+            serde_json::json!({"type":"response.function_call_arguments.delta","output_index":3,"delta":"{\"path\":\"a.rs\"}"}),
+            serde_json::json!({"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.rs\"}"}}),
+            serde_json::json!({"type":"response.output_item.added","output_index":4,"item":{"type":"message","id":"unclosed","phase":"commentary"}}),
+            serde_json::json!({"type":"response.output_text.delta","output_index":4,"delta":"eof"}),
+            serde_json::json!({"type":"response.output_item.done","output_index":99,"item":{"type":"message","id":"orphan","phase":"final_answer","content":[{"type":"output_text","text":"orphan"}]}}),
+            serde_json::json!({"type":"response.completed","response":{"status":"completed"}}),
+        ] {
+            stream.process_chunk(&item.to_string(), &tx);
+        }
+        let assistant = stream.finish(&tx);
+        let history = serde_json::to_string(&Message::Assistant(assistant.clone())).unwrap();
+        let mut tool_msg: Message = serde_json::from_str(&history).unwrap();
+        let mut messages = vec![tool_msg.clone()];
+        let call_id = assistant
+            .tool_calls()
+            .first()
+            .expect("function_call")
+            .id
+            .clone();
+        messages.push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: call_id,
+            tool_name: "read".into(),
+            content: vec![ToolResultContentBlock::Text(TextContent {
+                text: "ok".into(),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            timestamp: 2,
+            duration_ms: None,
+            usage: None,
+        }));
+        // Brace-prefixed legacy ID and unknown v:2 phase envelope must not replay phase.
+        if let Message::Assistant(ref mut a) = tool_msg {
+            a.content = vec![
+                AssistantContentBlock::Text(TextContent {
+                    text: "legacy".into(),
+                    text_signature: Some("{legacy-id}".into()),
+                }),
+                AssistantContentBlock::Text(TextContent {
+                    text: "v2".into(),
+                    text_signature: Some(r#"{"v":2,"id":"msg_v2","phase":"commentary"}"#.into()),
+                }),
+            ];
+            messages.push(tool_msg);
+        }
+        let context = Context {
+            system_prompt: None,
+            tools: None,
+            messages,
+        };
+        let request = |m| build_openai_responses_request(m, &context, &StreamOptions::default());
+        let req = request(&model);
+        let input = req["input"].as_array().unwrap();
+        assert_eq!(input[0]["phase"], "commentary");
+        assert_eq!(input[1]["phase"], "final_answer");
+        let reasoning = input.iter().find(|i| i["type"] == "reasoning").expect("reasoning");
+        assert_eq!(reasoning["encrypted_content"], "gAAAAAB_enc");
+        let fc = input.iter().find(|i| i["type"] == "function_call").expect("function_call");
+        let fco = input.iter().find(|i| i["type"] == "function_call_output").expect("function_call_output");
+        assert_eq!(fc["call_id"], "call_1");
+        assert_eq!(fco["call_id"], "call_1");
+        let unclosed = input.iter().find(|i| i["type"] == "message" && i["content"][0]["text"] == "eof").expect("close_slot(None)");
+        assert_eq!(unclosed["phase"], "commentary");
+        let legacy = input.iter().find(|i| i["type"] == "message" && i["content"][0]["text"] == "legacy").expect("legacy");
+        assert!(legacy.get("phase").is_none());
+        let v2 = input.iter().find(|i| i["type"] == "message" && i["content"][0]["text"] == "v2").expect("v2");
+        assert!(v2.get("phase").is_none());
+
+        let mut foreign_id = model.clone();
+        foreign_id.id.push_str("-other");
+        assert!(request(&foreign_id)["input"][0].get("phase").is_none());
+        let mut foreign_provider = model.clone();
+        foreign_provider.provider = "azure-openai".into();
+        assert!(request(&foreign_provider)["input"][0].get("phase").is_none());
+        let mut foreign_api = model.clone();
+        foreign_api.api = "openai-completions".into();
+        assert!(request(&foreign_api)["input"][0].get("phase").is_none());
     }
 
     #[test]

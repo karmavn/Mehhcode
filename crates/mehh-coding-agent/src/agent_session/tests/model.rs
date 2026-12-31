@@ -6,6 +6,39 @@ use mehh_ai::UserContent;
 use mehh_ai::UserMessage;
 
 #[test]
+fn responses_phase_session_roundtrip() {
+    let dir = crate::TempTestDir::new("responses_phase");
+    let mut session = SessionManager::in_memory(dir.path());
+    let model = mehh_ai::resolve_model("openai", Some("gpt-6.2-sol")).unwrap();
+    let mut reply = mehh_ai::faux_assistant_message("checking");
+    reply.api = model.api.clone();
+    reply.provider = model.provider.clone();
+    reply.model = model.id.clone();
+    let signature = r#"{"v":1,"id":"msg_1","phase":"commentary"}"#;
+    let mehh_ai::AssistantContentBlock::Text(block) = &mut reply.content[0] else { panic!() };
+    block.text_signature = Some(signature.into());
+    session.append_message(Message::Assistant(reply)).unwrap();
+    let path = dir.path().join("phase.jsonl");
+    session.export_jsonl(&path).unwrap();
+    let reopened = SessionManager::open_existing_file(&path, dir.path()).unwrap();
+    let messages = reopened.build_context_messages();
+    let Message::Assistant(msg) = &messages[0] else { panic!() };
+    let mehh_ai::AssistantContentBlock::Text(text) = &msg.content[0] else { panic!() };
+    assert_eq!(text.text_signature.as_deref(), Some(signature));
+    let ctx = mehh_ai::Context {
+        system_prompt: None,
+        tools: None,
+        messages,
+    };
+    let req = mehh_ai::openai_responses::build_openai_responses_request(
+        &model,
+        &ctx,
+        &mehh_ai::StreamOptions::default(),
+    );
+    assert_eq!(req["input"][0]["phase"], "commentary");
+}
+
+#[test]
 fn test_default_provider_routing() {
     let mut model = faux_model();
     model.api = "mistral-conversations".to_string();
@@ -1071,6 +1104,8 @@ fn session_init_options_pre_resolved_worker_and_deferred_system_prompt_build_onc
     let dir = crate::TempTestDir::new("sess_init_deferred");
     let worker_model = faux_model();
     let opts = SessionInitOptions {
+        workflow: Default::default(),
+        disable_shell_jobs: false,
         skip_default_tools: true,
         skip_skills: true,
         skip_prompt_templates: true,

@@ -26,9 +26,9 @@ pub use policy::{
     SandboxConfig, SandboxPolicy, SandboxStatus,
 };
 pub use prepare::{
-    build_sandbox_plan, build_sandbox_plan_for_os, is_secret_env_entry, is_secret_env_key,
-    probe_status_for_config, probe_status_for_sandbox_config, PreparedSandbox, ProxyPlanArgs,
-    SandboxCleanupGuard, SandboxError, SandboxInvocation, SandboxPlan,
+    build_sandbox_plan, build_sandbox_plan_for_os, is_public_env_template_name, is_secret_env_entry,
+    is_secret_env_key, probe_status_for_config, probe_status_for_sandbox_config, PreparedSandbox,
+    ProxyPlanArgs, SandboxCleanupGuard, SandboxError, SandboxInvocation, SandboxPlan,
 };
 pub use redact::{
     is_dangerous_wrapper_env_key, is_proxy_env_key, redact_secrets,

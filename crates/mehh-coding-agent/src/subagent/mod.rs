@@ -21,7 +21,8 @@ use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 use mehh_ai::{now_ms, LlmProvider, Model, Usage};
 
 use runner::{
-    prefixed_update, ChildRunError, ChildRunFailure, ChildRunParams, RegistrationGuard,
+    configure_lead_worker_for_mode, ChildRunError, ChildRunFailure, ChildRunParams,
+    RegistrationGuard,
 };
 #[cfg(test)]
 use runner::{append_web_tool_guidance, collect_files_touched, finalize_wait_budget};
@@ -83,6 +84,7 @@ pub(crate) type ApiKeyInflightLocks =
 
 /// Runs a delegated subagent in an isolated context with bounded turns and mode-specific tools.
 pub struct SubagentTool {
+    pub(crate) code_guidance: bool,
     pub cwd: PathBuf,
     pub model: Model,
     pub provider: Arc<dyn LlmProvider>,
@@ -178,6 +180,7 @@ impl SubagentTool {
             proxy_pool: None,
             usage_ledger: None,
             harness_profile: None,
+            code_guidance: false,
             deferred_catalog: None,
             trusted: false,
         }
@@ -319,15 +322,10 @@ impl SubagentTool {
 
     fn initial_model_id(&self, mode: &str, model_tier: Option<&str>) -> String {
         if let Some(ref lw) = self.lead_worker {
-            let m = mehh_ai::lock_recover(lw);
-            let prefer_lead = matches!(mode, "review" | "planner") || model_tier == Some("lead");
-            if prefer_lead {
-                m.lead_model.id.clone()
-            } else {
-                m.worker_model()
-                    .map(|w| w.id.clone())
-                    .unwrap_or_else(|| m.lead_model.id.clone())
-            }
+            let mut m = mehh_ai::lock_recover(lw).clone();
+            m.reset_for_new_prompt();
+            configure_lead_worker_for_mode(&mut m, mode, model_tier);
+            m.active_model().id
         } else {
             self.model.id.clone()
         }
@@ -364,6 +362,7 @@ impl SubagentTool {
             proxy_pool: self.proxy_pool.clone(),
             usage_ledger: self.usage_ledger.clone(),
             harness_profile: self.harness_profile,
+            code_guidance: self.code_guidance,
             deferred_catalog: self.deferred_catalog.clone(),
             trusted: self.trusted,
         }
@@ -389,6 +388,7 @@ impl SubagentTool {
     /// Resolves one provider credential per call tree. Batch children share
     /// the cache and single-flight lock, so a fan-out performs one credential
     /// read / OAuth refresh instead of one per child while bypassing expired OAuth/TTL entries.
+    #[cfg(test)]
     pub(super) async fn resolved_api_key(&self, provider: &str) -> Result<Option<String>, String> {
         Self::resolve_cached_api_key(
             &self.api_key_cache,
@@ -648,30 +648,7 @@ impl SubagentTool {
         } else {
             mode_tools
         };
-        self.depth_corrected_tools(scoped)
-    }
-
-    /// Rebuilds recursive tools at the correct nesting depth for this child.
-    /// The inherited tool list still holds the parent's `SubagentTool` arc;
-    /// expose a fresh one at `self.depth + 1`, or hide it entirely when the
-    /// next level would reach the ceiling. Recursion is disabled for all
-    /// modes today; this keeps the depth contract correct if a mode ever
-    /// admits the subagent tool again.
-    pub(super) fn depth_corrected_tools(&self, tools: Vec<Arc<dyn AgentTool>>) -> Vec<Arc<dyn AgentTool>> {
-        let nested_depth = self.depth + 1;
-        tools
-            .into_iter()
-            .filter_map(|t| {
-                if t.name() != "subagent" {
-                    return Some(t);
-                }
-                if nested_depth >= MAX_SUBAGENT_DEPTH {
-                    return None;
-                }
-                Some(Arc::new(self.clone_for_child(nested_depth, self.scratchpad.clone()))
-                    as Arc<dyn AgentTool>)
-            })
-            .collect()
+        scoped
     }
 
     /// Builds the structured subagent update result for a lifecycle event.
@@ -707,7 +684,52 @@ impl SubagentTool {
 }
 
 const MAX_HANDOFF_CONTEXT_FILES: usize = 8;
+const MAX_HANDOFF_SCOPE_PATHS: usize = 16;
+const MAX_HANDOFF_OBJECTIVE_CHARS: usize = 1000;
 const MAX_HANDOFF_CHARS: usize = 2000;
+
+pub(super) fn format_handoff_path(path: &str) -> String {
+    neutralize_handoff_closing_tag(path)
+}
+
+fn sanitize_handoff_path_list(
+    cwd: &Path,
+    canon_cwd: &Path,
+    params: &Map<String, Value>,
+    key: &str,
+    cap: usize,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let Some(val) = params.get(key) else {
+        return Ok(out);
+    };
+    if val.is_null() {
+        return Ok(out);
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        format!("Invalid '{key}' parameter: expected an array of strings")
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        if out.len() >= cap {
+            break;
+        }
+        let raw = item.as_str().ok_or_else(|| {
+            format!("Invalid entry at {key}[{idx}]: expected a string")
+        })?;
+        if let Some(rel) = sanitize_context_file_entry(cwd, canon_cwd, raw) {
+            let dedup_key = if cfg!(windows) {
+                rel.to_ascii_lowercase()
+            } else {
+                rel.clone()
+            };
+            if seen.insert(dedup_key) {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(out)
+}
 
 fn neutralize_handoff_closing_tag(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
@@ -791,34 +813,15 @@ pub(super) fn sanitize_parent_handoff(
     cwd: &Path,
     params: &Map<String, Value>,
 ) -> Result<Option<String>, String> {
-    let mut context_files: Vec<String> = Vec::new();
-    if let Some(cf_val) = params.get("context_files") {
-        if !cf_val.is_null() {
-            let arr = cf_val.as_array().ok_or_else(|| {
-                "Invalid 'context_files' parameter: expected an array of strings".to_string()
-            })?;
-            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let mut seen = std::collections::HashSet::new();
-            for (idx, item) in arr.iter().enumerate() {
-                let raw = item.as_str().ok_or_else(|| {
-                    format!("Invalid entry at context_files[{idx}]: expected a string")
-                })?;
-                if context_files.len() >= MAX_HANDOFF_CONTEXT_FILES {
-                    break;
-                }
-                if let Some(rel) = sanitize_context_file_entry(cwd, &canon_cwd, raw) {
-                    let dedup_key = if cfg!(windows) {
-                        rel.to_ascii_lowercase()
-                    } else {
-                        rel.clone()
-                    };
-                    if seen.insert(dedup_key) {
-                        context_files.push(rel);
-                    }
-                }
-            }
-        }
-    }
+    let needs_canon = params.get("context_files").is_some_and(|v| !v.is_null())
+        || params.get("scope_paths").is_some_and(|v| !v.is_null());
+    let canon_cwd = if needs_canon {
+        std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+    } else {
+        cwd.to_path_buf()
+    };
+    let context_files =
+        sanitize_handoff_path_list(cwd, &canon_cwd, params, "context_files", MAX_HANDOFF_CONTEXT_FILES)?;
 
     let handoff_notes: Option<String> = match params.get("handoff") {
         None | Some(Value::Null) => None,
@@ -841,34 +844,8 @@ pub(super) fn sanitize_parent_handoff(
         }
     };
 
-    let mut scope_paths: Vec<String> = Vec::new();
-    if let Some(sp_val) = params.get("scope_paths") {
-        if !sp_val.is_null() {
-            let arr = sp_val.as_array().ok_or_else(|| {
-                "Invalid 'scope_paths' parameter: expected an array of strings".to_string()
-            })?;
-            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let mut seen = std::collections::HashSet::new();
-            for (idx, item) in arr.iter().enumerate() {
-                let raw = item.as_str().ok_or_else(|| {
-                    format!("Invalid entry at scope_paths[{idx}]: expected a string")
-                })?;
-                if scope_paths.len() >= 16 {
-                    break;
-                }
-                if let Some(rel) = sanitize_context_file_entry(cwd, &canon_cwd, raw) {
-                    let dedup_key = if cfg!(windows) {
-                        rel.to_ascii_lowercase()
-                    } else {
-                        rel.clone()
-                    };
-                    if seen.insert(dedup_key) {
-                        scope_paths.push(rel);
-                    }
-                }
-            }
-        }
-    }
+    let scope_paths =
+        sanitize_handoff_path_list(cwd, &canon_cwd, params, "scope_paths", MAX_HANDOFF_SCOPE_PATHS)?;
 
     let objective: Option<String> = match params.get("objective") {
         None | Some(Value::Null) => None,
@@ -878,7 +855,10 @@ pub(super) fn sanitize_parent_handoff(
                 None
             } else {
                 Some(neutralize_handoff_closing_tag(
-                    &trimmed.chars().take(1000).collect::<String>(),
+                    &trimmed
+                        .chars()
+                        .take(MAX_HANDOFF_OBJECTIVE_CHARS)
+                        .collect::<String>(),
                 ))
             }
         }
@@ -905,7 +885,7 @@ pub(super) fn sanitize_parent_handoff(
         block.push_str("Scope paths:\n");
         for path in &scope_paths {
             block.push_str("- ");
-            block.push_str(path);
+            block.push_str(&format_handoff_path(path));
             block.push('\n');
         }
         block.push('\n');
@@ -914,7 +894,7 @@ pub(super) fn sanitize_parent_handoff(
         block.push_str("Context files:\n");
         for path in &context_files {
             block.push_str("- ");
-            block.push_str(path);
+            block.push_str(&format_handoff_path(path));
             block.push('\n');
         }
     }
@@ -985,7 +965,23 @@ impl AgentTool for SubagentTool {
         let mode = mode_normalized.as_str();
 
         let custom_sys = params.get("system_prompt").and_then(|v| v.as_str());
-        let model_tier = params.get("model_tier").and_then(|v| v.as_str());
+        let model_tier_normalized = match params.get("model_tier") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v.as_str().map(str::trim).ok_or_else(|| {
+                    "Invalid 'model_tier' parameter: expected 'worker', 'lead', or 'auto'"
+                        .to_string()
+                })?;
+                let norm = raw.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "worker" | "lead" | "auto") {
+                    return Err(format!(
+                        "Invalid model_tier '{raw}'; expected 'worker', 'lead', or 'auto'"
+                    ));
+                }
+                Some(norm)
+            }
+        };
+        let model_tier = model_tier_normalized.as_deref();
         let parent_handoff = sanitize_parent_handoff(&self.cwd, &params)?;
 
         let effort_tier = match params.get("effort_tier") {
@@ -1007,14 +1003,18 @@ impl AgentTool for SubagentTool {
         let default_turns = match effort_tier.as_deref() {
             Some("quick") => 8,
             Some("standard") => 14.min(SUBAGENT_MAX_TURNS),
-            Some("deep") | None => SUBAGENT_MAX_TURNS,
             _ => SUBAGENT_MAX_TURNS,
         };
-        let max_turns = params
-            .get("max_turns")
-            .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).clamp(1, SUBAGENT_MAX_TURNS))
-            .unwrap_or(default_turns);
+        let max_turns = match params.get("max_turns") {
+            None | Some(Value::Null) => default_turns,
+            Some(v) => {
+                let n = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                    "Invalid 'max_turns' parameter: expected a positive integer >= 1"
+                        .to_string()
+                })?;
+                (n as usize).clamp(1, SUBAGENT_MAX_TURNS)
+            }
+        };
 
         let timeout = match params.get("timeout_secs") {
             None => self.timeout,
@@ -1094,6 +1094,42 @@ impl AgentTool for SubagentTool {
                 let mut child_statuses: Vec<SubagentStatus> = Vec::new();
                 let mut child_events: Vec<Arc<Mutex<Vec<SubagentEvent>>>> = Vec::new();
                 let mut task_ids: Vec<String> = Vec::new();
+                struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        for h in &self.0 {
+                            h.abort();
+                        }
+                    }
+                }
+                async fn finalize_batch_pre_run_failure(
+                    cwd: &Path,
+                    manifest: &mut SubagentManifest,
+                    events: Arc<Mutex<Vec<SubagentEvent>>>,
+                    err: ChildRunError,
+                    cancel: &CancellationToken,
+                    on_update: Option<AgentToolUpdateCallback>,
+                    task_prefix: &str,
+                ) -> ChildRunFailure {
+                    if let Err(msg) = SubagentTool::finalize_subagent_manifest_async(
+                        cwd,
+                        manifest,
+                        events,
+                        Err(err.clone()),
+                        cancel,
+                        on_update,
+                        task_prefix,
+                    )
+                    .await
+                    {
+                        return ChildRunFailure::new(
+                            ChildRunError::ManifestWrite(msg),
+                            Usage::default(),
+                        );
+                    }
+                    ChildRunFailure::new(err, Usage::default())
+                }
+                let mut abort_guard = AbortOnDrop(Vec::with_capacity(task_prompts.len()));
                 let mut pending = futures::stream::FuturesUnordered::new();
 
                 for (idx, task_p) in task_prompts.iter().enumerate() {
@@ -1131,36 +1167,28 @@ impl AgentTool for SubagentTool {
                         let _local_permit = tokio::select! {
                             biased;
                             _ = cancel_token.cancelled() => {
-                                let err = ChildRunError::Aborted;
-                                SubagentTool::finalize_subagent_manifest_async(
+                                return Err(finalize_batch_pre_run_failure(
                                     &sub.cwd,
                                     &mut task_manifest_for_task,
                                     task_events,
-                                    Err(err.clone()),
+                                    ChildRunError::Aborted,
                                     &cancel_token,
                                     on_update_child.clone(),
                                     &task_prefix,
-                                )
-                                .await
-                                .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), Usage::default()))?;
-                                return Err(ChildRunFailure::new(err, Usage::default()));
+                                ).await);
                             }
                             permit = batch_sem.acquire() => match permit {
                                 Ok(p) => p,
                                 Err(e) => {
-                                    let err = ChildRunError::ToolFailure(e.to_string());
-                                    SubagentTool::finalize_subagent_manifest_async(
+                                    return Err(finalize_batch_pre_run_failure(
                                         &sub.cwd,
                                         &mut task_manifest_for_task,
                                         task_events,
-                                        Err(err.clone()),
+                                        ChildRunError::ToolFailure(e.to_string()),
                                         &cancel_token,
                                         on_update_child.clone(),
                                         &task_prefix,
-                                    )
-                                    .await
-                                    .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), Usage::default()))?;
-                                    return Err(ChildRunFailure::new(err, Usage::default()));
+                                    ).await);
                                 }
                             }
                         };
@@ -1169,26 +1197,30 @@ impl AgentTool for SubagentTool {
                         let _permit = tokio::select! {
                             biased;
                             _ = cancel_token.cancelled() => {
-                                let err = ChildRunError::Aborted;
-                                SubagentTool::finalize_subagent_manifest_async(
+                                return Err(finalize_batch_pre_run_failure(
                                     &sub.cwd,
                                     &mut task_manifest_for_task,
                                     task_events,
-                                    Err(err.clone()),
+                                    ChildRunError::Aborted,
                                     &cancel_token,
                                     on_update_child.clone(),
                                     &task_prefix,
-                                )
-                                .await
-                                .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), Usage::default()))?;
-                                return Err(ChildRunFailure::new(err, Usage::default()));
+                                ).await);
                             }
-                            permit = task_control.acquire() => permit.map_err(|_| {
-                                ChildRunFailure::new(
-                                    ChildRunError::Aborted,
-                                    Usage::default(),
-                                )
-                            })?,
+                            permit = task_control.acquire() => match permit {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    return Err(finalize_batch_pre_run_failure(
+                                        &sub.cwd,
+                                        &mut task_manifest_for_task,
+                                        task_events,
+                                        ChildRunError::Aborted,
+                                        &cancel_token,
+                                        on_update_child.clone(),
+                                        &task_prefix,
+                                    ).await);
+                                }
+                            }
                         };
                         let started = now_ms();
                         task_manifest_for_task.created_at_ms = started;
@@ -1203,18 +1235,6 @@ impl AgentTool for SubagentTool {
                             control: task_control.clone(),
                             agent_id: task_agent_id.clone(),
                         };
-                        if let Some(ref cb) = on_update_child {
-                            cb(prefixed_update(
-                                &task_agent_id,
-                                &mode_str,
-                                &SubagentEvent {
-                                    kind: SubagentEventKind::Started,
-                                    at_ms: started,
-                                    detail: Some(format!("Starting task #{}: {}", idx + 1, task_p)),
-                                },
-                                &task_prefix,
-                            ));
-                        }
                         sub.run_child_prompt(
                             ChildRunParams {
                                 prompt: &task_p,
@@ -1235,6 +1255,7 @@ impl AgentTool for SubagentTool {
                         )
                         .await
                     });
+                    abort_guard.0.push(handle.abort_handle());
                     pending.push(async move { (idx, handle.await) });
                 }
 
@@ -1244,7 +1265,6 @@ impl AgentTool for SubagentTool {
                 let mut task_metas: Vec<Option<Value>> = vec![None; n_tasks];
                 let mut child_manifest_written = vec![true; n_tasks];
                 let mut any_failed = false;
-                let mut all_completed = true;
 
                 while let Some((idx, res)) = pending.next().await {
                     let task_name = &task_prompts[idx];
@@ -1272,7 +1292,6 @@ impl AgentTool for SubagentTool {
                                 "usage": failure.usage
                             }));
                             any_failed = true;
-                            all_completed = false;
                         }
                         Err(join_err) => {
                             child_statuses[idx] = SubagentStatus::Failed;
@@ -1292,7 +1311,7 @@ impl AgentTool for SubagentTool {
                             // initial snapshot: the panicked task's in-flight
                             // events (started/tool_started) live there.
                             let shared_events = child_events[idx].clone();
-                            if let Err(e) = SubagentTool::finalize_subagent_run_async(
+                            if let Err(e) = SubagentTool::finalize_subagent_manifest_async(
                                 &self.cwd,
                                 &mut child_manifest,
                                 shared_events,
@@ -1307,7 +1326,6 @@ impl AgentTool for SubagentTool {
                                 section.push_str(&format!("\nError: {}", e));
                             }
                             any_failed = true;
-                            all_completed = false;
                         }
                     }
                     section.push_str("\n\n");
@@ -1321,16 +1339,8 @@ impl AgentTool for SubagentTool {
                 let task_meta: Vec<Value> = task_metas.into_iter().flatten().collect();
 
                 // Aggregate over every child instead of the last-writer value:
-                // failed if any child failed, completed only when all
-                // completed, running while any child is still in flight
-                // (defensive: all handles are awaited above).
-                let aggregate_status = if any_failed {
-                    "failed"
-                } else if all_completed {
-                    "completed"
-                } else {
-                    "running"
-                };
+                // failed if any child failed, completed when all succeeded.
+                let aggregate_status = if any_failed { "failed" } else { "completed" };
 
                 let mut result = AgentToolResult::text(report.trim().to_string());
                 if any_failed {
