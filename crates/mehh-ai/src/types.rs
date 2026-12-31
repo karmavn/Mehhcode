@@ -263,7 +263,7 @@ impl Usage {
 }
 
 #[inline]
-fn add_finite_cost(dst: &mut f64, src: f64) {
+pub fn add_finite_cost(dst: &mut f64, src: f64) {
     if !dst.is_finite() || *dst < 0.0 {
         *dst = 0.0;
     }
@@ -737,6 +737,9 @@ impl std::fmt::Debug for Model {
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamOptions {
+    /// A local cap only. Never serialized or allowed to raise the provider default.
+    #[serde(skip)]
+    pub max_retries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::html_markdown::{
-    html_to_markdown, html_to_text, looks_like_binary_bytes, looks_like_empty_spa_shell,
+    html_to_markdown, html_to_text, looks_like_binary_bytes,
     strip_markdown_to_text,
 };
 use super::output::{format_fetch_content_with_options_async, FetchSpillSlot};
@@ -76,14 +76,6 @@ enum Stage1Outcome {
     Ready {
         content_type: String,
         body: String,
-    },
-    EmptySpaShell {
-        content_type: String,
-        rendered: String,
-    },
-    BlockedHttp {
-        status: u16,
-        detail: String,
     },
     TerminalError(String),
 }
@@ -272,7 +264,7 @@ impl AgentTool for WebFetchTool {
         if cancel.is_cancelled() {
             return Err("Web fetch aborted".to_string());
         }
-        let runtime = self.runtime.resolve()?;
+        let runtime = self.runtime.resolve().await?;
         if !runtime.config.enabled {
             return Err("Web fetch is disabled in settings".to_string());
         }
@@ -316,8 +308,13 @@ impl AgentTool for WebFetchTool {
                 .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)),
         };
         let url = normalize_and_validate_http_url(raw_url)?;
-        check_local_hop_policy(runtime, &sandbox_ctx, &url, false).await?;
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Web fetch aborted".to_string()),
+            _ = tokio::time::sleep_until(deadline) => return Err("Web fetch timed out".to_string()),
+            res = check_local_hop_policy(runtime, &sandbox_ctx, &url, false) => res?,
+        }
         let cache_key = (url.as_str().to_string(), format);
         let cached_opt = mehh_ai::lock_recover(&self.cache).get(&cache_key);
 
@@ -326,7 +323,12 @@ impl AgentTool for WebFetchTool {
                 if idx == 0 && hop_url == &url {
                     continue;
                 }
-                check_local_hop_policy(runtime, &sandbox_ctx, hop_url, idx > 0).await?;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("Web fetch aborted".to_string()),
+                    _ = tokio::time::sleep_until(deadline) => return Err("Web fetch timed out".to_string()),
+                    res = check_local_hop_policy(runtime, &sandbox_ctx, hop_url, idx > 0) => res?,
+                }
             }
             (entry.source, entry.content_type, entry.content, entry.spill)
         } else if !runtime.config.allow_private_urls {
@@ -404,15 +406,6 @@ impl AgentTool for WebFetchTool {
                     ("local".to_string(), content_type, body)
                 }
                 Stage1Outcome::TerminalError(msg) => return Err(msg),
-                Stage1Outcome::EmptySpaShell {
-                    content_type,
-                    rendered,
-                } => ("local".to_string(), content_type, rendered),
-                Stage1Outcome::BlockedHttp { status, detail } => {
-                    return Err(format!(
-                        "Unable to fetch {url}: local request returned HTTP {status} ({detail})"
-                    ));
-                }
             };
             let bytes = source.len() + content_type.len() + content.len();
             let spill = FetchSpillSlot::default();
@@ -431,23 +424,20 @@ impl AgentTool for WebFetchTool {
             (source, content_type, content, spill)
         };
 
-        let intent = params
-            .get("intent")
-            .filter(|v| !v.is_null())
-            .or_else(|| params.get("query").filter(|v| !v.is_null()))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let section = params
-            .get("section")
-            .filter(|v| !v.is_null())
-            .or_else(|| params.get("heading").filter(|v| !v.is_null()))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let lines = params
-            .get("lines")
-            .filter(|v| !v.is_null())
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let parse_opt_str = |primary: &str, alias: Option<&str>| -> Result<Option<String>, String> {
+            let val = params
+                .get(primary)
+                .filter(|v| !v.is_null())
+                .or_else(|| alias.and_then(|a| params.get(a).filter(|v| !v.is_null())));
+            match val {
+                None => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(format!("Invalid '{primary}' parameter: expected string")),
+            }
+        };
+        let intent = parse_opt_str("intent", Some("query"))?;
+        let section = parse_opt_str("section", Some("heading"))?;
+        let lines = parse_opt_str("lines", None)?;
 
         let ext = format.spill_extension(&content_type).to_string();
         let raw_bytes = content.len();
@@ -697,7 +687,7 @@ async fn run_stage1_local_inner(
             }
             Err(RedirectError::Terminal(outcome)) => return outcome,
             Err(RedirectError::Transient(detail)) => {
-                return Stage1Outcome::BlockedHttp { status, detail };
+                return Stage1Outcome::TerminalError(detail);
             }
         }
     }
@@ -708,12 +698,6 @@ async fn run_stage1_local_inner(
             .canonical_reason()
             .unwrap_or("Error")
             .to_string();
-        if matches!(status, 403 | 429 | 503) {
-            return Stage1Outcome::BlockedHttp {
-                status,
-                detail: format!("HTTP {status} {reason}"),
-            };
-        }
         return Stage1Outcome::TerminalError(format!(
             "HTTP {status} {reason} fetching {final_url}"
         ));
@@ -764,9 +748,13 @@ async fn run_stage1_local_inner(
 
     if !is_html || format == FetchFormat::Html {
         if format == FetchFormat::Text && matches!(mime.as_str(), "text/markdown" | "text/x-markdown") {
-            let stripped = tokio::task::spawn_blocking(move || strip_markdown_to_text(&raw_text))
-                .await
-                .map_err(|e| format!("Markdown conversion task failed: {e}"));
+            let task = tokio::task::spawn_blocking(move || strip_markdown_to_text(&raw_text));
+            let stripped = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Stage1Outcome::TerminalError("Web fetch aborted".to_string()),
+                _ = tokio::time::sleep_until(deadline) => return Stage1Outcome::TerminalError("Web fetch timed out".to_string()),
+                res = task => res.map_err(|e| format!("Markdown conversion task failed: {e}")),
+            };
             return match stripped {
                 Ok(body) => Stage1Outcome::Ready {
                     content_type: "text/plain".to_string(),
@@ -782,22 +770,19 @@ async fn run_stage1_local_inner(
     }
 
     let base_url = final_url.clone();
-    let conversion = tokio::task::spawn_blocking(move || {
-        let converted = match format {
-            FetchFormat::Markdown => html_to_markdown(&raw_text, Some(&base_url)),
-            FetchFormat::Text => html_to_text(&raw_text),
-            FetchFormat::Html => unreachable!(),
-        };
-        let is_empty_spa = looks_like_empty_spa_shell(&raw_text, &converted);
-        (converted, is_empty_spa)
-    })
-    .await;
-
-    let (converted, is_empty_spa) = match conversion {
-        Ok(pair) => pair,
-        Err(e) => {
-            return Stage1Outcome::TerminalError(format!("HTML conversion task failed: {e}"));
-        }
+    let conv_task = tokio::task::spawn_blocking(move || match format {
+        FetchFormat::Markdown => html_to_markdown(&raw_text, Some(&base_url)),
+        FetchFormat::Text => html_to_text(&raw_text),
+        FetchFormat::Html => unreachable!(),
+    });
+    let converted = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Stage1Outcome::TerminalError("Web fetch aborted".to_string()),
+        _ = tokio::time::sleep_until(deadline) => return Stage1Outcome::TerminalError("Web fetch timed out".to_string()),
+        res = conv_task => match res {
+            Ok(body) => body,
+            Err(e) => return Stage1Outcome::TerminalError(format!("HTML conversion task failed: {e}")),
+        },
     };
 
     let effective_content_type = match format {
@@ -805,12 +790,6 @@ async fn run_stage1_local_inner(
         FetchFormat::Markdown => "text/markdown".to_string(),
         FetchFormat::Html => content_type,
     };
-    if is_empty_spa {
-        return Stage1Outcome::EmptySpaShell {
-            content_type: effective_content_type,
-            rendered: converted,
-        };
-    }
 
     Stage1Outcome::Ready {
         content_type: effective_content_type,
@@ -839,7 +818,7 @@ fn is_textual_mime(mime: &str) -> bool {
         || mime.ends_with("+xml")
 }
 
-fn looks_like_html_document(text: &str) -> bool {
+pub(super) fn looks_like_html_document(text: &str) -> bool {
     let prefix = text.trim_start();
     let end = crate::core::output::floor_char_boundary(prefix, 256);
     let lower = prefix[..end].to_ascii_lowercase();

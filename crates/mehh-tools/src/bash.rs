@@ -21,7 +21,11 @@ impl AgentTool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command in the current working directory. Returns combined stdout and stderr. Output is truncated if it exceeds 30,000 characters. The timeout parameter is in milliseconds."
+        if cfg!(windows) {
+            "Execute a command in the current working directory via Windows PowerShell 5.1 (not POSIX bash: avoid `&&`, `head`, `cat`, `ls -la`; use `;` and PowerShell cmdlets; standalone commands like `git status -s` execute directly). Returns combined stdout and stderr. Output is truncated if it exceeds 30,000 characters. The timeout parameter is in milliseconds."
+        } else {
+            "Execute a shell command in the current working directory. Returns combined stdout and stderr. Output is truncated if it exceeds 30,000 characters. The timeout parameter is in milliseconds."
+        }
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -38,12 +42,12 @@ impl AgentTool for BashTool {
 
     async fn execute(
         &self,
-        _tool_call_id: &str,
+        tool_call_id: &str,
         params: serde_json::Map<String, serde_json::Value>,
         cancel: CancellationToken,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        self.execute_shell(&params, cancel, on_update).await
+        self.execute_shell(tool_call_id, &params, cancel, on_update).await
     }
 }
 
@@ -173,5 +177,17 @@ mod tests {
             mehh_ai::read_recover(&tool.sandbox_config).network,
             NetworkMode::Allowlist
         );
+    }
+
+    #[test]
+    fn description_discloses_windows_powershell_backend() {
+        let dir = crate::TempTestDir::new("bash_desc");
+        let tool = BashTool::new(dir.path().to_path_buf());
+        let desc = tool.description();
+        if cfg!(windows) {
+            assert!(desc.contains("PowerShell 5.1"), "unexpected desc: {desc}");
+        } else {
+            assert!(!desc.contains("PowerShell"), "unexpected desc: {desc}");
+        }
     }
 }

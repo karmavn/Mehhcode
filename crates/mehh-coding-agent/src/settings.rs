@@ -432,6 +432,8 @@ fn enforce_verify_timeouts_guard(
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<std::collections::BTreeMap<String, crate::workflow::WorkflowConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
@@ -620,6 +622,7 @@ impl SettingsManager {
     pub fn merge(base: Settings, overlay: Settings) -> Settings {
         Settings {
             default_provider: overlay.default_provider.or(base.default_provider),
+            workflows: base.workflows,
             default_model: overlay.default_model.or(base.default_model),
             default_thinking_level: overlay
                 .default_thinking_level
@@ -827,9 +830,13 @@ fn enforce_sandbox_escalation_guard(
             proj.policy = None;
         }
     }
-    let baseline_net = g
-        .and_then(|s| s.network)
-        .unwrap_or(mehh_sandbox::NetworkMode::Off);
+    let baseline_net = g.and_then(|s| s.network).unwrap_or(
+        if baseline_policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+            mehh_sandbox::NetworkMode::Full
+        } else {
+            mehh_sandbox::NetworkMode::Off
+        },
+    );
     if let Some(proj_net) = proj.network {
         if proj_net.strictness_rank() > baseline_net.strictness_rank() {
             proj.network = None;
@@ -992,6 +999,7 @@ mod tests {
 
         let settings = Settings {
             default_provider: Some("anthropic".to_string()),
+            workflows: None,
             default_model: Some("claude-3-5-sonnet".to_string()),
             default_thinking_level: Some(ThinkingLevel::High),
             theme: Some("nord".to_string()),
@@ -1028,6 +1036,7 @@ mod tests {
     fn test_settings_merge_all_fields() {
         let base = Settings {
             default_provider: Some("anthropic".to_string()),
+            workflows: None,
             default_model: Some("claude-3-7-sonnet".to_string()),
             default_thinking_level: Some(ThinkingLevel::Low),
             theme: Some("dark".to_string()),
@@ -1053,6 +1062,7 @@ mod tests {
 
         let overlay = Settings {
             default_provider: Some("openai".to_string()),
+            workflows: None,
             default_model: None,
             default_thinking_level: Some(ThinkingLevel::High),
             theme: None,

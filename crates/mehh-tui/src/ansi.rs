@@ -208,7 +208,7 @@ fn grapheme_width(g: &str) -> usize {
     }
 }
 
-fn next_ansi_pos(s: &str, from: usize) -> usize {
+pub(crate) fn next_ansi_pos(s: &str, from: usize) -> usize {
     let bytes = s.as_bytes();
     let mut pos = from;
     while let Some(rel) = bytes[pos..].iter().position(|&b| b == 0x1b) {
@@ -652,7 +652,7 @@ impl AnsiCodeTracker {
         res
     }
 
-    pub fn has_active_codes(&self) -> bool {
+    pub fn has_active_sgr(&self) -> bool {
         self.bold
             || self.dim
             || self.italic
@@ -663,7 +663,31 @@ impl AnsiCodeTracker {
             || self.strikethrough
             || self.fg_color.is_some()
             || self.bg_color.is_some()
-            || self.active_hyperlink.is_some()
+    }
+
+    pub fn has_active_codes(&self) -> bool {
+        self.has_active_sgr() || self.active_hyperlink.is_some()
+    }
+}
+
+pub(crate) fn close_trailing_hyperlink(line: &str, out: &mut String) {
+    if !line.contains("\x1b]8;") {
+        return;
+    }
+    let mut tracker = AnsiCodeTracker::default();
+    process_ansi_in_str(line, &mut tracker);
+    close_active_hyperlink(out, &tracker.active_hyperlink);
+}
+
+pub(crate) fn close_trailing_styles(line: &str, out: &mut String) {
+    if !line.as_bytes().contains(&0x1b) {
+        return;
+    }
+    let mut tracker = AnsiCodeTracker::default();
+    process_ansi_in_str(line, &mut tracker);
+    close_active_hyperlink(out, &tracker.active_hyperlink);
+    if tracker.has_active_sgr() {
+        out.push_str("\x1b[0m");
     }
 }
 
@@ -773,7 +797,7 @@ fn truncate_to_width_inner(
         }
         let pad_len = if pad { max_width.saturating_sub(cur) } else { 0 };
         close_active_hyperlink(&mut clipped, &ell_tracker.active_hyperlink);
-        let reset = if ell_tracker.has_active_codes() || s.contains('\x1b') {
+        let reset = if ell_tracker.has_active_codes() {
             "\x1b[0m"
         } else {
             ""
@@ -1045,6 +1069,26 @@ fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken<'_>> {
             }
         }
 
+        let attach_prev_resets = |pending_ansi: &mut String, tokens: &mut [WrapToken]| {
+            if let Some(last) = tokens.last_mut() {
+                if !last.is_space {
+                    let before_len = pending_ansi.len();
+                    attach_trailing_resets(pending_ansi, last.text.to_mut());
+                    if pending_ansi.len() < before_len {
+                        last.has_esc = true;
+                    }
+                }
+            }
+        };
+        let attach_owned_resets =
+            |pending_ansi: &mut String, owned: &mut String, cur_has_esc: &mut bool| {
+                let before_len = pending_ansi.len();
+                attach_trailing_resets(pending_ansi, owned);
+                if pending_ansi.len() < before_len {
+                    *cur_has_esc = true;
+                }
+            };
+
         let chunk_end = next_ansi_pos(text, i);
         let chunk = &text[i..chunk_end];
         let ascii_len = safe_ascii_prefix_len(chunk);
@@ -1061,25 +1105,13 @@ fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken<'_>> {
                 let abs_run_start = i + pos;
 
                 if current_is_space.is_none() && is_space && !pending_ansi.is_empty() {
-                    if let Some(last) = tokens.last_mut() {
-                        if !last.is_space {
-                            let before_len = pending_ansi.len();
-                            attach_trailing_resets(&mut pending_ansi, last.text.to_mut());
-                            if pending_ansi.len() < before_len {
-                                last.has_esc = true;
-                            }
-                        }
-                    }
+                    attach_prev_resets(&mut pending_ansi, &mut tokens);
                 }
 
                 if let Some(curr_space) = current_is_space {
                     if curr_space != is_space {
                         if !curr_space && !pending_ansi.is_empty() && !owned.is_empty() {
-                            let before_len = pending_ansi.len();
-                            attach_trailing_resets(&mut pending_ansi, &mut owned);
-                            if pending_ansi.len() < before_len {
-                                cur_has_esc = true;
-                            }
+                            attach_owned_resets(&mut pending_ansi, &mut owned, &mut cur_has_esc);
                         }
                         flush_token(
                             &mut tokens,
@@ -1120,21 +1152,9 @@ fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken<'_>> {
             if is_cjk_grapheme {
                 if !pending_ansi.is_empty() {
                     if current_is_space == Some(false) && !owned.is_empty() {
-                        let before_len = pending_ansi.len();
-                        attach_trailing_resets(&mut pending_ansi, &mut owned);
-                        if pending_ansi.len() < before_len {
-                            cur_has_esc = true;
-                        }
+                        attach_owned_resets(&mut pending_ansi, &mut owned, &mut cur_has_esc);
                     } else if current_is_space.is_none() {
-                        if let Some(last) = tokens.last_mut() {
-                            if !last.is_space {
-                                let before_len = pending_ansi.len();
-                                attach_trailing_resets(&mut pending_ansi, last.text.to_mut());
-                                if pending_ansi.len() < before_len {
-                                    last.has_esc = true;
-                                }
-                            }
-                        }
+                        attach_prev_resets(&mut pending_ansi, &mut tokens);
                     }
                 }
                 flush_token(
@@ -1168,25 +1188,13 @@ fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken<'_>> {
             }
 
             if current_is_space.is_none() && is_space && !pending_ansi.is_empty() {
-                if let Some(last) = tokens.last_mut() {
-                    if !last.is_space {
-                        let before_len = pending_ansi.len();
-                        attach_trailing_resets(&mut pending_ansi, last.text.to_mut());
-                        if pending_ansi.len() < before_len {
-                            last.has_esc = true;
-                        }
-                    }
-                }
+                attach_prev_resets(&mut pending_ansi, &mut tokens);
             }
 
             if let Some(curr_space) = current_is_space {
                 if curr_space != is_space {
                     if !curr_space && !pending_ansi.is_empty() && !owned.is_empty() {
-                        let before_len = pending_ansi.len();
-                        attach_trailing_resets(&mut pending_ansi, &mut owned);
-                        if pending_ansi.len() < before_len {
-                            cur_has_esc = true;
-                        }
+                        attach_owned_resets(&mut pending_ansi, &mut owned, &mut cur_has_esc);
                     }
                     flush_token(
                         &mut tokens,
@@ -1366,12 +1374,16 @@ fn extract_apc_sequences(s: &str) -> String {
     out
 }
 
+fn trim_end_space_tab(s: &str) -> &str {
+    s.trim_end_matches([' ', '\t'])
+}
+
 fn flush_wrapped_line(
     current_line: &str,
     tracker: &AnsiCodeTracker,
     out_lines: &mut Vec<String>,
 ) {
-    let trimmed = current_line.trim_end();
+    let trimmed = trim_end_space_tab(current_line);
     if has_non_ansi_content(trimmed)
         || (trimmed.as_bytes().contains(&0x1b) && !extract_apc_sequences(trimmed).is_empty())
     {
@@ -1489,7 +1501,7 @@ fn wrap_single_line_into(
         out_lines.push(String::new());
     } else {
         for l in &mut out_lines[start_idx..] {
-            let trimmed_len = l.trim_end().len();
+            let trimmed_len = trim_end_space_tab(l).len();
             l.truncate(trimmed_len);
         }
     }
@@ -1606,6 +1618,29 @@ pub(crate) fn slice_by_column_with_width(
             }
         }
 
+        let flush_pending = |result: &mut String,
+                                 emitted_any: &mut bool,
+                                 pending_ansi: &mut String,
+                                 pending_apc: &mut String,
+                                 tracker_dirty: &mut bool,
+                                 emitted_tracker: &mut AnsiCodeTracker| {
+            if !*emitted_any {
+                tracker.write_active_codes(result);
+                *emitted_any = true;
+            } else if !pending_ansi.is_empty() {
+                result.push_str(pending_ansi);
+                pending_ansi.clear();
+            }
+            if !pending_apc.is_empty() {
+                result.push_str(pending_apc);
+                pending_apc.clear();
+            }
+            if *tracker_dirty {
+                *emitted_tracker = tracker.clone();
+                *tracker_dirty = false;
+            }
+        };
+
         let chunk_end = next_ansi_pos(line, i);
         let chunk = &line[i..chunk_end];
         let ascii_len = safe_ascii_prefix_len(chunk);
@@ -1614,21 +1649,14 @@ pub(crate) fn slice_by_column_with_width(
             let vis_start = start_col.max(current_col).min(run_end_col);
             let vis_end = end_col.max(current_col).min(run_end_col);
             if vis_end > vis_start {
-                if !emitted_any {
-                    tracker.write_active_codes(&mut result);
-                    emitted_any = true;
-                } else if !pending_ansi.is_empty() {
-                    result.push_str(&pending_ansi);
-                    pending_ansi.clear();
-                }
-                if !pending_apc.is_empty() {
-                    result.push_str(&pending_apc);
-                    pending_apc.clear();
-                }
-                if tracker_dirty {
-                    emitted_tracker = tracker.clone();
-                    tracker_dirty = false;
-                }
+                flush_pending(
+                    &mut result,
+                    &mut emitted_any,
+                    &mut pending_ansi,
+                    &mut pending_apc,
+                    &mut tracker_dirty,
+                    &mut emitted_tracker,
+                );
                 let skip = vis_start - current_col;
                 let take_end = vis_end - current_col;
                 result.push_str(&chunk[skip..take_end]);
@@ -1647,21 +1675,14 @@ pub(crate) fn slice_by_column_with_width(
             if w > 0 && current_col < start_col && current_col + w > start_col {
                 let overlap = (current_col + w).min(end_col) - start_col;
                 if overlap > 0 {
-                    if !emitted_any {
-                        tracker.write_active_codes(&mut result);
-                        emitted_any = true;
-                    } else if !pending_ansi.is_empty() {
-                        result.push_str(&pending_ansi);
-                        pending_ansi.clear();
-                    }
-                    if !pending_apc.is_empty() {
-                        result.push_str(&pending_apc);
-                        pending_apc.clear();
-                    }
-                    if tracker_dirty {
-                        emitted_tracker = tracker.clone();
-                        tracker_dirty = false;
-                    }
+                    flush_pending(
+                        &mut result,
+                        &mut emitted_any,
+                        &mut pending_ansi,
+                        &mut pending_apc,
+                        &mut tracker_dirty,
+                        &mut emitted_tracker,
+                    );
                     result.extend(std::iter::repeat_n(' ', overlap));
                     emitted_width += overlap;
                 }
@@ -1672,21 +1693,14 @@ pub(crate) fn slice_by_column_with_width(
                     current_col >= start_col && current_col + w <= end_col
                 };
                 if in_range {
-                    if !emitted_any {
-                        tracker.write_active_codes(&mut result);
-                        emitted_any = true;
-                    } else if !pending_ansi.is_empty() {
-                        result.push_str(&pending_ansi);
-                        pending_ansi.clear();
-                    }
-                    if !pending_apc.is_empty() {
-                        result.push_str(&pending_apc);
-                        pending_apc.clear();
-                    }
-                    if tracker_dirty {
-                        emitted_tracker = tracker.clone();
-                        tracker_dirty = false;
-                    }
+                    flush_pending(
+                        &mut result,
+                        &mut emitted_any,
+                        &mut pending_ansi,
+                        &mut pending_apc,
+                        &mut tracker_dirty,
+                        &mut emitted_tracker,
+                    );
                     result.push_str(g);
                     emitted_width += w;
                 }
@@ -1719,6 +1733,15 @@ pub(crate) fn slice_by_column_with_width(
 /// Extract visible column slice `[start_col, end_col)` while preserving SGR styles.
 pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
     slice_by_column_with_width(line, start_col, end_col).0
+}
+
+/// Removes the last extended grapheme cluster from `s`, returning `true` if `s` was non-empty.
+pub fn pop_last_grapheme(s: &mut String) -> bool {
+    let Some((idx, _)) = s.grapheme_indices(true).next_back() else {
+        return false;
+    };
+    s.truncate(idx);
+    true
 }
 
 #[cfg(test)]
@@ -2206,5 +2229,16 @@ mod tests {
                 "drift vs strip_ansi for {s:?}"
             );
         }
+    }
+
+    #[test]
+    fn wrap_preserves_nbsp_and_truncate_no_sgr_when_ellipsis_fills_width() {
+        let wrapped = wrap_text_with_ansi("a\u{00a0}b\u{00a0}\u{00a0}c\u{00a0}d", 4);
+        assert!(
+            wrapped.iter().any(|l| l.contains('\u{00a0}')),
+            "NBSP should not be stripped by wrap trim_end: {wrapped:?}"
+        );
+        let trunc = truncate_to_width("\x1b[31mhello", 2, "...", false);
+        assert_eq!(trunc, "..");
     }
 }

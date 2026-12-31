@@ -64,7 +64,7 @@ pub(super) const SETTING_SPECS: &[SettingSpec] = &[
         label: "Color theme",
         category: "APPEARANCE",
         description: "Terminal color palette (built-in or ~/.mehh/agent/themes)",
-        autocomplete_description: "Color theme (dark / light / custom)",
+        autocomplete_description: "Color theme (built-in / custom)",
     },
     SettingSpec {
         id: SettingId::HideThinkingBlock,
@@ -319,7 +319,7 @@ pub fn thinking_level_label(level: ThinkingLevel) -> &'static str {
 
 /// Discovers built-in themes plus any `.json` files in `~/.mehh/agent/themes/`.
 pub(crate) fn discover_available_themes() -> Vec<String> {
-    let mut themes = vec!["dark".to_string(), "light".to_string()];
+    let mut themes: Vec<String> = Theme::PRESETS.iter().map(|s| s.to_string()).collect();
     if let Some(dir) = mehh_themes_dir() {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             let mut custom: Vec<String> = entries
@@ -534,6 +534,8 @@ pub(super) fn theme_description(name: &str) -> &'static str {
         "Low-glare dark terminal palette"
     } else if name.eq_ignore_ascii_case("light") {
         "High-contrast palette for bright terminals"
+    } else if Theme::PRESETS.contains(&name) {
+        "Built-in palette · dark terminal"
     } else {
         "Custom theme from ~/.mehh/agent/themes"
     }
@@ -565,7 +567,7 @@ pub(crate) async fn apply_theme_choice(
         Ok(t) => t,
         Err(_) if !theme_file_exists_on_disk(name) => {
             return format!(
-                "Unknown theme: '{name}'. Use dark, light, or a theme file name."
+                "Unknown theme: '{name}'. Use /theme to see presets or choose a theme file."
             );
         }
         Err(e) => return format!("Failed to load theme '{name}': {e}"),

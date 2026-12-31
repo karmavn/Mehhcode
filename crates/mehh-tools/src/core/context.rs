@@ -202,6 +202,9 @@ pub(crate) fn is_protected_credential_name(name: &str) -> bool {
     // Strip NTFS Alternate Data Streams (`auth.json::$DATA`) before comparing.
     let base = name.split_once(':').map_or(name, |(head, _)| head);
     let cleaned = base.trim_end_matches(['.', ' ']);
+    if mehh_sandbox::is_public_env_template_name(cleaned) {
+        return false;
+    }
     cleaned.eq_ignore_ascii_case(".mehh")
         || cleaned.eq_ignore_ascii_case(".ssh")
         || cleaned.eq_ignore_ascii_case(".env")
@@ -784,5 +787,29 @@ mod tests {
         assert!(effective_write_path_policy(&ws, &ws_only, Some(&sb)).is_err());
         let r_ro = effective_read_path_policy(&ws, &ws_only, Some(&sb));
         assert!(resolve_path(&ws, &r_ro, "extra/f.txt").is_err());
+    }
+
+    #[test]
+    fn is_protected_credential_name_exempts_public_env_templates_only() {
+        for allowed in [".env.example", ".env.sample", ".env.template", ".ENV.EXAMPLE"] {
+            assert!(
+                !is_protected_credential_name(allowed),
+                "public template '{allowed}' must be readable"
+            );
+        }
+        for blocked in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.example.local",
+            ".mehh",
+            ".ssh",
+            "auth.json",
+        ] {
+            assert!(
+                is_protected_credential_name(blocked),
+                "protected name '{blocked}' must remain blocked"
+            );
+        }
     }
 }

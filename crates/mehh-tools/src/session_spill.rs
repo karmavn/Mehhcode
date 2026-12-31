@@ -112,21 +112,25 @@ pub fn is_valid_shell_spill_filename(name: &str) -> bool {
         && Uuid::parse_str(uuid_str).is_ok()
 }
 
-/// Returns true if `raw` appears to target a shell spill path (bare `shell-*.log` name
-/// or any path containing a `sessions` segment under spill storage).
 pub fn looks_like_shell_spill_target(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed
-        .as_bytes()
-        .get(..6)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"shell-"))
-    {
-        return true;
-    }
     let path = Path::new(trimmed);
-    path.components().any(|c| match c {
-        Component::Normal(s) => s.eq_ignore_ascii_case("sessions"),
-        _ => false,
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("shell-") && lower.ends_with(".log") {
+            return true;
+        }
+    }
+    let comps: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    comps.windows(2).any(|w| {
+        w[0].eq_ignore_ascii_case("sessions")
+            && w[1].to_str().is_some_and(is_valid_session_id_hash)
     })
 }
 
@@ -626,14 +630,17 @@ impl SessionSpillRegistry {
                     "Invalid shell spill file name",
                 )
             })?;
-        if !is_valid_shell_spill_filename(file_name)
-            || path.parent() != Some(self.session_dir.as_path())
-        {
+        let parent_matches = path.parent().is_some_and(|p| {
+            crate::core::context::normalize_path_for_comparison(p)
+                == crate::core::context::normalize_path_for_comparison(&self.session_dir)
+        });
+        if !is_valid_shell_spill_filename(file_name) || !parent_matches {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Refusing shell spill outside active session directory",
             ));
         }
+        let canonical_key = self.session_dir.join(file_name);
 
         let now = (self.clock)();
         let expected_identity = {
@@ -644,7 +651,7 @@ impl SessionSpillRegistry {
                     "Shell spill registry has been revoked",
                 ));
             }
-            let Some(entry) = st.entries.get(path) else {
+            let Some(entry) = st.entries.get(&canonical_key) else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "Shell spill file is not registered to this session",
@@ -654,7 +661,7 @@ impl SessionSpillRegistry {
                 .duration_since(entry.created_at)
                 .is_ok_and(|age| age >= SHELL_SPILL_TTL)
             {
-                st.entries.remove(path);
+                st.entries.remove(&canonical_key);
                 None
             } else {
                 Some(entry.identity)
@@ -699,7 +706,7 @@ impl SessionSpillRegistry {
                 "Shell spill registry has been revoked",
             ));
         }
-        if let Some(entry) = st.entries.get_mut(path) {
+        if let Some(entry) = st.entries.get_mut(&canonical_key) {
             entry.last_read_at = entry.last_read_at.max(now);
         }
         Ok(buf)
@@ -718,12 +725,25 @@ impl SessionSpillRegistry {
             st.revoked = true;
             st.entries.drain().map(|(p, _)| p).collect()
         };
-        for path in to_remove {
-            let _ = std::fs::remove_file(path);
-        }
-        // Sweep orphaned `.tmp-*` / `shell-*.log` regular files left by interrupted stores
-        // only when the session directory chain passes reparse/ownership checks.
+        // Sweep registered files, orphaned `.tmp-*` / `shell-*.log` regular files, and
+        // the session directory only when the directory chain passes reparse/ownership checks.
         if self.verify_dir_chain(false).is_ok() {
+            for path in to_remove {
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if (meta.file_attributes() & 0x400) != 0 {
+                        continue;
+                    }
+                }
+                let _ = std::fs::remove_file(path);
+            }
             if let Ok(entries) = std::fs::read_dir(&self.session_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
@@ -748,8 +768,8 @@ impl SessionSpillRegistry {
                     let _ = std::fs::remove_file(path);
                 }
             }
+            let _ = std::fs::remove_dir(&self.session_dir);
         }
-        let _ = std::fs::remove_dir(&self.session_dir);
     }
 }
 

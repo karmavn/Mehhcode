@@ -120,12 +120,16 @@ fn format_markdown_table_with_styles(
         return rows
             .iter()
             .map(|row| {
-                crate::ansi::truncate_to_width(
+                let mut fitted = crate::ansi::truncate_to_width(
                     &row.join(" "),
                     max_width,
                     "…",
                     false,
-                )
+                );
+                let mut suffix = String::new();
+                close_cell_ansi(&fitted, &mut suffix, false, reset);
+                fitted.push_str(&suffix);
+                fitted
             })
             .collect();
     }
@@ -180,39 +184,35 @@ fn format_markdown_table_with_styles(
         }
     }
 
-    if max_width > overhead {
-        let avail_cells = max_width - overhead;
-        let total_w: usize = col_widths.iter().sum();
-        if total_w > avail_cells {
-            if avail_cells <= col_count {
-                col_widths.fill(1);
-            } else {
-                let mut lo = 1usize;
-                let mut hi = *col_widths.iter().max().unwrap_or(&1);
-                while lo < hi {
-                    let mid = lo + (hi - lo).div_ceil(2);
-                    let sum: usize = col_widths.iter().map(|&w| w.min(mid)).sum();
-                    if sum <= avail_cells {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
+    let avail_cells = max_width - overhead;
+    let total_w: usize = col_widths.iter().sum();
+    if total_w > avail_cells {
+        if avail_cells <= col_count {
+            col_widths.fill(1);
+        } else {
+            let mut lo = 1usize;
+            let mut hi = *col_widths.iter().max().unwrap_or(&1);
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                let sum: usize = col_widths.iter().map(|&w| w.min(mid)).sum();
+                if sum <= avail_cells {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
                 }
-                let mut rem = avail_cells - col_widths.iter().map(|&w| w.min(lo)).sum::<usize>();
-                for w in &mut col_widths {
-                    if *w > lo {
-                        if rem > 0 {
-                            *w = lo + 1;
-                            rem -= 1;
-                        } else {
-                            *w = lo;
-                        }
+            }
+            let mut rem = avail_cells - col_widths.iter().map(|&w| w.min(lo)).sum::<usize>();
+            for w in &mut col_widths {
+                if *w > lo {
+                    if rem > 0 {
+                        *w = lo + 1;
+                        rem -= 1;
+                    } else {
+                        *w = lo;
                     }
                 }
             }
         }
-    } else {
-        col_widths.fill(1);
     }
 
     let border = |left: char, mid: char, right: char| {
@@ -311,7 +311,6 @@ impl<'a> BlockquotePrefixCache<'a> {
         &self.prefix[..end]
     }
 
-    #[cfg(test)]
     fn get(&mut self, quote_depth: usize) -> &str {
         self.ensure_depth(quote_depth);
         self.slice(quote_depth)
@@ -331,54 +330,26 @@ fn effective_quote_depth(quote_depth: usize, width: usize) -> usize {
     }
 }
 
-fn push_blockquote_line_with_list(
-    target: &mut Vec<(String, bool)>,
-    line: String,
-    quote_depth: usize,
-    quote_cache: &mut BlockquotePrefixCache<'_>,
-    width: usize,
-    pre_fitted: bool,
-    pending_list_prefix: &mut Option<(String, usize)>,
-) {
-    let eff_depth = effective_quote_depth(quote_depth, width);
-    let list_entry = pending_list_prefix.take();
-    if eff_depth == 0 && list_entry.is_none() {
-        target.push((line, pre_fitted));
-        return;
-    }
-    let outer_depth = list_entry
-        .as_ref()
-        .map_or(0, |&(_, list_qd)| list_qd.min(eff_depth));
-    let inner_depth = eff_depth.saturating_sub(outer_depth);
-    let list_pfx = list_entry.map(|(s, _)| s);
-    let list_w = list_pfx.as_deref().map_or(0, visible_width);
-    let inner_width = width.saturating_sub(eff_depth * 2 + list_w).max(1);
-    let wrapped = if pre_fitted
-        || (!line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
-            && visible_width(&line) <= inner_width)
-    {
-        vec![line]
-    } else {
-        wrap_text_with_ansi(&line, inner_width)
-    };
-    let (outer_quote_prefix, inner_quote_prefix) = quote_cache.get_pair(outer_depth, inner_depth);
-    let out_pre_fitted = width > eff_depth * 2 + list_w;
-    let cont_pad = if list_w > 0 {
-        " ".repeat(list_w)
-    } else {
-        String::new()
-    };
-    for (idx, l) in wrapped.into_iter().enumerate() {
-        let lp = if idx == 0 {
-            list_pfx.as_deref().unwrap_or("")
-        } else {
-            cont_pad.as_str()
-        };
-        target.push((
-            format!("{outer_quote_prefix}{lp}{inner_quote_prefix}{l}"),
-            out_pre_fitted,
-        ));
-    }
+#[derive(Clone)]
+struct PendingListPrefix {
+    prefix: String,
+    outer_qd: usize,
+    inner_qd: usize,
+}
+
+/// Returns `(outer_depth, inner_depth, total_prefix_width)` without double-counting
+/// quote bars already embedded inside `list_entry.prefix`.
+fn blockquote_prefix_layout(
+    eff_depth: usize,
+    list_entry: Option<&PendingListPrefix>,
+) -> (usize, usize, usize) {
+    let outer_depth = list_entry.map_or(0, |p| p.outer_qd.min(eff_depth));
+    let inner_depth = list_entry.map_or(eff_depth, |p| {
+        eff_depth.saturating_sub(p.inner_qd.min(eff_depth))
+    });
+    let list_w = list_entry.map_or(0, |p| visible_width(&p.prefix));
+    let total_prefix_w = (outer_depth + inner_depth) * 2 + list_w;
+    (outer_depth, inner_depth, total_prefix_w)
 }
 
 fn push_blockquote_lines_with_list(
@@ -387,7 +358,7 @@ fn push_blockquote_lines_with_list(
     quote_depth: usize,
     quote_cache: &mut BlockquotePrefixCache<'_>,
     width: usize,
-    pending_list_prefix: &mut Option<(String, usize)>,
+    pending_list_prefix: &mut Option<PendingListPrefix>,
 ) {
     let eff_depth = effective_quote_depth(quote_depth, width);
     let list_entry = pending_list_prefix.take();
@@ -395,14 +366,12 @@ fn push_blockquote_lines_with_list(
         target.extend(lines.into_iter().map(|l| (l, true)));
         return;
     }
-    let outer_depth = list_entry
-        .as_ref()
-        .map_or(0, |&(_, list_qd)| list_qd.min(eff_depth));
-    let inner_depth = eff_depth.saturating_sub(outer_depth);
-    let list_pfx = list_entry.map(|(s, _)| s);
+    let (outer_depth, inner_depth, total_prefix_w) =
+        blockquote_prefix_layout(eff_depth, list_entry.as_ref());
+    let list_pfx = list_entry.map(|p| p.prefix);
     let list_w = list_pfx.as_deref().map_or(0, visible_width);
     let (outer_quote_prefix, inner_quote_prefix) = quote_cache.get_pair(outer_depth, inner_depth);
-    let pre_fitted = width > eff_depth * 2 + list_w;
+    let pre_fitted = width > total_prefix_w;
     let cont_pad = if list_w > 0 {
         " ".repeat(list_w)
     } else {
@@ -419,6 +388,41 @@ fn push_blockquote_lines_with_list(
             pre_fitted,
         ));
     }
+}
+
+fn push_blockquote_line_with_list(
+    target: &mut Vec<(String, bool)>,
+    line: String,
+    quote_depth: usize,
+    quote_cache: &mut BlockquotePrefixCache<'_>,
+    width: usize,
+    pre_fitted: bool,
+    pending_list_prefix: &mut Option<PendingListPrefix>,
+) {
+    let eff_depth = effective_quote_depth(quote_depth, width);
+    if eff_depth == 0 && pending_list_prefix.is_none() {
+        target.push((line, pre_fitted));
+        return;
+    }
+    let (_, _, total_prefix_w) =
+        blockquote_prefix_layout(eff_depth, pending_list_prefix.as_ref());
+    let inner_width = width.saturating_sub(total_prefix_w).max(1);
+    let wrapped = if pre_fitted
+        || (!line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+            && visible_width(&line) <= inner_width)
+    {
+        vec![line]
+    } else {
+        wrap_text_with_ansi(&line, inner_width)
+    };
+    push_blockquote_lines_with_list(
+        target,
+        wrapped,
+        quote_depth,
+        quote_cache,
+        width,
+        pending_list_prefix,
+    );
 }
 
 struct MarkdownRenderState<'a> {
@@ -441,7 +445,7 @@ struct MarkdownRenderState<'a> {
     blockquote_depth: usize,
     list_stack: Vec<Option<u64>>,
     pending_list_marker: bool,
-    pending_list_prefix: Option<(String, usize)>,
+    pending_list_prefix: Option<PendingListPrefix>,
     link_style_stack: Vec<(Option<String>, String)>,
     image_start_lens: Vec<(usize, Option<String>)>,
     active_heading_style: Option<String>,
@@ -523,8 +527,24 @@ impl<'a> MarkdownRenderState<'a> {
 
     fn flush_or_capture_list_prefix(&mut self) {
         if self.pending_list_marker {
-            self.pending_list_prefix =
-                Some((std::mem::take(&mut self.current_line), self.blockquote_depth));
+            let cur = std::mem::take(&mut self.current_line);
+            self.pending_list_prefix = match self.pending_list_prefix.take() {
+                Some(outer) if outer.inner_qd < self.blockquote_depth => {
+                    let eff_depth = effective_quote_depth(self.blockquote_depth, self.width);
+                    let mid_depth = eff_depth.saturating_sub(outer.inner_qd.min(eff_depth));
+                    let inner_q = self.quote_cache.get(mid_depth);
+                    Some(PendingListPrefix {
+                        prefix: format!("{}{inner_q}{cur}", outer.prefix),
+                        outer_qd: outer.outer_qd,
+                        inner_qd: self.blockquote_depth,
+                    })
+                }
+                _ => Some(PendingListPrefix {
+                    prefix: cur,
+                    outer_qd: self.blockquote_depth,
+                    inner_qd: self.blockquote_depth,
+                }),
+            };
             self.pending_list_marker = false;
         } else {
             self.flush_current_line();
@@ -533,11 +553,9 @@ impl<'a> MarkdownRenderState<'a> {
 
     fn effective_block_width(&self) -> usize {
         let eff_depth = effective_quote_depth(self.blockquote_depth, self.width);
-        let list_indent = self
-            .pending_list_prefix
-            .as_ref()
-            .map_or(0, |(s, _)| visible_width(s));
-        self.width.saturating_sub(eff_depth * 2 + list_indent).max(1)
+        let (_, _, total_prefix_w) =
+            blockquote_prefix_layout(eff_depth, self.pending_list_prefix.as_ref());
+        self.width.saturating_sub(total_prefix_w).max(1)
     }
 
     fn reapply_active_styles(&mut self, reopen_osc8: bool) {
@@ -794,17 +812,22 @@ impl<'a> MarkdownRenderState<'a> {
         }
     }
 
+    fn open_link_or_image(&mut self, dest_url: &str) -> Option<String> {
+        let (link_style, safe_url) = self.resolve_link_style_and_url(dest_url);
+        if let Some(ref url) = safe_url {
+            let _ = write!(self.current_line, "\x1b]8;;{url}\x07{link_style}");
+        } else {
+            self.current_line.push_str(link_style);
+        }
+        self.link_style_stack
+            .push((safe_url.clone(), link_style.to_string()));
+        safe_url
+    }
+
     fn handle_link_or_image_event<'e>(&mut self, event: Event<'e>) -> Option<Event<'e>> {
         match event {
             Event::Start(Tag::Link { dest_url, .. }) => {
-                let (link_style, safe_url) = self.resolve_link_style_and_url(&dest_url);
-                if let Some(ref url) = safe_url {
-                    let _ = write!(self.current_line, "\x1b]8;;{url}\x07{link_style}");
-                } else {
-                    self.current_line.push_str(link_style);
-                }
-                self.link_style_stack
-                    .push((safe_url, link_style.to_string()));
+                self.open_link_or_image(&dest_url);
                 None
             }
             Event::End(TagEnd::Link) => {
@@ -812,17 +835,10 @@ impl<'a> MarkdownRenderState<'a> {
                 None
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                let (link_style, safe_url) = self.resolve_link_style_and_url(&dest_url);
                 self.current_line.push_str("![");
-                if let Some(ref url) = safe_url {
-                    let _ = write!(self.current_line, "\x1b]8;;{url}\x07{link_style}");
-                } else {
-                    self.current_line.push_str(link_style);
-                }
+                let safe_url = self.open_link_or_image(&dest_url);
                 self.image_start_lens
-                    .push((self.current_line.len(), safe_url.clone()));
-                self.link_style_stack
-                    .push((safe_url, link_style.to_string()));
+                    .push((self.current_line.len(), safe_url));
                 None
             }
             Event::End(TagEnd::Image) => {
@@ -857,8 +873,14 @@ impl<'a> MarkdownRenderState<'a> {
             }
             Event::Start(Tag::Item) => {
                 self.flush_current_line();
-                if let Some((outer_pfx, _)) = self.pending_list_prefix.take() {
-                    self.current_line.push_str(&outer_pfx);
+                if let Some(outer) = self.pending_list_prefix.take() {
+                    if outer.outer_qd < self.blockquote_depth {
+                        // Preserve outer prefix at its own quote depth so `- > - item`
+                        // renders `- │ - item` and `- > - - sub` renders `- │ - - sub`.
+                        self.pending_list_prefix = Some(outer);
+                    } else {
+                        self.current_line.push_str(&outer.prefix);
+                    }
                 } else {
                     let depth = self.list_stack.len().saturating_sub(1);
                     for _ in 0..depth {
@@ -876,11 +898,11 @@ impl<'a> MarkdownRenderState<'a> {
             }
             Event::End(TagEnd::Item) => {
                 self.flush_current_line();
-                if let Some((pfx, list_qd)) = self.pending_list_prefix.take() {
+                if let Some(outer) = self.pending_list_prefix.take() {
                     push_blockquote_line_with_list(
                         &mut self.output_lines,
-                        pfx,
-                        list_qd,
+                        outer.prefix,
+                        outer.outer_qd,
                         &mut self.quote_cache,
                         self.width,
                         false,
@@ -1627,5 +1649,32 @@ mod tests {
             }
         }
         assert_eq!(st.finish(), render_markdown(md, &theme, 40));
+    }
+
+    #[test]
+    fn nested_list_inside_blockquote_inside_list_preserves_outer_depth() {
+        let lines = render_markdown("- > - item", &Theme::dark(), 30);
+        let plain: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+        assert!(plain.iter().any(|l| l == "- │ - item"), "{plain:?}");
+
+        let nested = render_markdown("- > - - sub", &Theme::dark(), 30);
+        let nested_plain: Vec<String> = nested.iter().map(|l| strip_ansi(l)).collect();
+        assert!(nested_plain.iter().any(|l| l == "- │ - - sub"), "{nested_plain:?}");
+    }
+
+    #[test]
+    fn narrow_table_closes_trailing_ansi() {
+        let rows = vec![vec!["\x1b[31mhi".to_string()]];
+        let out = format_markdown_table_with_styles(
+            &rows,
+            &[],
+            false,
+            2,
+            "\x1b[90m",
+            "\x1b[0m",
+            "\x1b[1m",
+        );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].ends_with("\x1b[0m"), "{out:?}");
     }
 }

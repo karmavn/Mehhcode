@@ -129,12 +129,10 @@ impl AgentTool for WebResearchTool {
         Some(true)
     }
 
-    fn scheduling_policy(&self, args: &Map<String, Value>) -> mehh_agent::ToolSchedulingPolicy {
+    fn scheduling_policy(&self, _args: &Map<String, Value>) -> mehh_agent::ToolSchedulingPolicy {
         mehh_agent::ToolSchedulingPolicy {
             mode: self.execution_mode(),
-            concurrency_bucket: mehh_agent::ConcurrencyBucket::Web(
-                mehh_agent::normalize_web_host(args.get("url").and_then(|v| v.as_str())),
-            ),
+            concurrency_bucket: mehh_agent::ConcurrencyBucket::Web(None),
         }
     }
 
@@ -148,7 +146,7 @@ impl AgentTool for WebResearchTool {
         if cancel.is_cancelled() {
             return Err("Web research aborted".to_string());
         }
-        let runtime = self.runtime.resolve()?;
+        let runtime = self.runtime.resolve().await?;
         if !runtime.config.enabled || runtime.config.provider == WebProviderChoice::Disabled {
             return Err("Web research is disabled in settings".to_string());
         }

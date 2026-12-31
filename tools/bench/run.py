@@ -556,6 +556,61 @@ def check_distinct_artifacts(
                 )
 
 
+def summarize_workflow_pairs(reference: list[dict], candidate: list[dict]) -> dict:
+    """Summarizes paired workflow trials and sets pricing_asymmetry when only one arm has unpriced calls."""
+    pairs = pair_trials(reference, candidate)
+    check_distinct_artifacts(pairs)
+    for ref, cand in pairs:
+        for key in ('tier', 'effective_harness_profile', 'raw_harness_profile'):
+            if _require_non_empty(ref, key, 'reference') != _require_non_empty(cand, key, 'candidate'):
+                raise ValueError(f'Workflow drift on {key}')
+        for key in ('image_digest', 'manifest_digest', 'build_variant', 'bundle_mechanisms', 'no_mcp'):
+            if ref.get(key) != cand.get(key):
+                raise ValueError(f'Workflow drift on {key}')
+        if ref['behavior_argv'][:-2] != cand['behavior_argv'][:-2]:
+            raise ValueError('Non-workflow arguments differ')
+
+    def metrics(rows):
+        lock = rows[0].get('workflow_lock')
+        harbor_agent.validate_workflow_lock(lock)
+        walls = []
+        solved = cached = inputs = unpriced = 0
+        for row in rows:
+            if row['agent'] != 'mehh' or row.get('workflow_lock') != lock:
+                raise ValueError('Mixed workflow trials')
+            _check_workflow(row, lock, spec=True)
+            _check_workflow(row, lock)
+            reward = row.get('reward')
+            if (row.get('verifier_ok') is not True or type(reward) not in (int, float)
+                    or not math.isfinite(reward) or type(row.get('timed_out')) is not bool
+                    or row['solved'] != (reward > 0 and not row['timed_out'])):
+                raise ValueError('Missing or inconsistent verifier result')
+            if type(row.get('wall_ms')) is not int or row['wall_ms'] < 0:
+                raise ValueError('Missing or invalid wall time')
+            walls.append(row['wall_ms'])
+            solved += row['solved']
+            tokens = _trial_tokens(row)
+            cached += tokens['cached']
+            inputs += tokens['input'] + tokens['cached'] + tokens['cache_write']
+            unpriced += row['workflow']['unpriced_calls']
+        walls.sort()
+        total = None if unpriced else math.fsum(_trial_cost(row) for row in rows)
+        return dict(**lock, solved=solved, solve_rate=solved / len(rows),
+                    p50_ms=_quantile(walls, .5), p95_ms=_quantile(walls, .95),
+                    cache_rate=cached / inputs if inputs else None, unpriced_calls=unpriced,
+                    total_cost_usd=total, cost_per_solved=total / solved if solved and not unpriced else None)
+
+    ref_stats, cand_stats = metrics(reference), metrics(candidate)
+    if ref_stats['name'] != 'default' or cand_stats['name'] == 'default':
+        raise ValueError('Expected default control and distinct workflow')
+    wins = sum(c['solved'] and not r['solved'] for r, c in pairs)
+    losses = sum(r['solved'] and not c['solved'] for r, c in pairs)
+    return dict(pairs=len(pairs), wins=wins, losses=losses, ties=len(pairs) - wins - losses,
+                solve_rate_delta=(wins - losses) / len(pairs),
+                pricing_asymmetry=bool(ref_stats['unpriced_calls']) != bool(cand_stats['unpriced_calls']),
+                reference=ref_stats, candidate=cand_stats)
+
+
 def _trial_cost(row: Mapping[str, Any]) -> float:
     cost = total_cost_from_usage(row.get("usage"))
     if cost is None:
@@ -807,6 +862,13 @@ def _sanitize_raw_evidence(raw: Any) -> dict[str, Any] | None:
             )
             clean_usage[kind] = clean_entry
         out["usage"] = clean_usage
+    if "workflow" in raw:
+        try:
+            harbor_agent.validate_workflow(raw["workflow"])
+        except ValueError:
+            pass
+        else:
+            out["workflow"] = dict(raw["workflow"])
     return out
 
 
@@ -1216,12 +1278,34 @@ def _baseline_matrix(manifest, path, suite_filter=None, variant=None, tier_filte
                         behavior_argv=argv)
 
 
-def _raw_metrics(raw):
+def _check_workflow(row, lock=None, *, spec=False):
+    for field in ('behavior_argv', 'extra_argv', 'argv'):
+        argv = row.get(field, [])
+        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+            raise ValueError('Invalid workflow argv')
+        flags = [i for i, arg in enumerate(argv) if arg.split('=', 1)[0] == '--workflow']
+        if flags or (spec and lock and field == 'behavior_argv'):
+            if not lock or flags != [len(argv) - 2] or argv[-2:] != ['--workflow', lock['name']]:
+                raise ValueError('Unexpected workflow argv')
+    if lock is None:
+        if 'workflow' in row or 'workflow_lock' in row:
+            raise ValueError('Workflow evidence outside workflow experiment')
+        return
+    harbor_agent.validate_workflow_lock(lock)
+    if not spec:
+        marker = row.get('workflow')
+        harbor_agent.validate_workflow(marker)
+        if any(marker[k] != lock[k] for k in lock):
+            raise ValueError('Workflow lock mismatch')
+
+
+def _raw_metrics(raw, workflow_lock=None):
     if raw is None:
         return None
     if not isinstance(raw, Mapping):
         raise ValueError('Invalid raw trial object')
-    fields = ('schema_version', 'task_id', 'trial', 'model', 'provider', 'tier', 'build_variant',
+    _check_workflow(raw, workflow_lock)
+    fields = ('workflow', 'schema_version', 'task_id', 'trial', 'model', 'provider', 'tier', 'build_variant',
               'bundle_mechanisms', 'raw_harness_profile', 'effective_harness_profile', 'solved', 'exit_status',
               'incomplete_calls', 'wall_ms', 'peak_rss_mb', 'turns', 'compactions',
               'repetition_loop_events', 'semantic_loop_events')
@@ -1275,6 +1359,10 @@ _JOIN_REQUIRED_SIDECAR_KEYS = (
 
 
 def _join_trial(spec, raw, reward, timeout):
+    lock = spec.get('workflow_lock')
+    _check_workflow(spec, lock, spec=True)
+    if raw is not None:
+        _check_workflow(raw, lock)
     if type(timeout) is not bool:
         raise ValueError('Invalid timeout flag')
     if reward is not None and (type(reward) not in (int, float) or not math.isfinite(reward)):
@@ -1295,7 +1383,7 @@ def _join_trial(spec, raw, reward, timeout):
             raise ValueError('Sidecar mismatch: tier')
         validate_usage_map(raw['usage'])
         row.update({k: raw[k] for k in ('schema_version', 'raw_harness_profile', 'usage', 'exit_status', 'wall_ms', 'peak_rss_mb')})
-        for key in ('effective_harness_profile', 'semantic_loop_events', 'turns', 'compactions', 'repetition_loop_events'):
+        for key in ('workflow', 'effective_harness_profile', 'semantic_loop_events', 'turns', 'compactions', 'repetition_loop_events'):
             if key in raw:
                 row[key] = raw[key]
     return {**row, **score}
@@ -1362,6 +1450,59 @@ def _write_text_atomic(target: Path, content: str, label: str) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def _workflow_jobs(manifest, path, suite, tier, lock):
+    for folder, spec in _baseline_matrix(manifest, path, suite, 'mehh', tier):
+        spec['profile'] = 'guided'
+        spec['workflow_lock'] = lock
+        spec['extra_argv'] = ['--workflow', lock['name']]
+        spec['behavior_argv'] = build_mehh_argv(
+            '/tmp/bench-agent', profile='guided', provider=spec['provider'], model=spec['model'],
+            thinking=spec['reasoning'], summary_path='/tmp/bench-summary.json', extra_argv=spec['extra_argv'])[1:]
+        yield folder, spec
+
+
+def _cmd_workflow(args):
+    _assert_not_symlink_or_reparse(args.config, 'workflow config')
+    config = json.loads(args.config.read_text(encoding='utf-8'))
+    if not isinstance(config, dict) or set(config) != {'reference', 'candidate'}:
+        raise ValueError("Workflow config must be a JSON object with exact keys 'reference' and 'candidate'")
+    for side in ('reference', 'candidate'):
+        harbor_agent.validate_workflow_lock(config[side])
+    if config['reference']['name'] != 'default' or config['candidate']['name'] == 'default':
+        raise ValueError('Expected explicit default control and distinct workflow')
+    manifest = load_manifest(args.manifest)
+    if args.execute and (manifest.get("status") != "READY" or manifest.get("blocked_reasons")):
+        sys.stderr.write(
+            f"BLOCKED: cannot execute workflow {args.execute}: status={manifest.get('status')!r} reasons={manifest.get('blocked_reasons')}\n"
+        )
+        return 2
+    experiment = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:16]
+    results = []
+    for side in ('reference', 'candidate'):
+        if args.execute and args.execute != side:
+            continue
+        out = _safe_bench_dir(f'workflow-{experiment}-{args.suite}-{args.tier}-{side}')
+        jobs = list(_workflow_jobs(manifest, args.manifest, args.suite, args.tier, config[side]))
+        if args.execute:
+            return asyncio.run(_execute_jobs(jobs, out, config[side]))
+        for name in ('trials.json', 'raw.jsonl'):
+            _assert_not_symlink_or_reparse(out / name, name)
+        if os.path.lexists(out / 'running.lock'):
+            raise ValueError('Trial execution still active')
+        rows = json.loads((out / 'trials.json').read_text(encoding='utf-8'))
+        lines = (out / 'raw.jsonl').read_text(encoding='utf-8').splitlines()
+        for (_, spec), row, line in zip(jobs, rows, lines, strict=True):
+            record = json.loads(line)
+            if not isinstance(record, dict) or set(record) != {'raw', 'reward', 'timeout'}:
+                raise ValueError('Invalid or modified workflow evidence')
+            if (record['raw'] != _raw_metrics(record['raw'], config[side])
+                    or row != _join_trial(spec, **record)):
+                raise ValueError('Invalid or modified workflow evidence')
+        results.append(rows)
+    print(json.dumps(summarize_workflow_pairs(*results), allow_nan=False))
+    return 0
+
+
 async def _execute_a(args, manifest):
     if args.stage != 'A' or args.suite == 'holdout' or args.cohort != 'default':
         raise ValueError('Only Baseline-A dev and Harbor trials are enabled')
@@ -1374,6 +1515,10 @@ async def _execute_a(args, manifest):
         out = _pilot_output_dir(args)
     else:
         out = _safe_bench_dir('A')
+    return await _execute_jobs(jobs, out)
+
+
+async def _execute_jobs(jobs, out, workflow_lock=None):
     if not jobs:
         raise ValueError('No eligible trials')
     out.mkdir(parents=True, exist_ok=True)
@@ -1391,6 +1536,12 @@ async def _execute_a(args, manifest):
                 raise ValueError('Missing raw journal for existing trials; refusing to continue')
             if journal.exists() and len(journal.read_bytes().splitlines()) != len(rows):
                 raise ValueError('Interrupted run: reconcile raw evidence before retrying')
+            if rows:
+                for row, line in zip(rows, journal.read_text(encoding='utf-8').splitlines(), strict=True):
+                    _check_workflow(row, workflow_lock)
+                    raw = json.loads(line)['raw']
+                    if raw is not None:
+                        _check_workflow(raw, workflow_lock)
             seen = {(r['agent'], r['tier'], *_pair_key(r)) for r in rows}
             if any((s['agent'], s['tier'], *_pair_key(s)) in seen for _, s in jobs):
                 raise ValueError('Refusing to rerun existing trials')
@@ -1408,7 +1559,7 @@ async def _execute_a(args, manifest):
                         raw_orig, reward, timeout = err.raw, err.reward, err.timeout
                     raw_err: ValueError | None = None
                     try:
-                        raw_clean = _raw_metrics(raw_orig)
+                        raw_clean = _raw_metrics(raw_orig, workflow_lock)
                     except ValueError as err:
                         raw_err = err
                         raw_clean = _sanitize_raw_evidence(raw_orig)
@@ -1460,6 +1611,7 @@ async def _execute_a(args, manifest):
                                 'turns',
                                 'compactions',
                                 'repetition_loop_events',
+                                'workflow',
                             ):
                                 if key in raw_clean:
                                     row[key] = raw_clean[key]
@@ -1726,6 +1878,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             raise ValueError(f"Reference trials must be a JSON list of objects: {ref_path}")
         if not isinstance(cand_rows, list) or not all(isinstance(r, dict) for r in cand_rows):
             raise ValueError(f"Candidate trials must be a JSON list of objects: {cand_path}")
+        for row in ref_rows + cand_rows:
+            _check_workflow(row)
         if args.stage == "3-final":
             if args.against != "C":
                 raise ValueError("Stage '3-final' must compare against stage 'C'")
@@ -1897,6 +2051,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
     expected = {(s['agent'], s['tier'], *_pair_key(s)): s for _, s in _baseline_matrix(manifest, args.manifest)}
     groups = {}
     for row, line in zip(rows, evidence, strict=True):
+        _check_workflow(row)
         spec = expected.pop((row['agent'], row['tier'], *_pair_key(row)))
         record = json.loads(line)
         if record['raw'] != _raw_metrics(record['raw']) or row != _join_trial(spec, **record) or row['missing_data']:
@@ -1986,6 +2141,13 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--receipt", type=Path)
     p_run.add_argument("--execute", action="store_true")
 
+    p_workflow = sub.add_parser("workflow")
+    p_workflow.add_argument("--manifest", type=Path, default=BENCH_DIR / "manifest.json")
+    p_workflow.add_argument("--config", type=Path, required=True)
+    p_workflow.add_argument("--suite", choices=("dev", "harbor"), required=True)
+    p_workflow.add_argument("--tier", choices=("frontier", "standard", "compact"), required=True)
+    p_workflow.add_argument("--execute", choices=("reference", "candidate"))
+
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("--stage", required=True)
     p_cmp.add_argument("--against", required=True)
@@ -2005,6 +2167,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {
             "run": _cmd_run,
+            "workflow": _cmd_workflow,
             "compare": _cmd_compare,
             "freeze": _cmd_freeze,
             "profile": _cmd_profile,

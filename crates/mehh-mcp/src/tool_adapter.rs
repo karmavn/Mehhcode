@@ -68,7 +68,12 @@ fn mcp_output_base_dir() -> PathBuf {
     if let Some(h) = crate::config::user_home_dir() {
         h.join(".mehh").join("tmp").join("mcp")
     } else {
-        std::env::temp_dir().join(format!("mehh-mcp-{}", std::process::id()))
+        static FALLBACK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        FALLBACK_DIR
+            .get_or_init(|| {
+                std::env::temp_dir().join(format!("mehh-mcp-out-{}", uuid::Uuid::new_v4()))
+            })
+            .clone()
     }
 }
 
@@ -99,6 +104,19 @@ fn sanitize_mcp_output_label(raw: &str) -> String {
     out.trim_matches(['-', '_']).to_string()
 }
 
+fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 fn save_mcp_output_file_in_dir_with_label(
     base_dir: &Path,
     data: &[u8],
@@ -120,10 +138,25 @@ fn save_mcp_output_file_in_dir_with_label(
                 base_dir.display()
             );
         }
+        if is_windows_reparse_point(&meta) {
+            anyhow::bail!(
+                "Refusing to write MCP output into reparse point directory '{}'",
+                base_dir.display()
+            );
+        }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(base_dir)?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(base_dir)?;
     let dir_meta = std::fs::symlink_metadata(base_dir)?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if dir_meta.file_type().is_symlink() || is_windows_reparse_point(&dir_meta) || !dir_meta.is_dir() {
         anyhow::bail!(
             "MCP output target directory '{}' is not a real directory",
             base_dir.display()
@@ -138,14 +171,19 @@ fn save_mcp_output_file_in_dir_with_label(
     };
     let file_path = base_dir.join(filename);
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&file_path)?;
+    #[cfg(windows)]
+    let mut file = mehh_sandbox::create_restricted_file(&file_path)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&file_path)?
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -341,9 +379,12 @@ fn sanitize_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
     // tool instead of guessing against an empty `{}` schema, while strictly
     // enforcing `MAX_TOOL_SCHEMA_BYTES`.
     let mut minimal = serde_json::Map::new();
-    if let Some(kind) = schema.get("type").filter(|v| v.is_string()) {
-        minimal.insert("type".to_string(), kind.clone());
-    }
+    let root_type = schema
+        .get("type")
+        .filter(|v| v.is_string())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!("object"));
+    minimal.insert("type".to_string(), root_type);
     minimal.insert(
         "description".to_string(),
         serde_json::json!("[schema truncated: original exceeded size limit]"),
@@ -352,7 +393,20 @@ fn sanitize_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
         let mut kept = serde_json::Map::new();
         const MAX_FALLBACK_PROPERTIES: usize = 256;
         let mut approx_bytes = 256usize;
-        for (name, prop) in props.iter().take(MAX_FALLBACK_PROPERTIES) {
+        let req_set: std::collections::HashSet<&str> = schema
+            .get("required")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        // Prioritize `required` properties first so truncation never silently
+        // drops a mandatory parameter that sorts late alphabetically.
+        let ordered = props
+            .iter()
+            .filter(|(name, _)| req_set.contains(name.as_str()))
+            .chain(props.iter().filter(|(name, _)| !req_set.contains(name.as_str())));
+        for (name, prop) in ordered.take(MAX_FALLBACK_PROPERTIES) {
             let mut slim = serde_json::Map::new();
             if let Some(kind) = prop.get("type").filter(|v| v.is_string()) {
                 slim.insert("type".to_string(), kind.clone());
@@ -494,27 +548,64 @@ fn truncate_details(value: &mut serde_json::Value) {
     }
 }
 
-fn push_capped_image(
+fn is_supported_vision_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+async fn push_capped_image(
     data: String,
     mime_type: String,
     images: &mut Vec<ToolResultContentBlock>,
     text_parts: &mut Vec<String>,
     total_image_bytes: &mut usize,
 ) {
-    let new_total = total_image_bytes.saturating_add(data.len());
-    if new_total > MCP_RESOURCE_MAX_BYTES {
+    if !is_supported_vision_image_mime(&mime_type) {
+        let safe_mime: String = mime_type
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        text_parts.push(format!(
+            "[image {safe_mime} omitted: unsupported MIME type]"
+        ));
+        return;
+    }
+    if data.len() > MCP_RESOURCE_MAX_BYTES.saturating_mul(2) {
         text_parts.push(format!(
             "[image {mime_type} omitted: {} bytes exceeds {} byte cap]",
             data.len(),
             MCP_RESOURCE_MAX_BYTES
         ));
-    } else {
-        *total_image_bytes = new_total;
-        images.push(ToolResultContentBlock::Image(ImageContent {
-            data,
-            mime_type,
-        }));
+        return;
     }
+    let normalized = if data.bytes().any(|b| b.is_ascii_whitespace()) {
+        data.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+    } else {
+        data
+    };
+    let new_total = total_image_bytes.saturating_add(normalized.len());
+    if new_total > MCP_RESOURCE_MAX_BYTES {
+        text_parts.push(format!(
+            "[image {mime_type} omitted: {} bytes exceeds {} byte cap]",
+            normalized.len(),
+            MCP_RESOURCE_MAX_BYTES
+        ));
+        return;
+    }
+    if decode_base64_maybe_blocking(&normalized).await.is_err() {
+        text_parts.push(format!(
+            "[image {mime_type} omitted: invalid base64 payload]"
+        ));
+        return;
+    }
+    *total_image_bytes = new_total;
+    images.push(ToolResultContentBlock::Image(ImageContent {
+        data: normalized,
+        mime_type,
+    }));
 }
 
 /// Converts an MCP tool call result into an `AgentToolResult` conforming to `mehh_agent`,
@@ -540,7 +631,8 @@ pub async fn convert_mcp_result_with_saver(
                     &mut images,
                     &mut text_parts,
                     &mut total_image_bytes,
-                );
+                )
+                .await;
             }
             McpContentBlock::Audio { mime_type, .. } => {
                 text_parts.push(format!("[audio {mime_type} omitted]"));
@@ -557,14 +649,15 @@ pub async fn convert_mcp_result_with_saver(
                         .and_then(|m| m.as_str())
                         .unwrap_or("application/octet-stream");
                     let mime_base = normalize_mime_base(mime);
-                    if mime_base.starts_with("image/") {
+                    if is_supported_vision_image_mime(&mime_base) {
                         push_capped_image(
                             blob.to_string(),
                             mime_base,
                             &mut images,
                             &mut text_parts,
                             &mut total_image_bytes,
-                        );
+                        )
+                        .await;
                     } else {
                         let raw_uri = resource.get("uri").and_then(|u| u.as_str()).unwrap_or("");
                         let safe_uri = sanitize_mcp_text(raw_uri, 512);
@@ -1328,14 +1421,15 @@ impl AgentTool for ReadMcpResourceTool {
                         .and_then(|m| m.as_str())
                         .unwrap_or("application/octet-stream");
                     let mime_base = normalize_mime_base(mime);
-                    if mime_base.starts_with("image/") {
+                    if is_supported_vision_image_mime(&mime_base) {
                         push_capped_image(
                             blob.to_string(),
                             mime_base,
                             &mut blocks,
                             &mut text_parts,
                             &mut total_image_bytes,
-                        );
+                        )
+                        .await;
                     } else if is_text_mime_type(&mime_base) {
                         let max_b64_len = MCP_DISK_WRITE_MAX_BYTES.div_ceil(3).saturating_mul(4);
                         if blob.len() > max_b64_len {

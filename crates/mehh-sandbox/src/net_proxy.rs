@@ -917,9 +917,12 @@ async fn write_http_error<S: AsyncWrite + Unpin>(
             body.len()
         )
     };
-    let _ = stream.write_all(header.as_bytes()).await;
-    let _ = stream.write_all(body.as_bytes()).await;
-    let _ = stream.flush().await;
+    let _ = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let _ = stream.write_all(header.as_bytes()).await;
+        let _ = stream.write_all(body.as_bytes()).await;
+        let _ = stream.flush().await;
+    })
+    .await;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1007,6 +1010,9 @@ fn parse_proxy_request(header_lines: &[String]) -> Result<ParsedRequest, &'stati
     if parts.next().is_some() {
         return Err("Malformed request line");
     }
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err("Unsupported HTTP version");
+    }
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) =
@@ -1059,8 +1065,11 @@ fn parse_proxy_request(header_lines: &[String]) -> Result<ParsedRequest, &'stati
             if content_length.is_some() {
                 return Err("Duplicate Content-Length header");
             }
-            let parsed_len = val
-                .trim()
+            let raw_len = val.trim();
+            if raw_len.is_empty() || !raw_len.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Invalid Content-Length header");
+            }
+            let parsed_len = raw_len
                 .parse::<u64>()
                 .map_err(|_| "Invalid Content-Length header")?;
             content_length = Some(parsed_len);
@@ -1214,7 +1223,7 @@ async fn resolve_and_validate_target(
             ));
         }
         NetworkMode::Allowlist => {
-            if host.parse::<IpAddr>().is_ok() {
+            if host.parse::<IpAddr>().is_ok() || crate::policy::is_numeric_or_hex_ip_like(host) {
                 return Err(ResolveTargetError::PolicyBlocked(
                     "direct IP connections are blocked; use a domain allowlist".to_string(),
                 ));
@@ -1254,7 +1263,17 @@ async fn resolve_and_validate_target(
                 }
             }
         }
-        NetworkMode::Full => {}
+        NetworkMode::Full => {
+            if policy
+                .denied_domains
+                .iter()
+                .any(|pat| domain_matches_pattern(host, pat))
+            {
+                return Err(ResolveTargetError::PolicyBlocked(
+                    "domain is denied by sandbox policy".to_string(),
+                ));
+            }
+        }
     }
 
     let addrs = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
@@ -1402,9 +1421,9 @@ where
             }
             let mut remaining = total;
             if !buffered_tail.is_empty() {
-                upstream
-                    .write_all(buffered_tail)
+                tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(buffered_tail))
                     .await
+                    .map_err(|_| "Upstream write timeout")?
                     .map_err(|_| "Upstream write failed")?;
                 remaining -= buffered_tail.len() as u64;
             }
@@ -1412,16 +1431,16 @@ where
             let mut buf = [0u8; 8192];
             while remaining > 0 {
                 let to_read = (remaining.min(buf.len() as u64)) as usize;
-                let n = reader
-                    .read_more(&mut buf[..to_read])
+                let n = tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, reader.read_more(&mut buf[..to_read]))
                     .await
+                    .map_err(|_| "Client body read timeout")?
                     .map_err(|_| "Client body read failed")?;
                 if n == 0 {
                     return Err("Truncated HTTP request body");
                 }
-                upstream
-                    .write_all(&buf[..n])
+                tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&buf[..n]))
                     .await
+                    .map_err(|_| "Upstream write timeout")?
                     .map_err(|_| "Upstream write failed")?;
                 remaining -= n as u64;
             }
@@ -1456,9 +1475,9 @@ where
                 if chunk_len > MAX_HTTP_CHUNK_BYTES {
                     return Err("Chunked payload exceeds limit");
                 }
-                upstream
-                    .write_all(&size_line)
+                tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&size_line))
                     .await
+                    .map_err(|_| "Upstream write timeout")?
                     .map_err(|_| "Upstream write failed")?;
                 if chunk_len == 0 {
                     let mut trailer_lines: usize = 0;
@@ -1475,9 +1494,9 @@ where
                             return Err("Malformed chunked trailer");
                         }
                         if trailer == b"\r\n" {
-                            upstream
-                                .write_all(&trailer)
+                            tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&trailer))
                                 .await
+                                .map_err(|_| "Upstream write timeout")?
                                 .map_err(|_| "Upstream write failed")?;
                             break;
                         }
@@ -1489,9 +1508,9 @@ where
                         if trailer_bytes > MAX_HTTP_TRAILER_BYTES {
                             return Err("Chunked trailers exceed limit");
                         }
-                        upstream
-                            .write_all(&trailer)
+                        tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&trailer))
                             .await
+                            .map_err(|_| "Upstream write timeout")?
                             .map_err(|_| "Upstream write failed")?;
                     }
                     if !reader.remaining_prefix().is_empty() {
@@ -1509,9 +1528,9 @@ where
                     if n == 0 {
                         return Err("Truncated chunked payload");
                     }
-                    upstream
-                        .write_all(&buf[..n])
+                    tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&buf[..n]))
                         .await
+                        .map_err(|_| "Upstream write timeout")?
                         .map_err(|_| "Upstream write failed")?;
                     rem -= n as u64;
                 }
@@ -1530,9 +1549,9 @@ where
                 if crlf != *b"\r\n" {
                     return Err("Malformed chunked terminator");
                 }
-                upstream
-                    .write_all(&crlf)
+                tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&crlf))
                     .await
+                    .map_err(|_| "Upstream write timeout")?
                     .map_err(|_| "Upstream write failed")?;
             }
             Ok(())
@@ -1605,6 +1624,12 @@ async fn read_header_lines<R: AsyncRead + Unpin>(
             reader.consume(take);
             if current.last() == Some(&b'\r') {
                 current.pop();
+            }
+            if current
+                .iter()
+                .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            {
+                return Err("Proxy header contains invalid control character");
             }
             if current.is_empty() {
                 break;
@@ -1703,7 +1728,26 @@ where
     let mut client = reader.into_inner();
 
     if let Some(head) = rewritten_head {
-        if upstream.write_all(&head).await.is_err() {
+        // Reject pipelined bytes beyond declared Content-Length before sending `head`.
+        let pipelined = match body_framing {
+            RequestBodyFraming::None => !buffered_tail.is_empty(),
+            RequestBodyFraming::ContentLength(total) => (buffered_tail.len() as u64) > total,
+            RequestBodyFraming::Chunked => false,
+        };
+        if pipelined {
+            write_http_error(
+                &mut client,
+                "400 Bad Request",
+                None,
+                "Pipelined HTTP requests are not supported by sandbox proxy",
+            )
+            .await;
+            return Err(());
+        }
+        if tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&head))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
             return Err(());
         }
         if let Err(_msg) =
@@ -1711,22 +1755,26 @@ where
         {
             return Err(());
         }
-        // Half-close write side to upstream so no pipelined second request can ever be sent.
-        let _ = upstream.shutdown().await;
+        // Do not call `upstream.shutdown()` before reading the response: some
+        // HTTP/1.1 servers abort the response on early write-side half-close.
         let _ = copy_with_idle_timeout(upstream, client, TUNNEL_IDLE_TIMEOUT).await;
         return Ok(());
     } else {
-        if client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await
-            .is_err()
+        let established = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            client.flush().await
+        })
+        .await;
+        if established.map_or(true, |r| r.is_err()) {
+            return Err(());
+        }
+        if !buffered_tail.is_empty()
+            && tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&buffered_tail))
+                .await
+                .map_or(true, |r| r.is_err())
         {
-            return Err(());
-        }
-        if client.flush().await.is_err() {
-            return Err(());
-        }
-        if !buffered_tail.is_empty() && upstream.write_all(&buffered_tail).await.is_err() {
             return Err(());
         }
     }

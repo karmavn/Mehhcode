@@ -100,6 +100,13 @@ pub struct CliArgs {
     )]
     pub harness_profile: Option<mehh_coding_agent::HarnessProfile>,
 
+    /// Opt in to a coding workflow without changing the permission profile.
+    #[arg(long, value_name = "WORKFLOW", help_heading = "Model & Provider")]
+    pub workflow: Option<String>,
+    /// Run one read-only survey before a deep workflow.
+    #[arg(long, requires = "workflow")]
+    pub survey: bool,
+
     #[arg(
         long = "bench-summary",
         value_name = "PATH",
@@ -290,7 +297,7 @@ pub struct CliArgs {
     #[arg(
         long = "use-theme",
         value_name = "THEME",
-        help = "Load a built-in theme (dark/light) or custom theme JSON path",
+        help = "Load a built-in theme (see /theme) or custom theme JSON path",
         help_heading = "Model & Provider"
     )]
     pub use_theme: Option<String>,
@@ -369,6 +376,14 @@ pub struct CliArgs {
         help_heading = "Sandbox & Permissions"
     )]
     pub sandbox_backend: Option<String>,
+}
+
+#[test]
+fn workflow_cli_is_explicit() {
+    use clap::Parser;
+    assert!(CliArgs::try_parse_from(["mehh", "--workflow", "code"]).is_ok());
+    let args = CliArgs::try_parse_from(["mehh", "--workflow", "rust-review"]).unwrap();
+    assert_eq!(args.workflow.as_deref(), Some("rust-review"));
 }
 
 fn validate_session_id(id: &str) -> anyhow::Result<()> {

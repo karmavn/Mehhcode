@@ -78,10 +78,16 @@ fn render_tool_approval_preview(
     let clean_reason = mehh_tui::sanitize_terminal_text_cow(&pending.reason, true);
     let wrap_w = width.saturating_sub(4).max(1);
     let mut detail_lines = Vec::with_capacity(inner_preview_max);
+    let impact = match clean_tool.as_ref() {
+        "edit" | "write" | "apply_patch" | "undo_edit" => "File changes",
+        "web_fetch" | "web_search" | "web_research" => "Network access",
+        name if mehh_execpolicy::is_shell_tool(name) => "Shell command",
+        _ => "Tool request",
+    };
     detail_lines.push(truncate_to_width(
         &format!(
-            "{}  {}",
-            theme.fg(&theme.accent, "tool"),
+            "{}  ·  {}",
+            theme.fg(&theme.warning, impact),
             theme.fg(&theme.text, &clean_tool),
         ),
         wrap_w,
@@ -89,15 +95,31 @@ fn render_tool_approval_preview(
         false,
     ));
     if inner_preview_max >= 2 {
-        let reason_styled = theme.fg(&theme.muted, &clean_reason);
-        if inner_preview_max == 2 || pending.preview.is_some() {
-            detail_lines.push(truncate_to_width(&reason_styled, wrap_w, "...", false));
+        if inner_preview_max == 2 && pending.preview.is_some() {
+            // On tight terminals (2 inner rows), show the actual command/preview
+            // on row 2 instead of the generic reason string so both the tool and
+            // target stay visible alongside the approval choices.
+            let first_line = pending.preview.as_deref().and_then(|preview| {
+                let clean_preview = mehh_tui::sanitize_terminal_text_cow(preview, true);
+                clean_preview.lines().next().map(str::to_string)
+            });
+            if let Some(first) = first_line {
+                detail_lines.push(truncate_to_width(&first, wrap_w, "...", false));
+            } else {
+                let reason_styled = theme.fg(&theme.muted, &clean_reason);
+                detail_lines.push(truncate_to_width(&reason_styled, wrap_w, "...", false));
+            }
         } else {
-            for rl in wrap_text_with_ansi(&reason_styled, wrap_w) {
-                if detail_lines.len() >= inner_preview_max {
-                    break;
+            let reason_styled = theme.fg(&theme.muted, &clean_reason);
+            if inner_preview_max == 2 || pending.preview.is_some() {
+                detail_lines.push(truncate_to_width(&reason_styled, wrap_w, "...", false));
+            } else {
+                for rl in wrap_text_with_ansi(&reason_styled, wrap_w) {
+                    if detail_lines.len() >= inner_preview_max {
+                        break;
+                    }
+                    detail_lines.push(rl);
                 }
-                detail_lines.push(rl);
             }
         }
     }
@@ -121,7 +143,7 @@ fn render_tool_approval_preview(
                 }
             }
             if total_lines <= cmd_budget {
-                detail_lines.extend(wrapped);
+                detail_lines.extend(wrapped.iter().map(|line| theme.fg(&theme.accent, line)));
             } else if cmd_budget >= 2 {
                 let shown = cmd_budget - 1;
                 let hidden = total_lines - shown;
@@ -260,25 +282,64 @@ fn render_connect_input_modal(
     boxed.render(width).into_iter().map(RenderedLine::plain).collect()
 }
 
+fn jobs_footer_hint(view: &crate::jobs::View, caps: (bool, bool, bool)) -> &'static str {
+    let (can_stop, can_promote, can_steer) = caps;
+    match view {
+        crate::jobs::View::List => match (can_stop, can_promote, can_steer) {
+            (true, true, _) => "Enter Details · b Background · x Stop · Esc Close",
+            (false, true, _) => "Enter Details · b Background · Esc Close",
+            (true, false, true) => "Enter Details · s Steer · x Stop · Esc Close",
+            (true, false, false) => "Enter Details · x Stop · Esc Close",
+            (false, false, true) => "Enter Details · s Steer · Esc Close",
+            (false, false, false) => "Enter Details · Esc Close",
+        },
+        crate::jobs::View::Detail(_) => match (can_stop, can_promote, can_steer) {
+            (true, true, _) => "Enter Back · b Background · x Stop · Esc Close",
+            (false, true, _) => "Enter Back · b Background · Esc Close",
+            (true, false, true) => "Enter Back · s Steer · x Stop · Esc Close",
+            (true, false, false) => "Enter Back · x Stop · Esc Close",
+            (false, false, true) => "Enter Back · s Steer · Esc Close",
+            (false, false, false) => "Enter Back · Esc Close",
+        },
+        crate::jobs::View::Stop(_) => "y Confirm stop · n Back · Esc Close",
+        crate::jobs::View::Promote(_) => "y Move to background · n Back · Esc Close",
+        crate::jobs::View::Steer(_, _) => "Enter Send · Backspace Edit · Esc Close",
+    }
+}
+
 fn render_selector_modal(
     selector: &Selector,
+    guidance: Option<&str>,
+    jobs_view: Option<&crate::jobs::View>,
+    jobs_caps: (bool, bool, bool),
     width: usize,
     inner_modal_budget: usize,
     theme: &Theme,
 ) -> Vec<RenderedLine> {
     let title = match selector.kind {
+        SelectorKind::Jobs => match jobs_view {
+            Some(crate::jobs::View::Detail(_)) => "Jobs · Detail",
+            Some(crate::jobs::View::Stop(_)) => "Jobs · Stop",
+            Some(crate::jobs::View::Promote(_)) => "Jobs · Promote",
+            Some(crate::jobs::View::Steer(_, _)) => "Jobs · Steer",
+            _ => "Jobs",
+        },
         SelectorKind::Model => "Select Model",
         SelectorKind::Mode => "Permission Mode",
         SelectorKind::Thinking => "Thinking Effort",
         SelectorKind::Theme => "Color Theme · live preview",
         SelectorKind::Tree => "Session Branches",
-        SelectorKind::Resume => "Sessions",
+        SelectorKind::Resume => "Sessions · project / recorded assistant cost / date",
         SelectorKind::Settings => "Settings",
         SelectorKind::Login => "Connect Provider",
         SelectorKind::ConnectMethod => "Connection Method",
         SelectorKind::ConnectInput => "Connect Provider",
         SelectorKind::ToolApproval => {
-            "Tool Approval Required (y/Enter: allow · a: session · A: always · n/Esc: deny)"
+            if guidance.is_some() {
+                "Deny + steer"
+            } else {
+                "Approval · y/Enter allow · n/Esc deny · g steer · a session · A always"
+            }
         }
     };
     let selector_border = if selector.kind == SelectorKind::ToolApproval {
@@ -287,9 +348,12 @@ fn render_selector_modal(
         &theme.border_accent
     };
     let show_search = selector.kind != SelectorKind::ToolApproval
+        && selector.kind != SelectorKind::Jobs
         && selector.kind != SelectorKind::ConnectMethod
         && inner_modal_budget >= 3;
-    let footer_hint = if !show_search || selector.kind == SelectorKind::Settings {
+    let footer_hint = if selector.kind == SelectorKind::Jobs {
+        jobs_view.map(|view| jobs_footer_hint(view, jobs_caps))
+    } else if !show_search || selector.kind == SelectorKind::Settings {
         None
     } else if !selector.list.filter.is_empty() {
         Some("↑↓ Move · Enter Select · Backspace · Esc Clear filter")
@@ -310,7 +374,43 @@ fn render_selector_modal(
     let body_start_row = 1 + search_rows;
 
     let (shown, total, body): (usize, usize, Box<dyn Component>) =
-        if selector.kind == SelectorKind::Settings {
+        if selector.kind == SelectorKind::ToolApproval && guidance.is_some() {
+            let text = guidance.unwrap_or_default();
+            let mut lines = Vec::with_capacity(2);
+            let input_line = crate::events::format_modal_input_tail("  > ", text, inner_width);
+            lines.push(theme.fg(&theme.text, &input_line));
+            if inner_modal_budget >= 2 {
+                lines.push(truncate_to_width(
+                    &theme.fg(&theme.dim, "  Enter send · Esc back"),
+                    inner_width,
+                    "...",
+                    false,
+                ));
+            }
+            (lines.len(), lines.len(), Box::new(mehh_tui::RawLines { lines }))
+        } else if selector.kind == SelectorKind::Jobs
+            && matches!(jobs_view, Some(crate::jobs::View::Steer(_, _)))
+        {
+            let text = match jobs_view {
+                Some(crate::jobs::View::Steer(_, text)) => text.as_str(),
+                _ => "",
+            };
+            let mut lines = Vec::with_capacity(2);
+            let input_line =
+                crate::events::format_modal_input_tail("  Steer: ", text, inner_width);
+            lines.push(theme.fg(&theme.text, &input_line));
+            if inner_modal_budget >= 2 {
+                if let Some(target_row) = selector.list.items.get(1) {
+                    lines.push(truncate_to_width(
+                        &theme.fg(&theme.dim, &format!("  {}", target_row.label)),
+                        inner_width,
+                        "...",
+                        false,
+                    ));
+                }
+            }
+            (lines.len(), lines.len(), Box::new(mehh_tui::RawLines { lines }))
+        } else if selector.kind == SelectorKind::Settings {
             if let Some(ref sl) = selector.settings_list {
                 let max_h = Some(inner_modal_budget.saturating_sub(search_rows).max(1));
                 let (settings_lines, row_map, shown) =
@@ -447,14 +547,17 @@ fn render_prompt_dock(
     let dock_inner_max = dock_target.min(non_pill_budget.saturating_sub(2).max(1));
     let mut dock_title = if state.is_busy {
         "Steer (Enter) · Follow-up (Alt+Enter) · Cancel (Esc)".to_string()
+    } else if editor.is_empty() && width >= 58 {
+        "@ files   ·   / commands   ·   Shift+Enter newline".to_string()
     } else {
         "Prompt".to_string()
     };
     if editor.lines.len() > 1 {
         dock_title.push_str(&format!(
-            " · Ln {}/{}",
+            " · Ln {} · {} lines · Col {}",
             editor.cursor_row + 1,
-            editor.lines.len()
+            editor.lines.len(),
+            editor.cursor_col + 1
         ));
     }
     let dock_border = if state.is_busy {
@@ -464,7 +567,7 @@ fn render_prompt_dock(
     };
     let dock_lines = editor.render_with_options(inner_dock_w, theme, dock_inner_max);
     let dock = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: dock_lines }))
-        .with_style(BorderStyle::Single)
+        .with_style(BorderStyle::Rounded)
         .with_border_color(dock_border)
         .with_title_color(theme.text.as_str())
         .with_title(dock_title);
@@ -489,7 +592,9 @@ fn render_prompt_dock(
                 } else {
                     ac.selected.min(ac_total - 1) + 1
                 };
-                let ac_title = if width >= 56 && ac_total > 0 {
+                let ac_title = if width >= 56 && editor.lines.first().is_some_and(|s| s.starts_with('/') && !s.contains(' ')) {
+                    format!("Commands · {pos}/{ac_total} · ↑↓ Move · Tab/Enter Accept")
+                } else if width >= 56 && ac_total > 0 {
                     format!("Suggestions ({pos}/{ac_total}) · ↑↓ Move · Tab/Enter Accept")
                 } else if width >= 26 && ac_total > 0 {
                     format!("Suggestions ({pos}/{ac_total})")
@@ -498,7 +603,7 @@ fn render_prompt_dock(
                 };
                 let panel = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: ac_lines }))
                     .with_title(ac_title)
-                    .with_style(BorderStyle::Single)
+                    .with_style(BorderStyle::Rounded)
                     .with_border_color(theme.border_accent.as_str())
                     .with_title_color(theme.text.as_str());
                 ac_box = panel
@@ -559,7 +664,7 @@ pub(super) fn render_bottom_modal_or_dock(
 ) -> Vec<RenderedLine> {
     let theme = &state.theme;
     // 3. Bottom controls — allocate height budgets before rendering so borders and primary actions never tear.
-    let (busy_lines, queue_line) = render_busy_and_queue_lines(state, session, width);
+    let (busy_lines, queue_line) = render_busy_and_queue_lines(state, editor, session, width);
 
     let has_tool_approval_early = state.has_tool_approval();
     let min_transcript = if !state.items.is_empty() && height >= fixed_chrome + 4 {
@@ -577,7 +682,7 @@ pub(super) fn render_bottom_modal_or_dock(
         let mut bottom_lines: Vec<RenderedLine> = Vec::new();
         let mut preview_lines: Vec<String> = Vec::new();
         let choices_floor = if selector.kind == SelectorKind::ToolApproval {
-            selector.list.filtered_indices().len().clamp(1, 2) + 2
+            selector.list.filtered_indices().len().clamp(1, 3) + 2
         } else {
             0
         };
@@ -593,6 +698,20 @@ pub(super) fn render_bottom_modal_or_dock(
             }
         }
 
+        if selector.kind == SelectorKind::Jobs && non_pill_budget >= 8 {
+            let lead = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
+            let info = format!("  Lead  {lead}  ·  {:?}  ·  {} in / {} out", session.workflow(), state.total_input_tokens, state.total_output_tokens);
+            preview_lines.push(theme.fg(&theme.accent, &truncate_to_width(&info,width,"…",false)));
+        }
+        if selector.kind == SelectorKind::Resume && non_pill_budget >= 9 {
+            if let Some(item) = selector.list.selected_item() {
+                let desc = mehh_tui::sanitize_terminal_text_cow(item.description.as_deref().unwrap_or(""), false);
+                let title = mehh_tui::sanitize_terminal_text_cow(&item.label, false);
+                preview_lines.push(theme.fg(&theme.accent, &truncate_to_width(&format!("  {title}"),width,"…",false)));
+                preview_lines.push(theme.fg(&theme.muted, &truncate_to_width(&format!("  {desc}"),width,"…",false)));
+            }
+        }
+        let non_pill_budget = if !has_tool_approval_early { non_pill_budget.saturating_sub(preview_lines.len()) } else { non_pill_budget };
         let optional_status_rows = if has_tool_approval_early {
             0
         } else {
@@ -618,8 +737,19 @@ pub(super) fn render_bottom_modal_or_dock(
                 theme,
             ));
         } else {
+            let (jobs_view, jobs_caps) = if selector.kind == SelectorKind::Jobs {
+                (
+                    Some(&state.jobs.view),
+                    crate::jobs::selected_caps(state, session),
+                )
+            } else {
+                (None, (false, false, false))
+            };
             bottom_lines.extend(render_selector_modal(
                 selector,
+                state.denial_guidance.as_deref(),
+                jobs_view,
+                jobs_caps,
                 width,
                 inner_modal_budget,
                 theme,

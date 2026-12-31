@@ -198,6 +198,27 @@ impl AgentTool for WriteTool {
                 None
             };
 
+            let pre_bytes_for_check = pre_bytes.as_ref().and_then(|opt| opt.clone());
+            let content_for_cpu = content.to_string();
+            let path_for_err = path_str.to_string();
+            let (post_hash, byte_count, line_count) = tokio::task::spawn_blocking(move || {
+                let orig_text = pre_bytes_for_check
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                if crate::core::text::looks_like_echoed_anchors(&content_for_cpu, orig_text) {
+                    return Err(format!(
+                        "Refusing to write {path_for_err}: content appears to contain echoed ReadTool line-number anchors (N#xx|). Strip those prefixes before writing."
+                    ));
+                }
+                let hash = mehh_ai::sha256_bytes(content_for_cpu.as_bytes());
+                let bytes = content_for_cpu.len();
+                let lines = content_for_cpu.lines().count();
+                Ok((hash, bytes, lines))
+            })
+            .await
+            .map_err(|e| format!("Write validation task failed: {e}"))??;
+
             if let Err(err) =
                 atomic_write_checked(&full_path, &inspected_target, content.as_bytes()).await
             {
@@ -211,7 +232,6 @@ impl AgentTool for WriteTool {
             let existing_permissions = existing_info.map(|(_, p)| p);
             if let Some(store) = undo_store.as_ref() {
                 if let Some(pre) = pre_bytes {
-                    let post_hash = mehh_ai::sha256_bytes(content.as_bytes());
                     if !store.push_single_file_tx_with_permissions(
                         queue_key.clone(),
                         full_path.clone(),
@@ -228,9 +248,6 @@ impl AgentTool for WriteTool {
                     store.invalidate_file_with_key(&queue_key);
                 }
             }
-
-            let byte_count = content.len();
-            let line_count = content.lines().count();
             let warning = if undo_unavailable {
                 format!("\n\n{}", UNDO_UNAVAILABLE_WARNING)
             } else if undo_store.is_some() && byte_count > MAX_TOTAL_UNDO_BYTES {

@@ -140,7 +140,7 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
                                     .name("mehh-sandbox-pipe".to_string())
                                     .spawn(move || {
                                         let _ = io::copy(&mut tcp_read, &mut unix_write);
-                                        let _ = unix_write.shutdown(std::net::Shutdown::Both);
+                                        let _ = unix_write.shutdown(std::net::Shutdown::Write);
                                     });
                                 match t1 {
                                     Ok(handle) => {

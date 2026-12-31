@@ -228,7 +228,7 @@ pub fn parse_patch(input: &str) -> Result<Vec<PatchHunk>, String> {
     }
 
     if start >= end || lines[start].trim() != "*** Begin Patch" {
-        if lines.get(start).is_some_and(|l| l.starts_with("--- ")) {
+        if start < end && lines[start].trim_start().starts_with("--- ") {
             return Err(
                 "Invalid patch header: expected '*** Begin Patch' envelope (unified diff '--- a/' / '+++ b/' headers are not supported)"
                     .to_string(),
@@ -277,10 +277,7 @@ pub fn parse_patch(input: &str) -> Result<Vec<PatchHunk>, String> {
                 }
                 if t.is_empty() {
                     let mut peek = i + 1;
-                    while peek < end
-                        && !lines[peek].starts_with(' ')
-                        && lines[peek].trim().is_empty()
-                    {
+                    while peek < end && lines[peek].trim().is_empty() {
                         peek += 1;
                     }
                     if peek < end && is_hunk_or_end_header(lines[peek].trim()) {
@@ -429,19 +426,18 @@ pub fn parse_patch(input: &str) -> Result<Vec<PatchHunk>, String> {
                     {
                         peek += 1;
                     }
-                    if cur_chunk.is_none()
-                        || peek >= end
-                        || is_hunk_or_end_header(lines[peek].trim())
-                        || parse_at_header(lines[peek].trim()).is_some()
-                    {
+                    let next_is_header = peek < end
+                        && !lines[peek].starts_with(' ')
+                        && (is_hunk_or_end_header(lines[peek].trim())
+                            || parse_at_header(lines[peek].trim()).is_some());
+                    let Some(c) = cur_chunk.as_mut() else {
+                        i = peek;
+                        continue;
+                    };
+                    if peek >= end || next_is_header {
                         i = peek;
                         continue;
                     }
-                    let c = cur_chunk.get_or_insert_with(|| UpdateChunk {
-                        change_context: None,
-                        ops: Vec::new(),
-                        is_end_of_file: false,
-                    });
                     if c.is_end_of_file {
                         return Err(format!(
                             "Unexpected blank context line after '*** End of File' in '{path}'"

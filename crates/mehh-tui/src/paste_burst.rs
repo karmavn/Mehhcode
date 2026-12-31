@@ -28,7 +28,16 @@ enum BurstState {
     Active {
         buffer: String,
         last_at: Instant,
+        last_was_cr: bool,
     },
+}
+
+fn is_plain_cr(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('\r') && key.modifiers.is_empty()
+}
+
+fn is_plain_lf(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('\n') && key.modifiers.is_empty()
 }
 
 fn classify_paste_key(key: &KeyEvent, in_active: bool) -> Option<PasteKey> {
@@ -78,9 +87,17 @@ fn push_paste_key(buf: &mut String, pk: PasteKey) {
 
 fn pending_events_to_string(events: &[KeyEvent]) -> String {
     let mut buf = String::with_capacity(events.len());
+    let mut last_was_cr = false;
     for (idx, ev) in events.iter().enumerate() {
+        if last_was_cr && is_plain_lf(ev) {
+            last_was_cr = false;
+            continue;
+        }
         if let Some(pk) = classify_paste_key(ev, idx > 0) {
             push_paste_key(&mut buf, pk);
+            last_was_cr = is_plain_cr(ev);
+        } else {
+            last_was_cr = false;
         }
     }
     buf
@@ -184,12 +201,20 @@ impl PasteBurst {
             BurstState::Active {
                 mut buffer,
                 last_at: _,
+                last_was_cr,
             } => {
-                if let Some(pk) = classify_paste_key(&key, true) {
+                if last_was_cr && is_plain_lf(&key) {
+                    self.state = BurstState::Active {
+                        buffer,
+                        last_at: now,
+                        last_was_cr: false,
+                    };
+                } else if let Some(pk) = classify_paste_key(&key, true) {
                     push_paste_key(&mut buffer, pk);
                     self.state = BurstState::Active {
                         buffer,
                         last_at: now,
+                        last_was_cr: is_plain_cr(&key),
                     };
                 } else {
                     if !buffer.is_empty() {
@@ -219,10 +244,17 @@ impl PasteBurst {
                 match classify_paste_key(&key, elapsed <= MACHINE_BURST_INTERVAL) {
                     Some(pk) if saw_enter => {
                         let mut buffer = pending_events_to_string(&events);
-                        push_paste_key(&mut buffer, pk);
+                        let prev_cr = events.last().is_some_and(is_plain_cr);
+                        let last_was_cr = if prev_cr && is_plain_lf(&key) {
+                            false
+                        } else {
+                            push_paste_key(&mut buffer, pk);
+                            is_plain_cr(&key)
+                        };
                         self.state = BurstState::Active {
                             buffer,
                             last_at: now,
+                            last_was_cr,
                         };
                     }
                     Some(PasteKey::Enter) => {
@@ -234,6 +266,7 @@ impl PasteBurst {
                             self.state = BurstState::Active {
                                 buffer,
                                 last_at: now,
+                                last_was_cr: is_plain_cr(&key),
                             };
                         } else {
                             events.push(key);
@@ -251,6 +284,7 @@ impl PasteBurst {
                             self.state = BurstState::Active {
                                 buffer,
                                 last_at: now,
+                                last_was_cr: false,
                             };
                         } else {
                             self.state = BurstState::Pending {
@@ -921,5 +955,26 @@ mod tests {
         );
         pb6.flush_if_due_into(t_end6 + Duration::from_millis(60), &mut out6);
         assert_eq!(out6, vec![Event::Paste("line1\nline2".to_string())]);
+
+        // 7. Split CRLF (`Char('\r')` + `Char('\n')`) in a burst collapses to a single `\n`
+        let mut pb7 = PasteBurst::new();
+        let mut out7 = Vec::new();
+        let t_a = feed_text_burst(&mut pb7, "hello", t0, Duration::from_millis(1), false, &mut out7);
+        pb7.on_event_into(key_press(KeyCode::Char('\r'), KeyModifiers::NONE), t_a, &mut out7);
+        pb7.on_event_into(
+            key_press(KeyCode::Char('\n'), KeyModifiers::NONE),
+            t_a + Duration::from_millis(1),
+            &mut out7,
+        );
+        let t_b = feed_text_burst(
+            &mut pb7,
+            "world",
+            t_a + Duration::from_millis(2),
+            Duration::from_millis(1),
+            false,
+            &mut out7,
+        );
+        pb7.flush_if_due_into(t_b + Duration::from_millis(60), &mut out7);
+        assert_eq!(out7, vec![Event::Paste("hello\nworld".to_string())]);
     }
 }

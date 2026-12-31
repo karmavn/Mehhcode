@@ -41,15 +41,24 @@ struct TextModeStreamPrinter<W: Write> {
     streamed_any: bool,
     need_separator: bool,
     last_ended_with_newline: bool,
+    buffer_until_finish: bool,
+    pending_notices: Vec<String>,
 }
 
 impl<W: Write> TextModeStreamPrinter<W> {
+    #[cfg(test)]
     fn new(writer: W) -> Self {
+        Self::with_buffering(writer, false)
+    }
+
+    fn with_buffering(writer: W, buffer_until_finish: bool) -> Self {
         Self {
             writer,
             streamed_any: false,
             need_separator: false,
             last_ended_with_newline: false,
+            buffer_until_finish,
+            pending_notices: Vec::new(),
         }
     }
 
@@ -59,7 +68,7 @@ impl<W: Write> TextModeStreamPrinter<W> {
                 assistant_message_event: AssistantMessageEvent::TextDelta { delta, .. },
                 ..
             } => {
-                if delta.is_empty() {
+                if self.buffer_until_finish || delta.is_empty() {
                     return;
                 }
                 if self.need_separator {
@@ -75,7 +84,7 @@ impl<W: Write> TextModeStreamPrinter<W> {
             }
             AgentEvent::MessageEnd {
                 message: Message::Assistant(_),
-            } if self.streamed_any => {
+            } if !self.buffer_until_finish && self.streamed_any => {
                 self.need_separator = true;
             }
             AgentEvent::MessageEnd {
@@ -89,6 +98,10 @@ impl<W: Write> TextModeStreamPrinter<W> {
                     .and_then(|d| d.get("harnessSemanticBreakNotice"))
                     .and_then(|v| v.as_str());
                 if let Some(notice) = break_notice {
+                    if self.buffer_until_finish {
+                        self.pending_notices.push(notice.to_string());
+                        return;
+                    }
                     if self.need_separator && !self.last_ended_with_newline {
                         let _ = writeln!(self.writer);
                     }
@@ -103,6 +116,25 @@ impl<W: Write> TextModeStreamPrinter<W> {
         }
     }
     fn finish(&mut self, final_text: &str) {
+        if self.buffer_until_finish {
+            let mut wrote = false;
+            for notice in self.pending_notices.drain(..) {
+                let _ = writeln!(self.writer, "{notice}");
+                wrote = true;
+            }
+            if !final_text.is_empty() {
+                if final_text.ends_with('\n') {
+                    let _ = write!(self.writer, "{final_text}");
+                } else {
+                    let _ = writeln!(self.writer, "{final_text}");
+                }
+                wrote = true;
+            }
+            if wrote {
+                let _ = self.writer.flush();
+            }
+            return;
+        }
         if self.streamed_any {
             if !self.last_ended_with_newline {
                 let _ = writeln!(self.writer);
@@ -157,7 +189,11 @@ async fn run_print_mode_content_inner(
             })
         }
         OutputMode::Text => {
-            let printer = Arc::new(Mutex::new(TextModeStreamPrinter::new(std::io::stdout())));
+            let buffer_until_finish = session.has_active_review_route();
+            let printer = Arc::new(Mutex::new(TextModeStreamPrinter::with_buffering(
+                std::io::stdout(),
+                buffer_until_finish,
+            )));
             let printer_cb = printer.clone();
             text_printer = Some(printer);
             Arc::new(move |event: AgentEvent| {
@@ -199,7 +235,10 @@ async fn run_print_mode_content_inner(
             anyhow::bail!(
                 "{}",
                 ast.error_message
-                    .clone()
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
                     .unwrap_or_else(|| format!("Agent stopped with {:?}", ast.stop_reason))
             );
         }
@@ -370,6 +409,164 @@ mod tests {
             buf.is_empty(),
             "raw tool output starting with [harness:semantic] without typed metadata must not print: {:?}",
             String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_review_print_once() {
+        async fn run_case(reviewer_reply: &str, lead_replies: Vec<AssistantMessage>) -> (String, String, u64) {
+            let dir = crate::TempTestDir::new("workflow_print_once");
+            let worker = Arc::new(FauxProvider::with_responses(vec![
+                mehh_ai::faux_assistant_message(reviewer_reply),
+            ]));
+            let lead = Arc::new(FauxProvider::with_responses(lead_replies));
+            let mut session = AgentSession::new_with_trust(
+                dir.path().into(),
+                faux_model(),
+                lead,
+                SessionManager::in_memory(dir.path()),
+                Settings {
+                    permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+                    harness_profile: Some(crate::HarnessProfile::Guided),
+                    auto_verify: Some(false),
+                    ..Default::default()
+                },
+                true,
+            );
+            {
+                let mut roles = mehh_ai::lock_recover(&session.lead_worker);
+                let mut model = faux_model();
+                model.id = "reviewer".into();
+                roles.worker_model = Some(model);
+                roles.worker_provider = Some(worker);
+                roles.lead_turns = usize::MAX;
+            }
+            session.configure_workflow(crate::workflow::WorkflowConfig {
+                base: crate::workflow::Workflow::Deep,
+                ..Default::default()
+            });
+            assert!(session.has_active_review_route());
+
+            let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let printer = Arc::new(Mutex::new(TextModeStreamPrinter::with_buffering(
+                SharedBuf(Arc::clone(&buf)),
+                session.has_active_review_route(),
+            )));
+            let printer_cb = Arc::clone(&printer);
+            let msgs = session
+                .prompt_content_with_expand(
+                    mehh_ai::UserContent::Text("add function".into()),
+                    Some(Arc::new(move |ev| {
+                        mehh_ai::lock_recover(&printer_cb).handle_event(&ev);
+                    })),
+                    false,
+                )
+                .await
+                .unwrap();
+            let final_text = msgs
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::Assistant(a) => Some(a.text_content()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            mehh_ai::lock_recover(&printer).finish(&final_text);
+            let printed = String::from_utf8(mehh_ai::lock_recover(&buf).clone()).unwrap();
+            (printed, final_text, session.workflow_metrics().0)
+        }
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                mehh_ai::lock_recover(&self.0).extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let write_call = |id: &str| {
+            mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+                id,
+                "write",
+                serde_json::json!({ "path": "a.rs", "content": "pub fn answer() -> i32 { 42 }" }),
+            )])
+        };
+
+        let (clear_out, clear_final, clear_calls) = run_case(
+            "CLEAR",
+            vec![
+                write_call("w1"),
+                mehh_ai::faux_assistant_message("Draft clear"),
+                // Guided completion_gate nudges once after editing without tests.
+                mehh_ai::faux_assistant_message("Draft clear"),
+            ],
+        )
+        .await;
+        assert_eq!(clear_calls, 1);
+        assert_eq!(clear_final, "Draft clear");
+        assert_eq!(clear_out, "Draft clear\n");
+
+        let (findings_out, findings_final, findings_calls) = run_case(
+            "a.rs:1 check return value",
+            vec![
+                write_call("w2"),
+                mehh_ai::faux_assistant_message("Superseded draft"),
+                // Guided completion_gate nudges once before automatic review runs.
+                mehh_ai::faux_assistant_message("Superseded draft"),
+                mehh_ai::faux_assistant_message("Final reviewed answer"),
+            ],
+        )
+        .await;
+        assert_eq!(findings_calls, 1);
+        assert_eq!(findings_final, "Final reviewed answer");
+        assert_eq!(findings_out, "Final reviewed answer\n");
+        assert!(!findings_out.contains("Superseded draft"));
+
+        // Buffered error path suppresses partial draft while still emitting semantic notice.
+        let mut err_buf = Vec::<u8>::new();
+        {
+            let mut printer = TextModeStreamPrinter::with_buffering(&mut err_buf, true);
+            let ast = AssistantMessage {
+                content: vec![],
+                api: "faux".into(),
+                provider: "faux".into(),
+                model: "faux".into(),
+                response_id: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                timestamp: now_ms(),
+            };
+            printer.handle_event(&AgentEvent::MessageUpdate {
+                message: ast.clone(),
+                assistant_message_event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "Aborted partial".into(),
+                    partial: ast,
+                },
+            });
+            printer.handle_event(&AgentEvent::MessageEnd {
+                message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                    tool_call_id: "tc-b".into(),
+                    tool_name: "bash".into(),
+                    content: vec![],
+                    details: Some(serde_json::json!({
+                        "harnessSemanticBreakNotice": "[harness:semantic] stopped"
+                    })),
+                    is_error: true,
+                    timestamp: now_ms(),
+                    duration_ms: None,
+                    usage: None,
+                }),
+            });
+            printer.finish("");
+        }
+        assert_eq!(
+            String::from_utf8(err_buf).unwrap(),
+            "[harness:semantic] stopped\n"
         );
     }
 }

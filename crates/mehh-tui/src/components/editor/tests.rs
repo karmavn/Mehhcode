@@ -1389,10 +1389,6 @@ fn cleanup_wrap_parity() {
     ] {
         let chunks = visual_wrap_chunks(text, 2, 12);
         assert!(chunks.len() >= 2, "{name}: expected >=2 wrapped rows");
-        let chunk_texts: Vec<String> = chunks
-            .iter()
-            .map(|&(s, e, _)| text.chars().skip(s).take(e - s).collect())
-            .collect();
         let mut nav_ed = Editor::new().with_prefix("> ");
         nav_ed.set_text(text);
         let _ = nav_ed.render(12);
@@ -1401,6 +1397,119 @@ fn cleanup_wrap_parity() {
         assert!(nav_ed.cursor_col < end_col, "{name}: up must move to earlier row");
         let _ = nav_ed.handle_editor_key_action("down", &kb);
         assert_eq!(nav_ed.cursor_col, end_col, "{name}: down must return to bottom row");
-        assert!(!chunk_texts.is_empty());
     }
+}
+
+#[test]
+fn editor_review_fixes_vertical_paste_history_grapheme_and_empty_submit() {
+    let kb = Keybindings::default_bindings();
+
+    // 1. CursorDown/CursorUp cannot land inside a paste marker.
+    let mut ed = Editor::new();
+    let long_paste = (0..12).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+    ed.insert_text(&long_paste);
+    let marker_len = ed.lines[0].chars().count();
+    let _ = ed.handle_editor_key_action("shift+enter", &kb);
+    ed.insert_text("123456789012");
+    assert_eq!(ed.cursor_row, 1);
+    ed.cursor_col = 6;
+    let _ = ed.handle_editor_key_action("up", &kb);
+    assert_eq!(ed.cursor_row, 0);
+    assert!(
+        ed.cursor_col == 0 || ed.cursor_col == marker_len,
+        "cursor landed inside paste marker at col {}",
+        ed.cursor_col
+    );
+
+    // 2. Editing a recalled history entry clears history_idx so Down does not discard edits.
+    let mut ed2 = Editor::new();
+    ed2.history.push("old command".into());
+    ed2.set_text("draft");
+    let _ = ed2.handle_editor_key_action("up", &kb);
+    assert_eq!(ed2.text(), "old command");
+    let _ = ed2.handle_editor_key_action("!", &kb);
+    assert_eq!(ed2.text(), "old command!");
+    let _ = ed2.handle_editor_key_action("down", &kb);
+    assert_eq!(ed2.text(), "old command!");
+
+    // 3. Ctrl+R Backspace removes a whole multi-codepoint grapheme cluster.
+    let mut ed3 = Editor::new();
+    let _ = ed3.handle_editor_key_action("ctrl+r", &kb);
+    let _ = ed3.handle_editor_key_action("a", &kb);
+    let _ = ed3.handle_editor_key_action("e\u{0301}", &kb);
+    let _ = ed3.handle_editor_key_action("backspace", &kb);
+    assert_eq!(
+        ed3.history_search.as_ref().map(|h| h.query.as_str()),
+        Some("a")
+    );
+
+    // 4. Empty or whitespace-only Enter after Esc preserves undo_stack so Ctrl+Z still recovers the draft.
+    let mut ed4 = Editor::new();
+    ed4.set_text("important draft");
+    let _ = ed4.handle_editor_key_action("escape", &kb);
+    assert!(ed4.is_empty());
+    let _ = ed4.handle_editor_key_action(" ", &kb);
+    let _ = ed4.handle_editor_key_action("enter", &kb);
+    // Pops: " " (whitespace submit) -> "" (before space) -> "important draft" (before Esc).
+    assert!(ed4.undo());
+    assert!(ed4.undo());
+    assert!(ed4.undo());
+    assert_eq!(ed4.text(), "important draft");
+
+    // 5. Autocomplete respects rebound CursorUp / CursorDown / Interrupt and keeps Escape fallback.
+    let mut custom_kb = Keybindings::default_bindings();
+    custom_kb.set_bindings(TuiAction::CursorUp, vec!["ctrl+p".into()]);
+    custom_kb.set_bindings(TuiAction::CursorDown, vec!["ctrl+n".into()]);
+    custom_kb.set_bindings(TuiAction::Interrupt, vec!["ctrl+g".into()]);
+    let mut ed5 = Editor::new();
+    ed5.set_autocomplete(vec![
+        crate::SelectItem::new("one", "one"),
+        crate::SelectItem::new("two", "two"),
+    ]);
+    let _ = ed5.handle_editor_key_action("ctrl+n", &custom_kb);
+    assert_eq!(
+        ed5.autocomplete.as_ref().and_then(|ac| ac.selected_item()).map(|i| i.id.as_str()),
+        Some("two")
+    );
+    let _ = ed5.handle_editor_key_action("ctrl+p", &custom_kb);
+    assert_eq!(
+        ed5.autocomplete.as_ref().and_then(|ac| ac.selected_item()).map(|i| i.id.as_str()),
+        Some("one")
+    );
+    let _ = ed5.handle_editor_key_action("ctrl+g", &custom_kb);
+    assert!(ed5.autocomplete.is_none());
+    ed5.set_autocomplete(vec![crate::SelectItem::new("one", "one")]);
+    let _ = ed5.handle_editor_key_action("escape", &custom_kb);
+    assert!(ed5.autocomplete.is_none());
+}
+
+#[test]
+fn prune_unused_pastes_retains_kill_ring_and_evicts_unreferenced() {
+    let kb = Keybindings::default_bindings();
+    let mut ed = Editor::new();
+    let paste1 = (1..=12).map(|i| format!("keep{i}")).collect::<Vec<_>>().join("\n");
+    let paste2 = (1..=12).map(|i| format!("drop{i}")).collect::<Vec<_>>().join("\n");
+
+    // Kill paste1 into kill_ring so it lives only in kill_ring after undo eviction.
+    ed.insert_text(&paste1);
+    let _ = ed.handle_editor_key_action("ctrl+u", &kb);
+    assert!(ed.is_empty());
+
+    // Insert and discard paste2 without putting it in kill_ring.
+    ed.insert_text(&paste2);
+    ed.lines = vec![String::new()];
+    ed.cursor_row = 0;
+    ed.cursor_col = 0;
+
+    // Push past MAX_UNDO_SNAPSHOTS to trigger prune_unused_pastes() and evict old snapshots.
+    for i in 0..(MAX_UNDO_SNAPSHOTS + 5) {
+        ed.insert_text(&format!("{i} "));
+    }
+
+    assert!(ed.pastes.contains_key(&1), "paste referenced by kill_ring must be retained");
+    assert!(!ed.pastes.contains_key(&2), "unreferenced paste must be evicted");
+
+    ed.clear_preserving_undo();
+    assert!(ed.yank());
+    assert_eq!(ed.text(), paste1);
 }

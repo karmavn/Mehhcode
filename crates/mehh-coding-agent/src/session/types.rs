@@ -504,6 +504,8 @@ pub struct SessionTreeNode {
 /// Summary of a stored session on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
+    /// Sum of positive reported assistant costs across stored branches, in microdollars.
+    pub assistant_cost_micros: Option<u64>,
     pub path: PathBuf,
     pub id: String,
     pub timestamp: String,

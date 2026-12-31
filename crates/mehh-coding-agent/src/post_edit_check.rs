@@ -328,7 +328,14 @@ fn check_rust_char_literal_len(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&b'\'') {
         return None;
     }
-    let rest = std::str::from_utf8(bytes.get(start + 1..)?).ok()?;
+    let window_start = start + 1;
+    let window_end = window_start.saturating_add(64).min(bytes.len());
+    let window = bytes.get(window_start..window_end)?;
+    let rest = match std::str::from_utf8(window) {
+        Ok(s) => s,
+        Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&window[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
     let mut it = rest.chars();
     let first = it.next()?;
     let second = it.next()?;
@@ -1183,6 +1190,12 @@ async fn find_nearest_tsc_script(canon_file_in_cwd: &Path, cwd: &Path) -> Option
     None
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct L1ScopeReport {
+    pub(crate) passed: Vec<String>,
+    pub(crate) failed: Vec<(Option<String>, String)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn check_level1_batch_with_status(
     paths: &[PathBuf],
@@ -1196,9 +1209,10 @@ async fn check_level1_batch_with_status(
     cancel: &CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
-) -> (Vec<String>, Option<bool>, Option<L1Outcome>) {
+) -> (Vec<String>, Option<bool>, Option<L1Outcome>, L1ScopeReport) {
+    let mut scopes = L1ScopeReport::default();
     if cancel.is_cancelled() {
-        return (Vec::new(), None, Some(L1Outcome::Cancelled));
+        return (Vec::new(), None, Some(L1Outcome::Cancelled), scopes);
     }
     let skip_all_cargo = cargo_meta_touched || paths.iter().any(|p| is_skipped_cargo_meta_file(p));
     let mut diagnostics = Vec::new();
@@ -1238,7 +1252,7 @@ async fn check_level1_batch_with_status(
 
     for path in paths {
         if cancel.is_cancelled() {
-            return (diagnostics, None, Some(L1Outcome::Cancelled));
+            return (diagnostics, None, Some(L1Outcome::Cancelled), scopes);
         }
         let Some(canon_path) = canonical_path_within_cwd(path, cwd).await else {
             continue;
@@ -1310,10 +1324,12 @@ async fn check_level1_batch_with_status(
         batch_deadline.is_some_and(|dl| dl <= tokio::time::Instant::now())
     };
     let mut noted_deadline = false;
-    let mut note_deadline = |diagnostics: &mut Vec<String>| {
+    let mut note_deadline = |diagnostics: &mut Vec<String>, scopes: &mut L1ScopeReport| {
         if !noted_deadline {
             noted_deadline = true;
-            diagnostics.push("unverified: child verification deadline exhausted".to_string());
+            let msg = "unverified: child verification deadline exhausted".to_string();
+            scopes.failed.push((None, msg.clone()));
+            diagnostics.push(msg);
         }
     };
     let next_timeout = |configured_ms: u64| -> u64 {
@@ -1327,12 +1343,12 @@ async fn check_level1_batch_with_status(
             break;
         }
         if budget_exhausted() {
-            note_deadline(&mut diagnostics);
+            note_deadline(&mut diagnostics, &mut scopes);
             break;
         }
         let rust_timeout = next_timeout(rt.verify_timeouts.rust_ms());
         if rust_timeout == 0 {
-            note_deadline(&mut diagnostics);
+            note_deadline(&mut diagnostics, &mut scopes);
             break;
         }
         let mut args = vec!["check".to_string()];
@@ -1356,7 +1372,16 @@ async fn check_level1_batch_with_status(
         )
         .await;
         record_outcome(&outcome);
+        let scope = format!(
+            "cargo:{}:{}",
+            manifest_dir.display(),
+            pkg_name.as_deref().unwrap_or("*")
+        );
+        if matches!(outcome, ToolchainCheckOutcome::Passed) {
+            scopes.passed.push(scope.clone());
+        }
         if let Some(note) = format_toolchain_outcome("cargo check", &outcome) {
+            scopes.failed.push((Some(scope), note.clone()));
             diagnostics.push(note);
         }
     }
@@ -1370,7 +1395,7 @@ async fn check_level1_batch_with_status(
             break;
         }
         if budget_exhausted() {
-            note_deadline(&mut diagnostics);
+            note_deadline(&mut diagnostics, &mut scopes);
             break;
         }
         let file_str = py_path.to_string_lossy().into_owned();
@@ -1384,7 +1409,7 @@ async fn check_level1_batch_with_status(
         let mut outcome = if !python_denied {
             let py_timeout = next_timeout(rt.verify_timeouts.python_ms());
             if py_timeout == 0 {
-                note_deadline(&mut diagnostics);
+                note_deadline(&mut diagnostics, &mut scopes);
                 break;
             }
             run_sandboxed_toolchain_check(
@@ -1403,7 +1428,7 @@ async fn check_level1_batch_with_status(
         if matches!(outcome, ToolchainCheckOutcome::NotFound) && !python3_denied {
             let py_timeout = next_timeout(rt.verify_timeouts.python_ms());
             if py_timeout == 0 {
-                note_deadline(&mut diagnostics);
+                note_deadline(&mut diagnostics, &mut scopes);
                 break;
             }
             outcome = run_sandboxed_toolchain_check(
@@ -1418,7 +1443,12 @@ async fn check_level1_batch_with_status(
             .await;
         }
         record_outcome(&outcome);
+        let scope = format!("py:{}", py_path.display());
+        if matches!(outcome, ToolchainCheckOutcome::Passed) {
+            scopes.passed.push(scope.clone());
+        }
         if let Some(note) = format_toolchain_outcome("python ast check", &outcome) {
+            scopes.failed.push((Some(scope), note.clone()));
             diagnostics.push(note);
         }
     }
@@ -1428,12 +1458,12 @@ async fn check_level1_batch_with_status(
             break;
         }
         if budget_exhausted() {
-            note_deadline(&mut diagnostics);
+            note_deadline(&mut diagnostics, &mut scopes);
             break;
         }
         let ts_timeout = next_timeout(rt.verify_timeouts.ts_ms());
         if ts_timeout == 0 {
-            note_deadline(&mut diagnostics);
+            note_deadline(&mut diagnostics, &mut scopes);
             break;
         }
         let args = vec![
@@ -1453,7 +1483,12 @@ async fn check_level1_batch_with_status(
         )
         .await;
         record_outcome(&outcome);
+        let scope = format!("ts:{}", tsconfig_dir.display());
+        if matches!(outcome, ToolchainCheckOutcome::Passed) {
+            scopes.passed.push(scope.clone());
+        }
         if let Some(note) = format_toolchain_outcome("tsc --noEmit", &outcome) {
+            scopes.failed.push((Some(scope), note.clone()));
             diagnostics.push(note);
         }
     }
@@ -1463,12 +1498,12 @@ async fn check_level1_batch_with_status(
             break;
         }
         if budget_exhausted() {
-            note_deadline(&mut diagnostics);
+            note_deadline(&mut diagnostics, &mut scopes);
             break;
         }
         let go_timeout = next_timeout(rt.verify_timeouts.go_ms());
         if go_timeout == 0 {
-            note_deadline(&mut diagnostics);
+            note_deadline(&mut diagnostics, &mut scopes);
             break;
         }
         let temp_gocache =
@@ -1478,11 +1513,14 @@ async fn check_level1_batch_with_status(
                 "failed creating temp GOCACHE: {err}"
             ));
             record_outcome(&outcome);
+            let scope = format!("go:{}:{pkg_arg}", go_mod_dir.display());
             if let Some(note) = format_toolchain_outcome("go vet", &outcome) {
+                scopes.failed.push((Some(scope), note.clone()));
                 diagnostics.push(note);
             }
             continue;
         }
+        let scope = format!("go:{}:{pkg_arg}", go_mod_dir.display());
         let args = vec!["vet".to_string(), pkg_arg];
         let extra_env = vec![
             ("GOPROXY".to_string(), "off".to_string()),
@@ -1507,7 +1545,11 @@ async fn check_level1_batch_with_status(
         .await;
         let _ = tokio::fs::remove_dir_all(&temp_gocache).await;
         record_outcome(&outcome);
+        if matches!(outcome, ToolchainCheckOutcome::Passed) {
+            scopes.passed.push(scope.clone());
+        }
         if let Some(note) = format_toolchain_outcome("go vet", &outcome) {
+            scopes.failed.push((Some(scope), note.clone()));
             diagnostics.push(note);
         }
     }
@@ -1527,20 +1569,18 @@ async fn check_level1_batch_with_status(
         Some(L1Outcome::Cancelled)
     } else if saw_infra {
         Some(L1Outcome::InfrastructureError)
+    } else if noted_deadline {
+        Some(L1Outcome::TimedOut)
     } else if saw_passed {
         Some(L1Outcome::Passed)
     } else if saw_not_found {
         Some(L1Outcome::NotFound)
-    } else if saw_skipped {
-        Some(L1Outcome::Skipped)
-    } else if noted_deadline {
-        Some(L1Outcome::TimedOut)
-    } else if paths.iter().any(|p| is_level1_supported_path(p)) {
+    } else if saw_skipped || paths.iter().any(|p| is_level1_supported_path(p)) {
         Some(L1Outcome::Skipped)
     } else {
         None
     };
-    (diagnostics, l1_passed, l1_outcome)
+    (diagnostics, l1_passed, l1_outcome, scopes)
 }
 
 #[cfg(test)]
@@ -1558,7 +1598,7 @@ async fn check_level1_batch(
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
 ) -> (Vec<String>, Option<bool>) {
-    let (diagnostics, l1_passed, _) = check_level1_batch_with_status(
+    let (diagnostics, l1_passed, _, _) = check_level1_batch_with_status(
         paths,
         cargo_meta_touched,
         cwd,
@@ -1586,30 +1626,30 @@ pub(crate) async fn flush_pending_level1_with_status(
     cancel: &CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
-) -> (Option<String>, Option<bool>, Option<L1Outcome>) {
+) -> (Option<String>, Option<bool>, Option<L1Outcome>, L1ScopeReport) {
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).take_pending_for_turn(assistant);
     if batch_paths.is_empty() {
-        return (None, None, None);
+        return (None, None, None, L1ScopeReport::default());
     }
     if cancel.is_cancelled() {
-        return (None, None, Some(L1Outcome::Cancelled));
+        return (None, None, Some(L1Outcome::Cancelled), L1ScopeReport::default());
     }
     if !level1_enabled(rt) || !rt.trusted || rt.no_approve {
         let skipped = batch_paths
             .iter()
             .any(|p| is_level1_supported_path(p))
             .then_some(L1Outcome::Skipped);
-        return (None, None, skipped);
+        return (None, None, skipped, L1ScopeReport::default());
     }
     let Some(insp) = inspector else {
-        return (None, None, None);
+        return (None, None, None, L1ScopeReport::default());
     };
     let mode = insp.current_permission_mode();
     let sb_cfg = sandbox_config
         .map(|sb| mehh_ai::read_recover(sb).clone())
         .unwrap_or_default();
-    let (l1_notes, l1_passed, l1_outcome) = check_level1_batch_with_status(
+    let (l1_notes, l1_passed, l1_outcome, scopes) = check_level1_batch_with_status(
         &batch_paths,
         cargo_meta_touched,
         cwd,
@@ -1623,7 +1663,12 @@ pub(crate) async fn flush_pending_level1_with_status(
         child_remaining_ms,
     )
     .await;
-    ((!l1_notes.is_empty()).then(|| l1_notes.join("\n")), l1_passed, l1_outcome)
+    (
+        (!l1_notes.is_empty()).then(|| l1_notes.join("\n")),
+        l1_passed,
+        l1_outcome,
+        scopes,
+    )
 }
 
 /// Flushes any pending succeeded mutations for `assistant` at `finish_turn` when an
@@ -1642,7 +1687,7 @@ pub(crate) async fn flush_pending_level1(
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     child_remaining_ms: Option<u64>,
 ) -> (Option<String>, Option<bool>) {
-    let (note, passed, _) = flush_pending_level1_with_status(
+    let (note, passed, _, _) = flush_pending_level1_with_status(
         assistant,
         cwd,
         rt,
@@ -1671,23 +1716,23 @@ pub(crate) async fn verify_modified_files_with_status(
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     catalog: Option<&crate::tool_search::DeferredToolCatalog>,
     child_remaining_ms: Option<u64>,
-) -> (Option<String>, Option<bool>, Option<L1Outcome>) {
+) -> (Option<String>, Option<bool>, Option<L1Outcome>, L1ScopeReport) {
     if !matches!(
         after_ctx.tool_call.name.as_str(),
         "write" | "edit" | "apply_patch"
     ) {
-        return (None, None, None);
+        return (None, None, None, L1ScopeReport::default());
     }
 
     let is_last = is_last_file_mutation_in_batch(after_ctx, catalog);
     if after_ctx.is_error {
         if !is_last {
-            return (None, None, None);
+            return (None, None, None, L1ScopeReport::default());
         }
         let (batch_paths, cargo_meta_touched) =
             mehh_ai::lock_recover(turn_modified).take_batch_on_last_error(after_ctx);
         if batch_paths.is_empty() {
-            return (None, None, None);
+            return (None, None, None, L1ScopeReport::default());
         }
         let mut notes = Vec::new();
         let mut l1_outcome = None;
@@ -1699,7 +1744,7 @@ pub(crate) async fn verify_modified_files_with_status(
             if cancel.is_cancelled() {
                 l1_outcome = Some(L1Outcome::Cancelled);
             } else if level1_enabled(rt) && rt.trusted && !rt.no_approve {
-                let (l1_notes, l1_passed, status) = check_level1_batch_with_status(
+                let (l1_notes, l1_passed, status, scopes) = check_level1_batch_with_status(
                     &batch_paths,
                     cargo_meta_touched,
                     cwd,
@@ -1718,6 +1763,7 @@ pub(crate) async fn verify_modified_files_with_status(
                     (!notes.is_empty()).then(|| notes.join("\n")),
                     l1_passed,
                     status,
+                    scopes,
                 );
             } else if batch_paths.iter().any(|p| is_level1_supported_path(p)) {
                 l1_outcome = Some(L1Outcome::Skipped);
@@ -1727,6 +1773,7 @@ pub(crate) async fn verify_modified_files_with_status(
             (!notes.is_empty()).then(|| notes.join("\n")),
             None,
             l1_outcome,
+            L1ScopeReport::default(),
         );
     }
 
@@ -1734,7 +1781,7 @@ pub(crate) async fn verify_modified_files_with_status(
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).record_succeeded(after_ctx, &current_paths, is_last);
     if current_paths.is_empty() && (!is_last || batch_paths.is_empty()) {
-        return (None, None, None);
+        return (None, None, None, L1ScopeReport::default());
     }
 
     let mut notes = Vec::new();
@@ -1746,6 +1793,7 @@ pub(crate) async fn verify_modified_files_with_status(
 
     let mut l1_passed = None;
     let mut l1_outcome = None;
+    let mut l1_scopes = L1ScopeReport::default();
     if !batch_paths.is_empty() {
         if let Some(insp) = inspector {
             let mode = insp.current_permission_mode();
@@ -1756,7 +1804,7 @@ pub(crate) async fn verify_modified_files_with_status(
                 if cancel.is_cancelled() {
                     l1_outcome = Some(L1Outcome::Cancelled);
                 } else if level1_enabled(rt) && rt.trusted && !rt.no_approve {
-                    let (l1_notes, passed, status) = check_level1_batch_with_status(
+                    let (l1_notes, passed, status, scopes) = check_level1_batch_with_status(
                         &batch_paths,
                         cargo_meta_touched,
                         cwd,
@@ -1772,6 +1820,7 @@ pub(crate) async fn verify_modified_files_with_status(
                     .await;
                     l1_passed = passed;
                     l1_outcome = status;
+                    l1_scopes = scopes;
                     notes.extend(l1_notes);
                 } else if batch_paths.iter().any(|p| is_level1_supported_path(p)) {
                     l1_outcome = Some(L1Outcome::Skipped);
@@ -1780,7 +1829,12 @@ pub(crate) async fn verify_modified_files_with_status(
         }
     }
 
-    ((!notes.is_empty()).then(|| notes.join("\n")), l1_passed, l1_outcome)
+    (
+        (!notes.is_empty()).then(|| notes.join("\n")),
+        l1_passed,
+        l1_outcome,
+        l1_scopes,
+    )
 }
 
 #[cfg(test)]
@@ -1797,7 +1851,7 @@ pub(crate) async fn verify_modified_files_with_outcome(
     catalog: Option<&crate::tool_search::DeferredToolCatalog>,
     child_remaining_ms: Option<u64>,
 ) -> (Option<String>, Option<bool>) {
-    let (note, l1_passed, _) = verify_modified_files_with_status(
+    let (note, l1_passed, _, _) = verify_modified_files_with_status(
         after_ctx,
         cwd,
         rt,

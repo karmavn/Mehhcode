@@ -227,7 +227,7 @@ pub fn load_skills_with_trust(cwd: &Path, trusted: bool) -> Vec<Skill> {
         let mut global_skills = Vec::new();
         scan_dir_for_skills(&global_dir, &mut global_skills);
         for skill in global_skills {
-            skill_map.insert(skill.name.clone(), skill);
+            skill_map.insert(skill.name.to_ascii_lowercase(), skill);
         }
     }
 
@@ -240,13 +240,18 @@ pub fn load_skills_with_trust(cwd: &Path, trusted: bool) -> Vec<Skill> {
             let mut local_skills = Vec::new();
             scan_dir_for_skills(&local_dir, &mut local_skills);
             for skill in local_skills {
-                skill_map.insert(skill.name.clone(), skill);
+                skill_map.insert(skill.name.to_ascii_lowercase(), skill);
             }
         }
     }
 
     let mut result: Vec<Skill> = skill_map.into_values().collect();
-    result.sort_by(|a, b| a.name.cmp(&b.name));
+    result.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     result
 }
 

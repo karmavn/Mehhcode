@@ -8,15 +8,16 @@ pub mod tui;
 pub mod wheel_scroll;
 
 pub use ansi::{
-    ansi_code_len, sanitize_terminal_text, sanitize_terminal_text_cow, slice_by_column,
-    strip_ansi, truncate_to_width, truncate_to_width_known, truncate_to_width_with_width,
-    visible_width, wrap_text_with_ansi, AnsiCodeTracker, SgrColor,
+    ansi_code_len, pop_last_grapheme, sanitize_terminal_text, sanitize_terminal_text_cow,
+    slice_by_column, strip_ansi, truncate_to_width, truncate_to_width_known,
+    truncate_to_width_with_width, visible_width, wrap_text_with_ansi, AnsiCodeTracker, SgrColor,
 };
 pub use components::{
-    find_paste_markers, find_word_backward, find_word_forward, is_punctuation_char,
-    render_markdown, BorderStyle, BorderedBox, Editor, EditorKeyAction, EditorLastAction,
-    EditorOutput, KillRing, Loader, MarkdownView, PasteMarkerSpan, RawLines, SelectItem,
-    SelectList, SettingItem, SettingsList, SettingsListRowMap, Spacer, Text, BRAILLE_FRAMES,
+    find_paste_markers, find_word_backward, find_word_forward, is_insertable_key_text,
+    is_punctuation_char, render_markdown, BorderStyle, BorderedBox, Editor, EditorKeyAction,
+    EditorLastAction, EditorOutput, KillRing, Loader, MarkdownView, PasteMarkerSpan, RawLines,
+    SelectItem, SelectList, SettingItem, SettingsList, SettingsListRowMap, Spacer, Text,
+    BRAILLE_FRAMES,
 };
 pub use fuzzy::{fuzzy_filter, fuzzy_filter_indexed, fuzzy_match, suggest_closest, FuzzyMatch};
 pub use keys::{matches_key, normalize_crossterm_key, Keybindings, TuiAction};
@@ -318,9 +319,13 @@ mod tests {
 
     #[test]
     fn test_theme_json_load_and_override() {
+        let _lock = crate::theme::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let temp_dir = std::env::temp_dir();
-        let test_theme_path =
-            temp_dir.join(format!("mehh_test_theme_override_{}.json", std::process::id()));
+        let test_theme_path = crate::theme::tests::TempFileGuard(
+            temp_dir.join(format!("mehh_test_theme_override_{}.json", std::process::id())),
+        );
 
         let json_content = r##"{
             "name": "neon",
@@ -329,9 +334,9 @@ mod tests {
             "selectedBg": "#112233",
             "mdHeading": "#ff5500"
         }"##;
-        std::fs::write(&test_theme_path, json_content).unwrap();
+        std::fs::write(&test_theme_path.0, json_content).unwrap();
 
-        let loaded = Theme::load(Some(test_theme_path.to_str().unwrap()));
+        let loaded = Theme::load(Some(test_theme_path.0.to_str().unwrap()));
         assert_eq!(loaded.name, "neon");
         assert_eq!(loaded.accent, "\x1b[38;2;0;255;136m");
         assert_eq!(loaded.border, "\x1b[35m");
@@ -340,7 +345,7 @@ mod tests {
         // Non-specified fields fall back to dark defaults
         assert_eq!(loaded.success, Theme::dark().success);
 
-        let _ = std::fs::remove_file(&test_theme_path);
+        drop(test_theme_path);
 
         // Fallbacks for missing files or None
         assert_eq!(Theme::load(None), Theme::dark());

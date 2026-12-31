@@ -383,7 +383,7 @@ fn resolve_safe_session<'a>(
 fn parse_session_file(
     sf: &SafeSessionFile,
     total_bytes_budget: &mut usize,
-) -> (SessionOverview, Vec<ParsedSessionRecord>) {
+) -> Option<(SessionOverview, Vec<ParsedSessionRecord>)> {
     let mut overview = SessionOverview {
         session_id: sf.session_id.clone(),
         timestamp: sf.timestamp.clone(),
@@ -393,7 +393,7 @@ fn parse_session_file(
     };
     let mut records = Vec::new();
     let Ok(file) = File::open(&sf.path) else {
-        return (overview, records);
+        return None;
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut file_bytes = 0usize;
@@ -498,7 +498,7 @@ fn parse_session_file(
         };
     }
 
-    (overview, records)
+    Some((overview, records))
 }
 
 fn load_session_cached(
@@ -511,7 +511,20 @@ fn load_session_cached(
         return hit;
     }
     let mut parsed_bytes = 0usize;
-    let (overview, records) = parse_session_file(sf, &mut parsed_bytes);
+    let Some((overview, records)) = parse_session_file(sf, &mut parsed_bytes) else {
+        // Do not cache transient `File::open` failures as permanently empty sessions.
+        return (
+            SessionOverview {
+                session_id: sf.session_id.clone(),
+                timestamp: sf.timestamp.clone(),
+                title: None,
+                first_prompt: None,
+                entry_count: 0,
+            },
+            Arc::new(Vec::new()),
+            0,
+        );
+    };
     let entry: CachedParsedEntry = (overview, Arc::new(records), parsed_bytes);
     mehh_ai::lock_recover(cache).insert_file(key, entry.clone());
     entry
@@ -909,7 +922,19 @@ fn execute_search_spill(
         (label, bytes)
     } else {
         let spill_root = mehh_tools::web::output::spill_dir();
-        if crate::skills::is_link_entry(&spill_root) {
+        let root_meta = match std::fs::symlink_metadata(&spill_root) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("Web fetch spill directory does not exist yet".to_string());
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect web fetch spill directory '{}': {err}",
+                    spill_root.display()
+                ));
+            }
+        };
+        if crate::skills::is_link_metadata(&root_meta) {
             return Err("Refusing symlinked web fetch spill directory".to_string());
         }
         let canon_root = std::fs::canonicalize(&spill_root)
@@ -1502,7 +1527,7 @@ mod tests {
             modified: std::time::SystemTime::UNIX_EPOCH,
         };
         let mut budget = 0usize;
-        let (_ov, recs) = parse_session_file(&sf_many, &mut budget);
+        let (_ov, recs) = parse_session_file(&sf_many, &mut budget).unwrap();
         assert!(recs.is_empty());
         assert_eq!(budget, MAX_FILE_BYTES);
 
@@ -1517,7 +1542,7 @@ mod tests {
             modified: std::time::SystemTime::UNIX_EPOCH,
         };
         let mut budget2 = 0usize;
-        let (_ov2, recs2) = parse_session_file(&sf_single, &mut budget2);
+        let (_ov2, recs2) = parse_session_file(&sf_single, &mut budget2).unwrap();
         assert!(recs2.is_empty());
         assert_eq!(budget2, MAX_FILE_BYTES);
     }
@@ -1542,7 +1567,7 @@ mod tests {
             modified: std::time::SystemTime::UNIX_EPOCH,
         };
         let mut budget = 0usize;
-        let (ov, _) = parse_session_file(&sf, &mut budget);
+        let (ov, _) = parse_session_file(&sf, &mut budget).unwrap();
         assert_eq!(ov.session_id, "bom-id-1");
         assert_eq!(ov.timestamp, "2026-06-01T12:00:00Z");
     }

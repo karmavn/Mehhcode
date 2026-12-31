@@ -143,17 +143,35 @@ pub fn strip_markdown_to_text(md: &str) -> String {
         let mut no_more_single_star = false;
         let mut no_more_single_under = false;
         while i < end {
-            // Inline code span: emit interior verbatim.
+            // Inline code span: match exact backtick run length, emit unpaired ticks verbatim.
             if bytes[i] == b'`' {
+                let tick_len = bytes[i..end].iter().take_while(|&&b| b == b'`').count();
                 if !no_more_backtick {
-                    if let Some(rel_end) = s[i + 1..end].find('`') {
-                        out.push_str(&s[i + 1..i + 1 + rel_end]);
-                        i = i + 1 + rel_end + 1;
+                    let mut j = i + tick_len;
+                    let mut found = None;
+                    while j + tick_len <= end {
+                        if bytes[j] == b'`' {
+                            let run = bytes[j..end].iter().take_while(|&&b| b == b'`').count();
+                            if run == tick_len {
+                                found = Some(j);
+                                break;
+                            }
+                            j += run;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if let Some(close_pos) = found {
+                        out.push_str(&s[i + tick_len..close_pos]);
+                        i = close_pos + tick_len;
                         continue;
                     }
-                    no_more_backtick = true;
+                    if tick_len == 1 {
+                        no_more_backtick = true;
+                    }
                 }
-                i += 1;
+                out.push_str(&s[i..i + tick_len]);
+                i += tick_len;
                 continue;
             }
             // Image ![alt](url) or link [label](url) using precomputed balanced bracket/paren spans.
@@ -180,11 +198,19 @@ pub fn strip_markdown_to_text(md: &str) -> String {
                     }
                 }
             }
-            // Bold / strikethrough (** and ~~).
+            // Bold / strikethrough (** and ~~): strip only when paired.
             if i + 1 < end
                 && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
                     || (bytes[i] == b'~' && bytes[i + 1] == b'~'))
             {
+                let marker = bytes[i];
+                if let Some(close) = find_matching_pair(bytes, i, end, marker, 2, false) {
+                    strip_inline_range(s, i + 2, close, link_spans, depth + 1, out);
+                    i = close + 2;
+                    continue;
+                }
+                out.push(marker as char);
+                out.push(marker as char);
                 i += 2;
                 continue;
             }
@@ -784,8 +810,12 @@ impl<'a> MdConverter<'a> {
         if !s.trim().is_empty() {
             self.pending_list_marker = false;
         }
-        if self.out.len() < MAX_HTML_BYTES {
-            self.out.push_str(s);
+        let avail = MAX_HTML_BYTES.saturating_sub(self.out.len());
+        if avail > 0 {
+            let cut = crate::core::output::floor_char_boundary(s, avail);
+            if cut > 0 {
+                self.out.push_str(&s[..cut]);
+            }
         }
     }
 
@@ -1061,11 +1091,18 @@ impl HtmlSink for MdConverter<'_> {
                         self.pre_has_inner_code = true;
                         if self.pending_code_lang.is_none() {
                             if let Some(lang) = extract_language_class(raw_attrs) {
-                                // Append detected language to opening fence if nothing was emitted yet.
-                                if self.out.ends_with("```\n") {
-                                    self.out.pop();
-                                    self.out.push_str(&lang);
-                                    self.out.push('\n');
+                                // Append detected language to the active output buffer if nothing was emitted yet.
+                                let active = if let Some(link) = self.link_stack.last_mut() {
+                                    &mut link.buf
+                                } else if let Some(ref mut table) = self.table {
+                                    &mut table.current_cell
+                                } else {
+                                    &mut self.out
+                                };
+                                if active.ends_with("```\n") {
+                                    active.pop();
+                                    active.push_str(&lang);
+                                    active.push('\n');
                                 }
                             }
                         }

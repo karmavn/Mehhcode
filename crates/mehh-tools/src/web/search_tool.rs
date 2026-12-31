@@ -122,12 +122,10 @@ impl AgentTool for WebSearchTool {
         Some(true)
     }
 
-    fn scheduling_policy(&self, args: &Map<String, Value>) -> mehh_agent::ToolSchedulingPolicy {
+    fn scheduling_policy(&self, _args: &Map<String, Value>) -> mehh_agent::ToolSchedulingPolicy {
         mehh_agent::ToolSchedulingPolicy {
             mode: self.execution_mode(),
-            concurrency_bucket: mehh_agent::ConcurrencyBucket::Web(
-                mehh_agent::normalize_web_host(args.get("url").and_then(|v| v.as_str())),
-            ),
+            concurrency_bucket: mehh_agent::ConcurrencyBucket::Web(None),
         }
     }
 
@@ -141,7 +139,7 @@ impl AgentTool for WebSearchTool {
         if cancel.is_cancelled() {
             return Err("Web search aborted".to_string());
         }
-        let runtime = self.runtime.resolve()?;
+        let runtime = self.runtime.resolve().await?;
         if !runtime.config.enabled || runtime.config.provider == WebProviderChoice::Disabled {
             return Err("Web search is disabled in settings".to_string());
         }

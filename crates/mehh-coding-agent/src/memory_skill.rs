@@ -16,7 +16,7 @@ pub const MAX_MOIM_BYTES: usize = 8192;
 const MAX_EXISTING_MOIM_READ_BYTES: usize = 32 * 1024;
 const MAX_SECTION_CHARS: usize = 120;
 const MAX_SKILL_DESC_CHARS: usize = 300;
-const MAX_SKILL_BODY_BYTES: usize = 64 * 1024;
+const MAX_SKILL_BODY_BYTES: usize = crate::load_skill::MAX_LOAD_SKILL_BYTES;
 
 /// Tool for persisting evidence-backed rules into `<cwd>/.mehh/MOIM.md` and
 /// reusable workflows into project or global `SKILL.md` files.
@@ -309,6 +309,13 @@ fn execute_save_skill(
     scope: &str,
 ) -> Result<String, String> {
     let doc = format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n");
+    if doc.len() > crate::load_skill::MAX_LOAD_SKILL_BYTES {
+        return Err(format!(
+            "Rendered SKILL.md ({} bytes) exceeds MAX_LOAD_SKILL_BYTES ({})",
+            doc.len(),
+            crate::load_skill::MAX_LOAD_SKILL_BYTES
+        ));
+    }
     let (fm, parsed_body) = crate::skills::parse_frontmatter(&doc);
     if fm.get("name").map(String::as_str) != Some(name)
         || fm.get("description").map(String::as_str) != Some(description)

@@ -10,7 +10,7 @@ pub mod research_tool;
 pub mod search_tool;
 pub mod types;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -89,15 +89,22 @@ impl SandboxUrlPolicyChecker {
     }
 }
 
-#[async_trait]
-impl UrlPolicyChecker for SandboxUrlPolicyChecker {
-    async fn check_url(&self, url: &str) -> Result<(), String> {
+impl SandboxUrlPolicyChecker {
+    async fn check_sandbox(&self, url: &str) -> Result<reqwest::Url, String> {
         let parsed = normalize_and_validate_http_url(url)
             .map_err(|e| format!("Invalid URL for sandbox policy check: {e}"))?;
         let explicit_off = self
             .explicit_network_off
             .load(std::sync::atomic::Ordering::Acquire);
         check_sandbox_network_for_url(&self.sandbox, explicit_off, Some(&parsed))?;
+        Ok(parsed)
+    }
+}
+
+#[async_trait]
+impl UrlPolicyChecker for SandboxUrlPolicyChecker {
+    async fn check_url(&self, url: &str) -> Result<(), String> {
+        let parsed = self.check_sandbox(url).await?;
         if let Some(ref inner) = self.inner {
             inner.check_url(parsed.as_str()).await?;
         }
@@ -105,12 +112,7 @@ impl UrlPolicyChecker for SandboxUrlPolicyChecker {
     }
 
     async fn check_redirect_url(&self, url: &str) -> Result<(), String> {
-        let parsed = normalize_and_validate_http_url(url)
-            .map_err(|e| format!("Invalid URL for sandbox policy check: {e}"))?;
-        let explicit_off = self
-            .explicit_network_off
-            .load(std::sync::atomic::Ordering::Acquire);
-        check_sandbox_network_for_url(&self.sandbox, explicit_off, Some(&parsed))?;
+        let parsed = self.check_sandbox(url).await?;
         if let Some(ref inner) = self.inner {
             inner.check_redirect_url(parsed.as_str()).await?;
         }
@@ -245,7 +247,6 @@ pub async fn send_cancellable_request(
         _ = cancel.cancelled() => return Err(types::ProviderError::Cancelled),
         _ = tokio::time::sleep_until(deadline) => {
             return Err(types::ProviderError::VendorUnavailable {
-                status: None,
                 detail: "Request timed out".to_string(),
             });
         }
@@ -253,7 +254,6 @@ pub async fn send_cancellable_request(
     };
 
     resp.map_err(|err| types::ProviderError::VendorUnavailable {
-        status: err.status().map(|s| s.as_u16()),
         detail: format!("HTTP request failed: {err}"),
     })
 }
@@ -268,7 +268,6 @@ pub async fn read_bounded_body(
     if let Some(len) = response.content_length() {
         if len > max_bytes as u64 {
             return Err(types::ProviderError::VendorUnavailable {
-                status: None,
                 detail: format!("Response exceeded {max_bytes} byte limit"),
             });
         }
@@ -287,7 +286,6 @@ pub async fn read_bounded_body(
             _ = cancel.cancelled() => return Err(types::ProviderError::Cancelled),
             _ = &mut sleep => {
                 return Err(types::ProviderError::VendorUnavailable {
-                    status: None,
                     detail: "Request timed out while reading response body".to_string(),
                 });
             }
@@ -298,7 +296,6 @@ pub async fn read_bounded_body(
             Ok(Some(chunk)) => {
                 if buf.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(types::ProviderError::VendorUnavailable {
-                        status: None,
                         detail: format!("Response exceeded {max_bytes} byte limit"),
                     });
                 }
@@ -307,7 +304,6 @@ pub async fn read_bounded_body(
             Ok(None) => break,
             Err(err) => {
                 return Err(types::ProviderError::VendorUnavailable {
-                    status: None,
                     detail: format!("Failed reading response body: {err}"),
                 });
             }
@@ -388,24 +384,28 @@ pub struct WebRuntime {
 /// Deferred initializer for [`WebRuntime`] so CLI startup pays zero HTTP/TLS setup unless a web tool runs.
 pub struct LazyWebRuntime {
     config: WebConfig,
-    cell: OnceLock<Result<Arc<WebRuntime>, String>>,
+    cell: tokio::sync::OnceCell<Result<Arc<WebRuntime>, String>>,
 }
 
 impl LazyWebRuntime {
     pub fn new(config: WebConfig) -> Self {
         Self {
             config,
-            cell: OnceLock::new(),
+            cell: tokio::sync::OnceCell::new(),
         }
     }
 
-    pub fn get(&self) -> Result<&Arc<WebRuntime>, String> {
+    pub async fn get(&self) -> Result<&Arc<WebRuntime>, String> {
         self.cell
-            .get_or_init(|| {
-                WebRuntime::try_new(self.config.clone())
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string())
+            .get_or_init(|| async {
+                let cfg = self.config.clone();
+                tokio::task::spawn_blocking(move || {
+                    WebRuntime::try_new(cfg).map(Arc::new).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Web runtime init task failed: {e}")))
             })
+            .await
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -418,10 +418,10 @@ pub(crate) enum WebRuntimeHandle {
 }
 
 impl WebRuntimeHandle {
-    pub(crate) fn resolve(&self) -> Result<&Arc<WebRuntime>, String> {
+    pub(crate) async fn resolve(&self) -> Result<&Arc<WebRuntime>, String> {
         match self {
             Self::Eager(res) => res.as_ref().map_err(Clone::clone),
-            Self::Lazy(lazy) => lazy.get(),
+            Self::Lazy(lazy) => lazy.get().await,
         }
     }
 }
@@ -575,9 +575,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_new_search_blocks_loopback_even_when_allow_private_urls_is_true() {
-        // Serialized against the settings-env test: `try_new` reads
-        // MEHHSEARCH_SETTINGS_PATH.
-        let _env_lock_guard = ENV_LOCK.lock().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicBool::new(false));
@@ -619,34 +616,35 @@ mod tests {
         ENV_LOCK.blocking_lock()
     }
 
-    #[test]
-    fn lazy_runtime_constructs_on_first_get() {
-        let _env_lock = env_lock();
+    #[tokio::test]
+    async fn lazy_runtime_constructs_on_first_get() {
+        let _env_lock = ENV_LOCK.lock().await;
         let lazy = LazyWebRuntime::new(WebConfig::default());
         // Construction is deferred: nothing is loaded or built yet, and the
         // first `get()` resolves a complete runtime.
-        let runtime = lazy.get().unwrap();
+        let runtime = lazy.get().await.unwrap();
         assert!(runtime.page_reader.is_some());
     }
 
     #[test]
     fn malformed_settings_file_fails_try_new() {
         let _env_lock = env_lock();
-        let dir = std::env::temp_dir().join(format!(
-            "mehhsearch-settings-test-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.toml");
+        let dir = crate::TempTestDir::new("mehhsearch_settings_test");
+        let path = dir.path().join("settings.toml");
         std::fs::write(&path, "[unclosed").unwrap();
-        let saved = std::env::var("MEHHSEARCH_SETTINGS_PATH").ok();
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("MEHHSEARCH_SETTINGS_PATH", value),
+                    None => std::env::remove_var("MEHHSEARCH_SETTINGS_PATH"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var("MEHHSEARCH_SETTINGS_PATH").ok());
         std::env::set_var("MEHHSEARCH_SETTINGS_PATH", &path);
         let result = WebRuntime::try_new(WebConfig::default());
-        match saved {
-            Some(value) => std::env::set_var("MEHHSEARCH_SETTINGS_PATH", value),
-            None => std::env::remove_var("MEHHSEARCH_SETTINGS_PATH"),
-        }
-        std::fs::remove_dir_all(&dir).ok();
+        drop(_guard);
         let error = match result {
             Ok(_) => panic!("malformed settings must fail try_new"),
             Err(error) => error,

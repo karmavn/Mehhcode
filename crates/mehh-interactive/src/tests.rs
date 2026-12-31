@@ -5,6 +5,8 @@ use mehh_ai::{Model, ModelCost};
 
 mod commands;
 mod events;
+mod mehhcat;
+mod ui_waves;
 mod render;
 mod state;
 

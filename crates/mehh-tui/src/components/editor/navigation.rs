@@ -5,11 +5,49 @@ use super::{
 };
 use crate::keys::TuiAction;
 
+fn cursor_col_for_chunk(
+    line: &str,
+    chunk: VisualWrapChunk,
+    target_screen_x: usize,
+    is_last: bool,
+) -> usize {
+    let (start, end, indent) = chunk;
+    let target_local = target_screen_x.saturating_sub(indent);
+    let raw_target = char_col_for_display_col(line, start, end, target_local);
+    let mut col = if !is_last && raw_target >= end && end > start {
+        prev_grapheme_char_col(line, end)
+    } else {
+        raw_target
+    };
+    // Keep paste markers `[paste #N +L lines]` atomic on vertical moves.
+    if let Some(m) = find_paste_markers(line)
+        .into_iter()
+        .find(|m| col > m.start_col && col < m.end_col)
+    {
+        let start_in = m.start_col >= start;
+        let end_in = m.end_col <= end && (is_last || m.end_col < end);
+        col = match (start_in, end_in) {
+            (true, true) => {
+                if col - m.start_col <= m.end_col - col {
+                    m.start_col
+                } else {
+                    m.end_col
+                }
+            }
+            (true, false) => m.start_col,
+            (false, true) => m.end_col,
+            (false, false) => m.start_col,
+        };
+    }
+    col
+}
+
 impl Editor {
     pub(super) fn vertical_cursor_context(
         &mut self,
     ) -> (usize, usize, Vec<VisualWrapChunk>, usize, usize) {
         let (prefix_w, total_w) = self.visual_wrap_params();
+        self.cursor_row = self.cursor_row.min(self.lines.len().saturating_sub(1));
         let line = &self.lines[self.cursor_row];
         let clamped_col = self.cursor_col.min(line.chars().count());
         let chunks = visual_wrap_chunks(line, prefix_w, total_w);
@@ -77,27 +115,21 @@ impl Editor {
                 self.vertical_cursor_context();
             if cur_chunk_idx > 0 {
                 let line = &self.lines[self.cursor_row];
-                let prev_chunk_idx = cur_chunk_idx - 1;
-                let (prev_start, prev_end, prev_indent) = chunks[prev_chunk_idx];
-                let target_local = target_screen_x.saturating_sub(prev_indent);
-                let raw_target =
-                    char_col_for_display_col(line, prev_start, prev_end, target_local);
-                self.cursor_col = if raw_target >= prev_end && prev_end > prev_start {
-                    prev_grapheme_char_col(line, prev_end)
-                } else {
-                    raw_target
-                };
+                self.cursor_col = cursor_col_for_chunk(
+                    line,
+                    chunks[cur_chunk_idx - 1],
+                    target_screen_x,
+                    false,
+                );
                 self.sync_autocomplete_after_cursor_move();
                 return Some((EditorKeyResult::HandledNoChange, None));
             } else if self.cursor_row > 0 {
                 self.cursor_row -= 1;
                 let prev_line = &self.lines[self.cursor_row];
                 let prev_chunks = visual_wrap_chunks(prev_line, prefix_w, total_w);
-                let (last_start, last_end, last_indent) =
-                    prev_chunks.last().copied().unwrap_or((0, 0, 0));
-                let target_local = target_screen_x.saturating_sub(last_indent);
+                let last_chunk = prev_chunks.last().copied().unwrap_or((0, 0, 0));
                 self.cursor_col =
-                    char_col_for_display_col(prev_line, last_start, last_end, target_local);
+                    cursor_col_for_chunk(prev_line, last_chunk, target_screen_x, true);
                 self.sync_autocomplete_after_cursor_move();
                 return Some((EditorKeyResult::HandledNoChange, None));
             } else if self.history_prev() {
@@ -116,34 +148,19 @@ impl Editor {
             if cur_chunk_idx + 1 < chunks.len() {
                 let line = &self.lines[self.cursor_row];
                 let next_idx = cur_chunk_idx + 1;
-                let (next_start, next_end, next_indent) = chunks[next_idx];
-                let target_local = target_screen_x.saturating_sub(next_indent);
-                let raw_target =
-                    char_col_for_display_col(line, next_start, next_end, target_local);
                 let is_last = next_idx + 1 == chunks.len();
-                self.cursor_col = if !is_last && raw_target >= next_end && next_end > next_start {
-                    prev_grapheme_char_col(line, next_end)
-                } else {
-                    raw_target
-                };
+                self.cursor_col =
+                    cursor_col_for_chunk(line, chunks[next_idx], target_screen_x, is_last);
                 self.sync_autocomplete_after_cursor_move();
                 return Some((EditorKeyResult::HandledNoChange, None));
             } else if self.cursor_row + 1 < self.lines.len() {
                 self.cursor_row += 1;
                 let next_line = &self.lines[self.cursor_row];
                 let next_chunks = visual_wrap_chunks(next_line, prefix_w, total_w);
-                let (first_start, first_end, first_indent) =
-                    next_chunks.first().copied().unwrap_or((0, 0, 0));
-                let target_local = target_screen_x.saturating_sub(first_indent);
-                let raw_target =
-                    char_col_for_display_col(next_line, first_start, first_end, target_local);
+                let first_chunk = next_chunks.first().copied().unwrap_or((0, 0, 0));
                 let is_last = next_chunks.len() <= 1;
                 self.cursor_col =
-                    if !is_last && raw_target >= first_end && first_end > first_start {
-                        prev_grapheme_char_col(next_line, first_end)
-                    } else {
-                        raw_target
-                    };
+                    cursor_col_for_chunk(next_line, first_chunk, target_screen_x, is_last);
                 self.sync_autocomplete_after_cursor_move();
                 return Some((EditorKeyResult::HandledNoChange, None));
             } else if self.history_next() {

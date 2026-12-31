@@ -99,7 +99,7 @@ fn seek_context(lines: &[LineSpan<'_>], ctx: &str, cursor: usize) -> Option<usiz
     let ctx_pat = [ctx];
     if let Some(idx) = seek_sequence(lines, &ctx_pat, cursor, false).or_else(|| {
         if cursor > 0 {
-            seek_sequence(lines, &ctx_pat, 0, false)
+            seek_sequence(&lines[..cursor.min(lines.len())], &ctx_pat, 0, false)
         } else {
             None
         }
@@ -374,7 +374,6 @@ pub(crate) fn apply_update_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apply_patch::parser::{ChunkLineOp, UpdateChunk};
 
     #[test]
     fn matcher_preserves_untouched_context_bytes_and_handles_overlapping_chunk_context() {

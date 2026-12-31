@@ -108,50 +108,154 @@ pub trait ToolInspector: Send + Sync {
     async fn inspect(&self, ctx: &ToolInspectionContext) -> InspectionVerdict;
 }
 
+struct DangerousShellRule {
+    id: &'static str,
+    pattern: &'static str,
+    desc: &'static str,
+    hint: &'static str,
+}
+
+const ENV_FILE_RULE_ID: &str = "protected_env_file";
+const ENV_FILE_PATTERN_STR: &str =
+    r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])\.?\.env(?:\.[A-Za-z0-9_-]+)*(?:[\s"';|&<>()},]|$)"#;
+
 /// Dangerous shell patterns matched by `SecurityInspector`.
-static DANGEROUS_SHELL_PATTERNS: &[(&str, &str)] = &[
-    (
-        r#"(?i)\brm\s+(?:(?:-[a-zA-Z]+|--(?:recursive|force|no-preserve-root))\s+)*(?:--\s+)?(?:["']?(?:/+\*?|/\./\*?|~(?:/\*?|\\\*?)?|\$\{?HOME\}?(?:/\*?|\\\*?)?|\\\*?|[A-Za-z]:(?:\\\*?|/\*?)?)["']?)(?:\s|$|[;&|<>()])"#,
-        "Recursive root or home directory deletion",
-    ),
-    (r"(?i)\bmkfs(\.\w+)?\b", "Filesystem creation"),
-    (r"(?i)\bdd\b[^\r\n|;&<>]*\bof=/dev/", "Raw block device write"),
-    (r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", "Fork bomb"),
-    (
-        r"(?i)(curl|wget)\s+.*\|\s*(?:(?:[A-Za-z0-9_./\\-]*[/\\])?(?:sudo|doas|env|command|nohup|time)\s+(?:-[A-Za-z0-9]+\s+)*)*(?:[A-Za-z0-9_./\\-]*[/\\])?(sh|bash|zsh|dash|fish|ksh|pwsh\d*|powershell|python\d*|perl|ruby|node|iex|Invoke-Expression)\b",
-        "Piping web download directly to shell or script interpreter",
-    ),
-    (
-        r"(?i)\b(?:sh|bash|zsh|dash|fish|ksh)\s+<\(\s*(?:curl|wget)\b",
-        "Executing web download via process substitution",
-    ),
-    (
-        r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])(?:[A-Za-z0-9_./\\~:-]*[/\\])?\.ssh(?:[\\/]|$|[\s"';|&<>()},])"#,
-        "Accessing .ssh directory or private keys",
-    ),
-    (
-        r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])(?:[A-Za-z0-9_./\\~:-]*[/\\])?\.mehh(?:[\\/]|$|[\s"';|&<>()},])"#,
-        "Accessing .mehh configuration or credentials",
-    ),
-    (
-        r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])(auth|mcp-auth|trust)\.json(?:$|[\s"';|&<>()},])"#,
-        "Accessing agent credentials",
-    ),
-    (
+static DANGEROUS_SHELL_PATTERNS: &[DangerousShellRule] = &[
+    DangerousShellRule {
+        id: "rm_root_or_home",
+        pattern: r#"(?i)\brm\s+(?:(?:-[a-zA-Z]+|--(?:recursive|force|no-preserve-root))\s+)*(?:--\s+)?(?:["']?(?:/+\*?|/\./\*?|~(?:/\*?|\\\*?)?|\$\{?HOME\}?(?:/\*?|\\\*?)?|\\\*?|[A-Za-z]:(?:\\\*?|/\*?)?)["']?)(?:\s|$|[;&|<>()])"#,
+        desc: "Recursive root or home directory deletion",
+        hint: "Target a specific subdirectory inside the workspace instead.",
+    },
+    DangerousShellRule {
+        id: "mkfs",
+        pattern: r"(?i)\bmkfs(\.\w+)?\b",
+        desc: "Filesystem creation",
+        hint: "Filesystem formatting is disallowed.",
+    },
+    DangerousShellRule {
+        id: "dd_block_device",
+        pattern: r"(?i)\bdd\b[^\r\n|;&<>]*\bof=/dev/",
+        desc: "Raw block device write",
+        hint: "Write to a regular workspace file instead of /dev/.",
+    },
+    DangerousShellRule {
+        id: "fork_bomb",
+        pattern: r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+        desc: "Fork bomb",
+        hint: "Do not spawn unbounded recursive shells.",
+    },
+    DangerousShellRule {
+        id: "pipe_download_to_shell",
+        pattern: r"(?i)(curl|wget)\s+.*\|\s*(?:(?:[A-Za-z0-9_./\\-]*[/\\])?(?:sudo|doas|env|command|nohup|time)\s+(?:-[A-Za-z0-9]+\s+)*)*(?:[A-Za-z0-9_./\\-]*[/\\])?(sh|bash|zsh|dash|fish|ksh|pwsh\d*|powershell|python\d*|perl|ruby|node|iex|Invoke-Expression)\b",
+        desc: "Piping web download directly to shell or script interpreter",
+        hint: "Download to a file first and inspect it before executing.",
+    },
+    DangerousShellRule {
+        id: "process_sub_download",
+        pattern: r"(?i)\b(?:sh|bash|zsh|dash|fish|ksh)\s+<\(\s*(?:curl|wget)\b",
+        desc: "Executing web download via process substitution",
+        hint: "Download to a file first and inspect it before executing.",
+    },
+    DangerousShellRule {
+        id: "protected_ssh",
+        pattern: r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])(?:[A-Za-z0-9_./\\~:-]*[/\\])?\.ssh(?:[\\/]|$|[\s"';|&<>()},])"#,
+        desc: "Accessing .ssh directory or private keys",
+        hint: "Re-run the command without referencing .ssh.",
+    },
+    DangerousShellRule {
+        id: "protected_mehh",
+        pattern: r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])(?:[A-Za-z0-9_./\\~:-]*[/\\])?\.mehh(?:[\\/]|$|[\s"';|&<>()},])"#,
+        desc: "Accessing .mehh configuration or credentials",
+        hint: "Re-run without accessing .mehh (use load_skill for registered skills).",
+    },
+    DangerousShellRule {
+        id: "protected_agent_credentials",
+        pattern: r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])(auth|mcp-auth|trust)\.json(?:$|[\s"';|&<>()},])"#,
+        desc: "Accessing agent credentials",
+        hint: "Re-run the command without accessing credential files.",
+    },
+    DangerousShellRule {
+        id: ENV_FILE_RULE_ID,
         // Match `.env` and `.env.*` across whitespace, quotes, slashes, braces, commas,
         // redirections, pipes, separators, subshell delimiters, `=`, and `@`.
-        r#"(?i)(?:^|[\s"'/\\<(|;&{,=@])\.?\.env(?:\.[A-Za-z0-9_-]+)*(?:[\s"';|&<>()},]|$)"#,
-        "Reading an environment file",
-    ),
-    (
-        r"(?is)(Invoke-Expression|iex)\s*\(.*(?:Net\.WebClient|Invoke-WebRequest|Invoke-RestMethod|\biwr\b|\birm\b)",
-        "PowerShell remote script execution",
-    ),
-    (
-        r"(?is)\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\r\n|;&]*\|\s*(?:(?:ForEach-Object|foreach|%)\s*\{\s*[^}]*?)?(?:Invoke-Expression|iex)\b",
-        "Piping web download directly to PowerShell Invoke-Expression",
-    ),
+        // Public templates (`.env.example`, `.env.sample`, `.env.template`) are exempted
+        // via `mehh_sandbox::is_public_env_template_name`.
+        pattern: ENV_FILE_PATTERN_STR,
+        desc: "Reading an environment file",
+        hint: "Re-run without reading .env files (.env.example/.env.sample/.env.template are allowed).",
+    },
+    DangerousShellRule {
+        id: "ps_remote_iex",
+        pattern: r"(?is)(Invoke-Expression|iex)\s*\(.*(?:Net\.WebClient|Invoke-WebRequest|Invoke-RestMethod|\biwr\b|\birm\b)",
+        desc: "PowerShell remote script execution",
+        hint: "Download to a file first and inspect it before executing.",
+    },
+    DangerousShellRule {
+        id: "ps_pipe_iex",
+        pattern: r"(?is)\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\r\n|;&]*\|\s*(?:(?:ForEach-Object|foreach|%)\s*\{\s*[^}]*?)?(?:Invoke-Expression|iex)\b",
+        desc: "Piping web download directly to PowerShell Invoke-Expression",
+        hint: "Download to a file first and inspect it before executing.",
+    },
 ];
+
+fn is_env_match_public_template(raw: &str) -> bool {
+    let trimmed = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '\r'
+                | '\n'
+                | '"'
+                | '\''
+                | '/'
+                | '\\'
+                | '<'
+                | '('
+                | '|'
+                | ';'
+                | '&'
+                | '{'
+                | ','
+                | '='
+                | '@'
+                | '>'
+                | '}'
+        )
+    });
+    mehh_sandbox::is_public_env_template_name(trimmed)
+}
+
+fn all_env_matches_are_public_templates(cmd: &str) -> bool {
+    let mut pos = 0;
+    let mut saw_match = false;
+    while let Some(m) = ENV_FILE_PATTERN.find_at(cmd, pos) {
+        saw_match = true;
+        if !is_env_match_public_template(m.as_str()) {
+            return false;
+        }
+        if m.end() == cmd.len() {
+            break;
+        }
+        // Step back across the trailing delimiter so adjacent matches sharing
+        // a single delimiter (e.g. `cat .env.example .env`) are not skipped.
+        let first_len = cmd[m.start()..].chars().next().map_or(1, char::len_utf8);
+        let last_len = cmd[..m.end()].chars().next_back().map_or(1, char::len_utf8);
+        pos = m.end().saturating_sub(last_len).max(m.start() + first_len);
+    }
+    saw_match
+}
+
+fn match_dangerous_shell_rule(cmd: &str) -> Option<&'static DangerousShellRule> {
+    for idx in DANGEROUS_PATTERN_SET.matches(cmd) {
+        let rule = &DANGEROUS_SHELL_PATTERNS[idx];
+        if rule.id == ENV_FILE_RULE_ID && all_env_matches_are_public_templates(cmd) {
+            continue;
+        }
+        return Some(rule);
+    }
+    None
+}
 
 fn normalize_shell_arg_path(raw: &str) -> String {
     let trimmed = raw
@@ -743,6 +847,11 @@ fn for_each_token_path_candidate(tok: &str, mut f: impl FnMut(&str) -> bool) -> 
             return true;
         }
     }
+    for (idx, _) in tok.match_indices(':') {
+        if check_candidate(&tok[idx + 1..], &mut f) {
+            return true;
+        }
+    }
     false
 }
 
@@ -1077,8 +1186,8 @@ fn detect_dangerous_shell_with_depth(
     depth: usize,
 ) -> Option<&'static str> {
     if depth > 0 {
-        if let Some(idx) = DANGEROUS_PATTERN_SET.matches(cmd).into_iter().next() {
-            return Some(DANGEROUS_SHELL_PATTERNS[idx].1);
+        if let Some(rule) = match_dangerous_shell_rule(cmd) {
+            return Some(rule.desc);
         }
     }
     for &mode in modes {
@@ -1252,6 +1361,9 @@ pub(crate) fn is_protected_path_component(component: &str) -> bool {
         .split_once(':')
         .map_or(without_drive, |(head, _)| head);
     let component = base.trim_end_matches(['.', ' ']);
+    if mehh_sandbox::is_public_env_template_name(component) {
+        return false;
+    }
     component.eq_ignore_ascii_case(".mehh")
         || component.eq_ignore_ascii_case(".ssh")
         || component.eq_ignore_ascii_case(".env")
@@ -1276,17 +1388,22 @@ pub fn is_protected_resolved_path(resolved_str: &str) -> bool {
 #[expect(clippy::expect_used, reason = "compile-time constant regex set")]
 static DANGEROUS_PATTERN_SET: std::sync::LazyLock<regex::RegexSet> =
     std::sync::LazyLock::new(|| {
-        regex::RegexSet::new(DANGEROUS_SHELL_PATTERNS.iter().map(|&(pat, _)| pat))
+        regex::RegexSet::new(DANGEROUS_SHELL_PATTERNS.iter().map(|rule| rule.pattern))
             .expect("dangerous shell patterns remain valid in RegexSet")
     });
 
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
+static ENV_FILE_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(ENV_FILE_PATTERN_STR).expect("env file pattern remains valid regex")
+});
+
 static SAFE_COMMAND_PATTERNS: &[(&str, &str)] = &[
-    ("git status", r"^git\s+status$"),
-    ("git diff", r"^git\s+diff$"),
-    ("git log", r"^git\s+log$"),
-    ("git show", r"^git\s+show$"),
-    ("git branch", r"^git\s+branch$"),
-    ("git rev-parse", r"^git\s+rev-parse$"),
+    ("git status", r"^git\s+status(\s+.*)?$"),
+    ("git diff", r"^git\s+diff(\s+.*)?$"),
+    ("git log", r"^git\s+log(\s+.*)?$"),
+    ("git show", r"^git\s+show(\s+.*)?$"),
+    ("git branch", r"^git\s+branch(\s+.*)?$"),
+    ("git rev-parse", r"^git\s+rev-parse(\s+.*)?$"),
     ("cargo tree", r"^cargo\s+tree$"),
     ("cargo version", r"^cargo\s+version$"),
     ("ls", r"^ls(\s+.*)?$"),
@@ -1816,18 +1933,18 @@ impl SecurityInspector {
         // 2. Guard against catastrophic shell commands across all shell tool aliases
         if mehh_execpolicy::is_shell_tool(&ctx.tool_name) {
             if let Some(cmd) = ctx.args.get("command").and_then(|v| v.as_str()) {
-                if let Some(idx) = DANGEROUS_PATTERN_SET.matches(cmd).into_iter().next() {
-                    let (_, desc) = DANGEROUS_SHELL_PATTERNS[idx];
+                if let Some(rule) = match_dangerous_shell_rule(cmd) {
                     return InspectionVerdict::Deny {
                         reason: format!(
-                            "Command blocked by security policy: {desc} ('{cmd}')"
+                            "Command blocked by security policy [{}]: {}. {} ('{cmd}')",
+                            rule.id, rule.desc, rule.hint
                         ),
                     };
                 }
                 if let Some(desc) = detect_dangerous_shell_for_tool(&ctx.tool_name, cmd) {
                     return InspectionVerdict::Deny {
                         reason: format!(
-                            "Command blocked by security policy: {desc} ('{cmd}')"
+                            "Command blocked by security policy: {desc}. Re-run without the blocked segment or path ('{cmd}')"
                         ),
                     };
                 }
@@ -1903,12 +2020,137 @@ impl PermissionInspector {
         self.mode
     }
 
-    fn safe_listing_args_benign(tool_name: &str, trimmed_cmd: &str, cwd: &Path) -> bool {
-        let mode = match mehh_execpolicy::ShellDialect::for_tool(tool_name) {
+    fn parse_mode_for_tool(tool_name: &str) -> ShellParseMode {
+        match mehh_execpolicy::ShellDialect::for_tool(tool_name) {
             mehh_execpolicy::ShellDialect::PowerShell => ShellParseMode::WindowsPowerShell,
             mehh_execpolicy::ShellDialect::Cmd => ShellParseMode::Cmd,
             mehh_execpolicy::ShellDialect::Posix => ShellParseMode::Posix,
+        }
+    }
+
+    fn is_read_only_git_branch_flag(tok: &str) -> bool {
+        matches!(
+            tok,
+            "-a" | "--all"
+                | "-r"
+                | "--remotes"
+                | "-l"
+                | "--list"
+                | "-v"
+                | "-vv"
+                | "--verbose"
+                | "--show-current"
+                | "--merged"
+                | "--no-merged"
+                | "--contains"
+                | "--no-contains"
+                | "--points-at"
+                | "--color"
+                | "--no-color"
+                | "--column"
+                | "--no-column"
+                | "-i"
+                | "--ignore-case"
+                | "--abbrev"
+                | "--no-abbrev"
+        ) || tok.starts_with("--sort=")
+            || tok.starts_with("--format=")
+            || tok.starts_with("--color=")
+            || tok.starts_with("--column=")
+            || tok.starts_with("--abbrev=")
+    }
+
+    fn safe_git_read_only_args(prefix: &str, tool_name: &str, trimmed_cmd: &str) -> bool {
+        let mode = Self::parse_mode_for_tool(tool_name);
+        let Ok(segs) = split_shell_segments_checked(trimmed_cmd, mode, 0) else {
+            return false;
         };
+        if segs.len() != 1 || segs[0].len() < 2 {
+            return false;
+        }
+        let args = &segs[0][2..];
+        let mut after_double_dash = false;
+        for tok in args {
+            if !after_double_dash && tok == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if token_references_protected_path(tok) || token_is_protected_dotfile_glob(tok) {
+                return false;
+            }
+            if !after_double_dash && tok.starts_with('-') {
+                let lower = tok.to_ascii_lowercase();
+                let bundled_blocked = !tok.starts_with("--") && {
+                    let mut blocked = false;
+                    for ch in tok[1..].chars() {
+                        if matches!(ch, 'O' | 'C') {
+                            blocked = true;
+                            break;
+                        }
+                        if matches!(ch, 'S' | 'G' | 'U' | 'l' | 'n' | 'M' | 'B' | 'X') {
+                            break;
+                        }
+                    }
+                    blocked
+                };
+                if matches!(
+                    lower.as_str(),
+                    "--ext-diff"
+                        | "--textconv"
+                        | "--no-index"
+                        | "--output"
+                        | "--exec"
+                        | "--upload-pack"
+                        | "--receive-pack"
+                        | "--config-env"
+                        | "--open-files-in-pager"
+                        | "--sq-quote"
+                        | "-c"
+                        | "--work-tree"
+                ) || lower.starts_with("--output=")
+                    || lower.starts_with("--exec=")
+                    || lower.starts_with("--upload-pack=")
+                    || lower.starts_with("--receive-pack=")
+                    || lower.starts_with("--config-env=")
+                    || lower.starts_with("--open-files-in-pager=")
+                    || lower.starts_with("--git-dir=")
+                    || lower.starts_with("--work-tree=")
+                    || bundled_blocked
+                    || (prefix != "git rev-parse" && lower == "--git-dir")
+                {
+                    return false;
+                }
+                if prefix == "git branch" && !Self::is_read_only_git_branch_flag(tok) {
+                    return false;
+                }
+                continue;
+            }
+            // Reject mutating `git branch <new-name>` positional args.
+            if prefix == "git branch" {
+                return false;
+            }
+            // Reject external/absolute/home paths and parent traversal segments
+            // both directly and after any git `<rev>:` prefix (e.g. `:0:../secret.txt`).
+            let has_unsafe_path = |p: &str| {
+                p.starts_with('/')
+                    || p.starts_with('\\')
+                    || p.starts_with('~')
+                    || (p.len() >= 2
+                        && p.as_bytes()[0].is_ascii_alphabetic()
+                        && p.as_bytes()[1] == b':')
+                    || p.split(['/', '\\']).any(|seg| seg == "..")
+            };
+            if has_unsafe_path(tok)
+                || tok.match_indices(':').any(|(i, _)| has_unsafe_path(&tok[i + 1..]))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn safe_listing_args_benign(tool_name: &str, trimmed_cmd: &str, cwd: &Path) -> bool {
+        let mode = Self::parse_mode_for_tool(tool_name);
         let Ok(segs) = split_shell_segments_checked(trimmed_cmd, mode, 0) else {
             return false;
         };
@@ -1997,6 +2239,12 @@ impl PermissionInspector {
             }
             if matches!(prefix, "ls" | "dir" | "Get-ChildItem") {
                 return Self::safe_listing_args_benign(tool_name, trimmed, cwd);
+            }
+            if matches!(
+                prefix,
+                "git status" | "git diff" | "git log" | "git show" | "git branch" | "git rev-parse"
+            ) {
+                return Self::safe_git_read_only_args(prefix, tool_name, trimmed);
             }
             true
         })
@@ -3291,10 +3539,11 @@ impl ToolInspectionManager {
         }
         // Skip only workspace-valid read-only local tools; classify shell, file mutations,
         // network egress, MCP, subagent, and out-of-workspace reads.
+        let tool_lower = ctx.tool_name.to_ascii_lowercase();
         let is_local_ro = ctx.is_read_only == Some(true)
-            && !ctx.tool_name.starts_with("mcp__")
+            && !tool_lower.starts_with("mcp__")
             && !matches!(
-                ctx.tool_name.as_str(),
+                tool_lower.as_str(),
                 "web_fetch"
                     | "web_search"
                     | "web_research"

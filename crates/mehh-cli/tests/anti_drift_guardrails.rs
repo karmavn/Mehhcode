@@ -1955,6 +1955,14 @@ fn all_builtin_tools_are_wired_and_session_runtime_options_stay_exhaustive() {
     let as_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/agent_session/mod.rs"))
         .expect("agent_session/mod.rs");
     let as_code = extract_production_views(&as_src).code_only;
+    assert!(as_code.contains("shell_jobs: self.shell_jobs_enabled.then(|| self.shell_jobs.clone())"));
+    let bootstrap = fs::read_to_string(root.join("crates/mehh-cli/src/bootstrap.rs")).unwrap();
+    assert!(extract_production_views(&bootstrap).code_only.contains("disable_shell_jobs: !is_interactive"));
+    for path in ["crates/mehh-coding-agent/src/agent_session/tools.rs", "crates/mehh-cli/src/main.rs"] {
+        let source = fs::read_to_string(root.join(path)).unwrap();
+        assert!(extract_production_views(&source).code_only.contains("child_opts.shell_jobs = None"),
+            "{path} must isolate child shell jobs");
+    }
     let shorthand_lines = find_struct_update_shorthands(&as_code, "ToolRuntimeOptions");
     assert!(
         shorthand_lines.is_empty(),
@@ -2144,6 +2152,29 @@ pub enum ProviderId {
 }
 
 #[test]
+fn mcp_helper_literals_ignore_comments_and_cfg_test() {
+    let src = r#"
+        #[cfg(test)] fn helper() { "decoy" }
+        fn helper() { let _ = "}"; /* "decoy" */ "list_mcp_resource_templates" }
+        fn other() { "decoy" }
+    "#;
+    for present in [true, false] {
+        let views = extract_production_views(&src.replace("list_mcp_resource_templates",
+            if present { "list_mcp_resource_templates" } else { "other" }));
+        let names = extract_string_literals(helper_with_literals(&views, "fn helper(").unwrap());
+        assert_eq!(names.iter().any(|n| n == "list_mcp_resource_templates"), present);
+        assert!(!names.iter().any(|n| n == "decoy"));
+    }
+}
+
+fn helper_with_literals<'a>(views: &'a StrippedProd, sig: &str) -> Option<&'a str> {
+    let start = find_ident_bounded(&views.code_only, sig)?;
+    let open = start + views.code_only[start..].find('{')?;
+    let (lo, hi) = extract_brace_span(&views.code_only, open)?;
+    views.comment_free.get(lo..=hi)
+}
+
+#[test]
 fn all_workspace_agent_tools_declare_explicit_read_only_and_mcp_strip_stays_in_sync() {
     let root = workspace_root();
     let mut total_impls = 0usize;
@@ -2211,9 +2242,9 @@ fn all_workspace_agent_tools_declare_explicit_read_only_and_mcp_strip_stays_in_s
     );
     let helper_bodies = format!(
         "{}\n{}",
-        extract_fn_body(&session_tools_views.code_only, "fn is_mcp_tool_name(")
+        helper_with_literals(&session_tools_views, "fn is_mcp_tool_name(")
             .expect("is_mcp_tool_name helper must exist"),
-        extract_fn_body(&session_tools_views.code_only, "fn is_deferred_proxy_name(")
+        helper_with_literals(&session_tools_views, "fn is_deferred_proxy_name(")
             .expect("is_deferred_proxy_name helper must exist")
     );
     let strip_literals: BTreeSet<String> = extract_string_literals(&helper_bodies)
@@ -3029,9 +3060,13 @@ fn dual_core_security_and_wiring_invariants() {
                 .is_some_and(|a| a.trim() == "true"),
         "observe_after_tool_call must forward trusted, not literal true"
     );
+    let mark_body = extract_fn_body(&vs_views.code_only, "fn mark_unverified_code_edit(");
+    let marks_dirty = obs_body.contains("st.dirty = true")
+        || (obs_body.contains("st.mark_unverified_code_edit()")
+            && mark_body.is_some_and(|b| b.contains("self.dirty = true")));
     assert!(
         obs_body.contains("!cancel.is_cancelled()")
-            && obs_body.contains("st.dirty = true")
+            && marks_dirty
             && obs_body.contains("st.git_baseline = None"),
         "observe_after_tool_call must fail closed when snapshot fails without cancellation"
     );

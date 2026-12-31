@@ -126,6 +126,13 @@ pub struct UndoTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct UndoPreview {
+    pub id: u64,
+    pub paths: Vec<PathBuf>,
+    pub has_drift: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct TransactionUndoReport {
     pub id: u64,
     pub summary: String,
@@ -159,7 +166,7 @@ impl EditUndoStore {
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, EditUndoStoreInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        mehh_ai::lock_recover(&self.inner)
     }
 
     /// Clears all per-file snapshots and transactions from memory.
@@ -574,6 +581,56 @@ impl EditUndoStore {
         }
     }
 
+    pub async fn preview_last_transaction(
+        &self,
+        policy: &PathPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Option<UndoPreview>, String> {
+        self.preview_with_policies(policy, policy, cancel).await
+    }
+
+    pub async fn preview_with_policies(
+        &self,
+        read: &PathPolicy,
+        write: &PathPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Option<UndoPreview>, String> {
+        if cancel.is_cancelled() { return Err("Tool execution cancelled".into()); }
+        let Some((id, targets)) = self.peek_last_transaction_targets() else { return Ok(None) };
+        let mut locks = Vec::new();
+        for target in &targets {
+            for path in [&target.path, &target.recorded_target] {
+                read.validate(path)?;
+                write.validate(path)?;
+                locks.push(path.clone());
+            }
+        }
+        locks.sort();
+        locks.dedup();
+        with_file_mutation_queue_keys(&locks, |_| async move {
+            let current = || self.lock_inner().transactions.back().filter(|tx| tx.id == id).cloned()
+                .ok_or_else(|| "Last transaction changed during preview".to_string());
+            let tx = current()?;
+            let mut paths = Vec::new();
+            for target in targets {
+                read.validate(&target.path)?;
+                write.validate(&target.path)?;
+                if crate::core::context::canonicalize_lossy(&target.path) != crate::core::context::canonicalize_lossy(&target.recorded_target) {
+                    return Err("Undo target changed during preview".into());
+                }
+                paths.push(target.path);
+            }
+            let mut has_drift = false;
+            let result = prepare::prepare_checked(&tx, write, false, None, cancel, &mut has_drift).await;
+            if !has_drift { result?; }
+            if cancel.is_cancelled() { return Err("Tool execution cancelled".into()); }
+            current()?;
+            paths.sort();
+            paths.dedup();
+            Ok(Some(UndoPreview { id, paths, has_drift }))
+        }).await
+    }
+
     pub async fn undo_last_transaction(
         &self,
         path_policy: &PathPolicy,
@@ -667,7 +724,44 @@ impl EditUndoStore {
             if cancel.is_cancelled() {
                 return Err("Tool execution cancelled".to_string());
             }
-            execute_transaction_undo_phase2(&prepared).await?;
+            if let Err(err) = execute_transaction_undo_phase2(&prepared).await {
+                if err.rollback_failed {
+                    {
+                        let mut inner = self.lock_inner();
+                        inner.remove_tx_by_id(tx.id, true);
+                    }
+                    for p in &prepared {
+                        match p {
+                            PreparedUndoOp::RestoreExisted {
+                                queue_key, path, ..
+                            }
+                            | PreparedUndoOp::DeleteCreated {
+                                queue_key, path, ..
+                            } => {
+                                self.invalidate_file_with_key(queue_key);
+                                crate::core::index::invalidate_workspace_index_for_path(path);
+                            }
+                            PreparedUndoOp::RevertMove {
+                                from_key,
+                                to_key,
+                                from_path,
+                                to_path,
+                                ..
+                            } => {
+                                self.invalidate_file_with_key(from_key);
+                                self.invalidate_file_with_key(to_key);
+                                crate::core::index::invalidate_workspace_index_for_path(from_path);
+                                if to_path != from_path {
+                                    crate::core::index::invalidate_workspace_index_for_path(
+                                        to_path,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err(err.message);
+            }
 
             {
                 let mut inner = self.lock_inner();
@@ -691,6 +785,10 @@ impl EditUndoStore {
                         }
                     }
                 }
+            }
+
+            for reverted in &files_reverted {
+                crate::core::index::invalidate_workspace_index_for_path(reverted);
             }
 
             let diff = build_transaction_undo_diff(prepared)
@@ -742,26 +840,19 @@ impl UndoEditTool {
         self
     }
 
-    /// Drift guard for single-file undo: without `force`, the current file
-    /// must still hash to the post-edit hash recorded with the snapshot.
-    /// Snapshots recorded without a post-edit hash cannot prove that, so
-    /// they are refused too — `force` is the explicit override, mirroring
-    /// the transaction undo checks in `prepare.rs`.
-    async fn verify_post_hash(
+    /// Drift guard for single-file undo: without `force`, when a post-edit
+    /// hash was recorded the current file must still match it (up to
+    /// `MAX_TOTAL_UNDO_BYTES`).
+    async fn verify_post_hash_bytes(
         target: &Path,
-        expected: Option<[u8; 32]>,
+        expected: [u8; 32],
         force: bool,
         path_owned: &str,
     ) -> Result<(), String> {
         if force {
             return Ok(());
         }
-        let Some(expected) = expected else {
-            return Err(format!(
-                "Refusing to undo {path_owned}: no post-edit hash was recorded for this snapshot; pass force=true to undo anyway"
-            ));
-        };
-        let bytes = read_file_bounded(target, MAX_SNAPSHOT_BYTES as u64)
+        let bytes = read_file_bounded(target, MAX_TOTAL_UNDO_BYTES as u64)
             .await
             .map_err(|e| format!("Failed to read {path_owned} for undo: {e}"))?;
         match bytes {
@@ -864,13 +955,20 @@ impl UndoEditTool {
                             ));
                         }
                         Ok(_) => {
-                            Self::verify_post_hash(
-                                &current_target,
-                                post_hash,
-                                force,
-                                &path_owned,
-                            )
-                            .await?;
+                            if !force {
+                                let Some(expected) = post_hash else {
+                                    return Err(format!(
+                                        "Refusing to undo creation of {path_owned}: file exists on disk and no post-edit hash was recorded (pass force=true to delete)"
+                                    ));
+                                };
+                                Self::verify_post_hash_bytes(
+                                    &current_target,
+                                    expected,
+                                    force,
+                                    &path_owned,
+                                )
+                                .await?;
+                            }
                             remove_file_clearing_readonly_checked(&current_target)
                                 .await
                                 .map_err(|e| format!("Failed to remove {}: {}", path_owned, e))?;
@@ -884,6 +982,8 @@ impl UndoEditTool {
                         }
                     }
                     undo_store.pop_snapshot_with_key(&queue_key);
+                    crate::core::index::invalidate_workspace_index_for_path(&full_path);
+                    crate::core::index::invalidate_workspace_index_for_path(&current_target);
                     Ok(AgentToolResult::text(format!(
                         "Reverted creation of {}: file deleted.",
                         path_owned
@@ -902,7 +1002,6 @@ impl UndoEditTool {
                             path_owned
                         ));
                     }
-                    Self::verify_post_hash(&current_target, post_hash, force, &path_owned).await?;
                     let current_str = match tokio::fs::metadata(&current_target).await {
                         Ok(meta) if meta.is_dir() => {
                             return Err(format!(
@@ -916,18 +1015,56 @@ impl UndoEditTool {
                                 path_owned
                             ));
                         }
-                        Ok(meta) => {
-                            if meta.len() <= MAX_DIFF_INPUT_BYTES as u64 {
-                                read_file_bounded(&current_target, MAX_DIFF_INPUT_BYTES as u64)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|b| String::from_utf8(b).ok())
+                        Ok(_) => {
+                            if !force {
+                                let Some(expected) = post_hash else {
+                                    return Err(format!(
+                                        "Refusing to undo {path_owned}: file exists on disk and no post-edit hash was recorded (pass force=true to overwrite)"
+                                    ));
+                                };
+                                let bytes = read_file_bounded(
+                                    &current_target,
+                                    MAX_TOTAL_UNDO_BYTES as u64,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    format!("Failed to read {path_owned} for undo: {e}")
+                                })?;
+                                match bytes {
+                                    Some(b) if mehh_ai::sha256_bytes(&b) == expected => {
+                                        if b.len() <= MAX_DIFF_INPUT_BYTES {
+                                            String::from_utf8(b).ok()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "Refusing to undo {path_owned}: file changed since the edit was recorded (drift detected); pass force=true to undo anyway"
+                                        ));
+                                    }
+                                }
                             } else {
-                                None
+                                let meta = tokio::fs::metadata(&current_target).await.ok();
+                                if meta.is_some_and(|m| m.len() <= MAX_DIFF_INPUT_BYTES as u64) {
+                                    read_file_bounded(&current_target, MAX_DIFF_INPUT_BYTES as u64)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|b| String::from_utf8(b).ok())
+                                } else {
+                                    None
+                                }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if !force && post_hash.is_some() {
+                                return Err(format!(
+                                    "Refusing to undo {path_owned}: file was deleted externally since the edit (pass force=true to restore)"
+                                ));
+                            }
+                            None
+                        }
                         Err(e) => {
                             return Err(format!(
                                 "Failed to stat {} for undo: {}",
@@ -965,6 +1102,8 @@ impl UndoEditTool {
                         return Err(err);
                     }
                     undo_store.pop_snapshot_with_key(&queue_key);
+                    crate::core::index::invalidate_workspace_index_for_path(&full_path);
+                    crate::core::index::invalidate_workspace_index_for_path(&inspected_target);
 
                     let diff = if original_bytes.len() > MAX_DIFF_INPUT_BYTES {
                         format!(
@@ -1036,7 +1175,7 @@ impl AgentTool for UndoEditTool {
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "Applies when scope='last_tx' (or 'path' is omitted): overwrite or delete files even if they were modified externally since the recorded change."
+                    "description": "Applies to both scope='file' and scope='last_tx': overwrite or delete files even if they were modified externally since the recorded change."
                 }
             }
         })

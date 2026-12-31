@@ -454,7 +454,6 @@ pub(crate) fn extract_transcript_intents(messages: &[Message]) -> Vec<String> {
 }
 
 use anyhow::Result;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -625,6 +624,9 @@ pub struct McpDeferralPolicy {
 /// Startup options allowing CLI callers to skip unused default tool, skill, or prompt discovery.
 #[derive(Debug, Clone, Default)]
 pub struct SessionInitOptions {
+    pub workflow: crate::workflow::Workflow,
+    /// Keep print and JSON streaming independent of interactive job tracking.
+    pub disable_shell_jobs: bool,
     pub skip_default_tools: bool,
     pub skip_skills: bool,
     pub skip_prompt_templates: bool,
@@ -664,6 +666,7 @@ struct ReloadInputs {
     skip_skills: bool,
     skip_prompt_templates: bool,
     discover_context: bool,
+    has_usage_ledger: bool,
 }
 
 struct PreparedReload {
@@ -675,6 +678,7 @@ struct PreparedReload {
     perm_store: crate::permissions::PermissionStore,
     worker_target: Option<(Model, Arc<dyn LlmProvider>, Option<String>)>,
     auxiliary_target: Option<AuxiliaryTarget>,
+    model_registry: Option<crate::models_config::ModelRegistry>,
 }
 
 /// Cumulative byte/token savings from semantic shell compression, intent web_fetch,
@@ -724,8 +728,8 @@ pub struct AgentSession {
     pub no_context_files: bool,
     cached_context_files: Option<Vec<(PathBuf, String)>>,
     pub cached_prompt_and_tools_tokens: usize,
-    pub steering_queue: Arc<Mutex<VecDeque<Message>>>,
-    pub follow_up_queue: Arc<Mutex<VecDeque<Message>>>,
+    pub steering_queue: Arc<Mutex<mehh_agent::MessageQueue>>,
+    pub follow_up_queue: Arc<Mutex<mehh_agent::MessageQueue>>,
     pub active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     active_cancel_gen: Arc<AtomicU64>,
     #[cfg(test)]
@@ -774,6 +778,8 @@ pub struct AgentSession {
     pub undo_store: Arc<mehh_tools::EditUndoStore>,
     /// Shared active session directory (`--session-dir` or default cwd session dir), refreshed on session switch.
     active_session_dir: Arc<RwLock<Option<PathBuf>>>,
+    shell_jobs: Arc<mehh_tools::ShellJobs>,
+    shell_jobs_enabled: bool,
     spill_registry_slot: Arc<RwLock<Option<Arc<mehh_tools::SessionSpillRegistry>>>>,
     /// Shared runtime sandbox policy/network configuration across tools, MCP, and subagents.
     pub sandbox_config: mehh_tools::SharedSandboxConfig,
@@ -799,6 +805,13 @@ pub struct AgentSession {
     sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
     /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
     pub cli_session_overrides: CliSessionOverrides,
+    pub(crate) workflow: crate::workflow::Workflow,
+    pub(crate) workflow_config: Option<crate::workflow::WorkflowConfig>,
+    pub(crate) workflow_name: Option<String>,
+    pub(crate) review_state: Arc<Mutex<crate::workflow::review::ReviewState>>,
+    pub(crate) review_tool: Mutex<std::sync::Weak<crate::subagent::SubagentTool>>,
+    pub(crate) review_targets: Option<(Model, Model)>,
+    pub survey: bool,
     global_l1_authority: Option<crate::harness_policy::GlobalL1Authority>,
     session_policy: crate::harness_policy::SessionHarnessPolicy,
     turn_policy: Arc<Mutex<crate::harness_policy::TurnHarnessPolicy>>,
@@ -1228,8 +1241,8 @@ impl AgentSession {
             no_context_files: options.no_context_files,
             cached_context_files: None,
             cached_prompt_and_tools_tokens: 0,
-            steering_queue: Arc::new(Mutex::new(VecDeque::new())),
-            follow_up_queue: Arc::new(Mutex::new(VecDeque::new())),
+            steering_queue: Arc::new(Mutex::new(mehh_agent::MessageQueue::default())),
+            follow_up_queue: Arc::new(Mutex::new(mehh_agent::MessageQueue::default())),
             active_cancel: Arc::new(Mutex::new(None)),
             active_cancel_gen: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -1265,6 +1278,8 @@ impl AgentSession {
             subagent_reload_filter: None,
             undo_store,
             active_session_dir,
+            shell_jobs: Arc::default(),
+            shell_jobs_enabled: !options.disable_shell_jobs,
             spill_registry_slot,
             sandbox_config,
             proxy_pool,
@@ -1283,6 +1298,13 @@ impl AgentSession {
                 ..CliSessionOverrides::default()
             },
             global_l1_authority: None,
+            workflow: options.workflow,
+            workflow_config: None,
+            workflow_name: None,
+            review_state: Default::default(),
+            review_tool: Default::default(),
+            review_targets: None,
+            survey: false,
             session_policy: initial_session_policy,
             turn_policy: Arc::new(Mutex::new(initial_turn_policy)),
             system_prompt_deferred: options.defer_system_prompt,
@@ -1358,6 +1380,10 @@ impl AgentSession {
         }
     }
 
+    pub fn shell_jobs(&self) -> &mehh_tools::ShellJobs {
+        &self.shell_jobs
+    }
+
     /// Builds [`mehh_tools::ToolRuntimeOptions`] wired to this session's live sandbox & policy handles.
     pub fn tool_runtime_options(&self) -> mehh_tools::ToolRuntimeOptions {
         let web_config = self
@@ -1365,12 +1391,14 @@ impl AgentSession {
             .to_web_config()
             .with_url_policy_checker(self.inspection_manager.clone());
         mehh_tools::ToolRuntimeOptions {
+            repo_map_query: self.code_guidance() || mehh_tools::analyze::repo_map_query_enabled(),
             web: web_config,
             undo_store: self.undo_store.clone(),
             sandbox_config: self.sandbox_config.clone(),
             sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
             path_policy: self.path_policy(),
             proxy_pool: self.proxy_pool.clone(),
+            shell_jobs: self.shell_jobs_enabled.then(|| self.shell_jobs.clone()),
             spill_registry: mehh_ai::read_recover(&self.spill_registry_slot).clone(),
             spill_hint: self.compute_spill_hint(),
         }
@@ -1408,6 +1436,8 @@ impl AgentSession {
     }
 
     fn rotate_spill_registry(&mut self) {
+        self.shell_jobs.cancel_all();
+        self.shell_jobs = Arc::default();
         let old = mehh_ai::write_recover(&self.spill_registry_slot).take();
         if let Some(prev) = old {
             prev.revoke();
@@ -1698,6 +1728,7 @@ impl AgentSession {
 
     /// Recomputes live sandbox config from settings, CLI overrides, and session grants.
     pub fn recompute_effective_sandbox_config(&mut self) {
+        self.shell_jobs.revoke_background();
         let (cfg, explicit_net_off, clear_auto_promoted) = self.compute_effective_sandbox_config();
         if clear_auto_promoted {
             self.network_auto_promoted_by_session = false;
@@ -1737,6 +1768,10 @@ impl AgentSession {
         let ledger = Arc::new(crate::usage_ledger::SessionUsageLedger::new());
         self.set_usage_ledger(Arc::clone(&ledger));
         ledger
+    }
+
+    pub fn cost_snapshot(&self) -> Option<crate::usage_ledger::CostSnapshot> {
+        self.usage_ledger_snapshot().map(|ledger| ledger.cost_snapshot())
     }
 
     /// Returns the currently attached usage ledger, if metering is enabled.
@@ -1892,6 +1927,7 @@ impl AgentSession {
 
     /// Updates the session permission mode interactively and clears any CLI permission override.
     pub async fn set_permission_mode(&mut self, mode: crate::tool_inspection::PermissionMode) {
+        self.shell_jobs.revoke_background();
         self.inspection_manager.set_mode(mode).await;
         self.settings.permission_mode = Some(mode);
         self.cli_session_overrides.permission_mode = None;
@@ -2183,6 +2219,10 @@ impl AgentSession {
     /// Resets session-only domain grants/denials, clears activated dynamic tools,
     /// and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
+        self.review_state = Default::default();
+        if let Some(ledger) = self.usage_ledger_snapshot() {
+            self.set_usage_ledger(Arc::new(ledger.fresh_session()));
+        }
         self.pending_warnings.clear();
         mehh_ai::lock_recover(&self.finish_verify_warnings).clear();
         self.verification = Arc::default();
@@ -2223,6 +2263,7 @@ impl AgentSession {
     /// Clears all ephemeral per-session state (`queues`, `todo_state`, `undo_store`,
     /// `dynamic_tools`, and session domain grants) after switching, forking, cloning, or importing.
     pub async fn finish_session_switch(&mut self) {
+        self.shell_jobs.shutdown().await;
         self.clear_queues();
         self.todo_state.write().await.clear();
         self.undo_store.clear();
@@ -2241,13 +2282,21 @@ impl AgentSession {
             .map(|(_, summary, _)| summary.to_string())
     }
 
+    pub fn check_status(&self) -> crate::verification_state::CheckStatus {
+        mehh_ai::lock_recover(&self.verification).check_status()
+    }
+
+    pub fn last_l1_passed(&self) -> Option<bool> {
+        mehh_ai::lock_recover(&self.verification).l1_passed
+    }
+
     pub fn handoff_sections_snapshot(&self) -> String {
         let last_summary = self.latest_compaction_summary_on_active_branch();
         mehh_ai::lock_recover(&self.verification).handoff_sections(last_summary.as_deref())
     }
 
     pub fn compaction_handoff_options(&self) -> Option<String> {
-        (crate::verification_state::handoff_sync_enabled()
+        ((self.code_guidance() || crate::verification_state::handoff_sync_enabled())
             && self.session_policy.profile != crate::settings::HarnessProfile::Minimal)
             .then(|| self.handoff_sections_snapshot())
     }
@@ -2297,6 +2346,13 @@ impl AgentSession {
     }
 
     /// Reverts the last recorded edit transaction using the session's shared undo store.
+    pub async fn preview_last_edit(&self) -> std::result::Result<Option<mehh_tools::undo_edit::UndoPreview>, String> {
+        let policy = self.path_policy();
+        let read = mehh_tools::core::context::effective_read_path_policy(&self.cwd, &policy, Some(&self.sandbox_config));
+        let write = mehh_tools::core::context::effective_write_path_policy(&self.cwd, &policy, Some(&self.sandbox_config))?;
+        self.undo_store.preview_with_policies(&read, &write, &Default::default()).await
+    }
+
     pub async fn undo_last_edit(
         &self,
         force: bool,
@@ -2318,6 +2374,10 @@ impl AgentSession {
 
     /// Queues a steering user message with optional expanded content blocks.
     pub fn steer_with_blocks(&self, text: String, blocks: Vec<mehh_ai::UserContentBlock>) {
+        self.enqueue_input(false, text, blocks, String::new(), 0);
+    }
+
+    pub fn enqueue_input(&self, follow_up: bool, text: String, blocks: Vec<mehh_ai::UserContentBlock>, label: String, attachments: usize) {
         let content = if blocks.is_empty() {
             UserContent::Text(text)
         } else {
@@ -2327,7 +2387,8 @@ impl AgentSession {
             content,
             timestamp: now_ms(),
         });
-        mehh_ai::lock_recover(&self.steering_queue).push_back(msg);
+        let queue = if follow_up { &self.follow_up_queue } else { &self.steering_queue };
+        mehh_ai::lock_recover(queue).enqueue(msg, label, attachments);
     }
 
     /// Queues a follow-up user message to be processed once the current turn completes.
@@ -2337,16 +2398,12 @@ impl AgentSession {
 
     /// Queues a follow-up user message with optional expanded content blocks.
     pub fn follow_up_with_blocks(&self, text: String, blocks: Vec<mehh_ai::UserContentBlock>) {
-        let content = if blocks.is_empty() {
-            UserContent::Text(text)
-        } else {
-            UserContent::Blocks(blocks)
-        };
-        let msg = Message::User(UserMessage {
-            content,
-            timestamp: now_ms(),
-        });
-        mehh_ai::lock_recover(&self.follow_up_queue).push_back(msg);
+        self.enqueue_input(true, text, blocks, String::new(), 0);
+    }
+
+    pub fn cancel_queued(&self, id: u64) -> bool {
+        mehh_ai::lock_recover(&self.steering_queue).cancel(id)
+            || mehh_ai::lock_recover(&self.follow_up_queue).cancel(id)
     }
 
     /// Returns the number of pending steering messages.
@@ -2465,12 +2522,12 @@ impl AgentSession {
     }
 
     /// Returns the shared steering queue.
-    pub fn steering_queue(&self) -> Arc<Mutex<VecDeque<Message>>> {
+    pub fn steering_queue(&self) -> Arc<Mutex<mehh_agent::MessageQueue>> {
         self.steering_queue.clone()
     }
 
     /// Returns the shared follow-up queue.
-    pub fn follow_up_queue(&self) -> Arc<Mutex<VecDeque<Message>>> {
+    pub fn follow_up_queue(&self) -> Arc<Mutex<mehh_agent::MessageQueue>> {
         self.follow_up_queue.clone()
     }
 
@@ -2721,6 +2778,7 @@ impl AgentSession {
                 self.cached_context_files.as_deref().unwrap_or(&[]),
                 &self.session_date,
                 self.session_policy.profile,
+                self.code_guidance(),
             );
         self.cached_prompt_and_tools_tokens = self.system_prompt.chars().count().div_ceil(4)
             + crate::compaction::estimate_tool_definitions_tokens(&self.tools);
@@ -2758,6 +2816,7 @@ impl AgentSession {
             skip_skills: self.cli_session_overrides.skip_skills,
             skip_prompt_templates: self.cli_session_overrides.skip_prompt_templates,
             discover_context: self.trusted && !self.no_context_files,
+            has_usage_ledger: self.usage_ledger_snapshot().is_some(),
         }
     }
 
@@ -2785,6 +2844,7 @@ impl AgentSession {
         };
         let needs_reg = settings.worker_model.is_some()
             || settings.auxiliary_model.is_some()
+            || inputs.has_usage_ledger
             || crate::harness_policy::needs_registry_for_global_authority(
                 &settings_load_meta,
                 &authority_cli,
@@ -2870,6 +2930,7 @@ impl AgentSession {
             perm_store,
             worker_target,
             auxiliary_target,
+            model_registry: worker_registry,
         })
     }
 
@@ -2880,6 +2941,7 @@ impl AgentSession {
         let was_disk_off = self.settings.sandbox.as_ref().and_then(|s| s.network)
             == Some(mehh_sandbox::NetworkMode::Off);
         self.settings = prepared.settings;
+        self.narrow_workflow_on_reload();
         self.global_l1_authority = Some(prepared.global_l1_authority);
         if self.settings.sandbox.as_ref().and_then(|s| s.network)
             == Some(mehh_sandbox::NetworkMode::Off)
@@ -3060,7 +3122,22 @@ impl AgentSession {
         }
         self.recompute_effective_sandbox_config();
 
-        {
+        if let (Some(reg), Some(ledger)) = (
+            prepared.model_registry.as_ref(),
+            self.usage_ledger_snapshot(),
+        ) {
+            ledger.set_prices(reg);
+        }
+        let workflow_pins_roles = matches!(
+            self.workflow,
+            crate::workflow::Workflow::Economy
+                | crate::workflow::Workflow::Adaptive
+                | crate::workflow::Workflow::Deep
+        ) || self
+            .workflow_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.lead.is_some() || cfg.worker.is_some());
+        if !workflow_pins_roles {
             let mut lw = mehh_ai::lock_recover(&self.lead_worker);
             lw.lead_turns = self.settings.lead_turns.unwrap_or(1);
             lw.sticky = self.settings.sticky_lead_worker.unwrap_or(true);
@@ -3629,6 +3706,7 @@ impl AgentSession {
 
 impl Drop for AgentSession {
     fn drop(&mut self) {
+        self.shell_jobs.cancel_all();
         if let Some(reg) = mehh_ai::write_recover(&self.spill_registry_slot).take() {
             reg.revoke();
         }

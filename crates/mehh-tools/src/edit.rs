@@ -73,15 +73,8 @@ fn required_string<'a>(
     aliases: &[&str],
     label: &str,
 ) -> Result<&'a str, String> {
-    aliases
-        .iter()
-        .find_map(|key| {
-            value
-                .get(*key)
-                .filter(|v| !v.is_null())
-                .and_then(|v| v.as_str())
-        })
-        .ok_or_else(|| format!("{label} must be a string"))
+    optional_item_string(value, aliases, label)?
+        .ok_or_else(|| format!("Missing required parameter '{label}'"))
 }
 
 fn optional_item_string<'a>(
@@ -556,7 +549,7 @@ fn find_uniform_indent_unique_match(
                 ok = false;
                 break;
             };
-            if file_rest.trim_end_matches([' ', '\t']) != pat_trimmed_rest {
+            if file_rest != pat_trimmed_rest {
                 ok = false;
                 break;
             }
@@ -883,11 +876,11 @@ impl AgentTool for EditTool {
                 });
             }
 
-            matched_edits.sort_by_key(|m| m.span.start);
+            matched_edits.sort_by_key(|m| (m.span.start, m.span.end));
             for i in 1..matched_edits.len() {
                 let prev = &matched_edits[i - 1];
                 let curr = &matched_edits[i];
-                if prev.span.end > curr.span.start {
+                if prev.span.end > curr.span.start || prev.span.start == curr.span.start {
                     return Err(format!(
                         "edits[{}] and edits[{}] overlap in {}. Merge them into one edit or target disjoint regions.",
                         prev.index, curr.index, path_str
@@ -991,9 +984,10 @@ impl AgentTool for EditTool {
                 String::new()
             };
 
+            let display_path = context::display_relative_path(&full_path, &self.cwd);
             let details = json!({
                 "diff": diff,
-                "path": path_str,
+                "path": display_path,
             });
 
             Ok(AgentToolResult {

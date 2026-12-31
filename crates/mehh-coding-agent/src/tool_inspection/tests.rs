@@ -3304,3 +3304,149 @@ async fn review_fixes_undo_edit_label_and_classifier_cancel_and_denial_kind() {
         "flipping to Auto+classifier while waiting on approval_lock must not bypass classifier: {race_res:?}"
     );
 }
+
+#[tokio::test]
+async fn public_env_templates_allowed_while_real_env_and_mixed_commands_stay_blocked() {
+    let cwd = std::env::current_dir().unwrap();
+    let sec = SecurityInspector::new();
+
+    for allowed in [
+        "cat .env.example",
+        "cat ./.env.sample",
+        "cat ./config/.env.template",
+        "sh -c \"cat .env.example\"",
+        "echo .env.example café",
+    ] {
+        let ctx = ctx_for("bash", Some(allowed), None, &cwd, false);
+        assert_eq!(
+            sec.inspect(&ctx).await,
+            InspectionVerdict::Allow,
+            "expected public env template to be allowed: '{allowed}'"
+        );
+    }
+
+    assert!(!is_protected_resolved_path("/work/.env.example"));
+    assert!(!is_protected_resolved_path("/work/.env.sample"));
+    assert!(!is_protected_resolved_path("/work/.env.template"));
+    assert!(is_protected_resolved_path("/work/.env.example.local"));
+    assert!(is_protected_resolved_path("/work/.mehh/.env.example"));
+
+    for blocked in [
+        "cat .env.example && cat .env",
+        "cat .env.example .env",
+        "cat .env.example;.env",
+        "python -c \"for f in '.env.example .env'.split(): print(open(f).read())\"",
+        "cat .env.example.local",
+        "cat .mehh/.env.example",
+        "sh -c \"cat .env\"",
+    ] {
+        let ctx = ctx_for("bash", Some(blocked), None, &cwd, false);
+        assert!(
+            matches!(sec.inspect(&ctx).await, InspectionVerdict::Deny { .. }),
+            "expected '{blocked}' to remain denied"
+        );
+    }
+
+    let adjacent_ctx = ctx_for("bash", Some("cat .env.example .env"), None, &cwd, false);
+    match sec.inspect(&adjacent_ctx).await {
+        InspectionVerdict::Deny { reason } => {
+            assert!(reason.contains("[protected_env_file]"), "{reason}");
+        }
+        other => panic!("expected Deny [protected_env_file] for adjacent .env, got {other:?}"),
+    }
+
+    let mehh_ctx = ctx_for("bash", Some("ls .mehh"), None, &cwd, false);
+    match sec.inspect(&mehh_ctx).await {
+        InspectionVerdict::Deny { reason } => {
+            assert!(reason.contains("[protected_mehh]"), "{reason}");
+            assert!(reason.contains("load_skill"), "{reason}");
+        }
+        other => panic!("expected Deny for ls .mehh, got {other:?}"),
+    }
+
+    let env_ctx = ctx_for("bash", Some("cat .env"), None, &cwd, false);
+    match sec.inspect(&env_ctx).await {
+        InspectionVerdict::Deny { reason } => {
+            assert!(reason.contains("[protected_env_file]"), "{reason}");
+            assert!(reason.contains(".env.example"), "{reason}");
+        }
+        other => panic!("expected Deny for cat .env, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn smart_approve_allows_read_only_git_flags_and_blocks_dangerous_git_flags() {
+    let cwd = std::env::current_dir().unwrap();
+    let mgr = ToolInspectionManager::new_with_store(
+        PermissionMode::SmartApprove,
+        cwd.clone(),
+        crate::permissions::PermissionStore::default(),
+    );
+
+    for allowed in [
+        "git status -s",
+        "git status --short --branch",
+        "git diff --stat",
+        "git diff main..HEAD",
+        "git diff -- crates/mehh-tools/src/bash.rs",
+        "git log -n 5 --oneline",
+        "git log -SfooObar -n 5",
+        "git show HEAD:crates/mehh-tools/src/bash.rs",
+        "git show HEAD:.env.example",
+        "git branch --show-current",
+        "git branch -a",
+        "git rev-parse --short HEAD",
+        "git rev-parse --git-dir",
+    ] {
+        let ctx = ctx_for("bash", Some(allowed), None, &cwd, false);
+        assert_eq!(
+            mgr.inspect(&ctx).await,
+            InspectionVerdict::Allow,
+            "expected read-only git command to be auto-allowed: '{allowed}'"
+        );
+    }
+
+    for needs_approval in [
+        "git diff --ext-diff",
+        "git diff --textconv",
+        "git diff --no-index a b",
+        "git diff --output=out.txt",
+        "git diff --output out.txt",
+        "git diff -Osecret",
+        "git diff -uO/etc/passwd",
+        "git diff -uO /etc/passwd",
+        "git diff -pO.env",
+        "git show -pO/etc/passwd",
+        "git log -n 1 -pO/etc/passwd",
+        "git branch -D main",
+        "git branch --edit-description",
+        "git branch new-branch",
+        "git status --git-dir=/tmp",
+        "git status -C/tmp",
+        "git show HEAD:../secret.txt",
+        "git show :0:../secret.txt",
+        "git show :0:/etc/passwd",
+        "git diff HEAD:a..HEAD:../secret.txt",
+    ] {
+        let ctx = ctx_for("bash", Some(needs_approval), None, &cwd, false);
+        assert!(
+            matches!(mgr.inspect(&ctx).await, InspectionVerdict::RequireApproval { .. }),
+            "expected '{needs_approval}' to require approval"
+        );
+    }
+
+    for denied_git in [
+        "git show HEAD:.env",
+        "git show :0:.env",
+        "git show :0:.ssh/id_rsa",
+        "git show :0:.mehh/config.toml",
+        "git diff main:README.md..HEAD:.env",
+        "git diff :0:a.rs..:0:.env",
+    ] {
+        let env_rev = ctx_for("bash", Some(denied_git), None, &cwd, false);
+        assert!(
+            matches!(mgr.inspect(&env_rev).await, InspectionVerdict::Deny { .. }),
+            "expected '{denied_git}' to be denied"
+        );
+    }
+}

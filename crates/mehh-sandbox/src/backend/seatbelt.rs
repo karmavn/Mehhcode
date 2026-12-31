@@ -18,7 +18,6 @@ pub(crate) const PROFILE_STALE_AGE: std::time::Duration = std::time::Duration::f
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn prune_stale_seatbelt_profiles(dir: &std::path::Path, max_age: std::time::Duration) {
-    let my_pid = std::process::id();
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
         return;
     };
@@ -46,7 +45,7 @@ pub(crate) fn prune_stale_seatbelt_profiles(dir: &std::path::Path, max_age: std:
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if pid == my_pid {
+        if crate::process_tree::is_pid_alive(pid) {
             continue;
         }
         let path = entry.path();
@@ -201,8 +200,6 @@ pub(crate) fn seatbelt_profile(plan: &SandboxPlan, prepared: &PreparedSandbox) -
          (allow file-read* (subpath \"/private/var/select\") \
            (literal \"/private/var/db/xcode_select_link\") \
            (subpath \"/private/var/db/timezone\") \
-           (subpath \"/private/var/db\") \
-           (subpath \"/var/db\") \
            (literal \"/private/var/run/resolv.conf\"))\n\
          (allow file-read* (subpath \"/usr\") (subpath \"/System\") \
          (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/dev\") \
@@ -210,8 +207,7 @@ pub(crate) fn seatbelt_profile(plan: &SandboxPlan, prepared: &PreparedSandbox) -
          (subpath \"/private/etc\") (subpath \"/opt/homebrew\"))\n\
          (allow file-map-executable (subpath \"/System\") (subpath \"/usr\") \
            (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/Library\") \
-           (subpath \"/Applications\") (subpath \"/nix\") (subpath \"/opt/homebrew\") \
-           (subpath \"/private/var/db\"))\n\
+           (subpath \"/Applications\") (subpath \"/nix\") (subpath \"/opt/homebrew\"))\n\
          (allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))\n\
          (allow file-write* (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
          (allow file-write-data (regex #\"^/dev/fd/(1|2)$\"))\n\

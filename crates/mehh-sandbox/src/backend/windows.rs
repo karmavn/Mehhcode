@@ -338,8 +338,13 @@ extern "system" {
     ) -> Bool;
     pub(crate) fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
     pub(crate) fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> Bool;
+    pub(crate) fn OpenProcess(
+        dw_desired_access: Dword,
+        b_inherit_handle: Bool,
+        dw_process_id: Dword,
+    ) -> Handle;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
-    fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+    pub(crate) fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
 }
 
 #[link(name = "user32")]
@@ -1468,6 +1473,9 @@ pub(crate) fn build_unicode_env_block(
             return Err(SandboxError::new(format!(
                 "Invalid explicit environment key '{k}': must be non-empty without '='"
             )));
+        }
+        if strip_inherited_proxy && crate::redact::is_proxy_env_key(k) {
+            continue;
         }
         validate_no_nul("explicit environment key", OsStr::new(k))?;
         validate_no_nul("explicit environment value", OsStr::new(v))?;

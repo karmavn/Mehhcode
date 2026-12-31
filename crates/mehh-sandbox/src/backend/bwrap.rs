@@ -32,42 +32,77 @@ pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 pub(crate) fn find_usable_bwrap() -> Result<PathBuf, String> {
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     use std::sync::{Mutex, OnceLock};
 
     static BWRAP_PROBE_CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
-    let Some(path) = find_in_path("bwrap") else {
+    let Some(paths) = std::env::var_os("PATH") else {
         return Err("bwrap binary not found on PATH".to_string());
     };
+    let mut found_any = false;
     let cache = BWRAP_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&usable) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&path)
-    {
-        return if usable {
-            Ok(path)
-        } else {
-            Err("bwrap found but unprivileged user namespaces are blocked by kernel/AppArmor"
-                .to_string())
+    for dir in std::env::split_paths(&paths) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let path = dir.join("bwrap");
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
         };
+        if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+            continue;
+        }
+        found_any = true;
+        if let Some(&usable) = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&path)
+        {
+            if usable {
+                return Ok(path);
+            }
+            continue;
+        }
+        let usable = Command::new(&path)
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-net",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--size",
+                SMALL_TMPFS_SIZE_BYTES,
+                "--tmpfs",
+                "/tmp",
+                "--cap-drop",
+                "ALL",
+                "--ro-bind",
+                "/",
+                "/",
+                "--",
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.clone(), usable);
+        if usable {
+            return Ok(path);
+        }
     }
-    let usable = Command::new(&path)
-        .args(["--unshare-user", "--ro-bind", "/", "/", "--", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path.clone(), usable);
-    if usable {
-        Ok(path)
-    } else {
-        Err("bwrap found but unprivileged user namespaces are blocked by kernel/AppArmor"
+    if found_any {
+        Err("bwrap found but unprivileged user namespaces or required flags are blocked by kernel/AppArmor"
             .to_string())
+    } else {
+        Err("bwrap binary not found on PATH".to_string())
     }
 }
 
@@ -228,17 +263,32 @@ pub(crate) fn linux_wrapper_args_with_wsl_drives(
             }
         }
     }
-    for path in prepared.deny_read_paths() {
+    let mut denied_dirs: Vec<PathBuf> = Vec::new();
+    let mut deny_paths: Vec<&PathBuf> = prepared.deny_read_paths().iter().collect();
+    deny_paths.sort_by_key(|p| p.components().count());
+    for path in deny_paths {
+        // Avoid mounting `/dev/null` or tmpfs inside a directory already masked
+        // with a read-only tmpfs (prevents `EROFS` on nested `.env*` dirs).
+        if denied_dirs.iter().any(|d| path != d && path.starts_with(d)) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let rendered = path.to_string_lossy().into_owned();
-        if path.is_file() {
+        if meta.is_file() {
             args.push("--ro-bind".to_string());
             args.push("/dev/null".to_string());
             args.push(rendered);
-        } else if path.is_dir() {
+        } else if meta.is_dir() {
             args.push("--tmpfs".to_string());
             args.push(rendered.clone());
             args.push("--remount-ro".to_string());
             args.push(rendered);
+            denied_dirs.push(path.clone());
         }
     }
     // WSL interop lets a Linux process escape by calling powershell.exe.

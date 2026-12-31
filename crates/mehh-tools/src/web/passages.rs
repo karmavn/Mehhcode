@@ -265,18 +265,46 @@ pub(crate) fn extract_relevant_passages_scored(
     let mut raw_candidates: Vec<RawCandidate<'_>> = Vec::new();
     let mut heading_stack: Vec<(usize, &str)> = Vec::new();
 
-    for (idx, block) in split_markdown_blocks(trimmed_md).into_iter().enumerate() {
+    for (idx, mut block) in split_markdown_blocks(trimmed_md).into_iter().enumerate() {
         if block.is_empty() {
             continue;
         }
-        if block.starts_with('#') && !block.contains('\n') {
-            let level = block.bytes().take_while(|&b| b == b'#').count().clamp(1, 6);
-            let h = block.trim_start_matches('#').trim();
-            heading_stack.retain(|(lvl, _)| *lvl < level);
-            if !h.is_empty() {
-                heading_stack.push((level, h));
+        while let Some(first_nl) = block.find('\n') {
+            let first_line = block[..first_nl].trim_end_matches('\r');
+            let hashes = first_line.bytes().take_while(|&b| b == b'#').count();
+            let is_heading = (1..=6).contains(&hashes)
+                && first_line[hashes..]
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b == b' ' || b == b'\t');
+            if !is_heading {
+                break;
             }
+            let h = first_line[hashes..].trim();
+            heading_stack.retain(|(lvl, _)| *lvl < hashes);
+            if !h.is_empty() {
+                heading_stack.push((hashes, h));
+            }
+            block = block[first_nl + 1..].trim_start_matches(['\r', '\n']);
+        }
+        if block.is_empty() {
             continue;
+        }
+        if !block.contains('\n') {
+            let hashes = block.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes)
+                && block[hashes..]
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b == b' ' || b == b'\t')
+            {
+                let h = block[hashes..].trim();
+                heading_stack.retain(|(lvl, _)| *lvl < hashes);
+                if !h.is_empty() {
+                    heading_stack.push((hashes, h));
+                }
+                continue;
+            }
         }
         if is_nav_boilerplate(block) {
             continue;

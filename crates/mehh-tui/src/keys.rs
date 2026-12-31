@@ -139,6 +139,7 @@ fn canonicalize_key_spec(spec: &str) -> (u8, Option<BTreeSet<String>>, Cow<'_, s
             } else if m.eq_ignore_ascii_case("alt")
                 || m.eq_ignore_ascii_case("opt")
                 || m.eq_ignore_ascii_case("option")
+                || m.eq_ignore_ascii_case("meta")
             {
                 mod_mask |= MOD_ALT;
             } else if m.eq_ignore_ascii_case("shift") {
@@ -147,7 +148,6 @@ fn canonicalize_key_spec(spec: &str) -> (u8, Option<BTreeSet<String>>, Cow<'_, s
                 || m.eq_ignore_ascii_case("cmd")
                 || m.eq_ignore_ascii_case("command")
                 || m.eq_ignore_ascii_case("win")
-                || m.eq_ignore_ascii_case("meta")
             {
                 mod_mask |= MOD_SUPER;
             } else {
@@ -231,9 +231,11 @@ pub enum TuiAction {
     ToggleThinking,
     HistorySearch,
     CycleModel,
+    OpenJobs,
+    ToggleToolOutput,
 }
 
-const ALL_TUI_ACTIONS: [TuiAction; 30] = [
+const ALL_TUI_ACTIONS: [TuiAction; 32] = [
     TuiAction::CursorLeft,
     TuiAction::CursorRight,
     TuiAction::CursorUp,
@@ -264,9 +266,11 @@ const ALL_TUI_ACTIONS: [TuiAction; 30] = [
     TuiAction::ToggleThinking,
     TuiAction::HistorySearch,
     TuiAction::CycleModel,
+    TuiAction::OpenJobs,
+    TuiAction::ToggleToolOutput,
 ];
 
-const _: () = assert!((TuiAction::CycleModel as u32) < 64);
+const _: () = assert!((TuiAction::ToggleToolOutput as u32) < 64);
 
 impl TuiAction {
     #[inline]
@@ -389,6 +393,8 @@ impl KeybindingsInner {
         set(TuiAction::ToggleThinking, vec!["ctrl+t".into()]);
         set(TuiAction::HistorySearch, vec!["ctrl+r".into()]);
         set(TuiAction::CycleModel, vec!["alt+m".into()]);
+        set(TuiAction::OpenJobs, vec!["alt+j".into()]);
+        set(TuiAction::ToggleToolOutput, vec!["alt+o".into()]);
 
         let compiled = std::array::from_fn(|idx| {
             raw[idx].iter().map(|p| CompiledKey::from_raw(p)).collect()

@@ -43,6 +43,7 @@ pub enum TranscriptItem {
 /// The kind of picker overlay currently open above the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectorKind {
+    Jobs,
     Model,
     Mode,
     Thinking,
@@ -135,6 +136,7 @@ pub(super) struct StreamingMarkdownPrefix {
 pub(crate) const MAX_POST_COMPACTION_ITEMS: usize = 200;
 
 pub(super) struct CachedTranscriptEntry {
+    pub(super) static_layout: bool,
     pub(super) width: usize,
     pub(super) flags: u8,
     pub(super) frame: usize,
@@ -166,6 +168,7 @@ pub(super) type TranscriptCache = Vec<Option<CachedTranscriptEntry>>;
 /// turns never allocate or clone strings during an 80ms frame tick.
 pub(super) fn slice_transcript_segments(
     segments: &[Arc<[String]>],
+    total: usize,
     start: usize,
     end: usize,
 ) -> Vec<String> {
@@ -174,6 +177,18 @@ pub(super) fn slice_transcript_segments(
     }
     let mut out = Vec::with_capacity(end - start);
     let mut cursor = 0usize;
+    // Most frames show the tail. Locate the first visible segment from
+    // the nearer end, preserving the order of lines within each segment.
+    let mut segments = segments;
+    if start > total.saturating_sub(end) {
+        cursor = total;
+        let mut first = segments.len();
+        while first > 0 && cursor > start {
+            first -= 1;
+            cursor -= segments[first].len();
+        }
+        segments = &segments[first..];
+    }
     for seg in segments {
         let seg_end = cursor + seg.len();
         if seg_end > start && cursor < end {
@@ -480,12 +495,14 @@ pub struct InteractiveState {
     pub status: Option<String>,
     pub is_busy: bool,
     pub loader: Loader,
+    pub(crate) cat_frame: usize,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub total_cache_write_tokens: u64,
     pub total_cost: f64,
     pub selector: Option<Selector>,
+    pub(crate) jobs: crate::jobs::Jobs,
     pub pending_approval: Option<PendingApproval>,
     pub mcp_summaries: Vec<McpConnectionSummary>,
     pub theme: Theme,
@@ -498,6 +515,10 @@ pub struct InteractiveState {
     pub(crate) turn_started_at: Mutex<Option<std::time::Instant>>,
     pub(crate) turn_completed_at: Mutex<Option<std::time::Instant>>,
     pub(crate) thinking_expanded: bool,
+    pub(crate) tools_expanded: bool,
+    pub(crate) branch_label: Option<String>,
+    pub(crate) turn_edits: (usize, usize),
+    pub(crate) turn_output_start: u64,
     pub(crate) thinking_elapsed: Mutex<std::collections::HashMap<usize, u64>>,
     pub last_prompt_text: Option<String>,
     /// Whether `last_prompt_text` may be skill/template-expanded when `/retry`
@@ -581,9 +602,11 @@ pub struct InteractiveState {
     pub(crate) pending_bg_handles: Vec<tokio::task::AbortHandle>,
     /// Timestamp when the active tool approval prompt was first painted on screen.
     pub(crate) approval_first_rendered_at: Option<std::time::Instant>,
+    pub(crate) denial_guidance: Option<String>,
     /// Terminal escape sequences (e.g., OSC 52 clipboard fallback) queued for synchronized
     /// flushing through the active `Terminal` between frames.
     pub pending_terminal_sequences: std::collections::VecDeque<String>,
+    pub terminal_focused: bool,
     /// Set by `drain_agent_signals_report_async` when `FileCompletionWarmed` arrives during key drain.
     pub(crate) file_completion_warmed: bool,
     /// Queued background MCP reconnect required after sandbox, settings, session switch, or `/reload`.
@@ -605,6 +628,8 @@ pub struct InteractiveState {
     pub(crate) startup_mcp_reload_requested: bool,
     /// Prompt `(trimmed, submitted, expand_input)` submitted before startup MCP connections finished.
     pub(crate) pending_startup_prompt: Option<(String, String, bool)>,
+    /// Draft images stashed when a `/retry` prompt is deferred behind MCP startup/reconnect.
+    pub(crate) deferred_retry_draft_images: Option<Vec<mehh_ai::ImageContent>>,
     /// Completed startup MCP connection `(generation, result)` stashed while draining signals between events.
     pub(crate) pending_startup_mcp:
         Option<(u64, Result<mehh_coding_agent::mcp_manager::McpManager, String>)>,
@@ -660,12 +685,14 @@ impl InteractiveState {
             status: None,
             is_busy: false,
             loader: Loader::new("Thinking..."),
+            cat_frame: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
             total_cache_read_tokens: 0,
             total_cache_write_tokens: 0,
             total_cost: 0.0,
             selector: None,
+            jobs: Default::default(),
             pending_approval: None,
             mcp_summaries,
             theme: Theme::load_for_terminal(settings.theme.as_deref()),
@@ -678,6 +705,10 @@ impl InteractiveState {
             turn_started_at: Mutex::new(None),
             turn_completed_at: Mutex::new(None),
             thinking_expanded: false,
+            tools_expanded: false,
+            branch_label: None,
+            turn_edits: (0, 0),
+            turn_output_start: 0,
             thinking_elapsed: Mutex::new(std::collections::HashMap::new()),
             last_prompt_text: None,
             last_prompt_expand_input: true,
@@ -721,7 +752,9 @@ impl InteractiveState {
             fg_prep_had_mcp_refresh: false,
             pending_bg_handles: Vec::new(),
             approval_first_rendered_at: None,
+            denial_guidance: None,
             pending_terminal_sequences: std::collections::VecDeque::new(),
+            terminal_focused: true,
             file_completion_warmed: false,
             pending_mcp_reconnect: None,
             mcp_reconnect_generation: 0,
@@ -732,6 +765,7 @@ impl InteractiveState {
             startup_mcp_sandbox_snapshot: None,
             startup_mcp_reload_requested: false,
             pending_startup_prompt: None,
+            deferred_retry_draft_images: None,
             pending_startup_mcp: None,
             cached_custom_provider_ids: None,
             cached_available_themes: None,
@@ -851,6 +885,28 @@ impl InteractiveState {
         let (removed_idx, item) = self.items.pop_last_matching(pred)?;
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).truncate(removed_idx);
+        if let Some(idx) = self.turn_start_idx {
+            self.turn_start_idx = if idx > removed_idx {
+                Some(idx - 1)
+            } else if idx == removed_idx {
+                None
+            } else {
+                Some(idx)
+            };
+        }
+        let mut te = mehh_ai::lock_recover(&self.thinking_elapsed);
+        *te = te
+            .drain()
+            .filter_map(|(k, v)| {
+                if k < removed_idx {
+                    Some((k, v))
+                } else if k > removed_idx {
+                    Some((k - 1, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
         Some(item)
     }
 
@@ -879,9 +935,7 @@ impl InteractiveState {
             cache.clear();
         }
         drop(cache);
-        if let Some(ref mut idx) = self.turn_start_idx {
-            *idx = idx.saturating_sub(excess);
-        }
+        self.turn_start_idx = self.turn_start_idx.and_then(|idx| idx.checked_sub(excess));
         let mut te = mehh_ai::lock_recover(&self.thinking_elapsed);
         *te = te
             .drain()
@@ -944,6 +998,7 @@ impl InteractiveState {
             return false;
         }
         self.pending_approval = None;
+        self.denial_guidance = None;
         self.approval_first_rendered_at = None;
         if self
             .selector
@@ -967,6 +1022,7 @@ impl InteractiveState {
             return;
         }
         if self.selector.take().is_some() {
+            self.jobs.view = Default::default();
             self.bump_modal_generation();
         }
         self.connect_input = None;
@@ -1004,6 +1060,10 @@ impl InteractiveState {
     /// Resets transient transcript, cache, scroll, elapsed, and approval render metadata
     /// on session switch, new session, branch navigation, or transcript clear.
     pub(crate) fn reset_transcript_metadata(&mut self) {
+        self.turn_edits = (0, 0);
+        self.turn_output_start = 0;
+        self.branch_label = None;
+        self.cat_frame = 0;
         self.total_input_tokens = 0;
         self.total_output_tokens = 0;
         self.total_cache_read_tokens = 0;
@@ -1026,8 +1086,7 @@ impl InteractiveState {
         self.turn_start_idx = None;
         self.last_turn_error = None;
         self.pending_startup_prompt = None;
-        self.startup_mcp_sandbox_snapshot = None;
-        self.startup_mcp_reload_requested = false;
+        self.deferred_retry_draft_images = None;
         self.approval_first_rendered_at = None;
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
@@ -1118,8 +1177,22 @@ impl InteractiveState {
 }
 
 /// Rebuilds transcript items and recomputes token/cost totals from the active session branch.
+pub(crate) fn branch_label(session: &AgentSession) -> Option<String> {
+    use std::io::Read;
+    if !session.trusted { return None; }
+    let git = session.cwd.join(".git");
+    if !git.symlink_metadata().ok()?.is_dir() { return None; }
+    let head = git.join("HEAD");
+    if !head.symlink_metadata().ok()?.is_file() { return None; }
+    let mut s = String::new();
+    std::fs::File::open(head).ok()?.take(512).read_to_string(&mut s).ok()?;
+    let branch = s.trim().strip_prefix("ref: refs/heads/")?;
+    Some(mehh_tui::sanitize_terminal_text(branch, false))
+}
+
 pub(super) fn sync_state_from_session(state: &mut InteractiveState, session: &AgentSession) {
     state.reset_transcript_metadata();
+    state.branch_label = branch_label(session);
     state.replace_items(rebuild_transcript_items(session));
     state.recompute_usage_totals(session);
 }

@@ -195,6 +195,14 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             args,
         } => {
             state.status = Some(format!("Executing {tool_name}..."));
+            if mehh_execpolicy::is_shell_tool(tool_name) {
+                state.jobs.shells.insert(tool_call_id.clone(), crate::jobs::Shell {
+                    name: tool_name.clone(),
+                    started: std::time::Instant::now(),
+                    updated: false,
+                    seen_id: None,
+                });
+            }
             if tool_name == "subagent" {
                 let mode = args
                     .get("mode")
@@ -227,6 +235,9 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             partial_result,
             ..
         } => {
+            if let Some(shell) = state.jobs.shells.get_mut(tool_call_id) {
+                shell.updated = true;
+            }
             // Structured subagent updates: upsert a child row keyed by child_id,
             // or move the group's status on terminal events.
             if let Some(sub) = partial_result
@@ -383,6 +394,14 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             duration_ms,
             ..
         } => {
+            state.jobs.shells.remove(tool_call_id);
+            if !is_error {
+                if let Some(diff) = result.details.as_ref().and_then(|d| d.get("diff")).and_then(|d| d.as_str()) {
+                    let (add, del) = crate::render::diff_counts(diff);
+                    state.turn_edits.0 = state.turn_edits.0.saturating_add(add);
+                    state.turn_edits.1 = state.turn_edits.1.saturating_add(del);
+                }
+            }
             state.status = None;
             if tool_name == "subagent" {
                 if let Some(idx) = state.items.iter().rposition(|item| {
@@ -569,10 +588,10 @@ pub(crate) enum AgentSignal {
     OverflowCompacted(Box<OverflowCompactedPayload>),
     ManualCompacted(Box<ManualCompactedPayload>),
     TreeNavigated(Box<TreeNavigatedPayload>),
-    Event(Box<AgentEvent>),
+    Event(crate::jobs::TurnStamp, Box<AgentEvent>),
     ToolApprovalRequest(Box<PendingApproval>),
-    Finished(Vec<Message>),
-    Failed(String),
+    Finished(crate::jobs::TurnStamp, Vec<Message>),
+    Failed(crate::jobs::TurnStamp, String),
     SystemMessage(String),
     LoginCompleted {
         provider: String,
@@ -681,6 +700,16 @@ pub(crate) fn apply_agent_signal(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) -> bool {
+    match &signal {
+        AgentSignal::Event(stamp, _) if *stamp != state.jobs.stamp => return false,
+        AgentSignal::Finished(stamp, _) | AgentSignal::Failed(stamp, _) => {
+            if *stamp != state.jobs.stamp {
+                return false;
+            }
+            state.jobs.advance_turn();
+        }
+        _ => {}
+    }
     match signal {
         AgentSignal::ToolApprovalRequest(pending) => {
             // Discard any pending dismissable modal (and revert unconfirmed /theme preview)
@@ -719,6 +748,7 @@ pub(crate) fn apply_agent_signal(
                     .with_label_color(deny_color),
             );
             state.pending_approval = Some(*pending);
+            state.denial_guidance = None;
             state.approval_first_rendered_at = None;
             state.selector = Some(Selector {
                 kind: SelectorKind::ToolApproval,
@@ -728,7 +758,7 @@ pub(crate) fn apply_agent_signal(
             state.bump_modal_generation();
             false
         }
-        AgentSignal::Event(ev) => {
+        AgentSignal::Event(_, ev) => {
             apply_agent_event(state, &ev);
             if matches!(&*ev, AgentEvent::AgentEnd { .. }) {
                 // Stay busy until the finished turn has been persisted.
@@ -738,7 +768,7 @@ pub(crate) fn apply_agent_signal(
             false
         }
         #[cfg(test)]
-        AgentSignal::Finished(messages) => {
+        AgentSignal::Finished(_, messages) => {
             apply_finished_ui_cleanup(session, state, &messages);
             if let Err(e) = session.finish_prompt(&messages) {
                 state.push_item(TranscriptItem::System(format!(
@@ -752,7 +782,7 @@ pub(crate) fn apply_agent_signal(
             true
         }
         #[cfg(not(test))]
-        AgentSignal::Finished(_messages) => {
+        AgentSignal::Finished(_, _messages) => {
             // Production callers route `AgentSignal::Finished` through
             // `finish_turn_signal_async` inside `handle_agent_signal_async`;
             // never silently pretend persistence succeeded if routed here.
@@ -768,7 +798,7 @@ pub(crate) fn apply_agent_signal(
             ));
             true
         }
-        AgentSignal::Failed(message) => {
+        AgentSignal::Failed(_, message) => {
             clear_failed_turn_state(session, state, format!("Agent turn failed: {message}"));
             true
         }
@@ -913,7 +943,11 @@ pub(crate) async fn handle_agent_signal_async(
             start_turn(session, state, &prompt_text, blocks, agent_tx);
             SignalOutcome::RetryStarted
         }
-        AgentSignal::Finished(messages) => {
+        AgentSignal::Finished(stamp, messages) => {
+            if stamp != state.jobs.stamp {
+                return SignalOutcome::Continuing;
+            }
+            state.jobs.advance_turn();
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
             for warn in session.take_finish_verify_warnings() {
                 state.push_item(TranscriptItem::System(warn));
@@ -939,6 +973,7 @@ pub(crate) async fn handle_agent_signal_async(
                             state.status =
                                 Some("Context overflow — compacting history...".to_string());
                             let handle = start_overflow_compaction(
+                                state.jobs.stamp,
                                 session,
                                 prep,
                                 messages,
@@ -1003,6 +1038,7 @@ pub(crate) async fn handle_agent_signal_async(
                                         "Context overflow — compacting history...".to_string(),
                                     );
                                     let handle = start_overflow_compaction(
+                                        state.jobs.stamp,
                                         session,
                                         prep,
                                         messages,
@@ -1492,6 +1528,9 @@ pub(crate) fn apply_signal_outcome(
 ) -> bool {
     match outcome {
         SignalOutcome::TurnEnded => {
+            if *turn_running && !state.terminal_focused {
+                state.pending_terminal_sequences.push_back("\x07".into());
+            }
             *turn_running = false;
             state.fg_op_handle = None;
             state.fg_prep_had_mcp_refresh = false;

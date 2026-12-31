@@ -9,8 +9,9 @@ pub use basic::{
     BRAILLE_FRAMES,
 };
 pub use editor::{
-    find_paste_markers, find_word_backward, find_word_forward, is_punctuation_char, Editor,
-    EditorKeyAction, EditorLastAction, EditorOutput, KillRing, PasteMarkerSpan,
+    find_paste_markers, find_word_backward, find_word_forward, is_insertable_key_text,
+    is_punctuation_char, Editor, EditorKeyAction, EditorLastAction, EditorOutput, KillRing,
+    PasteMarkerSpan,
 };
 pub use markdown::{render_markdown, MarkdownView};
 pub use settings_list::{SettingItem, SettingsList, SettingsListRowMap};

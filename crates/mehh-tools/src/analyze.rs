@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use ignore::WalkBuilder;
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode};
 use regex::Regex;
 use serde_json::json;
@@ -49,6 +48,7 @@ static GO_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 #[derive(Debug, Clone)]
 pub struct AnalyzeTool {
+    pub repo_map_query: bool,
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
     pub sandbox_config: Option<crate::SharedSandboxConfig>,
@@ -57,6 +57,7 @@ pub struct AnalyzeTool {
 impl AnalyzeTool {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
+            repo_map_query: repo_map_query_enabled(),
             cwd,
             path_policy: PathPolicy::Unrestricted,
             sandbox_config: None,
@@ -156,6 +157,13 @@ fn track_brace_end(masked_lines: &[String], start_idx: usize, syntax: BraceSynta
             && !saw_open
             && i > start_idx
             && TS_SYMBOL_RE.is_match(line)
+        {
+            return i;
+        }
+        if syntax == BraceSyntax::Go
+            && !saw_open
+            && i > start_idx
+            && (GO_FUNC_RE.is_match(line) || GO_TYPE_RE.is_match(line))
         {
             return i;
         }
@@ -717,11 +725,7 @@ fn analyze_input_examples(include_query: bool) -> Vec<serde_json::Value> {
 }
 
 fn clip_utf8_at_or_before(s: &str, max_bytes: usize) -> &str {
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..crate::core::output::floor_char_boundary(s, max_bytes)]
 }
 
 fn exact_symbol_match(symbol_name: &str, raw_query: &str, raw_words: &[&str]) -> bool {
@@ -909,6 +913,9 @@ pub fn analyze_repo_map(
                 };
                 if is_supported_src(&entry.abs_path) {
                     candidates.push((rel_str.to_string(), entry.abs_path.clone()));
+                    if candidates.len() >= MAX_WALK_ENTRIES {
+                        break;
+                    }
                 }
             }
         }
@@ -1131,23 +1138,8 @@ fn analyze_structure(
     let mut seen_entries: usize = 0;
     let mut truncated_walk = false;
 
-    let mut builder = WalkBuilder::new(dir_path);
-    builder
-        .max_depth(Some(max_depth))
-        .standard_filters(true)
-        // .gitignore must apply even when the directory was exported without
-        // its .git metadata, matching grep/find behaviour.
-        .require_git(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let Some(name) = e.file_name().to_str() else {
-                return true;
-            };
-            explicit_protected || !context::is_protected_credential_name(name)
-        });
+    let mut builder = crate::core::index::build_workspace_walker(dir_path, explicit_protected);
+    builder.max_depth(Some(max_depth));
     let walker = builder.build();
 
     let root_canon = dir_path.canonicalize().unwrap_or_else(|_| dir_path.to_path_buf());
@@ -1202,10 +1194,11 @@ fn analyze_structure(
     }
 
     let mut out = format!(
-        "Directory: {}\nTotal: {} files, {} directories\n",
+        "Directory: {}\nTotal: {} files, {} directories (depth <= {})\n",
         dir_path.display(),
         total_files,
-        total_dirs
+        total_dirs,
+        max_depth
     );
 
     if !ext_counts.is_empty() {
@@ -1259,7 +1252,8 @@ fn analyze_symbols(path: &Path, content: &str) -> Result<String, String> {
 }
 
 fn analyze_focus(path: &Path, content: &str, symbol: &str) -> Result<String, String> {
-    if symbol.trim().is_empty() {
+    let symbol = symbol.trim();
+    if symbol.is_empty() {
         return Err("Parameter 'symbol' is required for focus mode".to_string());
     }
 
@@ -1370,11 +1364,11 @@ impl AgentTool for AnalyzeTool {
     }
 
     fn description(&self) -> &str {
-        analyze_description(repo_map_query_enabled())
+        analyze_description(self.repo_map_query)
     }
 
     fn parameters(&self) -> serde_json::Value {
-        analyze_parameters(repo_map_query_enabled())
+        analyze_parameters(self.repo_map_query)
     }
 
     fn execution_mode(&self) -> ToolExecutionMode {
@@ -1382,7 +1376,7 @@ impl AgentTool for AnalyzeTool {
     }
 
     fn input_examples(&self) -> Vec<serde_json::Value> {
-        analyze_input_examples(repo_map_query_enabled())
+        analyze_input_examples(self.repo_map_query)
     }
 
     fn is_read_only(&self) -> Option<bool> {
@@ -1416,10 +1410,18 @@ impl AgentTool for AnalyzeTool {
             Err(e) => return Err(format!("Failed to stat {}: {}", resolved_path.display(), e)),
         };
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-        let mode = arguments
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or(if is_dir { "structure" } else { "symbols" });
+        let mode = match arguments.get("mode").filter(|v| !v.is_null()) {
+            None => {
+                if is_dir {
+                    "structure"
+                } else {
+                    "symbols"
+                }
+            }
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| "Parameter 'mode' must be a string".to_string())?,
+        };
 
         let output = match mode {
             "structure" => {
@@ -1432,11 +1434,14 @@ impl AgentTool for AnalyzeTool {
                         resolved_path.display()
                     ));
                 }
-                let depth = arguments
-                    .get("depth")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(2)
-                    .clamp(1, 5) as usize;
+                let depth = match arguments.get("depth").filter(|v| !v.is_null()) {
+                    None => 2usize,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| "Parameter 'depth' must be a positive integer".to_string())?
+                        .min(5) as usize,
+                };
                 let cwd = self.cwd.clone();
                 let path = resolved_path.clone();
                 let token = cancellation_token.clone();
@@ -1497,7 +1502,7 @@ impl AgentTool for AnalyzeTool {
                 }
                 let cwd = self.cwd.clone();
                 let path = resolved_path.clone();
-                let query = repo_map_query_enabled()
+                let query = self.repo_map_query
                     .then(|| {
                         arguments
                             .get("query")
@@ -1680,6 +1685,7 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(txt.contains("main.rs"), "{txt}");
+        assert!(txt.contains("(depth <= 2)"), "expected depth label in header:\n{txt}");
         for hidden in ["auth.json", "mcp-auth.json", "trust.json", ".env.local"] {
             assert!(!txt.contains(hidden), "must hide '{hidden}':\n{txt}");
         }

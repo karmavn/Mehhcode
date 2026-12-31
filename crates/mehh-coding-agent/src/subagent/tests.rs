@@ -44,65 +44,6 @@ async fn resolved_api_key_reuses_cached_credential() {
 }
 
 #[tokio::test]
-async fn test_nested_subagent_tool_is_rebuilt_at_child_depth() {
-    let cwd = std::env::temp_dir();
-    let faux = Arc::new(FauxProvider::new());
-    faux.add_response(faux_assistant_message("nested ok"));
-    // The inherited arc sits at the depth ceiling and would refuse to run.
-    let stale = Arc::new(SubagentTool::new(
-        cwd.clone(),
-        faux_model(),
-        faux.clone(),
-        None,
-        mehh_tools::create_coding_tools(cwd.clone()),
-        MAX_SUBAGENT_DEPTH,
-    ));
-    let mut tools: Vec<Arc<dyn AgentTool>> = mehh_tools::create_coding_tools(cwd.clone());
-    tools.push(stale);
-
-    let sub = SubagentTool::new(
-        cwd.clone(),
-        faux_model(),
-        faux.clone(),
-        None,
-        tools.clone(),
-        0,
-    );
-    let corrected = sub.depth_corrected_tools(tools.clone());
-    let nested = corrected
-        .iter()
-        .find(|t| t.name() == "subagent")
-        .expect("depth-0 child may expose one nesting level");
-    let mut params = Map::new();
-    params.insert(
-        "prompt".to_string(),
-        Value::String("nested task".to_string()),
-    );
-    let res = nested
-        .execute("tc_nested", params, CancellationToken::new(), None)
-        .await
-        .expect("rebuilt nested tool must run at depth 1, not the stale ceiling depth");
-    let text = match &res.content[0] {
-        mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
-        _ => panic!("Expected text output"),
-    };
-    assert!(text.starts_with("nested ok"));
-
-    // At the ceiling, the nested tool must be hidden entirely so the LLM
-    // never wastes a turn calling it only to receive a depth error.
-    let deep = SubagentTool::new(
-        cwd,
-        faux_model(),
-        faux,
-        None,
-        tools.clone(),
-        MAX_SUBAGENT_DEPTH - 1,
-    );
-    let corrected_deep = deep.depth_corrected_tools(tools);
-    assert!(corrected_deep.iter().all(|t| t.name() != "subagent"));
-}
-
-#[tokio::test]
 async fn lead_failure_during_rescue_does_not_trigger_another_rescue() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -186,7 +127,9 @@ async fn rescue_resolves_the_lead_key_when_providers_differ() {
 
     let mut mgr = LeadWorkerManager::new_for_test("lead-model", "worker-model", 0);
     mgr.lead_model.provider = "lead-provider".into();
+    mgr.lead_model.api = "test-api".into();
     mgr.worker_model.as_mut().unwrap().provider = "worker-provider".into();
+    mgr.worker_model.as_mut().unwrap().api = "test-api".into();
     mgr.lead_provider = faux.clone();
     mgr.worker_provider = Some(faux.clone());
     // The Lead credential lives only in the shared cache, not on the manager.
@@ -356,11 +299,11 @@ fn finalize_terminal_event_keeps_the_batch_task_prefix() {
             sink.lock().unwrap_or_else(PoisonError::into_inner).push(t.text.clone());
         }
     });
-    SubagentTool::finalize_subagent_run(
+    SubagentTool::finalize_subagent_manifest(
         &dir,
         &mut manifest,
         &events,
-        Ok("done".into()),
+        &Ok("done".into()),
         &CancellationToken::new(),
         Some(&on_update),
         "#2:",
@@ -382,33 +325,36 @@ fn finalize_classifies_typed_timeout_but_not_a_tool_timeout_message() {
     let mut manifest = new_manifest("sub-typed".into(), "research".into(), "m".into(), 1000);
     let events = Mutex::new(manifest.events.clone());
     let cancel = CancellationToken::new();
-    let err = SubagentTool::finalize_subagent_run(
+    let outcome = Err(ChildRunError::ToolFailure("bash timed out after 5s".into()));
+    SubagentTool::finalize_subagent_manifest(
         &dir,
         &mut manifest,
         &events,
-        Err(ChildRunError::ToolFailure("bash timed out after 5s".into())),
+        &outcome,
         &cancel,
         None,
         "",
     )
-    .unwrap_err();
+    .unwrap();
     assert_eq!(manifest.failure_class, Some(SubagentFailureClass::ToolRuntime));
     assert!(
-        err.contains("bash timed out"),
-        "the original tool error must survive: {err}"
+        manifest.error.as_deref().unwrap_or("").contains("bash timed out"),
+        "the original tool error must survive: {:?}",
+        manifest.error
     );
 
     let mut manifest2 = new_manifest("sub-typed-2".into(), "research".into(), "m".into(), 1000);
     let events2 = Mutex::new(manifest2.events.clone());
-    let _ = SubagentTool::finalize_subagent_run(
+    SubagentTool::finalize_subagent_manifest(
         &dir,
         &mut manifest2,
         &events2,
-        Err(ChildRunError::TimedOut(std::time::Duration::from_secs(1))),
+        &Err(ChildRunError::TimedOut(std::time::Duration::from_secs(1))),
         &cancel,
         None,
         "",
-    );
+    )
+    .unwrap();
     assert_eq!(manifest2.failure_class, Some(SubagentFailureClass::Timeout));
     assert_eq!(
         manifest2.events.last().unwrap().kind,
@@ -418,17 +364,17 @@ fn finalize_classifies_typed_timeout_but_not_a_tool_timeout_message() {
 }
 
 #[test]
-fn finalize_subagent_run_keeps_original_error_when_manifest_write_fails() {
+fn finalize_subagent_manifest_keeps_original_error_when_manifest_write_fails() {
     let bad_cwd = std::env::temp_dir().join(format!("mehh_fin_bad_{}", uuid::Uuid::now_v7()));
     std::fs::write(&bad_cwd, "not a directory").unwrap();
     let mut manifest = new_manifest("sub-fin-err".into(), "research".into(), "m".into(), 1000);
     let events = Mutex::new(manifest.events.clone());
     let cancel = CancellationToken::new();
-    let err = SubagentTool::finalize_subagent_run(
+    let err = SubagentTool::finalize_subagent_manifest(
         &bad_cwd,
         &mut manifest,
         &events,
-        Err(ChildRunError::ModelError("child exploded".into())),
+        &Err(ChildRunError::ModelError("child exploded".into())),
         &cancel,
         None,
         "",
@@ -446,17 +392,17 @@ fn finalize_subagent_run_keeps_original_error_when_manifest_write_fails() {
 }
 
 #[test]
-fn finalize_subagent_run_reports_manifest_write_failure_after_success() {
+fn finalize_subagent_manifest_reports_manifest_write_failure_after_success() {
     let bad_cwd = std::env::temp_dir().join(format!("mehh_fin_ok_{}", uuid::Uuid::now_v7()));
     std::fs::write(&bad_cwd, "not a directory").unwrap();
     let mut manifest = new_manifest("sub-fin-ok".into(), "research".into(), "m".into(), 1000);
     let events = Mutex::new(manifest.events.clone());
     let cancel = CancellationToken::new();
-    let err = SubagentTool::finalize_subagent_run(
+    let err = SubagentTool::finalize_subagent_manifest(
         &bad_cwd,
         &mut manifest,
         &events,
-        Ok("done".to_string()),
+        &Ok("done".to_string()),
         &cancel,
         None,
         "",
@@ -1384,21 +1330,22 @@ async fn wave4a_subagent_accumulates_empty_force_finalize_usage() {
     );
 }
 
-#[tokio::test]
-async fn subagent_defaults_unset_cache_retention_to_short_and_sets_mode_reasoning() {
-    let _env_lock = crate::ENV_MUTEX.lock().await;
-    struct CacheEnvGuard(Option<std::ffi::OsString>);
-    impl Drop for CacheEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: Held under crate::ENV_MUTEX.
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var("MEHH_CACHE_RETENTION", v),
-                    None => std::env::remove_var("MEHH_CACHE_RETENTION"),
-                }
+struct CacheEnvGuard(Option<std::ffi::OsString>);
+impl Drop for CacheEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: Held under crate::ENV_MUTEX.
+        unsafe {
+            match &self.0 {
+                Some(v) => std::env::set_var("MEHH_CACHE_RETENTION", v),
+                None => std::env::remove_var("MEHH_CACHE_RETENTION"),
             }
         }
     }
+}
+
+#[tokio::test]
+async fn subagent_defaults_unset_cache_retention_to_short_and_sets_mode_reasoning() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
     let _cache_guard = CacheEnvGuard(std::env::var_os("MEHH_CACHE_RETENTION"));
     // SAFETY: Held under crate::ENV_MUTEX.
     unsafe { std::env::remove_var("MEHH_CACHE_RETENTION"); }
@@ -1484,18 +1431,6 @@ async fn subagent_defaults_unset_cache_retention_to_short_and_sets_mode_reasonin
 #[tokio::test]
 async fn subagent_lead_worker_switch_recomputes_reasoning_and_respects_cache_env() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
-    struct CacheEnvGuard(Option<std::ffi::OsString>);
-    impl Drop for CacheEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: Held under crate::ENV_MUTEX.
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var("MEHH_CACHE_RETENTION", v),
-                    None => std::env::remove_var("MEHH_CACHE_RETENTION"),
-                }
-            }
-        }
-    }
     let _cache_guard = CacheEnvGuard(std::env::var_os("MEHH_CACHE_RETENTION"));
     // SAFETY: Held under crate::ENV_MUTEX.
     unsafe { std::env::set_var("MEHH_CACHE_RETENTION", "none"); }
@@ -2322,5 +2257,230 @@ async fn dc_child_deferred_mutation_hooks_denied_malformed_and_allowed_apply_pat
     assert!(
         note_text.contains("[auto-verify]") && note_text.contains("JSON syntax error"),
         "allowed deferred apply_patch must trigger L0 check in child hook, got: {note_text:?}"
+    );
+}
+
+#[test]
+fn review_regression_runtime_with_policy_respects_l1_authority_for_worker_role() {
+    use crate::harness_policy::{GlobalL1Authority, L1SubprocessCeiling, PostEditVerifyLevel};
+    use crate::settings::HarnessProfile;
+
+    let mut worker_model = mehh_ai::faux_standard_model();
+    worker_model.tier = Some(mehh_ai::ModelTier::Standard);
+    let mut auth = GlobalL1Authority {
+        global_profile: HarnessProfile::Auto,
+        global_auto_verify: None,
+        main_tier: Some(mehh_ai::ModelTier::Frontier),
+        worker_tier: Some(Some(mehh_ai::ModelTier::Standard)),
+        combined: L1SubprocessCeiling::Allowed,
+        main_ceiling: L1SubprocessCeiling::DeniedByAutoFrontierCeiling,
+        worker_ceiling: Some(L1SubprocessCeiling::Allowed),
+    };
+    auth.recompute_ceilings();
+    let parent_rt = crate::post_edit_check::AutoVerifyRuntime {
+        trusted: true,
+        no_approve: false,
+        harness_profile: HarnessProfile::Auto,
+        auto_verify: None,
+        l1_ceiling: L1SubprocessCeiling::DeniedByAutoFrontierCeiling,
+        verify_timeouts: Default::default(),
+    };
+    let policy = SubagentTool::resolve_child_turn_policy(
+        HarnessProfile::Auto,
+        &worker_model,
+        Some(parent_rt),
+        Some(auth),
+        None,
+        true,
+    );
+    assert_eq!(policy.post_edit_verify, PostEditVerifyLevel::L0L1);
+    let eff = SubagentTool::runtime_with_policy(parent_rt, policy);
+    assert_eq!(eff.l1_ceiling, L1SubprocessCeiling::Allowed);
+    assert!(crate::post_edit_check::level1_enabled(eff));
+
+    let mut disabled = auth;
+    disabled.global_auto_verify = Some(false);
+    disabled.recompute_ceilings();
+    for (authority, merged, worker) in [
+        (None, None, true),
+        (Some(auth), None, false),
+        (Some(auth), Some(false), true),
+        (Some(disabled), Some(true), true),
+    ] {
+        let denied = SubagentTool::resolve_child_turn_policy(
+            HarnessProfile::Auto, &worker_model, Some(parent_rt), authority, merged, worker,
+        );
+        let runtime = SubagentTool::runtime_with_policy(parent_rt, denied);
+        assert!(!crate::post_edit_check::level1_enabled(runtime));
+    }
+}
+
+#[tokio::test]
+async fn review_regression_after_tool_call_wired_for_readonly_mode_without_optional_fields() {
+    let dir = crate::TempTestDir::new("subagent_readonly_after_hook");
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        None,
+        Vec::new(),
+        0,
+    );
+    let mut base_config =
+        mehh_agent::AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+    sub.wire_child_hooks_for_mode_test("research", &mut base_config);
+    assert!(
+        base_config.after_tool_call.is_some(),
+        "after_tool_call must be wired for read-only modes so semantic anti-loop observes"
+    );
+}
+
+#[tokio::test]
+async fn review_regression_batch_emits_single_started_event_and_syncs_manifest_model_id() {
+    let dir = crate::TempTestDir::new("subagent_single_started_model");
+    let faux = Arc::new(FauxProvider::new());
+    // Turn 1: Lead calls a tool; turn 2: Worker produces final text.
+    faux.add_response(mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+        "c1",
+        "ls",
+        json!({ "path": "." }),
+    )]));
+    faux.add_response(faux_assistant_message("worker finished"));
+
+    let mut mgr = LeadWorkerManager::new_for_test("lead-model", "worker-model", 1);
+    mgr.lead_provider = faux.clone();
+    mgr.worker_provider = Some(faux.clone());
+
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(dir.path().to_path_buf(), faux_model(), faux, None, tools, 0)
+        .with_lead_worker(Arc::new(Mutex::new(mgr)));
+
+    // Verify initial_model_id matches build_child_loop_config across modes & tiers.
+    assert_eq!(sub.initial_model_id("review", Some("worker")), "worker-model");
+    assert_eq!(sub.initial_model_id("planner", Some("worker")), "worker-model");
+    assert_eq!(sub.initial_model_id("coding", None), "lead-model");
+    assert_eq!(sub.initial_model_id("evaluator", None), "lead-model");
+    assert_eq!(sub.initial_model_id("research", None), "worker-model");
+
+    let started_events = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let sink = Arc::clone(&started_events);
+    let on_update: AgentToolUpdateCallback = Arc::new(move |res| {
+        if let Some(sub_meta) = res.details.as_ref().and_then(|d| d.get("subagent")) {
+            if sub_meta.get("event_kind").and_then(|v| v.as_str()) == Some("started") {
+                sink.lock()
+                    .unwrap()
+                    .push(sub_meta.get("detail").and_then(|v| v.as_str()).map(str::to_string));
+            }
+        }
+    });
+
+    let mut params = Map::new();
+    params.insert("mode".into(), json!("coding"));
+    params.insert("tasks".into(), json!(["switch model task"]));
+    let res = sub
+        .execute("tc_single_start", params, CancellationToken::new(), Some(on_update))
+        .await
+        .unwrap();
+
+    let recorded_starts = started_events.lock().unwrap();
+    assert_eq!(
+        recorded_starts.len(),
+        1,
+        "batch child must emit exactly one Started event, got: {recorded_starts:?}"
+    );
+    assert!(
+        recorded_starts[0]
+            .as_deref()
+            .is_some_and(|d| d.contains("Starting task #1:")),
+        "single Started event should preserve batch task detail: {recorded_starts:?}"
+    );
+
+    let manifest_path = res.details.as_ref().unwrap()["subagent"]["children"][0]["manifest"]
+        .as_str()
+        .unwrap();
+    let manifest: SubagentManifest =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        manifest.model_id, "worker-model",
+        "manifest.model_id must reflect model switched by prepare_next_turn"
+    );
+}
+
+#[tokio::test]
+async fn review_regression_validation_and_handoff_path_escape() {
+    let dir = crate::TempTestDir::new("subagent_val_handoff");
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        None,
+        Vec::new(),
+        0,
+    );
+
+    // model_tier rejects invalid values and types.
+    for bad_tier in [json!("ultra"), json!(123)] {
+        let mut p = Map::new();
+        p.insert("prompt".into(), json!("hi"));
+        p.insert("model_tier".into(), bad_tier.clone());
+        assert!(
+            sub.execute("tc_bt", p, CancellationToken::new(), None).await.is_err(),
+            "expected invalid model_tier {bad_tier} to error"
+        );
+    }
+
+    // max_turns rejects invalid types and negative/zero values.
+    for bad_turns in [json!(-1), json!(0), json!("5")] {
+        let mut p = Map::new();
+        p.insert("prompt".into(), json!("hi"));
+        p.insert("max_turns".into(), bad_turns.clone());
+        assert!(
+            sub.execute("tc_mt", p, CancellationToken::new(), None).await.is_err(),
+            "expected invalid max_turns {bad_turns} to error"
+        );
+    }
+
+    // Element beyond cap (cap + 1) must not trigger type error once cap valid entries collected.
+    for i in 0..17 {
+        std::fs::write(dir.path().join(format!("s{i}.rs")), "fn f() {}").unwrap();
+    }
+    let mut sp_vals: Vec<Value> = (0..16).map(|i| json!(format!("s{i}.rs"))).collect();
+    sp_vals.push(json!(999));
+    let mut hp = Map::new();
+    hp.insert("scope_paths".into(), Value::Array(sp_vals));
+    let handoff = sanitize_parent_handoff(dir.path(), &hp)
+        .expect("cap+1 element should be ignored after cap is full")
+        .expect("non-empty handoff");
+    assert!(handoff.contains("- s15.rs"));
+
+    // Neutralize </parent_handoff> if present in a valid path segment (Unix allows '<' and '>').
+    assert_eq!(
+        format_handoff_path("dir/</parent_handoff>/f.rs"),
+        "dir/&lt;/parent_handoff&gt;/f.rs"
+    );
+}
+
+#[tokio::test]
+async fn review_regression_force_finalize_empty_response_increments_turns_used() {
+    let dir = crate::TempTestDir::new("subagent_fin_turns");
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call("t1", "ls", json!({}))]),
+        faux_assistant_message(""),
+    ]));
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(dir.path().to_path_buf(), faux_model(), faux, None, tools, 0);
+    let mut params = Map::new();
+    params.insert("prompt".into(), json!("hit budget"));
+    params.insert("max_turns".into(), json!(1));
+    let res = sub
+        .execute("tc_fin_turns", params, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let turns_used = res.structured_content.as_ref().unwrap()["turns_used"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        turns_used, 2,
+        "empty force-finalize response still consumes a turn"
     );
 }

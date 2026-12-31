@@ -1041,6 +1041,24 @@ fn update_autocomplete_core(
                 editor.autocomplete_status = Some("No matching commands".to_string());
             }
         } else {
+            // Reuse only command IDs from history, never their arguments.
+            let recent: Vec<_> = editor.history.iter().rev().take(100)
+                .filter_map(|s| s.split_whitespace().next().filter(|s| s.starts_with('/')))
+                .take(12).collect();
+            if active_line == "/" {
+                matches.sort_by_key(|item| recent.iter().position(|cmd| *cmd == item.id).unwrap_or(usize::MAX));
+            }
+            for item in &mut matches {
+                let group = if recent.contains(&item.id.as_str()) { "Recent" } else {
+                    match item.id.as_str() {
+                        "/model" | "/thinking" | "/workflow" | "/connect" => "Model",
+                        "/settings" | "/theme" | "/mode" => "Setup",
+                        "/jobs" | "/queue" | "/undo" => "Work",
+                        _ => "Session",
+                    }
+                };
+                item.description = Some(format!("{group} · {}", item.description.as_deref().unwrap_or("")));
+            }
             editor.set_autocomplete_replacing(matches, 0);
             if let Some(ref mut ac) = editor.autocomplete {
                 ac.max_visible = 7;

@@ -133,6 +133,7 @@ pub(super) async fn apply_tool_approval_decision(
         state.bump_modal_generation();
     }
     state.approval_first_rendered_at = None;
+    state.denial_guidance = None;
     if let Some(pending) = state.pending_approval.take() {
         if pending.reply_tx.is_closed() {
             return;
@@ -204,6 +205,13 @@ pub(crate) fn handle_interactive_paste_with_tx(
     agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
 ) -> bool {
     if state.has_tool_approval() {
+        if state.denial_guidance.is_some() && !pasted.is_empty() {
+            state.push_item(TranscriptItem::System(
+                "Paste is disabled in denial guidance; type a short instruction or press Esc."
+                    .to_string(),
+            ));
+            return true;
+        }
         return false;
     }
     if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
@@ -215,6 +223,7 @@ pub(crate) fn handle_interactive_paste_with_tx(
     if pasted.is_empty() {
         return false;
     }
+    state.jobs.pasted = true;
     editor.insert_text(pasted);
     super::super::commands::update_autocomplete_for_state(
         editor,
@@ -254,6 +263,18 @@ pub(crate) fn apply_clipboard_content_with_tx(
     agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
 ) -> bool {
     if state.has_tool_approval() {
+        if state.denial_guidance.is_some()
+            && !matches!(
+                content,
+                mehh_coding_agent::clipboard::ClipboardContent::Empty
+            )
+        {
+            state.push_item(TranscriptItem::System(
+                "Paste is disabled in denial guidance; type a short instruction or press Esc."
+                    .to_string(),
+            ));
+            return true;
+        }
         return false;
     }
     if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
@@ -586,6 +607,10 @@ pub(crate) async fn handle_non_approval_selector_key_with_mcp(
         return None;
     }
 
+    if crate::jobs::is_open(state) {
+        crate::jobs::handle_key(key_str, session, state);
+        return None;
+    }
     if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
         handle_connect_input_key(key_str, session, state, agent_tx).await;
         return None;
@@ -768,6 +793,7 @@ pub(crate) async fn handle_non_approval_selector_key_with_mcp(
                         .await
                         {
                             Ok(mgr) => {
+                                session.shell_jobs().shutdown().await;
                                 session.session = mgr;
                                 super::super::commands::finish_interactive_session_switch(
                                     session, state,
@@ -1206,6 +1232,9 @@ pub(crate) async fn handle_mouse_event_with_mcp(
                     ) {
                         return (false, None);
                     }
+                    if state.denial_guidance.is_some() {
+                        return (false, None);
+                    }
                     if let Some(decision) =
                         tool_approval_decision("enter", keybindings, Some(&choice_id))
                     {
@@ -1308,6 +1337,73 @@ pub(crate) fn approval_guard_allows(
     })
 }
 
+pub(crate) const MODAL_TEXT_MAX_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModalTextKey {
+    Changed,
+    Ignored,
+}
+
+/// Applies a single-line text editing keypress (`backspace`, `space`, or printable grapheme)
+/// to `buf` with grapheme-aware deletion and a bounded byte cap.
+pub(crate) fn apply_modal_text_key(
+    buf: &mut String,
+    key: &str,
+    max_bytes: usize,
+) -> ModalTextKey {
+    if key == "backspace" {
+        return if mehh_tui::pop_last_grapheme(buf) {
+            ModalTextKey::Changed
+        } else {
+            ModalTextKey::Ignored
+        };
+    }
+    let ch = if key == "space" {
+        " "
+    } else if mehh_tui::is_insertable_key_text(key) {
+        key
+    } else {
+        return ModalTextKey::Ignored;
+    };
+    if buf.len().saturating_add(ch.len()) <= max_bytes {
+        buf.push_str(ch);
+        ModalTextKey::Changed
+    } else {
+        ModalTextKey::Ignored
+    }
+}
+
+/// Formats single-line modal input text for display, masking sensitive content.
+pub(crate) fn format_modal_text_display(text: &str) -> String {
+    if is_sensitive_prompt_entry(text) {
+        "[sensitive input blocked]".to_string()
+    } else {
+        mehh_tui::sanitize_terminal_text(text, false)
+    }
+}
+
+/// Renders a single-line modal input keeping the end of the text and cursor `▏` visible within `max_width`.
+pub(crate) fn format_modal_input_tail(prefix: &str, text: &str, max_width: usize) -> String {
+    const CURSOR: &str = "▏";
+    let display = format_modal_text_display(text);
+    let prefix_w = mehh_tui::visible_width(prefix);
+    let cursor_w = mehh_tui::visible_width(CURSOR);
+    let display_w = mehh_tui::visible_width(&display);
+    if prefix_w + display_w + cursor_w <= max_width {
+        return format!("{prefix}{display}{CURSOR}");
+    }
+    let avail = max_width.saturating_sub(prefix_w + cursor_w + 1);
+    if avail == 0 {
+        let start = display_w.saturating_sub(max_width.saturating_sub(cursor_w));
+        let tail = mehh_tui::slice_by_column(&display, start, display_w);
+        return format!("{tail}{CURSOR}");
+    }
+    let start = display_w.saturating_sub(avail);
+    let tail = mehh_tui::slice_by_column(&display, start, display_w);
+    format!("{prefix}…{tail}{CURSOR}")
+}
+
 pub(crate) async fn handle_tool_approval_key(
     key_str: &str,
     keybindings: &Keybindings,
@@ -1322,6 +1418,56 @@ pub(crate) async fn handle_tool_approval_key(
         return false;
     };
     if !approval_guard_allows(Some(rendered_at), std::time::Instant::now()) {
+        return false;
+    }
+    if let Some(text) = &mut state.denial_guidance {
+        if key_str == "escape" {
+            state.denial_guidance = None;
+            return false;
+        }
+        if keybindings.matches(key_str, TuiAction::Interrupt) {
+            state.denial_guidance = None;
+        } else {
+            match key_str {
+                "enter" => {
+                    let guidance = text.trim().to_owned();
+                    if guidance.is_empty() {
+                        state.push_item(TranscriptItem::System(
+                            "Enter denial guidance first, or press Esc to go back.".to_string(),
+                        ));
+                        return false;
+                    }
+                    if is_sensitive_prompt_entry(&guidance) {
+                        state.push_item(TranscriptItem::System(
+                            "Sensitive input was not sent as denial guidance.".to_string(),
+                        ));
+                        return false;
+                    }
+                    if state
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|p| !p.reply_tx.is_closed())
+                    {
+                        session.steer(guidance);
+                        let deny = ToolApprovalDecision {
+                            allow: false,
+                            persist_rule: false,
+                            session_rule: false,
+                        };
+                        apply_tool_approval_decision(deny, session, state).await;
+                        return true;
+                    }
+                }
+                other => {
+                    let _ = apply_modal_text_key(text, other, MODAL_TEXT_MAX_BYTES);
+                }
+            }
+            return false;
+        }
+    } else if keybindings.matches(key_str, TuiAction::Interrupt) {
+        state.denial_guidance = None;
+    } else if key_str == "g" {
+        state.denial_guidance = Some(String::new());
         return false;
     }
     let selected_id = state
@@ -1364,7 +1510,7 @@ pub(crate) async fn handle_tool_approval_key(
     false
 }
 
-fn matches_slash_command(input: &str, cmd: &str) -> bool {
+pub(crate) fn matches_slash_command(input: &str, cmd: &str) -> bool {
     let trimmed = input.trim();
     let Some(prefix) = trimmed.get(..cmd.len()) else {
         return false;
@@ -1581,6 +1727,14 @@ pub(crate) async fn queue_busy_submission(
                 return false;
             }
         };
+    let expanded_images = blocks
+        .iter()
+        .filter(|b| matches!(b, UserContentBlock::Image(_)))
+        .count();
+    let expanded_files = expanded_text
+        .matches("<file name=\"")
+        .count()
+        .saturating_sub(raw_msg.matches("<file name=\"").count());
     let staged_images = state.pending_images.clone();
     if let Err(msg) = super::tasks::combine_blocks_with_images(&mut blocks, staged_images) {
         state.push_item(TranscriptItem::System(msg));
@@ -1594,15 +1748,20 @@ pub(crate) async fn queue_busy_submission(
             if attached_count == 1 { "" } else { "s" }
         )
     } else {
-        raw_msg
+        if is_sensitive_prompt_entry(&raw_msg) {
+            "[redacted]".into()
+        } else {
+            let clean = mehh_tui::sanitize_terminal_text(&raw_msg, false);
+            mehh_tui::truncate_to_width(&clean.replace(['\n', '\r'], " "), 80, "…", false)
+        }
     };
+    let attachments = attached_count + expanded_images + expanded_files;
+    session.enqueue_input(is_follow_up, expanded_text, blocks, label.clone(), attachments);
     if is_follow_up {
-        session.follow_up_with_blocks(expanded_text, blocks);
         state.push_item(TranscriptItem::System(format!(
             "Queued follow-up: {label}"
         )));
     } else {
-        session.steer_with_blocks(expanded_text, blocks);
         state.push_item(TranscriptItem::System(format!(
             "Queued steering message: {label}"
         )));

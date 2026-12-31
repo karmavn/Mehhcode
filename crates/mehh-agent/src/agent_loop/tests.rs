@@ -4,6 +4,27 @@ use mehh_ai::{
     FauxProvider, ToolResultContentBlock, UserContent, UserMessage,
 };
 
+#[test]
+fn queue_duplicate_atomic_cancel() {
+    let queue = Mutex::new(MessageQueue::default());
+    let msg = Message::User(UserMessage { content: UserContent::Text("same".into()), timestamp: 42 });
+    let mut q = queue.lock().unwrap();
+    q.push_back(msg.clone());
+    q.push_back(msg);
+    let ids: Vec<_> = q.entries().map(|e| e.id).collect();
+    assert_ne!(ids[0], ids[1]);
+    drop(q);
+    let first = drain_queue(&queue, QueueMode::OneAtATime).pop().unwrap();
+    assert!(!queue.lock().unwrap().cancel(first.id));
+    assert!(queue.lock().unwrap().cancel(ids[1]));
+    assert!(!queue.lock().unwrap().cancel(ids[1]));
+    let mut pending = vec![(PendingSource::Steering(first.id, first.label, first.attachments), first.message)];
+    restore_pending_messages(&mut pending, &queue, &Mutex::new(MessageQueue::default()));
+    let delivered = drain_queue(&queue, QueueMode::All);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].id, ids[0]);
+}
+
 struct DummyTool {
     tool_name: String,
     mode: ToolExecutionMode,
@@ -36,6 +57,28 @@ impl AgentTool for DummyTool {
         }
         Ok(AgentToolResult::text("ok"))
     }
+}
+
+#[tokio::test]
+async fn glm_tool_stream_no_duplicate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = count.clone();
+    let provider = Arc::new(FauxProvider::with_responses(vec![
+        faux_tool_call_message(vec![faux_tool_call("glm_call", "ping", serde_json::json!({}))]),
+        faux_assistant_message("done"),
+    ]));
+    let mut model = faux_model();
+    model.id = "glm-4.5-air".into();
+    let mut config = AgentLoopConfig::new(model, provider.clone());
+    config.tools = vec![Arc::new(DummyTool {
+        tool_name: "ping".into(),
+        mode: ToolExecutionMode::Parallel,
+        on_exec: Some(Arc::new(move || { observed.fetch_add(1, Ordering::Relaxed); })),
+    })];
+    let _ = run_agent_loop(vec![], vec![], config, None).await;
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(provider.recorded_requests().len(), 2);
 }
 
 #[tokio::test]
@@ -819,7 +862,7 @@ async fn steering_queue_one_at_a_time_does_not_double_drain_across_turn_prep() {
     let mut config = AgentLoopConfig::new(faux_model(), provider);
     let queue_clone = config.steering_queue.clone();
     struct PushSteeringTool {
-        queue: Arc<Mutex<VecDeque<Message>>>,
+        queue: Arc<Mutex<crate::MessageQueue>>,
     }
     #[async_trait::async_trait]
     impl AgentTool for PushSteeringTool {

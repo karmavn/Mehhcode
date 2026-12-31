@@ -310,6 +310,21 @@ impl SandboxStatus {
     }
 }
 
+pub(crate) fn is_numeric_or_hex_ip_like(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    let last = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 /// Validates and normalizes an allowlist domain pattern (`example.com` or `*.example.com`).
 ///
 /// Rejects schemes, paths, ports, bare wildcards, multi-wildcards, and raw IP literals.
@@ -337,7 +352,7 @@ pub fn normalize_domain_pattern(raw: &str) -> Result<String, String> {
         ));
     }
 
-    if trimmed.parse::<IpAddr>().is_ok() {
+    if trimmed.parse::<IpAddr>().is_ok() || is_numeric_or_hex_ip_like(&trimmed) {
         return Err(format!(
             "Invalid domain pattern '{raw}': raw IP addresses are not allowed"
         ));

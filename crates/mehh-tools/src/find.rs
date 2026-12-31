@@ -159,11 +159,16 @@ impl AgentTool for FindTool {
             .unwrap_or(".")
             .to_string();
 
-        let limit = params
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(200)
-            .max(1) as usize;
+        let limit = match params.get("limit").filter(|v| !v.is_null()) {
+            None => 200usize,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| "Invalid 'limit' parameter: expected integer >= 1".to_string())?;
+                n.min(FIND_MAX_RESULTS as i64) as usize
+            }
+        };
 
         let search_path = self.resolve_path(&search_path_str)?;
         let explicit_protected = context::path_targets_protected_credential(&self.cwd, &search_path);
@@ -171,8 +176,17 @@ impl AgentTool for FindTool {
         let cancel_clone = cancel.clone();
 
         tokio::task::spawn_blocking(move || {
-            if !search_path.exists() {
-                return Err(format!("Path not found: {}", search_path_str));
+            let meta = match std::fs::metadata(&search_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("Path not found: {}", search_path_str));
+                }
+                Err(e) => {
+                    return Err(format!("Failed to stat {}: {}", search_path_str, e));
+                }
+            };
+            if !meta.is_dir() {
+                return Err(format!("Not a directory: {}", search_path_str));
             }
 
             let has_glob_magic = pattern_str.chars().any(|c| matches!(c, '*' | '?' | '[' | '{'));
@@ -206,9 +220,9 @@ impl AgentTool for FindTool {
             let pat_is_ascii = pat_lower.as_deref().is_some_and(str::is_ascii);
 
             let matches_candidate =
-                |rel_str: &str, file_name: &str, rel_lower_opt: Option<&str>| -> bool {
+                |rel_str: &str, _file_name: &str, rel_lower_opt: Option<&str>| -> bool {
                     if let Some(ref matcher) = glob_matcher {
-                        if matcher.is_match(rel_str) || matcher.is_match(file_name) {
+                        if matcher.is_match(rel_str) {
                             return true;
                         }
                     }

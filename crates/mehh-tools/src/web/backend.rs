@@ -3,7 +3,7 @@
 //! memo + single-flight wrapper ported from the legacy router.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -242,17 +242,10 @@ pub struct MehhsearchBackend {
     in_flight: Arc<Mutex<HashMap<MemoKey, Arc<InFlightSlot>>>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct MemoKey {
     normalized_query: String,
     max_results: usize,
-}
-
-impl Hash for MemoKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.normalized_query.hash(state);
-        self.max_results.hash(state);
-    }
 }
 
 struct MemoEntry {
@@ -551,6 +544,8 @@ impl SearchBackend for MehhsearchBackend {
             in_flight: self.in_flight.clone(),
         };
 
+        let mut rejoins = 0u8;
+        const MAX_TIMEOUT_REJOINS: u8 = 2;
         loop {
             let mut rx = slot.rx.clone();
             let mut progress_rx = slot.progress_rx.clone();
@@ -588,9 +583,11 @@ impl SearchBackend for MehhsearchBackend {
             // timeout; a follower whose own deadline is still ahead re-joins
             // on a fresh worker instead of inheriting that cap.
             if result == Err("timed out".to_string())
+                && rejoins < MAX_TIMEOUT_REJOINS
                 && !cancel.is_cancelled()
                 && tokio::time::Instant::now() < deadline
             {
+                rejoins = rejoins.saturating_add(1);
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 slot = self.acquire_or_join(
                     key.clone(),
@@ -690,18 +687,21 @@ impl ResearchBackend for MehhsearchResearchBackend {
         cancel: &CancellationToken,
         progress: &ProgressFn,
     ) -> Result<ResearchOutcome, String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
         let deadline = tokio::time::Instant::now() + timeout;
-        // Wait for a research slot up to the deadline instead of failing
+        // Wait for a research slot up to the deadline or cancellation instead of failing
         // instant-busy: concurrent research calls are legitimate.
-        let permit = match tokio::time::timeout_at(
-            deadline,
-            self.searcher.research_slots.clone().acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => return Err("mehhsearch research slots closed".to_string()),
-            Err(_) => return Err("timed out".to_string()),
+        let acquire_fut = self.searcher.research_slots.clone().acquire_owned();
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled".to_string()),
+            _ = tokio::time::sleep_until(deadline) => return Err("timed out".to_string()),
+            res = acquire_fut => match res {
+                Ok(permit) => permit,
+                Err(_) => return Err("mehhsearch research slots closed".to_string()),
+            },
         };
         let _permit = permit;
 
@@ -827,10 +827,28 @@ fn render_report_markdown(report: &mehhsearch::research::ResearchReport) -> Stri
                 let excerpt = match quote {
                     Some(quote) => quote.to_string(),
                     None => {
-                        let collapsed: String =
-                            source.content.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let mut excerpt: String = collapsed.chars().take(280).collect();
-                        if collapsed.chars().count() > 280 {
+                        let mut excerpt = String::with_capacity(284);
+                        let mut count = 0usize;
+                        let mut truncated = false;
+                        'words: for word in source.content.split_whitespace() {
+                            if count > 0 {
+                                if count >= 280 {
+                                    truncated = true;
+                                    break;
+                                }
+                                excerpt.push(' ');
+                                count += 1;
+                            }
+                            for ch in word.chars() {
+                                if count >= 280 {
+                                    truncated = true;
+                                    break 'words;
+                                }
+                                excerpt.push(ch);
+                                count += 1;
+                            }
+                        }
+                        if truncated {
                             excerpt.push('…');
                         }
                         excerpt

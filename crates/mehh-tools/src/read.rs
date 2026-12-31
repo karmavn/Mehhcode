@@ -113,8 +113,8 @@ impl AgentTool for ReadTool {
         let offset = match params.get("offset").filter(|v| !v.is_null()) {
             Some(v) => v
                 .as_i64()
-                .filter(|&n| n >= 1)
-                .map(|n| n as usize)
+                .and_then(|n| (n >= 1).then_some(n))
+                .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| "Parameter 'offset' must be an integer >= 1".to_string())?,
             None => 1,
         };
@@ -122,11 +122,16 @@ impl AgentTool for ReadTool {
             Some(v) => v
                 .as_i64()
                 .filter(|&n| n >= 1)
-                .map(|n| (n as usize).min(MAX_READ_LINES))
+                .map(|n| n.min(MAX_READ_LINES as i64) as usize)
                 .ok_or_else(|| "Parameter 'limit' must be an integer >= 1".to_string())?,
             None => MAX_READ_LINES,
         };
-        let raw = params.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+        let raw = match params.get("raw").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "Parameter 'raw' must be a boolean".to_string())?,
+        };
 
         let full_path = self.resolve_path(path_str)?;
 
@@ -347,14 +352,15 @@ impl LineAccumulator {
                 None => &self.cur_line,
             };
             let line_len = emitted.len();
-            if self.output_bytes + line_len + 1 > MAX_READ_OUTPUT_BYTES {
+            let sep = usize::from(self.shown_lines > 0);
+            if self.output_bytes + line_len + sep > MAX_READ_OUTPUT_BYTES {
                 self.output_capped = true;
             } else {
                 if self.shown_lines > 0 {
                     self.output.push('\n');
                 }
                 self.output.push_str(emitted);
-                self.output_bytes += line_len + 1;
+                self.output_bytes += line_len + sep;
                 self.shown_lines += 1;
             }
         }
@@ -371,7 +377,6 @@ impl LineAccumulator {
             self.at_start = false;
             let (bom, stripped) = crate::core::text::split_bom(s);
             if !bom.is_empty() {
-                self.cur_has_data = true;
                 s = stripped;
             }
         }

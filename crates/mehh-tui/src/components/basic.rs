@@ -31,30 +31,7 @@ impl Text {
     }
 }
 
-fn close_trailing_styles(line: &str, out: &mut String) {
-    if !line.as_bytes().contains(&0x1b) {
-        return;
-    }
-    let mut tracker = crate::ansi::AnsiCodeTracker::default();
-    crate::ansi::process_ansi_in_str(line, &mut tracker);
-    if let Some((_, _, ref term)) = tracker.active_hyperlink {
-        out.push_str("\x1b]8;;");
-        out.push_str(term);
-    }
-    let has_sgr = tracker.bold
-        || tracker.dim
-        || tracker.italic
-        || tracker.underline
-        || tracker.blink
-        || tracker.inverse
-        || tracker.hidden
-        || tracker.strikethrough
-        || tracker.fg_color.is_some()
-        || tracker.bg_color.is_some();
-    if has_sgr {
-        out.push_str("\x1b[0m");
-    }
-}
+use crate::ansi::close_trailing_styles;
 
 impl Component for Text {
     fn render(&self, width: usize) -> Vec<String> {
@@ -181,13 +158,7 @@ fn insert_cursor_before_last_visible_grapheme(s: &str) -> String {
                 continue;
             }
         }
-        let mut chunk_end = i;
-        while chunk_end < bytes.len() {
-            if bytes[chunk_end] == 0x1b && ansi_code_len(s, chunk_end) > 0 {
-                break;
-            }
-            chunk_end += 1;
-        }
+        let chunk_end = crate::ansi::next_ansi_pos(s, i);
         for (rel_s, g) in s[i..chunk_end].grapheme_indices(true) {
             if visible_width(g) > 0 {
                 last_idx = Some(i + rel_s);
@@ -600,10 +571,6 @@ impl SelectList {
         (start, end, filtered)
     }
 
-    fn visible_bounds(selected: usize, max_visible: usize, total: usize) -> (usize, usize) {
-        super::visible_bounds(selected, max_visible, total)
-    }
-
     /// Renders pre-filtered rows using the provided `theme` and `max_visible` cap without cloning the list.
     pub fn render_with_filtered(
         &self,
@@ -627,7 +594,7 @@ impl SelectList {
                     .collect(),
             )
         };
-        let (start, end) = Self::visible_bounds(self.selected, max_visible, valid_filtered.len());
+        let (start, end) = super::visible_bounds(self.selected, max_visible, valid_filtered.len());
         if valid_filtered.is_empty() {
             if self.filter.trim().is_empty() {
                 return (
@@ -714,7 +681,10 @@ impl SelectList {
             let label_color = if theme.color_profile == crate::ColorProfile::None {
                 ""
             } else {
-                item.label_color.as_deref().unwrap_or(&theme.text)
+                item.label_color
+                    .as_deref()
+                    .filter(|c| crate::theme::is_valid_sgr(c))
+                    .unwrap_or(&theme.text)
             };
 
             let mut line = String::with_capacity(width + 64);
@@ -1176,5 +1146,16 @@ mod tests {
         list.move_down();
         assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-c"));
         assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-c"));
+    }
+
+    #[test]
+    fn select_list_rejects_non_sgr_label_color() {
+        let evil = "\x1b]52;c;ZXZpbA==\x07";
+        let list = SelectList::new(
+            vec![SelectItem::new("a", "Alpha").with_label_color(evil)],
+            5,
+        );
+        let lines = list.render_with_filtered(30, &Theme::dark(), 5, &[0]).0;
+        assert!(!lines[0].contains("\x1b]52;"), "OSC leaked: {:?}", lines[0]);
     }
 }

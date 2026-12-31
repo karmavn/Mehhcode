@@ -2200,13 +2200,13 @@ async fn dc_usage_terminal_once() {
         CallKind::Main,
     ));
     let mut model = mehh_ai::faux_model();
-    // s0: 7*0.025 + 5*0.015 + 3*0 + 0*0.025 = 0.25
+    // s0: 7*0.025 + 5*0.012 + 3*0.005 = 0.25. All used token types have rates.
     // s1: 11*0.025 + 9*0.025 = 0.50 -> total 0.75
     model.cost = ModelCost {
         input: 25_000.0,
         output: 25_000.0,
-        cache_read: 15_000.0,
-        cache_write: 0.0,
+        cache_read: 12_000.0,
+        cache_write: 5_000.0,
     };
     let ctx = Context {
         system_prompt: None,
@@ -2487,7 +2487,8 @@ async fn dc_usage_routes() {
         msg.usage.input = 10;
         msg.usage.output = 5;
         msg.usage.total_tokens = 15;
-        msg.usage.cost.total = 1.0;
+        // The ledger must price the tokens, ignoring a stale provider estimate.
+        msg.usage.cost.total = 99.0;
         msg
     };
 
@@ -2496,6 +2497,9 @@ async fn dc_usage_routes() {
     let aux_faux = Arc::new(mehh_ai::FauxProvider::new());
     let mut model = mehh_ai::faux_model();
     model.context_window = 128_000;
+    // 10 input and 5 output tokens cost $1 per call.
+    model.cost.input = 50_000.0;
+    model.cost.output = 100_000.0;
     let mut worker_model = model.clone();
     worker_model.id = "worker-model".to_string();
     let mut aux_model = model.clone();
@@ -2596,6 +2600,8 @@ async fn dc_usage_routes() {
     assert!((by_kind[&CallKind::Compaction].cost.total - 1.0).abs() < 1e-9);
     assert!((by_kind[&CallKind::Auxiliary].cost.total - 1.0).abs() < 1e-9);
     assert!((by_kind[&CallKind::Subagent].cost.total - 2.0).abs() < 1e-9);
+    assert_eq!(ledger.cost_snapshot().unpriced_calls, 0);
+    assert!((ledger.cost_snapshot().known_usd - 6.0).abs() < 1e-9);
 }
 #[tokio::test]
 async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {

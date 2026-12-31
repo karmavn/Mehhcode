@@ -189,10 +189,11 @@ impl EditUndoStoreInner {
         self.total_bytes = total;
     }
 
-    pub(super) fn detach_tx_from_snapshots(&mut self, initial_tx_id: u64) -> bool {
+    pub(super) fn detach_tx_from_snapshots(&mut self, initial_tx_id: u64) {
         let mut worklist = VecDeque::from([initial_tx_id]);
         let mut seen_tids = HashSet::from([initial_tx_id]);
         let mut bytes_changed = false;
+        let mut changed_keys = HashSet::new();
 
         while let Some(tx_id) = worklist.pop_front() {
             if tx_id != initial_tx_id {
@@ -208,6 +209,7 @@ impl EditUndoStoreInner {
                             if pre_bytes.take().is_some() {
                                 bytes_changed = true;
                             }
+                            changed_keys.insert(key.clone());
                             last_detached_move_pos = Some(idx);
                         }
                     }
@@ -226,6 +228,7 @@ impl EditUndoStoreInner {
                             self.order.remove(order_pos);
                         }
                     }
+                    changed_keys.insert(key.clone());
                     bytes_changed = true;
                 }
             }
@@ -236,13 +239,15 @@ impl EditUndoStoreInner {
             }
         }
 
+        for key in changed_keys {
+            self.bump_file_revision(&key);
+        }
         if bytes_changed {
             self.recompute_total_bytes();
         }
-        bytes_changed
     }
 
-    pub(super) fn remove_tx_by_id(&mut self, tx_id: u64, clear_linked_snapshots: bool) -> bool {
+    pub(super) fn remove_tx_by_id(&mut self, tx_id: u64, clear_linked_snapshots: bool) {
         self.transactions.retain(|tx| tx.id != tx_id);
         if clear_linked_snapshots {
             let mut empty_keys = Vec::new();
@@ -275,9 +280,9 @@ impl EditUndoStoreInner {
             for key in changed_keys {
                 self.bump_file_revision(&key);
             }
-            false
+            self.recompute_total_bytes();
         } else {
-            self.detach_tx_from_snapshots(tx_id)
+            self.detach_tx_from_snapshots(tx_id);
         }
     }
 
@@ -313,9 +318,8 @@ impl EditUndoStoreInner {
                 self.bump_file_revision(&oldest_key);
             }
             if let Some(old_tid) = evicted_tx_id {
-                if !self.remove_tx_by_id(old_tid, false) {
-                    self.recompute_total_bytes();
-                }
+                self.remove_tx_by_id(old_tid, false);
+                self.recompute_total_bytes();
             } else if needs_recompute {
                 self.recompute_total_bytes();
             } else {
@@ -343,6 +347,7 @@ impl EditUndoStoreInner {
         }
         self.bump_file_revision(&key);
         self.order.push_back(key);
+        self.recompute_total_bytes();
     }
 }
 

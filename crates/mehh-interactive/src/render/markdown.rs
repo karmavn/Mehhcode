@@ -351,14 +351,18 @@ fn match_raw_html_block_open(trimmed: &str) -> Option<&'static str> {
     None
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     if needle.len() > haystack.len() {
-        return false;
+        return None;
     }
     haystack
         .as_bytes()
         .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    find_ascii_case_insensitive(haystack, needle).is_some()
 }
 
 fn is_commonmark_html_block_start(trimmed: &str) -> bool {
@@ -491,6 +495,25 @@ pub(crate) fn find_safe_markdown_split_from(src: &str, start_byte: usize) -> Spl
             continue;
         }
 
+        if !in_html_comment && leading < 4 {
+            // Check raw HTML blocks (`<pre>`, `<script>`, `<style>`, `<textarea>`)
+            // before HTML comment tracking so lines like `<script><!--` enter
+            // raw-HTML mode instead of skipping the open tag.
+            if let Some(close_tag) = match_raw_html_block_open(trimmed) {
+                if let Some(close_pos) = find_ascii_case_insensitive(line, close_tag) {
+                    let after_close = &line[close_pos + close_tag.len()..];
+                    let _ = update_html_comment_state(after_close, &mut in_html_comment);
+                    prev_non_blank_safe = !in_html_comment;
+                    prev_was_html = !in_html_comment;
+                } else {
+                    html_raw_close = Some(close_tag);
+                    prev_non_blank_safe = false;
+                    prev_was_html = false;
+                }
+                continue;
+            }
+        }
+
         let in_comment = if in_html_comment || leading < 4 {
             update_html_comment_state(line, &mut in_html_comment)
         } else {
@@ -523,24 +546,11 @@ pub(crate) fn find_safe_markdown_split_from(src: &str, start_byte: usize) -> Spl
             continue;
         }
 
-        if leading < 4 {
-            if let Some(close_tag) = match_raw_html_block_open(trimmed) {
-                if !contains_ascii_case_insensitive(line, close_tag) {
-                    html_raw_close = Some(close_tag);
-                    prev_non_blank_safe = false;
-                    prev_was_html = false;
-                } else {
-                    prev_non_blank_safe = true;
-                    prev_was_html = true;
-                }
-                continue;
-            }
-            if is_commonmark_html_block_start(trimmed) {
-                in_html_blank_term = true;
-                prev_non_blank_safe = true;
-                prev_was_html = true;
-                continue;
-            }
+        if leading < 4 && is_commonmark_html_block_start(trimmed) {
+            in_html_blank_term = true;
+            prev_non_blank_safe = true;
+            prev_was_html = true;
+            continue;
         }
 
         if in_html_blank_term {

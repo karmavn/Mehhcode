@@ -72,77 +72,89 @@ pub(super) async fn delete_checked_target(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(super) struct Phase2Error {
+    pub(super) message: String,
+    pub(super) rollback_failed: bool,
+}
+
 pub(super) async fn execute_transaction_undo_phase2(
     prepared: &[PreparedUndoOp],
-) -> Result<(), String> {
+) -> Result<(), Phase2Error> {
     let mut rollback_log = Vec::new();
     let mut restored_keys: HashSet<&str> = HashSet::new();
 
     let res: Result<(), String> = async {
         // Pass 1a: normal restores and cross-path move writes before case renames and deletions.
-        for item in prepared {
-            let (key, path, expected_target, pre_bytes, prev_disk, permissions) = match item {
-                PreparedUndoOp::RestoreExisted {
-                    queue_key,
+        // Run restorable overwrites first so a later failure never clobbers an unrestorable >16 MiB file.
+        for oversized_pass in [false, true] {
+            for item in prepared {
+                let (key, path, expected_target, pre_bytes, prev_disk, permissions) = match item {
+                    PreparedUndoOp::RestoreExisted {
+                        queue_key,
+                        path,
+                        expected_target,
+                        pre_bytes,
+                        prev_disk,
+                        permissions,
+                    } => (
+                        queue_key.as_str(),
+                        path.as_path(),
+                        expected_target.as_path(),
+                        pre_bytes,
+                        prev_disk,
+                        permissions,
+                    ),
+                    PreparedUndoOp::RevertMove {
+                        from_key,
+                        from_path,
+                        from_expected,
+                        is_case_only: false,
+                        pre_bytes,
+                        prev_from_disk,
+                        permissions,
+                        ..
+                    } => (
+                        from_key.as_str(),
+                        from_path.as_path(),
+                        from_expected.as_path(),
+                        pre_bytes,
+                        prev_from_disk,
+                        permissions,
+                    ),
+                    PreparedUndoOp::RevertMove {
+                        is_case_only: true, ..
+                    }
+                    | PreparedUndoOp::DeleteCreated { .. } => continue,
+                };
+                if matches!(prev_disk, DiskSnapshot::PresentOversized) != oversized_pass {
+                    continue;
+                }
+                let prev_perms = if matches!(prev_disk, DiskSnapshot::Present(_)) {
+                    tokio::fs::symlink_metadata(expected_target)
+                        .await
+                        .ok()
+                        .map(|m| m.permissions())
+                } else {
+                    None
+                };
+                create_parent_dirs_with_rollback(expected_target, &mut rollback_log).await?;
+                atomic_write_checked_with_permissions(
                     path,
                     expected_target,
                     pre_bytes,
+                    permissions.clone(),
+                )
+                .await?;
+                record_write_rollback(
+                    &mut rollback_log,
+                    path,
+                    expected_target,
                     prev_disk,
-                    permissions,
-                } => (
-                    queue_key.as_str(),
-                    path.as_path(),
-                    expected_target.as_path(),
-                    pre_bytes,
-                    prev_disk,
-                    permissions,
-                ),
-                PreparedUndoOp::RevertMove {
-                    from_key,
-                    from_path,
-                    from_expected,
-                    is_case_only: false,
-                    pre_bytes,
-                    prev_from_disk,
-                    permissions,
-                    ..
-                } => (
-                    from_key.as_str(),
-                    from_path.as_path(),
-                    from_expected.as_path(),
-                    pre_bytes,
-                    prev_from_disk,
-                    permissions,
-                ),
-                PreparedUndoOp::RevertMove {
-                    is_case_only: true, ..
-                }
-                | PreparedUndoOp::DeleteCreated { .. } => continue,
-            };
-            let prev_perms = if matches!(prev_disk, DiskSnapshot::Present(_)) {
-                tokio::fs::symlink_metadata(expected_target)
-                    .await
-                    .ok()
-                    .map(|m| m.permissions())
-            } else {
-                None
-            };
-            create_parent_dirs_with_rollback(expected_target, &mut rollback_log).await?;
-            atomic_write_checked_with_permissions(
-                path,
-                expected_target,
-                pre_bytes,
-                permissions.clone(),
-            )
-            .await?;
-            record_write_rollback(
-                &mut rollback_log,
-                path,
-                expected_target,
-                prev_disk,
-                prev_perms,
-            );
-            restored_keys.insert(key);
+                    prev_perms,
+                );
+                restored_keys.insert(key);
+            }
         }
 
         // Pass 1b: case-only renames only after all normal writes succeed.
@@ -156,6 +168,7 @@ pub(super) async fn execute_transaction_undo_phase2(
                 is_case_only: true,
                 pre_bytes,
                 prev_to_disk,
+                permissions,
                 ..
             } = item
             {
@@ -167,6 +180,9 @@ pub(super) async fn execute_transaction_undo_phase2(
                     pre_bytes,
                 )
                 .await?;
+                if let Some(perms) = permissions {
+                    let _ = tokio::fs::set_permissions(from_path, perms.clone()).await;
+                }
                 restored_keys.insert(from_key.as_str());
                 match prev_to_disk {
                     DiskSnapshot::Present(prev) => rollback_log.push(RollbackStep::CaseRenameBack {
@@ -229,9 +245,15 @@ pub(super) async fn execute_transaction_undo_phase2(
 
     if let Err(err) = res {
         if let Some(rb_err) = run_rollback(rollback_log).await {
-            return Err(format!("{err}; rollback also failed: {rb_err}"));
+            return Err(Phase2Error {
+                message: format!("{err}; rollback also failed: {rb_err}"),
+                rollback_failed: true,
+            });
         }
-        return Err(err);
+        return Err(Phase2Error {
+            message: err,
+            rollback_failed: false,
+        });
     }
     Ok(())
 }

@@ -819,13 +819,58 @@ impl Editor {
         }
     }
 
-    pub fn push_undo(&mut self) {
+    fn prune_unused_pastes(&mut self) {
+        if self.pastes.is_empty() {
+            return;
+        }
+        let mut live = std::collections::HashSet::new();
+        let collect = |lines: &[String], live: &mut std::collections::HashSet<usize>| {
+            for line in lines {
+                let mut offset = 0usize;
+                while let Some(rel) = line[offset..].find("[paste #") {
+                    let abs_start = offset + rel;
+                    if let Some((abs_end, id)) = parse_paste_marker_at(line, abs_start, false) {
+                        live.insert(id);
+                        offset = abs_end;
+                    } else {
+                        offset = abs_start + "[paste #".len();
+                    }
+                }
+            }
+        };
+        collect(&self.lines, &mut live);
+        for (lines, _, _) in &self.undo_stack {
+            collect(lines, &mut live);
+        }
+        for killed in &self.kill_ring.ring {
+            collect(std::slice::from_ref(killed), &mut live);
+        }
+        if let Some((lines, _, _)) = &self.history_draft {
+            collect(lines, &mut live);
+        }
+        if let Some(hs) = &self.history_search {
+            collect(&hs.saved_draft.0, &mut live);
+        }
+        self.pastes.retain(|id, _| live.contains(id));
+    }
+
+    fn push_undo_snapshot(&mut self, snapshot: (Vec<String>, usize, usize)) {
         self.last_typing_undo = None;
-        self.undo_stack
-            .push_back((self.lines.clone(), self.cursor_row, self.cursor_col));
+        self.undo_stack.push_back(snapshot);
         if self.undo_stack.len() > MAX_UNDO_SNAPSHOTS {
             self.undo_stack.pop_front();
+            self.prune_unused_pastes();
         }
+    }
+
+    fn push_undo_preserving_history(&mut self) {
+        self.push_undo_snapshot((self.lines.clone(), self.cursor_row, self.cursor_col));
+    }
+
+    pub fn push_undo(&mut self) {
+        self.push_undo_preserving_history();
+        self.history_idx = None;
+        self.history_draft = None;
     }
 
     pub fn undo(&mut self) -> bool {
@@ -861,6 +906,9 @@ impl Editor {
             });
         if !can_coalesce {
             self.push_undo();
+        } else {
+            self.history_idx = None;
+            self.history_draft = None;
         }
         self.insert_text_internal(key);
         self.last_typing_undo = if is_word_char {
@@ -1172,7 +1220,7 @@ impl Editor {
         if self.history.is_empty() || self.history_idx == Some(0) {
             return false;
         }
-        self.push_undo();
+        self.push_undo_preserving_history();
         self.clear_autocomplete();
         if self.history_idx.is_none() {
             self.history_draft = Some((self.lines.clone(), self.cursor_row, self.cursor_col));
@@ -1195,7 +1243,7 @@ impl Editor {
     fn history_next(&mut self) -> bool {
         self.last_action = None;
         if let Some(i) = self.history_idx {
-            self.push_undo();
+            self.push_undo_preserving_history();
             self.clear_autocomplete();
             if i + 1 < self.history.len() {
                 let new_idx = i + 1;
@@ -1298,11 +1346,7 @@ impl Editor {
                     .matching_history_entry(&hs.query, hs.match_offset)
                     .map(str::to_string)
                 {
-                    let (draft_lines, draft_row, draft_col) = hs.saved_draft;
-                    self.undo_stack.push_back((draft_lines, draft_row, draft_col));
-                    if self.undo_stack.len() > MAX_UNDO_SNAPSHOTS {
-                        self.undo_stack.pop_front();
-                    }
+                    self.push_undo_snapshot(hs.saved_draft);
                     let normalized = normalize_line_endings(&entry);
                     self.lines = normalized.split('\n').map(str::to_string).collect();
                     if self.lines.is_empty() {
@@ -1321,7 +1365,7 @@ impl Editor {
                 return Some((EditorKeyResult::Changed, None));
             }
             if has(TuiAction::Backspace) || key == "backspace" {
-                hs.query.pop();
+                crate::ansi::pop_last_grapheme(&mut hs.query);
                 hs.match_offset = 0;
                 self.history_search = Some(hs);
                 return Some((EditorKeyResult::HandledNoChange, None));
@@ -1358,11 +1402,11 @@ impl Editor {
         let has = |action: TuiAction| (mask & action.bit()) != 0;
         let ac = self.autocomplete.as_mut()?;
         match key {
-            "up" => {
+            _ if has(TuiAction::CursorUp) => {
                 ac.move_up();
                 Some((EditorKeyResult::HandledNoChange, None))
             }
-            "down" => {
+            _ if has(TuiAction::CursorDown) => {
                 ac.move_down();
                 Some((EditorKeyResult::HandledNoChange, None))
             }
@@ -1397,7 +1441,7 @@ impl Editor {
                     Some((EditorKeyResult::HandledNoChange, None))
                 }
             }
-            "escape" | "esc" => {
+            _ if has(TuiAction::Interrupt) || matches!(key, "escape" | "esc") => {
                 self.clear_autocomplete();
                 Some((EditorKeyResult::HandledNoChange, None))
             }
@@ -1597,7 +1641,11 @@ impl Editor {
                 }
                 self.history.push(submitted.clone());
             }
-            self.clear();
+            if submitted.trim().is_empty() {
+                self.clear_preserving_undo();
+            } else {
+                self.clear();
+            }
             return (EditorKeyResult::Submit, Some(submitted));
         }
 
@@ -1923,7 +1971,7 @@ fn char_col_for_display_col(
 }
 
 #[inline]
-fn is_insertable_key_text(key: &str) -> bool {
+pub fn is_insertable_key_text(key: &str) -> bool {
     !key.is_empty() && !key.chars().any(char::is_control) && key.graphemes(true).count() == 1
 }
 

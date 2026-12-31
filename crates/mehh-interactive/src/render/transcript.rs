@@ -30,17 +30,54 @@ fn push_entry_segments(
     count
 }
 
+fn emphasize_change(line: &str, other: &str, theme: &Theme) -> String {
+    let (a, b) = (&line[1..], &other[1..]);
+    let start: usize = a.chars().zip(b.chars()).take_while(|(x,y)| x==y).map(|(c,_)| c.len_utf8()).sum();
+    let same: usize = a[start..].chars().rev().zip(b[start..].chars().rev())
+        .take_while(|(x,y)| x==y).map(|(c,_)| c.len_utf8()).sum();
+    let end = a.len() - same;
+    format!("{}{}{}{}{}", &line[..1+start], theme.bold_open(), &a[start..end], theme.bold_close(), &a[end..])
+}
+
 fn render_tool_call_diff_lines(
     diff_str: &str,
     transcript_width: usize,
     theme: &Theme,
     item_lines: &mut Vec<String>,
+    expanded: bool,
 ) {
     let clean_diff = mehh_tui::sanitize_terminal_text_cow(diff_str, true);
-    let (visible, hidden) = diff_visible_lines(&clean_diff);
+    let (visible, hidden) = if expanded { (clean_diff.lines().collect(), 0) } else { diff_visible_lines(&clean_diff) };
+    let (added, removed) = diff_counts(&clean_diff);
+    item_lines.extend(wrap_text_with_ansi(&format!("    {}  {}", theme.fg(&theme.tool_success, &format!("+{added}")),
+        theme.fg(&theme.tool_error, &format!("−{removed}"))), transcript_width));
+    let mut hunk = None;
     let diff_inner_w = transcript_width.saturating_sub(4).max(1);
-    for line in visible {
-        let line_expanded = expand_tabs_cow(line);
+    for (i, &line) in visible.iter().enumerate() {
+        if line.starts_with("@@") {
+            let mut parts = line.split_whitespace().skip(1);
+            let mut number = || parts.next()?.get(1..)?.split(',').next()?.parse::<usize>().ok();
+            hunk = number().zip(number());
+        }
+        let mut gutter = String::new();
+        if let Some((old, new)) = &mut hunk {
+            let minus = line.starts_with('-');
+            if minus || line.starts_with(['+', ' ']) {
+                if transcript_width >= 45 {
+                    gutter = format!("{:>4}  ", if minus { *old } else { *new });
+                }
+                if !minus { *new = new.saturating_add(1); }
+                if !line.starts_with('+') { *old = old.saturating_add(1); }
+            }
+        }
+        let pair = if line.starts_with('-') { visible.get(i+1).filter(|s| s.starts_with('+')) }
+            else if line.starts_with('+') { i.checked_sub(1).and_then(|n| visible.get(n)).filter(|s| s.starts_with('-')) }
+            else { None };
+        let body = match pair {
+            Some(other) if hunk.is_some() => emphasize_change(line, other, theme),
+            _ => line.to_owned(),
+        };
+        let line_expanded = expand_tabs_cow(&body);
         let (color, bg): (&str, &str) =
             if line_expanded.starts_with('+') && !line_expanded.starts_with("+++") {
                 (theme.tool_success.as_str(), theme.diff_add_bg.as_str())
@@ -51,7 +88,7 @@ fn render_tool_call_diff_lines(
             } else {
                 (theme.dim.as_str(), "")
             };
-        let colorized = format!("{color}{bg}{line_expanded}");
+        let colorized = format!("{color}{bg}{gutter}{line_expanded}");
         for wrapped in wrap_text_with_ansi(&colorized, diff_inner_w) {
             if bg.is_empty() {
                 item_lines.push(format!("    {wrapped}{}", theme.reset()));
@@ -76,7 +113,7 @@ fn render_tool_call_diff_lines(
     if hidden > 0 {
         item_lines.push(format!(
             "    {}",
-            theme.fg(&theme.dim, &format!("… (+{hidden} more lines)"))
+            theme.fg(&theme.dim, &format!("… (+{hidden} more lines) · Alt+O"))
         ));
     }
 }
@@ -118,13 +155,35 @@ pub(super) fn render_transcript_segments(
         .rposition(|i| matches!(i, TranscriptItem::Assistant { .. }))
         .filter(|&a_idx| last_user_idx.is_none_or(|u_idx| a_idx > u_idx));
 
+    let base_flags = (hide_thinking as u8) | ((state.thinking_expanded as u8) << 1);
     for (item_idx, item) in state.items.iter().enumerate() {
         // Breathing room between turns; the transcript is a timeline, not a log dump.
-        if item_idx > 0 {
+        let tool = matches!(item, TranscriptItem::ToolCall { .. });
+        let prev = tool && item_idx > 0 && matches!(state.items.get(item_idx - 1), Some(TranscriptItem::ToolCall { .. }));
+        let next = tool && matches!(state.items.get(item_idx + 1), Some(TranscriptItem::ToolCall { .. }));
+        // A new neighbour changes the branch glyph even for a cached row.
+        let base_flags = base_flags | ((prev as u8) << 4) | ((next as u8) << 5)
+            | (((tool && state.tools_expanded) as u8) << 6);
+        if item_idx > 0 && !prev {
             segments.push(Arc::clone(&blank_sep));
             total_transcript_lines += 1;
         }
         let is_current_item = state.is_busy && item_idx + 1 == state.items.len();
+        let item_rev = state.items.revision_of(item_idx);
+        // Unchanged history without animation or thinking timestamps has
+        // no per-frame inputs. Avoid looking those up for every old turn.
+        if !is_current_item && item_rev.is_some() {
+            if let Some(entry) = &cache[item_idx] {
+                if entry.static_layout && entry.item_rev == item_rev
+                    && entry.flags == base_flags && entry.width == transcript_width
+                    && entry.theme_name_hash == theme_name_hash
+                    && entry.theme_generation == state.theme_generation
+                {
+                    total_transcript_lines += push_entry_segments(entry, &blank_sep, &mut segments);
+                    continue;
+                }
+            }
+        }
         let allow_live_elapsed = Some(item_idx) == last_assistant_idx;
         let thinking_elapsed_opt = thinking_elapsed_map.get(&item_idx).copied();
         let is_thinking_active = matches!(
@@ -165,12 +224,10 @@ pub(super) fn render_transcript_segments(
         };
         let effective_elapsed_tenths = raw_elapsed_ms
             .map_or(0, |ms| ((ms as f64 / 1000.0) * 10.0).round() as u64);
-        let flags = (hide_thinking as u8)
-            | ((state.thinking_expanded as u8) << 1)
+        let flags = base_flags
             | ((is_thinking_active as u8) << 2)
             | ((is_current_item as u8) << 3);
         let frame_key = if needs_frame { state.loader.frame } else { 0 };
-        let item_rev = state.items.revision_of(item_idx);
         if let Some(rev) = item_rev {
             if let Some(ref entry) = cache[item_idx] {
                 if entry.width == transcript_width
@@ -327,20 +384,27 @@ pub(super) fn render_transcript_segments(
                     format!(" {}", theme.fg(&theme.dim, &clean_status))
                 };
                 let duration_part = tool_duration_label(*duration_ms);
+                let branch = if next { "├─ " } else if prev { "└─ " } else { "" };
                 let formatted = format!(
-                    "  {sym} {}{summary_part}{status_part}{duration_part}",
+                    "  {}{sym} {}{summary_part}{status_part}{duration_part}",
+                    theme.fg(&theme.dim, branch),
                     theme.fg(&theme.text, &clean_name)
                 );
                 item_lines.extend(wrap_text_with_ansi(&formatted, transcript_width));
 
-                for line in output_preview {
+                let fold = !state.tools_expanded && !is_error && status == "completed" && output_preview.len() > 2;
+                if fold {
+                    item_lines.extend(wrap_text_with_ansi(&theme.fg(&theme.dim,
+                        &format!("     ▸ {} lines · Alt+O to expand", output_preview.len())), transcript_width));
+                }
+                for line in output_preview.iter().filter(|_| !fold) {
                     let clean_line = mehh_tui::sanitize_terminal_text_cow(line, false);
                     let preview_line = format!("    {}", theme.fg(&theme.dim, &clean_line));
                     item_lines.extend(wrap_text_with_ansi(&preview_line, transcript_width));
                 }
 
                 if let Some(diff_str) = diff {
-                    render_tool_call_diff_lines(diff_str, transcript_width, theme, &mut item_lines);
+                    render_tool_call_diff_lines(diff_str, transcript_width, theme, &mut item_lines, state.tools_expanded);
                 }
             }
             TranscriptItem::Subagent {
@@ -388,7 +452,11 @@ pub(super) fn render_transcript_segments(
                     SystemSeverity::Success => &theme.success,
                     SystemSeverity::Info => &theme.dim,
                 };
-                let enriched = enrich_system_recovery_hint(text);
+                let enriched = if severity == SystemSeverity::Error {
+                    enrich_system_recovery_hint(text)
+                } else {
+                    std::borrow::Cow::Borrowed(text.as_str())
+                };
                 let clean_text = mehh_tui::sanitize_terminal_text_cow(&enriched, true);
                 for sub in clean_text.split('\n') {
                     let formatted = theme.fg(color, &format!("• {sub}"));
@@ -397,6 +465,8 @@ pub(super) fn render_transcript_segments(
             }
         }
         let entry = super::state::CachedTranscriptEntry {
+            static_layout: !needs_frame && !matches!(item,
+                TranscriptItem::Assistant { thinking, .. } if !thinking.is_empty()),
             width: transcript_width,
             flags,
             frame: frame_key,

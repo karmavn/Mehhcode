@@ -2,6 +2,61 @@
 
 Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, combining multi-provider LLM streaming, built-in codebase tools, MCP integration, and fail-closed execution governance.
 
+### Coding workflows
+
+Choose a workflow on startup. Use `/workflow` to inspect the active profile, tools and review status.
+
+| CLI choice | Behavior |
+| --- | --- |
+| `--workflow default` | Existing session behavior |
+| `--workflow code` | Repository queries, handoff evidence and verification reminders in Guided mode |
+| `--workflow economy` | Use the selected model without switching to a worker |
+| `--workflow adaptive` | Request a review for three changed code files or a failed check followed by an edit and rerun |
+| `--workflow deep` | Request a review for a code change. Add `--survey` to request an initial investigation suggestion |
+
+Automatic review requires a trusted Guided session, a distinct configured worker and permission to use `subagent`. The worker receives a bounded text request without tools. Automatic review can incur provider charges. Use `/session` to inspect costs and coverage. Incomplete usage and unknown prices prevent an exact total.
+
+Define named workflows in the global `~/.mehh/agent/settings.json`. Replace the example model IDs with registered models, then run `mehh --workflow rust-review`. The CLI model options take priority. Automatic cross-provider routing requires an explicit `allowedProviderPairs` entry such as `team>local`.
+
+```json
+{
+  "workflows": {
+    "rust-review": {
+      "base": "adaptive",
+      "lead": "team/main",
+      "worker": "team/reviewer",
+      "maxExtraCalls": 1,
+      "maxOutputTokensPerCall": 1024,
+      "timeoutSeconds": 30,
+      "allowedTools": ["read", "grep", "analyze", "edit", "bash", "subagent"]
+    }
+  }
+}
+```
+
+Use `/workflow` to inspect the selected models, tool access and review limits. Reloading can tighten these limits. Start a new session to change the preset, switch its models or expand access.
+
+### Live terminal controls
+
+Start `mehh` with an empty session to see MehhCat. Use a terminal of at least 52 columns and 17 rows for the pixel logo, or 80 columns for the side-by-side shortcuts. The mascot blinks, flicks an ear and falls asleep after about 21 seconds. Typing wakes it up. During a conversation the compact face follows the current activity.
+
+Open `/theme` to preview `dark`, `light`, `catppuccin-mocha`, `tokyo-night`, `dracula`, `nord`, `gruvbox` or `oled-black`. Terminal background and color support affect the result. Set `NO_COLOR=1` for a monochrome terminal.
+
+- Press `Alt+O` to expand or fold tool previews and diffs. Press `Ctrl+T` to toggle reasoning and `/hotkeys` to list the current shortcuts.
+- Type `/` to browse commands. Use `/find text` to show the six most recent matching lines from visible chat messages and tool previews. This excludes hidden thoughts.
+- Use `/copy` for the last nonempty reply or `/copy code 2` for its second complete fenced code block. Numbering starts at one.
+- Use `/sessions` to filter available sessions by project or prompt. The estimate sums reported assistant costs across saved branches and can be incomplete. Missing prices show as `cost n/a`.
+- A staged PNG shows its dimensions. A trailing `@path` previews the file reference without opening it. Terminals with focus reporting and bell support can notify you when a turn ends in the background.
+
+- Open `/jobs` or press `Alt+J`. Enter shows details, `s` steers a child, `x` asks before stopping the selected job, and Esc returns to the draft.
+- Press `b` and confirm to move a shell into the background where supported. This requires a verified active read-only sandbox. Windows partial isolation keeps shells in the foreground. At most two run in the background. The original timeout still applies.
+- Use `/queue` and `/queue cancel ID` to inspect and cancel pending input. At a tool approval, press `g` to type guidance. Enter denies and sends the guidance. Esc returns to the approval.
+- Use `/undo --preview` before `/undo` to check for external edits. Only the last recorded edit transaction in the current session is covered. Shell effects remain on disk.
+
+For GLM, configure a separate provider in global `models.json` with `api` set to `openai-completions`. Use the compatible base URL issued for your Coding Plan or the regular API endpoint for pay-as-you-go access. Select that provider in `/connect` and use its own credential. Set explicit token limits and prices when your deployment differs from the family defaults.
+
+Minimal keeps its existing behavior. Use `/session` to see direct test evidence separately from Level 1 checks. Interrupted and background commands provide no test verdict. Benchmark builds only support the default workflow.
+
 ## Core Capabilities
 
 - **Multiple execution modes:** Run the interactive terminal UI (`mehh`), one-shot print mode (`mehh -p "..."` or piped stdin), or structured JSON output (`--mode json`).

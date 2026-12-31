@@ -158,7 +158,14 @@ pub struct SandboxPlan {
 }
 
 pub(crate) const PROTECTED_NAMES: &[&str] = &[".git", ".mehh", ".agents", ".codex"];
-const SKIP_SCAN_DIR_NAMES: &[&str] = &["target", "node_modules", ".git", ".venv", "dist", "build"];
+const SKIP_SCAN_DIR_NAMES: &[&str] = &[
+    "target",
+    "node_modules",
+    ".git",
+    ".venv",
+    "dist",
+    "build",
+];
 const MAX_ENV_FILES: usize = 512;
 const MAX_WALK_DEPTH: usize = 12;
 const MAX_WALK_DIRS: usize = 2048;
@@ -361,14 +368,10 @@ impl SandboxPlan {
                         canon_root.display()
                     )));
                 }
-                let mut check_roots: Vec<PathBuf> = std::iter::once(&cwd)
+                let check_roots: Vec<PathBuf> = std::iter::once(&cwd)
                     .chain(extra_writable_roots.iter())
                     .map(|r| strip_verbatim_for_cmp(r))
                     .collect();
-                let norm_root = strip_verbatim_for_cmp(&canon_root);
-                if !check_roots.contains(&norm_root) {
-                    check_roots.push(norm_root);
-                }
                 let (hop, resolved_root) =
                     path_through_writable_symlink_and_resolve(&anchored_raw, &check_roots)?;
                 if hop || resolved_root != canon_root {
@@ -638,7 +641,7 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
 }
 
 #[inline]
-fn is_public_env_template_name(name_s: &str) -> bool {
+pub fn is_public_env_template_name(name_s: &str) -> bool {
     name_s.eq_ignore_ascii_case(".env.example")
         || name_s.eq_ignore_ascii_case(".env.sample")
         || name_s.eq_ignore_ascii_case(".env.template")
@@ -1224,6 +1227,51 @@ mod tests {
             !linux_no_backend.extra_env.iter().any(|(k, _)| k == "TMPDIR"),
             "backend=None must not override TMPDIR on Linux: {:?}",
             linux_no_backend.extra_env
+        );
+    }
+
+    #[test]
+    fn find_env_files_scans_vendor_and_third_party() {
+        let root = std::env::temp_dir().join(format!(
+            "sandbox_env_vendor_scan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in [
+            "vendor/.env",
+            "third_party/.env.local",
+            "target/.env",
+            "node_modules/.env",
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"SECRET=1").unwrap();
+        }
+        let (found, truncated) = find_env_files_bounded(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!truncated);
+        let rels: Vec<String> = found
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(rels.iter().any(|r| r == "vendor/.env"), "rels: {rels:?}");
+        assert!(
+            rels.iter().any(|r| r == "third_party/.env.local"),
+            "rels: {rels:?}"
+        );
+        assert!(!rels.iter().any(|r| r == "target/.env"), "rels: {rels:?}");
+        assert!(
+            !rels.iter().any(|r| r == "node_modules/.env"),
+            "rels: {rels:?}"
         );
     }
 }

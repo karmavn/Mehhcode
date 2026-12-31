@@ -246,17 +246,6 @@ fn read_grep_file_probed(path: &std::path::Path) -> std::io::Result<BoundedGrepF
     Ok(BoundedGrepFile::Text(buf))
 }
 
-fn read_grep_file_bounded(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
-    match read_grep_file_probed(path)? {
-        BoundedGrepFile::Text(b) => Ok(Some(b)),
-        BoundedGrepFile::Binary => {
-            // Preserve NUL marker for direct single-file invocations that report "appears to be binary".
-            Ok(Some(vec![0]))
-        }
-        BoundedGrepFile::TooLarge => Ok(None),
-    }
-}
-
 fn build_bytes_prefilter(
     pattern: &str,
     literal: bool,
@@ -475,8 +464,14 @@ impl AgentTool for GrepTool {
         let cancel_clone = cancel.clone();
 
         tokio::task::spawn_blocking(move || {
-            if !target_path.exists() {
-                return Err(format!("Path not found: {}", search_path_str));
+            match std::fs::metadata(&target_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("Path not found: {}", search_path_str));
+                }
+                Err(e) => {
+                    return Err(format!("Failed to stat {}: {}", search_path_str, e));
+                }
             }
 
             let mut output_lines = Vec::new();
@@ -515,20 +510,20 @@ impl AgentTool for GrepTool {
                 }
                 // Check the whole bounded file for NUL bytes, not just the
                 // first 1 KB: a NUL past byte 1024 still means it is binary.
-                let bytes = match read_grep_file_bounded(&target_path)
+                let bytes = match read_grep_file_probed(&target_path)
                     .map_err(|e| format!("Failed to read {}: {}", search_path_str, e))?
                 {
-                    Some(b) => b,
-                    None => {
+                    BoundedGrepFile::Text(b) => b,
+                    BoundedGrepFile::Binary => {
+                        return Err(format!("File {} appears to be binary", search_path_str));
+                    }
+                    BoundedGrepFile::TooLarge => {
                         return Err(format!(
                             "File {} exceeds maximum searchable size of {} bytes",
                             search_path_str, GREP_MAX_FILE_BYTES
                         ));
                     }
                 };
-                if bytes.contains(&0) {
-                    return Err(format!("File {} appears to be binary", search_path_str));
-                }
                 let content = std::str::from_utf8(&bytes)
                     .map_err(|_| format!("File {} is not valid UTF-8 text", search_path_str))?;
                 let rel_display = context::display_relative_path(&target_path, &cwd);
@@ -572,23 +567,7 @@ impl AgentTool for GrepTool {
                     }
                 }
             } else {
-                let mut walker = ignore::WalkBuilder::new(&target_path);
-                walker.hidden(false);
-                walker.git_ignore(true);
-                walker.require_git(false);
-                walker.sort_by_file_name(|a, b| a.cmp(b));
-                walker.filter_entry(move |e| {
-                    if e.depth() == 0 {
-                        return true;
-                    }
-                    let Some(name) = e.file_name().to_str() else {
-                        return true;
-                    };
-                    if name == ".git" {
-                        return false;
-                    }
-                    explicit_protected || !context::is_protected_credential_name(name)
-                });
+                let walker = crate::core::index::build_workspace_walker(&target_path, explicit_protected);
 
                 // Walk in deterministic (sorted) order and scan lazily in
                 // bounded waves of `GREP_BATCH_SIZE` so early match/byte limits

@@ -178,16 +178,26 @@ fn windows_pathext_list(env: &HashMap<String, String>) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn resolve_windows_command(command: &str, env: &HashMap<String, String>) -> std::path::PathBuf {
+fn resolve_windows_command(
+    command: &str,
+    env: &HashMap<String, String>,
+    cwd: Option<&Path>,
+) -> std::path::PathBuf {
     let exts = windows_pathext_list(env);
     let lower_cmd = command.to_ascii_lowercase();
     let has_known_ext = exts.iter().any(|ext| lower_cmd.ends_with(ext));
 
     if command.contains(['/', '\\', ':']) {
-        let p = std::path::PathBuf::from(command);
+        let raw_p = std::path::PathBuf::from(command);
+        let p = if raw_p.is_relative() {
+            cwd.map_or_else(|| raw_p.clone(), |base| base.join(&raw_p))
+        } else {
+            raw_p
+        };
         if !has_known_ext && !p.is_file() {
+            let base_str = p.to_string_lossy();
             for ext in &exts {
-                let candidate = std::path::PathBuf::from(format!("{command}{ext}"));
+                let candidate = std::path::PathBuf::from(format!("{base_str}{ext}"));
                 if candidate.is_file() {
                     return candidate;
                 }
@@ -318,8 +328,9 @@ fn prepare_windows_stdio_spec(
     command: &str,
     args: &[String],
     env: &HashMap<String, String>,
+    cwd: Option<&Path>,
 ) -> anyhow::Result<WindowsStdioSpec> {
-    let resolved = resolve_windows_command(command, env);
+    let resolved = resolve_windows_command(command, env, cwd);
     let ext = resolved
         .extension()
         .and_then(|e| e.to_str())
@@ -344,8 +355,13 @@ fn prepare_windows_stdio_spec(
 }
 
 #[cfg(windows)]
-fn build_stdio_command(command: &str, args: &[String], env: &HashMap<String, String>) -> anyhow::Result<Command> {
-    match prepare_windows_stdio_spec(command, args, env)? {
+fn build_stdio_command(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    cwd: Option<&Path>,
+) -> anyhow::Result<Command> {
+    match prepare_windows_stdio_spec(command, args, env, cwd)? {
         WindowsStdioSpec::CmdBatch {
             cmd_exe,
             inner_args,
@@ -396,8 +412,9 @@ fn build_windows_raw_stdio_cmdline(
     command: &str,
     args: &[String],
     env: &HashMap<String, String>,
+    cwd: Option<&Path>,
 ) -> anyhow::Result<(String, Vec<String>, Option<String>)> {
-    match prepare_windows_stdio_spec(command, args, env)? {
+    match prepare_windows_stdio_spec(command, args, env, cwd)? {
         WindowsStdioSpec::CmdBatch {
             cmd_exe,
             inner_args,
@@ -425,24 +442,52 @@ impl Drop for TempDirCleanup {
 
 const MCP_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(600);
 
+fn is_link_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn owner_pid_is_live(dir: &Path) -> bool {
+    let pid_file = dir.join(".owner.pid");
+    let Ok(raw) = std::fs::read_to_string(&pid_file) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    mehh_sandbox::is_pid_alive(pid)
+}
+
 fn prune_stale_mcp_dirs_in_at(base: &Path, max_age: Duration, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("mehh-mcp-") {
+        let name_str = name.to_string_lossy();
+        // Never prune MCP output directories (`mehh-mcp-out-*`).
+        if !name_str.starts_with("mehh-mcp-") || name_str.starts_with("mehh-mcp-out-") {
             continue;
         }
-        let Ok(ft) = entry.file_type() else {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !ft.is_dir() {
+        if is_link_or_reparse_meta(&meta) || !meta.is_dir() {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        if owner_pid_is_live(&path) {
             continue;
-        };
+        }
         let Ok(modified) = meta.modified() else {
             continue;
         };
@@ -450,7 +495,7 @@ fn prune_stale_mcp_dirs_in_at(base: &Path, max_age: Duration, now: std::time::Sy
             .duration_since(modified)
             .is_ok_and(|age| age > max_age)
         {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -469,6 +514,7 @@ fn prepare_mcp_sandbox_cwd_in(
             );
             let parent = temp_base.join(format!("mehh-mcp-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&parent)?;
+            let _ = std::fs::write(parent.join(".owner.pid"), std::process::id().to_string());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -501,13 +547,12 @@ fn is_bwrap_program(program: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn inject_bwrap_setenv(
-    args: &mut Vec<String>,
+fn filter_bwrap_env(
     env: &HashMap<String, String>,
     sandbox_extra_env: &[(String, String)],
     strip_proxy_env: bool,
-) {
-    let mut injected = Vec::with_capacity(env.len() * 3);
+) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(env.len());
     for (k, v) in env {
         if is_dangerous_wrapper_env_key(k) {
             continue;
@@ -521,16 +566,9 @@ fn inject_bwrap_setenv(
         {
             continue;
         }
-        injected.push("--setenv".to_string());
-        injected.push(k.clone());
-        injected.push(v.clone());
+        out.insert(k.clone(), v.clone());
     }
-    if injected.is_empty() {
-        return;
-    }
-    if let Some(sep_idx) = args.iter().position(|a| a == "--") {
-        args.splice(sep_idx..sep_idx, injected);
-    }
+    out
 }
 
 impl StdioTransport {
@@ -613,7 +651,7 @@ impl StdioTransport {
             let env_owned = env.clone();
             let sb_child = tokio::task::spawn_blocking(move || {
                 let (prog, prog_args, raw_command_line) =
-                    build_windows_raw_stdio_cmdline(&cmd_owned, &args_owned, &env_owned)?;
+                    build_windows_raw_stdio_cmdline(&cmd_owned, &args_owned, &env_owned, Some(&effective_cwd))?;
                 let plan = mehh_sandbox::build_sandbox_plan(
                     &cfg_owned,
                     cwd_for_plan.as_path(),
@@ -668,11 +706,17 @@ impl StdioTransport {
         let cleanup_guard = inv.take_cleanup_guard();
         let wrapper_used = inv.status.is_enforced() || inv.program != command;
         #[cfg(unix)]
-        let empty_env = HashMap::new();
+        let filtered_bwrap_env = if is_bwrap_program(&inv.program) {
+            // `bwrap` does not pass `--clearenv`, so pass declared env vars via
+            // process environment instead of `--setenv KEY VALUE` on argv where
+            // secrets would be exposed via `/proc/<pid>/cmdline`.
+            filter_bwrap_env(env, &inv.extra_env, strip_proxy_env)
+        } else {
+            HashMap::new()
+        };
         #[cfg(unix)]
         let spawn_env_ref = if is_bwrap_program(&inv.program) {
-            inject_bwrap_setenv(&mut inv.args, env, &inv.extra_env, strip_proxy_env);
-            &empty_env
+            &filtered_bwrap_env
         } else {
             env
         };
@@ -835,7 +879,7 @@ impl StdioTransport {
         strip_proxy_env: bool,
     ) -> anyhow::Result<Self> {
         #[cfg(windows)]
-        let mut cmd = build_stdio_command(command, args, env)?;
+        let mut cmd = build_stdio_command(command, args, env, cwd)?;
         #[cfg(not(windows))]
         let mut cmd = {
             let mut c = Command::new(command);
@@ -1890,31 +1934,22 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let mut bwrap_args = vec![
-                "--ro-bind".into(),
-                "/".into(),
-                "/".into(),
-                "--".into(),
-                "node".into(),
-                "srv.js".into(),
-            ];
             let mut env = HashMap::new();
             env.insert("FOO".into(), "bar".into());
             env.insert("no_proxy".into(), "*".into());
             env.insert("LD_PRELOAD".into(), "/evil/lib.so".into());
             env.insert("BASH_ENV".into(), "/evil/rc.sh".into());
             env.insert("TMPDIR".into(), "/bad".into());
-            inject_bwrap_setenv(
-                &mut bwrap_args,
+            let filtered = filter_bwrap_env(
                 &env,
                 &[("TMPDIR".into(), "/safe".into())],
                 true,
             );
-            assert!(bwrap_args.windows(3).any(|w| w == ["--setenv", "FOO", "bar"]));
-            assert!(!bwrap_args.iter().any(|a| a == "no_proxy"));
-            assert!(!bwrap_args.iter().any(|a| a == "LD_PRELOAD"));
-            assert!(!bwrap_args.iter().any(|a| a == "BASH_ENV"));
-            assert!(!bwrap_args.iter().any(|a| a == "/bad"));
+            assert_eq!(filtered.get("FOO").map(String::as_str), Some("bar"));
+            assert!(!filtered.contains_key("no_proxy"));
+            assert!(!filtered.contains_key("LD_PRELOAD"));
+            assert!(!filtered.contains_key("BASH_ENV"));
+            assert!(!filtered.contains_key("TMPDIR"));
         }
 
         // 2. Windows relative ./foo resolves PATHEXT (.cmd)
@@ -1924,7 +1959,7 @@ mod tests {
             let script = dir.path().join("mcp_tool.cmd");
             std::fs::write(&script, "@echo off\r\n").unwrap();
             let without_ext = dir.path().join("mcp_tool").to_string_lossy().into_owned();
-            let resolved = resolve_windows_command(&without_ext, &HashMap::new());
+            let resolved = resolve_windows_command(&without_ext, &HashMap::new(), None);
             assert_eq!(resolved, script);
         }
     }

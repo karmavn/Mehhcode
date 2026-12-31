@@ -193,8 +193,7 @@ fn expects_reasoning_content(model: &Model) -> bool {
         || bare_id.starts_with("deepseek-r1")
         || bare_id.starts_with("kimi-k2-thinking")
         || bare_id.starts_with("kimi-k2.5")
-        || bare_id.starts_with("glm-4.5")
-        || bare_id.starts_with("glm-5")
+        || crate::model_discovery::is_glm_reasoning_family(bare_id)
         || bare_id.starts_with("minimax-m2")
         || (model.reasoning && bare_id.starts_with("qwen3"))
 }

@@ -1,6 +1,15 @@
 use super::*;
 use crate::stream::create_event_stream;
 
+#[test]
+fn glm_wire_uses_family_boundaries() {
+    let mut model = test_model();
+    for (id, expected) in [("zhipu/GLM-5", true), ("glm-4.5-air", true), ("glm-50", false), ("glm-4.50", false)] {
+        model.id = id.into();
+        assert_eq!(expects_reasoning_content(&model), expected, "{id}");
+    }
+}
+
 fn test_model() -> Model {
     Model {
         id: "gpt-4o".to_string(),
@@ -2686,4 +2695,135 @@ fn openai_thinking_level_map_case_disabled_and_non_off_null_suppression() {
         },
     );
     assert!(req_med.get("reasoning_effort").is_none(), "{req_med}");
+}
+
+#[tokio::test]
+async fn openai_chunked_sse_tool_calls_cache_usage_429_and_eof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_chunks(status: &str, chunks: Vec<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            for chunk in chunks {
+                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                let _ = socket.write_all(frame.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            let _ = socket.shutdown().await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    let provider = OpenAiCompletionsProvider::default();
+    let opts = StreamOptions {
+        api_key: Some("sk-test-chunked".into()),
+        max_retries: Some(0),
+        ..Default::default()
+    };
+
+    // 1. Chunked tool-call streaming (no duplicates) + cache usage present.
+    let url = serve_chunks(
+        "200 OK",
+        vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n",
+            "data: [DONE]\n\n",
+        ],
+    )
+    .await;
+    let mut model = test_model();
+    model.base_url = url;
+    let msg = provider
+        .stream(&model, &Context::default(), &opts, tokio_util::sync::CancellationToken::new())
+        .collect_final_message()
+        .await
+        .unwrap();
+    assert_eq!(msg.stop_reason, StopReason::ToolUse);
+    assert_eq!(msg.tool_calls().len(), 1);
+    assert_eq!(msg.tool_calls()[0].id, "call_1");
+    assert_eq!(msg.tool_calls()[0].arguments["path"], "a.rs");
+    assert_eq!(msg.usage.input, 60);
+    assert_eq!(msg.usage.cache_read, 40);
+    assert_eq!(msg.usage.output, 20);
+
+    // 2. Cache usage absent -> cache_read stays 0 and input stays full prompt_tokens.
+    let url_no_cache = serve_chunks(
+        "200 OK",
+        vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5,\"total_tokens\":55}}\n\n",
+            "data: [DONE]\n\n",
+        ],
+    )
+    .await;
+    model.base_url = url_no_cache;
+    let msg_no_cache = provider
+        .stream(&model, &Context::default(), &opts, tokio_util::sync::CancellationToken::new())
+        .collect_final_message()
+        .await
+        .unwrap();
+    assert_eq!(msg_no_cache.stop_reason, StopReason::Stop);
+    assert_eq!(msg_no_cache.usage.input, 50);
+    assert_eq!(msg_no_cache.usage.cache_read, 0);
+
+    // 3. HTTP 429 before stream open.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let body = r#"{"error":{"message":"rate limited"}}"#;
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    });
+    model.base_url = format!("http://{addr}/v1");
+    let err_429 = provider
+        .stream(&model, &Context::default(), &opts, tokio_util::sync::CancellationToken::new())
+        .collect_final_message()
+        .await
+        .unwrap();
+    assert_eq!(err_429.stop_reason, StopReason::Error);
+    assert!(
+        err_429.error_message.as_deref().unwrap_or("").contains("429"),
+        "{:?}",
+        err_429.error_message
+    );
+
+    // 4. Mid-stream EOF drop after partial tool call.
+    let url_eof = serve_chunks(
+        "200 OK",
+        vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_drop\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+        ],
+    )
+    .await;
+    model.base_url = url_eof;
+    let msg_eof = provider
+        .stream(&model, &Context::default(), &opts, tokio_util::sync::CancellationToken::new())
+        .collect_final_message()
+        .await
+        .unwrap();
+    assert_eq!(msg_eof.stop_reason, StopReason::Error);
+    assert!(
+        msg_eof.error_message.as_deref().unwrap_or("").contains("prematurely"),
+        "{:?}",
+        msg_eof.error_message
+    );
 }

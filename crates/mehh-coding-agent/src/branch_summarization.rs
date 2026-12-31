@@ -136,13 +136,10 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
 
     let mut removed_result_ids: HashSet<String> = HashSet::new();
     let mut removed_call_ids: HashSet<String> = HashSet::new();
-    let mut messages = Vec::new();
-    let mut total_tokens = 0;
-
-    let project_msg = |entry: &SessionEntry,
-                       removed_result_ids: &mut HashSet<String>,
-                       removed_call_ids: &mut HashSet<String>|
-     -> Option<Message> {
+    // Pre-scan all entries so `ToolResult`s whose owning `Assistant` entry was
+    // elided by `ContextEdit::None` are dropped even if the `Assistant` sits
+    // outside the token-budget stop point.
+    for entry in entries {
         if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
             if let SessionEntryKind::Message {
                 message: Message::Assistant(a),
@@ -155,6 +152,11 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
                 }
             }
         }
+    }
+    let mut messages = Vec::new();
+    let mut total_tokens = 0;
+
+    let project_msg = |entry: &SessionEntry, removed_result_ids: &mut HashSet<String>| -> Option<Message> {
         crate::session::project_entry_with_edits(entry, &edits, removed_result_ids)
     };
 
@@ -165,15 +167,15 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
                               allow_last_fallback: bool|
      -> bool {
         let entry_tokens = estimate_message_tokens(&msg);
-        let within_budget = *total_tokens + entry_tokens <= token_budget;
-        let allow_summary_overrun = is_summary && *total_tokens < (token_budget * 9 / 10);
+        let within_budget = total_tokens.saturating_add(entry_tokens) <= token_budget;
+        let allow_summary_overrun = is_summary && *total_tokens < (token_budget / 10) * 9;
         let must_keep_latest = allow_last_fallback && messages.is_empty();
 
         if !within_budget && !allow_summary_overrun && !must_keep_latest {
             return false;
         }
         messages.push(msg);
-        *total_tokens += entry_tokens;
+        *total_tokens = total_tokens.saturating_add(entry_tokens);
         within_budget
     };
 
@@ -183,7 +185,7 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
         let mut stopped = false;
         // 1. Newest entries after compaction first (reversed at the end).
         for entry in entries[comp_pos + 1..].iter().rev() {
-            if let Some(msg) = project_msg(entry, &mut removed_result_ids, &mut removed_call_ids) {
+            if let Some(msg) = project_msg(entry, &mut removed_result_ids) {
                 let is_summary = matches!(entry.kind, SessionEntryKind::BranchSummary { .. });
                 if !push_within_budget(&mut messages, &mut total_tokens, msg, is_summary, true) {
                     stopped = true;
@@ -194,7 +196,7 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
         // 2. Kept slice [start_pos..comp_pos], deferring last-fallback to the compaction summary.
         if !stopped {
             for entry in entries[start_pos..comp_pos].iter().rev() {
-                if let Some(msg) = project_msg(entry, &mut removed_result_ids, &mut removed_call_ids) {
+                if let Some(msg) = project_msg(entry, &mut removed_result_ids) {
                     let is_summary = matches!(entry.kind, SessionEntryKind::BranchSummary { .. });
                     if !push_within_budget(&mut messages, &mut total_tokens, msg, is_summary, false) {
                         break;
@@ -213,7 +215,7 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
         let _ = push_within_budget(&mut messages, &mut total_tokens, comp_msg, true, true);
     } else {
         for entry in entries.iter().rev() {
-            if let Some(msg) = project_msg(entry, &mut removed_result_ids, &mut removed_call_ids) {
+            if let Some(msg) = project_msg(entry, &mut removed_result_ids) {
                 let is_summary = matches!(entry.kind, SessionEntryKind::BranchSummary { .. });
                 if !push_within_budget(&mut messages, &mut total_tokens, msg, is_summary, true) {
                     break;

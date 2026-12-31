@@ -50,13 +50,15 @@ use tasks::spawn_oauth_login;
 pub(super) use input::{
     handle_mouse_event_with_mcp,
     handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
-    is_undo_slash_command, prepare_editor_input, process_paste_after_drain,
+    is_undo_slash_command, matches_slash_command, prepare_editor_input, process_paste_after_drain,
     queue_busy_submission, scrub_sensitive_submission, PasteDispatch,
 };
 #[cfg(test)]
 pub(crate) use input::append_prompt_history;
 pub(crate) use input::{
-    append_prompt_history_background, is_sensitive_prompt_entry, load_prompt_history,
+    append_prompt_history_background, apply_modal_text_key, format_modal_input_tail,
+    format_modal_text_display, is_sensitive_prompt_entry, load_prompt_history,
+    MODAL_TEXT_MAX_BYTES,
 };
 #[cfg(test)]
 pub(crate) use input::{load_prompt_history_from, prompt_history_path};
@@ -79,6 +81,12 @@ pub(crate) fn restore_pending_editor_text(
     false
 }
 
+pub(crate) fn sync_jobs_pasted(state: &mut InteractiveState, editor: &Editor) {
+    if editor.is_empty() {
+        state.jobs.pasted = false;
+    }
+}
+
 fn render_and_mark_approval(
     state: &mut InteractiveState,
     editor: &mut Editor,
@@ -87,7 +95,9 @@ fn render_and_mark_approval(
     terminal: &mut dyn Terminal,
     renderer: &mut TuiRenderer,
 ) {
+    crate::jobs::refresh(state, session);
     let _ = restore_pending_editor_text(state, editor);
+    sync_jobs_pasted(state, editor);
     sync_editor_theme(editor, state, last_editor_theme_gen);
     state.prune_stale_tool_approval();
     let _ = flush_pending_terminal_sequences(state, terminal);
@@ -116,6 +126,7 @@ fn restore_terminal_best_effort() {
         std::io::stdout(),
         crossterm::event::DisableMouseCapture,
         crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableFocusChange,
         crossterm::cursor::Show,
         crossterm::terminal::LeaveAlternateScreen
     );
@@ -143,6 +154,7 @@ pub(crate) fn reset_scroll_to_bottom(state: &mut InteractiveState) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BusySubmitOutcome {
+    Local,
     NotBusy,
     Queued,
     Rejected,
@@ -156,6 +168,46 @@ pub(crate) async fn handle_busy_submit_or_notice(
     session: &AgentSession,
     state: &mut InteractiveState,
 ) -> BusySubmitOutcome {
+    let pasted = std::mem::take(&mut state.jobs.pasted);
+    if !force_follow_up && matches_slash_command(trimmed, "/queue") {
+        if pasted {
+            state.push_item(TranscriptItem::System(
+                "Pasted /queue is ignored; type /queue directly.".to_string(),
+            ));
+            return BusySubmitOutcome::Rejected;
+        }
+        if state.has_tool_approval() {
+            state.push_item(TranscriptItem::System(
+                "Resolve the pending tool approval before running /queue.".to_string(),
+            ));
+            return BusySubmitOutcome::Rejected;
+        }
+        let arg = trimmed.trim()[6..].trim();
+        let notice = crate::commands::queue_command(session, (!arg.is_empty()).then_some(arg));
+        state.push_item(TranscriptItem::System(notice));
+        return BusySubmitOutcome::Local;
+    }
+    if !force_follow_up && matches_slash_command(trimmed, "/jobs") {
+        if pasted {
+            state.push_item(TranscriptItem::System(
+                "Pasted /jobs is ignored; type /jobs directly.".to_string(),
+            ));
+            return BusySubmitOutcome::Rejected;
+        }
+        if state.has_tool_approval() {
+            state.push_item(TranscriptItem::System(
+                "Resolve the pending tool approval before running /jobs.".to_string(),
+            ));
+            return BusySubmitOutcome::Rejected;
+        }
+        let arg = trimmed.trim()[5..].trim();
+        if !arg.is_empty() {
+            state.push_item(TranscriptItem::System("Usage: /jobs".to_string()));
+            return BusySubmitOutcome::Local;
+        }
+        crate::jobs::open(state, session);
+        return BusySubmitOutcome::Local;
+    }
     if turn_running {
         return if queue_busy_submission(trimmed, force_follow_up, session, state).await {
             BusySubmitOutcome::Queued
@@ -389,13 +441,16 @@ pub(crate) fn classify_non_builtin_slash_submission(
     if after_slash.is_empty() || after_slash.contains('/') {
         return NonBuiltinSlashAction::PassThrough;
     }
-    if let Some(skill_name) = after_slash.strip_prefix("skill:") {
-        if session
-            .skills
-            .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(skill_name))
-        {
-            return NonBuiltinSlashAction::PassThrough;
+    if let Some(prefix) = after_slash.get(.."skill:".len()) {
+        if prefix.eq_ignore_ascii_case("skill:") {
+            let skill_name = &after_slash["skill:".len()..];
+            if session
+                .skills
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(skill_name))
+            {
+                return NonBuiltinSlashAction::PassThrough;
+            }
         }
     }
     if session
@@ -605,6 +660,9 @@ pub(crate) async fn maybe_launch_pending_startup_prompt(
         turn_running,
     )
     .await;
+    if let Some(draft) = state.deferred_retry_draft_images.take() {
+        state.pending_images = draft;
+    }
     true
 }
 
@@ -915,8 +973,8 @@ async fn run_interactive_mode_inner(
     let mut state = Box::new(InteractiveState::new(mcp_summaries.to_vec(), &session.settings));
     super::state::sync_state_from_session(&mut state, session);
     let mut editor = Editor::new()
-        .with_prefix("> ")
-        .with_placeholder("Type a message or /help...")
+        .with_prefix(" ❯ ")
+        .with_placeholder("Ask Mehhcode…")
         .with_theme(state.theme.clone());
     editor.set_history(load_prompt_history());
     let mut last_editor_theme_gen = state.theme_generation;
@@ -1137,12 +1195,14 @@ async fn run_interactive_mode_inner(
         startup_mcp_handle = Some(handle);
     }
 
+    let mut cat_since = tokio::time::Instant::now();
     'outer: loop {
         sync_editor_theme(&mut editor, &state, &mut last_editor_theme_gen);
         enum LoopInput {
             Term(crossterm::event::Event),
             Signal(AgentSignal),
             Tick,
+            CatFrame,
         }
 
         let input = if let Some(evt) = deferred_event.take() {
@@ -1155,6 +1215,8 @@ async fn run_interactive_mode_inner(
                 && (turn_running || background_busy || state.is_busy))
                 || state.discovery_status.is_some()
                 || state.mcp_connecting;
+            let delay = crate::render::mehhcat::next_delay(&state, &editor)
+                .filter(|_| matches!(terminal.size(), (52.., 17..)));
             tokio::select! {
                 evt = event_rx.recv() => {
                     let Some(evt) = evt else { break 'outer; };
@@ -1162,12 +1224,19 @@ async fn run_interactive_mode_inner(
                 }
                 Some(sig) = agent_rx.recv() => LoopInput::Signal(sig),
                 _ = tick_interval.tick(), if ticker_active => LoopInput::Tick,
+                _ = tokio::time::sleep_until(cat_since + delay.unwrap_or_default()), if state.terminal_focused && delay.is_some() => LoopInput::CatFrame,
             }
         };
 
         match input {
             LoopInput::Term(evt) => {
+                if matches!(evt, Event::Key(_) | Event::Paste(_) | Event::Resize(_, _)) {
+                    state.cat_frame = 0;
+                    cat_since = tokio::time::Instant::now();
+                }
                 match evt {
+                    Event::FocusGained => state.terminal_focused = true,
+                    Event::FocusLost => state.terminal_focused = false,
                     Event::Resize(_new_cols, _new_rows) => {
                         for _ in 0..32 {
                             let next = match reader_guard.rx_mut() {
@@ -1533,8 +1602,13 @@ async fn run_interactive_mode_inner(
                                 }
                             }
 
-                            if keybindings.matches(&key_str, TuiAction::ToggleThinking) {
-                                state.thinking_expanded = !state.thinking_expanded;
+                            let toggle_tools = keybindings.matches(&key_str, TuiAction::ToggleToolOutput);
+                            if toggle_tools || keybindings.matches(&key_str, TuiAction::ToggleThinking) {
+                                if toggle_tools {
+                                    state.tools_expanded = !state.tools_expanded;
+                                } else {
+                                    state.thinking_expanded = !state.thinking_expanded;
+                                }
                                 render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
@@ -1546,6 +1620,18 @@ async fn run_interactive_mode_inner(
                                 continue 'outer;
                             }
 
+                            if keybindings.matches(&key_str, TuiAction::OpenJobs) {
+                                crate::jobs::open(&mut state, session);
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
                             if keybindings.matches(&key_str, TuiAction::CycleModel) {
                                 handle_cycle_model_hotkey(
                                     session,
@@ -1642,6 +1728,7 @@ async fn run_interactive_mode_inner(
                                                     editor.history.push(trimmed.clone());
                                                 }
                                                 editor.clear();
+                                                state.jobs.pasted = false;
                                             }
                                         } else {
                                             let _ = handle_busy_submit_or_notice(
@@ -1708,6 +1795,9 @@ async fn run_interactive_mode_inner(
                                 state.startup_mcp_sandbox_snapshot = None;
                                 state.startup_mcp_reload_requested = false;
                                 state.pending_startup_prompt = None;
+                                if let Some(draft) = state.deferred_retry_draft_images.take() {
+                                    state.pending_images = draft;
+                                }
                                 background_busy = false;
                                 state.is_busy = false;
                                 state.status = None;
@@ -1791,6 +1881,7 @@ async fn run_interactive_mode_inner(
                                     scrub_sensitive_submission(&mut editor);
                                     let trimmed = submitted.trim();
                                     if trimmed.is_empty() && state.pending_images.is_empty() {
+                                        sync_jobs_pasted(&mut state, &editor);
                                         render_and_mark_approval(
                                             &mut state,
                                             &mut editor,
@@ -1812,7 +1903,7 @@ async fn run_interactive_mode_inner(
                                     )
                                     .await
                                     {
-                                        BusySubmitOutcome::Queued => {
+                                        BusySubmitOutcome::Queued | BusySubmitOutcome::Local => {
                                             render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
@@ -1849,6 +1940,7 @@ async fn run_interactive_mode_inner(
                                         )
                                         .await
                                     };
+                                    state.jobs.pasted = false;
                                     match slash_outcome {
                                         SlashCommandOutcome::Quit => {
                                             break 'outer;
@@ -2052,12 +2144,10 @@ async fn run_interactive_mode_inner(
                                             match prepare_retry_submission(&state) {
                                                 Ok((retry_trimmed, retry_submitted, retry_expand)) => {
                                                     let replay_images = retry_images(&state);
-                                                    let prev_draft = (!replay_images.is_empty()).then(|| {
-                                                        std::mem::replace(
-                                                            &mut state.pending_images,
-                                                            replay_images,
-                                                        )
-                                                    });
+                                                    let prev_draft = std::mem::replace(
+                                                        &mut state.pending_images,
+                                                        replay_images,
+                                                    );
                                                     let launched = dispatch_foreground_prompt(
                                                         retry_trimmed,
                                                         retry_submitted,
@@ -2073,10 +2163,13 @@ async fn run_interactive_mode_inner(
                                                         &mut renderer,
                                                     )
                                                     .await;
-                                                    if let Some(draft) = prev_draft {
-                                                        state.pending_images = draft;
-                                                    }
-                                                    if !launched {
+                                                    if launched
+                                                        || state.pending_startup_prompt.is_none()
+                                                    {
+                                                        state.pending_images = prev_draft;
+                                                    } else {
+                                                        state.deferred_retry_draft_images =
+                                                            Some(prev_draft);
                                                         continue 'outer;
                                                     }
                                                 }
@@ -2162,6 +2255,7 @@ async fn run_interactive_mode_inner(
                                     }
                                 }
                                 EditorKeyAction::Changed => {
+                                    sync_jobs_pasted(&mut state, &editor);
                                     update_autocomplete_for_state(
                                         &mut editor,
                                         session,
@@ -2213,7 +2307,6 @@ async fn run_interactive_mode_inner(
                             }
                         }
                     }
-                    _ => {}
                 }
             }
             LoopInput::Signal(first_sig) => {
@@ -2337,8 +2430,13 @@ async fn run_interactive_mode_inner(
                 // Streaming updates are painted by the 80 ms tick, so a burst of
                 // token deltas does not rebuild the frame for every delta.
             }
-            LoopInput::Tick => {
-                state.loader.tick();
+            LoopInput::Tick | LoopInput::CatFrame => {
+                if matches!(input, LoopInput::CatFrame) {
+                    state.cat_frame += 1;
+                    cat_since = tokio::time::Instant::now();
+                } else {
+                    state.loader.tick();
+                }
                 render_and_mark_approval(
                     &mut state,
                     &mut editor,
@@ -2375,6 +2473,7 @@ async fn run_interactive_mode_inner(
             }
         }
     }
+    session.shell_jobs().shutdown().await;
     if let Some(pending) = state.pending_approval.take() {
         let _ = pending.reply_tx.send(false);
     }
@@ -2542,7 +2641,7 @@ mod tests {
 
         let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
         agent_tx
-            .send(AgentSignal::Finished(vec![mehh_ai::Message::Assistant(
+            .send(AgentSignal::Finished(Default::default(), vec![mehh_ai::Message::Assistant(
                 mehh_ai::faux_assistant_message("done"),
             )]))
             .unwrap();
