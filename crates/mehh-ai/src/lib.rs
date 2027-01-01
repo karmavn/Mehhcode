@@ -18,11 +18,6 @@ pub mod openai_responses;
 pub mod sse;
 mod sse_driver;
 
-#[cfg(test)]
-pub(crate) mod test_env {
-    pub(crate) use mehh_test_support::{ENV_MUTEX, EnvVarGuard};
-}
-
 pub use catalog::*;
 pub use faux::*;
 pub use overflow::*;
@@ -73,4 +68,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) mod test_env {
+    pub(crate) use mehh_test_support::{ENV_MUTEX, EnvVarGuard};
 }

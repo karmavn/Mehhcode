@@ -109,7 +109,7 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
                             break;
                         }
                         if active_conns
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                 (n < MAX_BRIDGE_CONNS).then_some(n + 1)
                             })
                             .is_err()

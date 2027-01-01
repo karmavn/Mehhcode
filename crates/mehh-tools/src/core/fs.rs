@@ -1084,7 +1084,7 @@ mod tests {
         let drop_target = dir.path().join("drop_target.txt");
         let exp = resolve_write_target_checked(&drop_target).await.unwrap();
         {
-            let mut fut = Box::pin(atomic_write_checked_with_permissions(
+            let mut fut = std::pin::pin!(atomic_write_checked_with_permissions(
                 &drop_target,
                 &exp,
                 b"partial",

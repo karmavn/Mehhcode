@@ -735,9 +735,7 @@ fn find_handoff_closing_tag(bytes: &[u8], from: usize) -> Option<(usize, usize)>
     const NAME: &[u8] = b"parent_handoff";
     let mut i = from;
     while i < bytes.len() {
-        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
-            return None;
-        };
+        let rel = bytes[i..].iter().position(|&b| b == b'<')?;
         let start = i + rel;
         let mut j = start + 1;
         while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'\x0b') {
@@ -751,9 +749,7 @@ fn find_handoff_closing_tag(bytes: &[u8], from: usize) -> Option<(usize, usize)>
         while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'\x0b') {
             j += 1;
         }
-        let Some(name_slice) = j.checked_add(NAME.len()).and_then(|end| bytes.get(j..end)) else {
-            return None;
-        };
+        let name_slice = j.checked_add(NAME.len()).and_then(|end| bytes.get(j..end))?;
         if !name_slice.eq_ignore_ascii_case(NAME) {
             i = start + 1;
             continue;

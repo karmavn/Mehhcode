@@ -14,7 +14,7 @@ pub(crate) const CONTAINER_PROXY_SOCKET_PATH: &str = "/run/mehh-sandbox/proxy.so
 #[cfg(any(target_os = "linux", test))]
 const SMALL_TMPFS_SIZE_BYTES: &str = "1048576";
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let paths = std::env::var_os("PATH")?;

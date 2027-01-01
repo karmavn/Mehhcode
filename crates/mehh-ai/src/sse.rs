@@ -677,10 +677,10 @@ mod tests {
         let mut p = SseParser::with_max_buffer_bytes(40);
         let mut ev = Vec::new();
         p.feed_bytes_into(b"event: ", &mut ev);
-        p.feed_bytes_into(&vec![b'a'; 20], &mut ev);
+        p.feed_bytes_into(&[b'a'; 20], &mut ev);
         p.feed_bytes_into(b"\n", &mut ev);
         p.feed_bytes_into(b"event: ", &mut ev);
-        p.feed_bytes_into(&vec![b'b'; 20], &mut ev);
+        p.feed_bytes_into(&[b'b'; 20], &mut ev);
         p.feed_bytes_into(b"\ndata: ok\n\n", &mut ev);
         assert!(!p.has_overflowed());
         assert_eq!(ev.len(), 1);

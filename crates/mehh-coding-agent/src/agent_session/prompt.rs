@@ -1328,7 +1328,7 @@ impl AgentSession {
                                     );
                                 let desired = desired.filter(|d| {
                                     prev_block.as_deref() != Some(*d)
-                                        && prev_anywhere.as_deref() != Some(*d)
+                                        && prev_anywhere != Some(*d)
                                 });
                                 let effective_desired: Option<String> = match (desired, rf_suffix) {
                                     (Some(d), Some(rf)) => Some(format!("{d}\n\n{rf}")),
