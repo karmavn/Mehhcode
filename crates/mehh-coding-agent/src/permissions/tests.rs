@@ -442,9 +442,11 @@ fn test_permission_rule_windows_path_glob_matching() {
     };
     let store = PermissionStore::new(vec![glob_rule], None);
 
-    // Windows-style backslashes
     let ctx = make_ctx("edit", None, Some(r"src\sub\test.rs"));
-    assert_eq!(store.evaluate(&ctx), Some(InspectionVerdict::Allow));
+    // Backslashes are literal filename characters on Unix.
+    assert_eq!(store.evaluate(&ctx), cfg!(windows).then_some(InspectionVerdict::Allow));
+    let portable = make_ctx("edit", None, Some("src/sub/test.rs"));
+    assert_eq!(store.evaluate(&portable), Some(InspectionVerdict::Allow));
 }
 
 #[test]
@@ -2533,6 +2535,10 @@ fn cleanup_permission_matrix() {
     );
     let mut bad_ctx = make_ctx("edit", None, Some("Z:/__nonexistent_drive_path__/x.rs"));
     bad_ctx.cwd = ws.clone();
+    // On Unix a drive letter is an ordinary relative component outside src/.
+    #[cfg(not(windows))]
+    assert_eq!(ask_path_store.evaluate(&bad_ctx), None);
+    #[cfg(windows)]
     assert!(matches!(
         ask_path_store.evaluate(&bad_ctx),
         Some(InspectionVerdict::RequireApproval { .. })

@@ -1888,7 +1888,9 @@ mod tests {
     #[tokio::test]
     async fn proxy_pool_reuses_live_proxy_spawns_ephemeral_on_contention_and_slices_cursor() {
         let pool = Arc::new(ProxyPool::new());
+        // Exercise TCP pooling independently of host bwrap and bridge availability.
         let cfg = SandboxConfig {
+            backend: SandboxBackendPreference::None,
             network: NetworkMode::Allowlist,
             ..Default::default()
         };
@@ -2051,7 +2053,9 @@ mod tests {
     #[tokio::test]
     async fn proxy_pool_does_not_reuse_proxy_with_custom_ip_validator() {
         let pool = Arc::new(ProxyPool::new());
+        // Exercise TCP pooling independently of host bwrap and bridge availability.
         let cfg = SandboxConfig {
+            backend: SandboxBackendPreference::None,
             network: NetworkMode::Allowlist,
             ..Default::default()
         };

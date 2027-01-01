@@ -1444,6 +1444,13 @@ mod tests {
         mgr.close_all().await;
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cwd_to_root_uri_preserves_literal_backslashes() {
+        assert_eq!(cwd_to_root_uri(Path::new(r"/tmp/a\b")), "file:///tmp/a%5Cb");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn cwd_to_root_uri_handles_unc_and_verbatim_unc_paths() {
         assert_eq!(

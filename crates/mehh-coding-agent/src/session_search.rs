@@ -1391,7 +1391,9 @@ mod tests {
 
     #[tokio::test]
     async fn search_spill_finds_passages_in_spill_dir_and_rejects_outside() {
+        let env_lock = crate::ENV_MUTEX.lock().await;
         let dir = crate::TempTestDir::new("session_search_spill");
+        let _home_guard = crate::HomeGuard::enter(dir.path(), &env_lock);
         let outside_file = dir.path().join("outside.txt");
         std::fs::write(&outside_file, "secret outside spill dir").unwrap();
 
