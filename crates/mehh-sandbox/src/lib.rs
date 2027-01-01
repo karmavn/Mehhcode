@@ -905,7 +905,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let other_pid = std::process::id().wrapping_add(1).max(1);
+        // Adjacent PIDs can belong to concurrent tests. This PID is invalid on Unix and Windows.
+        let other_pid = u32::MAX;
         let foreign = dir.join(format!("mehh-sandbox-{other_pid}-0.sbp"));
         let own = dir.join(format!("mehh-sandbox-{}-0.sbp", std::process::id()));
         let unrelated = dir.join("other.txt");
@@ -913,7 +914,15 @@ mod tests {
         std::fs::write(&own, b"(version 1)").unwrap();
         std::fs::write(&unrelated, b"keep").unwrap();
 
-        prune_stale_seatbelt_profiles(&dir, std::time::Duration::ZERO);
+        for path in [&foreign, &own, &unrelated] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        prune_stale_seatbelt_profiles(&dir, std::time::Duration::from_secs(600));
         assert!(!foreign.exists(), "foreign stale profile must be pruned");
         assert!(own.exists(), "own PID profile must not be pruned");
         assert!(unrelated.exists(), "unrelated file must not be pruned");

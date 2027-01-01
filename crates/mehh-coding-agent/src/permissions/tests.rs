@@ -2328,8 +2328,10 @@ fn session_always_allow_overrides_equal_specificity_global_ask_before() {
 #[test]
 fn cleanup_permission_matrix() {
     let dir = crate::TempTestDir::new("perm_cleanup_matrix");
-    let ws = dir.path().join("ws");
-    let outside = dir.path().join("outside");
+    // Manually constructed ResolvedToolTargets must use the physical temp path.
+    let root = dir.path().canonicalize().unwrap();
+    let ws = root.join("ws");
+    let outside = root.join("outside");
     let real_dir = ws.join("real");
     std::fs::create_dir_all(ws.join("src")).unwrap();
     std::fs::create_dir_all(&real_dir).unwrap();
