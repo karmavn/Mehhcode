@@ -31,11 +31,11 @@ fn mehhcat_parallel_tool_has_priority_until_the_last_tool_finishes() {
     }
     let render =
         |s: &InteractiveState| render_interactive_frame(s, &Editor::new(), &session, 88, 24);
-    assert!(render(&state)[0].contains("=>.<="));
+    assert!(render(&state)[0].contains("=°ω°="));
     if let Some(TranscriptItem::ToolCall { status, .. }) = state.item_mut(0) {
         *status = "completed".into();
     }
-    assert!(render(&state)[0].contains("=o.o="));
+    assert!(render(&state)[0].contains("=˘ω˘="));
 }
 
 #[test]
@@ -238,9 +238,9 @@ fn mehhcat_compact_face_follows_agent_and_keeps_draft() {
         assert!(!plain.contains("▄▄         ▄▄"));
         assert!(plain.contains("─"), "elevated composer hairline missing: {plain}");
     };
-    check(&state, "=•.•=");
+    check(&state, "=•ω•=");
     state.is_busy = true;
-    check(&state, "=o.o=");
+    check(&state, "=˘ω˘=");
     state.push_item(TranscriptItem::ToolCall {
         id: "t".into(),
         name: "read".into(),
@@ -251,15 +251,15 @@ fn mehhcat_compact_face_follows_agent_and_keeps_draft() {
         diff: None,
         duration_ms: None,
     });
-    check(&state, "=>.<=");
+    check(&state, "=°ω°=");
     state.is_busy = false;
     state.push_item(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "Done".into(),
     });
-    check(&state, "=^.^=");
+    check(&state, "=^ω^=");
     state.last_turn_error = Some("failed".into());
-    check(&state, "=x.x=");
+    check(&state, "=;ω;=");
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn mehhcat_compact_header_preserves_mode_and_dark_palette_can_be_disabled() {
             "{plain}"
         );
         if w == 40 {
-            assert!(plain.contains("=•.•="));
+            assert!(plain.contains("=•ω•="));
         }
     }
 }
@@ -365,4 +365,61 @@ fn mehhcat_wide_welcome_surface_elevated_is_symmetric_at_120_cols() {
     let line = mehh_tui::strip_ansi(&frame[model_region.row]);
     let clicked = mehh_tui::slice_by_column(&line, model_region.col_start, model_region.col_end);
     assert_eq!(clicked, "Test Model");
+}
+
+#[test]
+fn mehhcat_header_keeps_five_cells_across_activity_and_approval() {
+    let session = make_test_session();
+    let editor = Editor::new();
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    state.is_busy = true;
+    let check = |s: &InteractiveState, expected: &str| {
+        let frame = render_interactive_frame(s, &editor, &session, 80, 24);
+        assert_eq!(mehh_tui::visible_width(expected), 5);
+        assert!(frame[0].starts_with(&format!("{expected} mehh ")), "{}", frame[0]);
+    };
+    for (name, expected) in [
+        ("grep", "=°ω°="),
+        ("edit", "=•ᴗ•="),
+        ("bash", "=•_•="),
+        ("call_deferred_tool", "=•ᴗ•="),
+        ("custom", "=•.•="),
+    ] {
+        state.push_item(TranscriptItem::ToolCall {
+            id: name.into(),
+            name: name.into(),
+            status: "running".into(),
+            is_error: false,
+            args_summary: "write main.rs".into(),
+            output_preview: vec![],
+            diff: None,
+            duration_ms: None,
+        });
+        check(&state, expected);
+    }
+    state.push_item(TranscriptItem::Subagent {
+        id: "a".into(),
+        mode: "review".into(),
+        status: "running".into(),
+        is_error: false,
+        children: vec![],
+    });
+    check(&state, "=✧ω✧=");
+    let (reply_tx, rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "edit".into(),
+        args: Default::default(),
+        reason: "Review".into(),
+        preview: None,
+        reply_tx,
+    });
+    check(&state, "=•o•=");
+    drop(rx);
+    check(&state, "=✧ω✧=");
+    state.push_item(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "Đang viết".into(),
+    });
+    check(&state, "=°ᴗ°=");
 }

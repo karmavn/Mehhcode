@@ -21,30 +21,52 @@ pub(crate) fn next_delay(state: &InteractiveState, editor: &Editor) -> Option<Du
         .map(Duration::from_millis)
 }
 
-pub(super) fn face(state: &InteractiveState) -> &'static str {
+/// Keep the face five terminal cells wide so model and mode targets stay put.
+pub(super) fn face(state: &InteractiveState) -> (&'static str, &str) {
+    let theme = &state.theme;
+    if state.has_tool_approval() {
+        return ("=•o•=", &theme.warning);
+    }
     if state.is_busy {
-        // Parallel tools can finish out of order. Only inspect the current
-        // batch, stopping at the most recent assistant or user message.
+        // Parallel tools may finish out of order. Stop at the current batch boundary.
         for item in state.items.iter().rev() {
             match item {
                 TranscriptItem::ToolCall {
-                    status, is_error, ..
+                    name, args_summary, status, is_error: false, ..
+                } if !is_terminal_tool_status(status) => {
+                    let tool = if name == "call_deferred_tool" {
+                        args_summary.split_whitespace().next().unwrap_or_default()
+                    } else {
+                        name.as_str()
+                    };
+                    let face = match tool {
+                        "read" | "ls" | "grep" | "find" | "analyze" | "web_search"
+                        | "web_fetch" | "web_research" | "session_search" => "=°ω°=",
+                        "edit" | "write" | "apply_patch" | "undo_edit" => "=•ᴗ•=",
+                        "subagent" => "=✧ω✧=",
+                        name if mehh_execpolicy::is_shell_tool(name) => "=•_•=",
+                        _ => "=•.•=",
+                    };
+                    return (face, &theme.accent);
                 }
-                | TranscriptItem::Subagent {
-                    status, is_error, ..
-                } if !is_error && !is_terminal_tool_status(status) => return "=>.<=",
+                TranscriptItem::Subagent {
+                    status, is_error: false, ..
+                } if !is_terminal_tool_status(status) => return ("=✧ω✧=", &theme.accent),
+                TranscriptItem::Assistant { text, .. } if !text.is_empty() => {
+                    return ("=°ᴗ°=", &theme.accent);
+                }
                 TranscriptItem::Assistant { .. } | TranscriptItem::User(_) => break,
                 _ => {}
             }
         }
-        "=o.o="
+        ("=˘ω˘=", &theme.accent)
     } else if state.last_turn_error.is_some() {
-        "=x.x="
+        ("=;ω;=", &theme.error)
     } else if matches!(state.items.last(), Some(TranscriptItem::Assistant { text, .. }) if !text.is_empty())
     {
-        "=^.^="
+        ("=^ω^=", &theme.success)
     } else {
-        "=•.•="
+        ("=•ω•=", &theme.accent)
     }
 }
 
@@ -74,13 +96,17 @@ pub(super) fn welcome(
     let path = mehh_tui::sanitize_terminal_text_cow(&path, false);
     let model = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
     let provider = mehh_tui::sanitize_terminal_text_cow(&session.model.provider, false);
-    let actions = [
+    let mut actions = [
         ("/connect", "Add provider", ClickAction::OpenConnectProvider),
         ("/model", "Switch model", ClickAction::OpenModelPicker),
         ("/sessions", "Resume work", ClickAction::OpenSessionSwitcher),
         ("/settings", "Preferences", ClickAction::OpenSettings),
         ("/help", "All commands", ClickAction::OpenHelp),
     ];
+    if !no_provider {
+        // Put resume first once setup is complete.
+        actions.swap(0, 2);
+    }
     let mut rows = Vec::new();
     let top = if picker_open {
         1
@@ -134,6 +160,12 @@ pub(super) fn welcome(
                     &permission_badge(effective_permission_mode(session), theme),
                     ClickAction::OpenModePicker,
                 );
+            }
+            4 => {
+                if let Some(branch) = &state.branch_label {
+                    let clean = mehh_tui::sanitize_terminal_text_cow(branch, false);
+                    left.push_styled(&theme.dim, &truncate_to_width(&format!("git {clean}"), details_width, "…", false));
+                }
             }
             5 => left.push_styled(&theme.muted, &path),
             _ => {}

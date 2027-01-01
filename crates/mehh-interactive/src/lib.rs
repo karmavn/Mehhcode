@@ -35,6 +35,7 @@ use mehh_coding_agent::settings::{Settings, SettingsManager};
 mod commands;
 mod events;
 mod jobs;
+pub use render::inspector::InspectorTab;
 mod render;
 mod state;
 #[cfg(test)]

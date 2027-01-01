@@ -44,7 +44,11 @@ Start `mehh` with an empty session to see MehhCat. Use a terminal of at least 52
 
 Open `/theme` to preview `dark`, `light`, `catppuccin-mocha`, `tokyo-night`, `dracula`, `nord`, `gruvbox` or `oled-black`. Terminal background and color support affect the result. Set `NO_COLOR=1` for a monochrome terminal.
 
-- Press `Alt+O` to expand or fold tool previews and diffs. Press `Ctrl+T` to toggle reasoning and `/hotkeys` to list the current shortcuts.
+- Press `Alt+I` or type `/inspect` to open the inspector. It sits beside the conversation from 120 columns and fills narrower terminals. Switch tabs with Tab, arrow keys or a click. Use `+` and `-` to resize the side pane and Esc to return to the draft.
+- **Agents** shows active jobs and the latest progress reported by each child. Click a live job to open its controls, or press `Alt+J` for the full list. **Info** shows the session, working directory, sandbox and usage.
+- **Files** lists successful file operations in the current transcript, newest first. Use ↑/↓ and Enter to review an operation. **Diff** opens directly with `/diff`, including while a turn is running. Use `[` and `]` to move between changes, ↑/↓ or Page Up/Down to scroll, and Enter to return to Files. A multi-file patch is one operation. A write without a recorded diff can show the submitted text if available. These views cover retained tool history and exclude unrelated Git changes.
+- The compact activity rail appears automatically for jobs or changes from 120 columns, and for ordinary chat from 140. Click a changed file for its latest operation. Use `Alt+L` to toggle the rail, or `/rail auto`, `/rail on` and `/rail off` to set its behavior for this run.
+- Three or more consecutive successful reads and searches fold into a summary. Press `Alt+O` to expand or fold groups, tool previews and diffs. Press `Ctrl+T` to toggle reasoning and `/hotkeys` to list the current shortcuts.
 - Type `/` to browse commands. Use `/find text` to show the six most recent matching lines from visible chat messages and tool previews. This excludes hidden thoughts.
 - Use `/copy` for the last nonempty reply or `/copy code 2` for its second complete fenced code block. Numbering starts at one.
 - Use `/sessions` to filter available sessions by project or prompt. The estimate sums reported assistant costs across saved branches and can be incomplete. Missing prices show as `cost n/a`.
@@ -52,7 +56,7 @@ Open `/theme` to preview `dark`, `light`, `catppuccin-mocha`, `tokyo-night`, `dr
 
 - Open `/jobs` or press `Alt+J`. Enter shows details, `s` steers a child, `x` asks before stopping the selected job, and Esc returns to the draft.
 - Press `b` and confirm to move a shell into the background where supported. This requires a verified active read-only sandbox. Windows partial isolation keeps shells in the foreground. At most two run in the background. The original timeout still applies.
-- Use `/queue` and `/queue cancel ID` to inspect and cancel pending input. At a tool approval, press `g` to type guidance. Enter denies and sends the guidance. Esc returns to the approval.
+- Use `/queue` and `/queue cancel ID` to inspect and cancel pending input. Approval takes priority over the inspector. File requests can show a bounded preview from the proposed edit, patch or write. Enter confirms the selected option, `y` allows once and Esc denies. Press `g` to type guidance. Enter then denies and sends the guidance. Esc returns to the approval.
 - Use `/undo --preview` before `/undo` to check for external edits. Only the last recorded edit transaction in the current session is covered. Shell effects remain on disk.
 
 For GLM, configure a separate provider in global `models.json` with `api` set to `openai-completions`. Use the compatible base URL issued for your Coding Plan or the regular API endpoint for pay-as-you-go access. Select that provider in `/connect` and use its own credential. Set explicit token limits and prices when your deployment differs from the family defaults.

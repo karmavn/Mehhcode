@@ -80,7 +80,9 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/find", "Search messages and tool previews in this chat"),
     ("/hotkeys", "Show all keyboard shortcuts"),
     ("/jobs", "Inspect running shells and subagents"),
-    ("/rail", "Toggle live activity side rail (wide terminals)"),
+    ("/inspect", "Explore agents, file changes, diffs and session details"),
+    ("/diff", "Review tool changes in this transcript"),
+    ("/rail", "Toggle the activity rail or set auto / on / off"),
     ("/sidebar", "Alias for /rail"),
     ("/reload", "Reload settings, skills, prompts, and theme"),
     ("/clear", "Clear terminal transcript"),
@@ -630,6 +632,20 @@ fn find_in_chat(items: &[TranscriptItem], query: &str) -> String {
     out
 }
 
+pub(crate) fn inspect_command(input: &str, state: &mut InteractiveState) {
+    let tab = match input.trim() {
+        s if s.eq_ignore_ascii_case("/diff") => InspectorTab::Diff,
+        s if s.eq_ignore_ascii_case("/inspect") => InspectorTab::Agents,
+        _ => {
+            state.push_item(TranscriptItem::System("Usage: /inspect or /diff".into()));
+            return;
+        }
+    };
+    if !state.has_tool_approval() && state.selector.is_none() {
+        state.inspector.open(tab, None);
+    }
+}
+
 /// Formats active keyboard shortcuts from Keybindings for display.
 pub fn format_hotkeys(keybindings: &Keybindings) -> String {
     let mut out = String::from("Keyboard Shortcuts:\n");
@@ -651,6 +667,7 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         (TuiAction::ScrollBottom, "Jump to bottom"),
         (TuiAction::ToggleThinking, "Toggle thinking expansion"),
         (TuiAction::CycleModel, "Cycle scoped models"),
+        (TuiAction::OpenInspector, "Inspect agents, files and changes"),
         (TuiAction::OpenJobs, "Inspect running jobs"),
         (TuiAction::ToggleSideRail, "Toggle live activity side rail"),
         (TuiAction::ToggleToolOutput, "Expand or fold tool previews and diffs"),
@@ -744,7 +761,9 @@ Commands:
     /help                          Show this help message
     /hotkeys                       Show all keyboard shortcuts
     /jobs                          Inspect running shells and subagents
-    /rail or /sidebar              Toggle live activity side rail (>= 120 cols)
+    /inspect                       Browse agents, files, diffs and session details
+    /diff                          Review recorded changes in this transcript
+    /rail or /sidebar [auto|on|off] Activity rail on wide screens (>= 120 cols)
     /copy [code N]                 Copy last reply or its Nth code block
     /find text                     Search chat and tool previews
     /reload                        Reload settings, skills, prompts, and theme
@@ -759,6 +778,9 @@ Keybindings:
   Ctrl+Z         Undo last edit
   Ctrl+T         Expand / collapse thinking block
   Alt+M          Cycle through scoped models (--models)
+  Alt+I          Inspect agents and changes (Tab switch, Esc close)
+  Alt+J          Manage running jobs
+  Alt+O          Expand or fold tool groups and diffs
   Alt+L          Toggle live activity side rail (>= 120 cols)
   Ctrl+C         Interrupt the turn, clear the input, or exit on an empty prompt
   Esc            Interrupt the turn, clear the input, or close active picker
@@ -1993,10 +2015,26 @@ Keybindings:
             state.push_item(TranscriptItem::System(format_hotkeys(&state.keybindings)));
             SlashCommandOutcome::Handled
         }
+        "/inspect" | "/diff" => {
+            inspect_command(trimmed, state);
+            SlashCommandOutcome::Handled
+        }
         "/rail" | "/sidebar" => {
-            state.side_rail_visible = !state.side_rail_visible;
-            let status = if state.side_rail_visible {
-                "Side rail enabled (shown when terminal width >= 120 cols)."
+            match full_arg {
+                None => state.toggle_rail(),
+                Some("auto" | "on" | "off") => {
+                    state.rail_pinned = full_arg == Some("on");
+                    state.side_rail_visible = full_arg != Some("off");
+                }
+                _ => {
+                    state.push_item(TranscriptItem::System("Usage: /rail [auto|on|off]".into()));
+                    return SlashCommandOutcome::Handled;
+                }
+            }
+            let status = if state.rail_pinned {
+                "Side rail pinned (120+ columns)."
+            } else if state.side_rail_visible {
+                "Side rail set to automatic."
             } else {
                 "Side rail hidden."
             };

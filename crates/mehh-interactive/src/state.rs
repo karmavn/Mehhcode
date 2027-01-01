@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) const MAX_OVERFLOW_RETRIES: u8 = 3;
+pub(crate) const RAIL_LAYOUT_BIT: usize = 1 << 3;
 
 /// One child row inside a nested subagent group, keyed by `child_id`.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +97,9 @@ pub enum ClickAction {
     OpenSettings,
     OpenHelp,
     OpenJobs,
+    JobDetail(String),
+    Inspect(InspectorTab, Option<usize>),
+    CloseInspector,
     ScrollToBottom,
     SelectModalRow(usize),
     ClickSettingsRow {
@@ -518,6 +522,8 @@ pub struct InteractiveState {
     pub(crate) thinking_expanded: bool,
     pub(crate) tools_expanded: bool,
     pub(crate) side_rail_visible: bool,
+    pub(crate) rail_pinned: bool,
+    pub(crate) inspector: crate::render::inspector::Inspector,
     pub(crate) branch_label: Option<String>,
     pub(crate) turn_edits: (usize, usize),
     pub(crate) turn_output_start: u64,
@@ -709,6 +715,8 @@ impl InteractiveState {
             thinking_expanded: false,
             tools_expanded: false,
             side_rail_visible: true,
+            rail_pinned: false,
+            inspector: Default::default(),
             branch_label: None,
             turn_edits: (0, 0),
             turn_output_start: 0,
@@ -1019,6 +1027,17 @@ impl InteractiveState {
         self.theme_generation = self.theme_generation.wrapping_add(1);
     }
 
+    pub(crate) fn toggle_rail(&mut self) {
+        let layout = self.last_render_layout.load(Ordering::Relaxed);
+        let visible = if layout == usize::MAX {
+            self.side_rail_visible
+        } else {
+            self.rail_pinned || layout & RAIL_LAYOUT_BIT != 0
+        };
+        self.side_rail_visible = !visible;
+        self.rail_pinned = !visible;
+    }
+
     pub fn close_modal(&mut self) {
         self.prune_stale_tool_approval();
         if self.has_tool_approval() {
@@ -1063,6 +1082,7 @@ impl InteractiveState {
     /// Resets transient transcript, cache, scroll, elapsed, and approval render metadata
     /// on session switch, new session, branch navigation, or transcript clear.
     pub(crate) fn reset_transcript_metadata(&mut self) {
+        self.inspector.close();
         self.turn_edits = (0, 0);
         self.turn_output_start = 0;
         self.branch_label = None;

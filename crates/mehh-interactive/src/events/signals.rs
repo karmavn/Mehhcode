@@ -721,7 +721,7 @@ pub(crate) fn apply_agent_signal(
             let allow_color = state.theme.success.clone();
             let deny_color = state.theme.error.clone();
             let mut items = vec![
-                SelectItem::new("allow_once", "Allow once (y/Enter)")
+                SelectItem::new("allow_once", "Allow once (y)")
                     .with_description("Approve this tool call once")
                     .with_label_color(allow_color.clone()),
             ];

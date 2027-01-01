@@ -2,6 +2,7 @@ use super::*;
 use std::borrow::Cow;
 
 mod dock;
+pub(crate) mod inspector;
 mod markdown;
 pub(crate) mod mehhcat;
 mod rail;
@@ -740,6 +741,7 @@ pub(super) fn sandbox_badge<'a>(
 }
 
 pub(super) struct ContextMetrics {
+    pub ctx_tokens: u64,
     pub ctx_pct: u64,
     pub cost_label: String,
     pub turn_tps: Option<f64>,
@@ -811,6 +813,7 @@ pub(super) fn compute_context_metrics(
         None
     };
     ContextMetrics {
+        ctx_tokens,
         ctx_pct,
         cost_label,
         turn_tps,
@@ -975,24 +978,22 @@ fn render_header(
     if width >= 52 && height >= 17 && (mehhcat::show_welcome(state, editor) || onboarding) {
         mehhcat::welcome(state, session, width, height, no_provider)
     } else {
-        let clean_session_id =
-            mehh_tui::sanitize_terminal_text_cow(session.session().session_id(), false);
-        let short_id: String = clean_session_id.chars().take(8).collect();
         let sess_label = session
             .session()
             .session_name()
             .map(|n| {
                 let clean_name = mehh_tui::sanitize_terminal_text_cow(&n, false);
                 let truncated = mehh_tui::truncate_to_width(&clean_name, 16, "…", false);
-                format!("session: {truncated} ▾")
+                format!("{truncated} ▾")
             })
-            .unwrap_or_else(|| format!("session: {short_id} ▾"));
+            .unwrap_or_else(|| "Sessions ▾".to_string());
 
         let mut left = SpanLineBuilder::new();
         let model_name = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
         let model_provider = mehh_tui::sanitize_terminal_text_cow(&session.model.provider, false);
         if width >= 24 {
-            left.push_styled(&theme.accent, mehhcat::face(state));
+            let (face, color) = mehhcat::face(state);
+            left.push_styled(color, face);
             left.push_plain(" ");
         }
         if width >= 36 {
@@ -1044,7 +1045,7 @@ fn render_header(
                 }
             }
         };
-        if left.col + right.col + 5 + mehh_tui::visible_width(&cwd_compact) <= width {
+        if !rail_visible && left.col + right.col + 5 + mehh_tui::visible_width(&cwd_compact) <= width {
             right.push_styled(&theme.dim, &format!(" · {cwd_compact}"));
         }
         if left.col + 2 + right.col > width {
@@ -1064,10 +1065,6 @@ fn render_header(
                 left.push_plain(" ");
                 left.push_clickable(&theme.warning, &job_label, ClickAction::OpenJobs);
             }
-        }
-        if !no_provider && left.col + right.col + 14 <= width {
-            left.push_plain("  ");
-            left.push_clickable(&theme.accent, "/connect", ClickAction::OpenConnectProvider);
         }
 
         let bg = surface_bg(theme);
@@ -1180,7 +1177,10 @@ fn render_footer(
     f_left.push_plain(" ");
     f_left.push_prestyled(&ctx_bar(ctx_pct, theme));
 
+    let badge = if rail_visible { None } else { sandbox_badge(session, theme) };
+    let reserve = badge.map_or(0, |(s, _)| mehh_tui::visible_width(s) + 3);
     let right_budget = width.saturating_sub(f_left.col + 2);
+    let right_budget = if right_budget >= reserve + 5 { right_budget - reserve } else { right_budget };
     let mut r_segs: Vec<PrioritySeg<'_>> = Vec::new();
     if rail_visible {
         // When the Side Rail is visible, omit duplicated tokens/cost/sandbox metrics
@@ -1188,7 +1188,7 @@ fn render_footer(
         r_segs.push(PrioritySeg {
             priority: 1,
             color: &theme.dim,
-            text: "Alt+O diff".into(),
+            text: "Alt+O tools".into(),
             action: None,
         });
         r_segs.push(PrioritySeg {
@@ -1225,12 +1225,14 @@ fn render_footer(
                 compact_count(state.total_output_tokens),
             )
         };
-        r_segs.push(PrioritySeg {
-            priority: 1,
-            color: &theme.dim,
-            text: usage_label,
-            action: None,
-        });
+        if state.total_input_tokens > 0 || state.total_output_tokens > 0 {
+            r_segs.push(PrioritySeg {
+                priority: 1,
+                color: &theme.dim,
+                text: usage_label,
+                action: None,
+            });
+        }
         r_segs.push(PrioritySeg {
             priority: 2,
             color: &theme.dim,
@@ -1244,15 +1246,20 @@ fn render_footer(
             action: Some(ClickAction::OpenHelp),
         });
     }
+    if state.selector.is_none() && state.inspector.tab.is_none() {
+        r_segs.insert(0, PrioritySeg {
+            priority: 4,
+            color: &theme.muted,
+            text: "Alt+I inspect".into(),
+            action: Some(ClickAction::Inspect(InspectorTab::Agents, None)),
+        });
+    }
     let f_right = fit_priority_segments(r_segs, " · ", &theme.dim, right_budget);
 
-    if !rail_visible {
-        if let Some((sb_label, sb_color)) = sandbox_badge(session, theme) {
-            let badge_w = mehh_tui::visible_width(sb_label);
-            if f_left.col + 3 + badge_w + f_right.col + 2 <= width {
-                f_left.push_styled(&theme.dim, " · ");
-                f_left.push_clickable(sb_color, sb_label, ClickAction::OpenSandboxStatus);
-            }
+    if let Some((sb_label, sb_color)) = badge {
+        if f_left.col + reserve + f_right.col + 2 <= width {
+            f_left.push_styled(&theme.dim, " · ");
+            f_left.push_clickable(sb_color, sb_label, ClickAction::OpenSandboxStatus);
         }
     }
 
@@ -1483,7 +1490,7 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
     };
 
     let layout_sig = transcript_width.wrapping_shl(4)
-        | (usize::from(rail_visible) << 3)
+        | (usize::from(rail_visible) * super::state::RAIL_LAYOUT_BIT)
         | (usize::from(state.tools_expanded) << 2)
         | (usize::from(state.thinking_expanded) << 1)
         | usize::from(hide_thinking);
@@ -1732,7 +1739,22 @@ pub fn render_interactive_frame(
     let height = height.max(1);
     let is_faux = session.model.provider.eq_ignore_ascii_case("faux");
     let no_provider = state.connected_provider_count == 0 && !is_faux;
-    let rail_visible = rail::is_rail_visible(state, editor, width);
+    if state.inspector.tab.is_some() && state.selector.is_none() && !state.has_tool_approval() {
+        return inspector::render(state, editor, session, width, height);
+    }
+    let rail_visible = rail::is_rail_visible(state, editor, session, width);
+    chat_frame(state, editor, session, width, height, rail_visible, no_provider)
+}
+
+fn chat_frame(
+    state: &InteractiveState,
+    editor: &Editor,
+    session: &AgentSession,
+    width: usize,
+    height: usize,
+    rail_visible: bool,
+    no_provider: bool,
+) -> Vec<String> {
     let left_w = if rail_visible {
         width.saturating_sub(rail::RAIL_WIDTH + 1)
     } else {
@@ -1870,7 +1892,7 @@ mod tests {
 
         for width in [80usize, 120usize] {
             let height = 24usize;
-            let rail_visible = rail::is_rail_visible(&state, &editor, width);
+            let rail_visible = rail::is_rail_visible(&state, &editor, &session, width);
             let left_w = if rail_visible {
                 width.saturating_sub(rail::RAIL_WIDTH + 1)
             } else {

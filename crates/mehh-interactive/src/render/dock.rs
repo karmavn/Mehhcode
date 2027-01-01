@@ -62,6 +62,76 @@ impl ModalPanel<'_> {
     }
 }
 
+/// Show the requested replacement, not a guessed on-disk diff. Never access files
+/// from the draw path. Keep large writes and multi-edit requests bounded.
+fn proposed_lines(pending: &PendingApproval, width: usize, theme: &Theme) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut push = |prefix: &str, text: &str, color: &str| {
+        let limit = text.floor_char_boundary(text.len().min(4096));
+        let clean = mehh_tui::sanitize_terminal_text_cow(&text[..limit], true);
+        for line in clean.split('\n').take(10) {
+            if rows.len() >= 9 {
+                break;
+            }
+            let line = truncate_to_width(&format!("{prefix}{line}"), width, "…", false);
+            rows.push(theme.fg(color, &line));
+        }
+        if limit < text.len() {
+            rows.push(theme.fg(&theme.warning, "…"));
+        }
+    };
+    let args = &pending.args;
+    match pending.tool_name.as_str() {
+        "edit" => {
+            let mut edit = |fields: &serde_json::Map<String, serde_json::Value>| {
+                let get = |keys: &[&str]| keys.iter().find_map(|key| fields.get(*key)?.as_str());
+                if let Some(old) = get(&["oldText", "old_text", "old_string"]) {
+                    push("- ", old, &theme.tool_error);
+                } else if let Some(anchor) = get(&["startAnchor", "start_anchor"]) {
+                    push("@ ", anchor, &theme.muted);
+                }
+                if let Some(new) = get(&["newText", "new_text", "new_string"]) {
+                    push("+ ", new, &theme.tool_success);
+                }
+            };
+            if let Some(batch) = args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+            {
+                for fields in batch.iter().take(9).filter_map(|v| v.as_object()) {
+                    edit(fields);
+                }
+            } else {
+                edit(args);
+            }
+        }
+        "write" => {
+            if let Some(text) = args.get("content").and_then(|v| v.as_str()) {
+                push("│ ", text, &theme.text);
+            }
+        }
+        "apply_patch" => {
+            if let Some(patch) = mehh_tools::apply_patch::extract_patch_input(args) {
+                for line in patch
+                    .lines()
+                    .filter(|l| !matches!(*l, "*** Begin Patch" | "*** End Patch"))
+                    .take(9)
+                {
+                    let color = match line.as_bytes().first() {
+                        Some(b'+') => &theme.tool_success,
+                        Some(b'-') => &theme.tool_error,
+                        _ => &theme.muted,
+                    };
+                    push("", line, color);
+                }
+            }
+        }
+        _ => {}
+    }
+    rows
+}
+
 fn render_tool_approval_preview(
     pending: &PendingApproval,
     width: usize,
@@ -179,10 +249,33 @@ fn render_tool_approval_preview(
             }
         }
     }
+    let proposed = proposed_lines(pending, wrap_w, theme);
+    let file_request = !proposed.is_empty();
+    // Keep the policy reason, omit a redundant single-line path already visible in it.
+    if file_request && detail_lines.len() == 3 {
+        if let Some(path) = pending.preview.as_deref().filter(|s| !s.contains('\n')) {
+            if mehh_tui::strip_ansi(&detail_lines[1]).contains(path) {
+                detail_lines.pop();
+            }
+        }
+    }
+    let available = inner_preview_max.saturating_sub(detail_lines.len()).min(8);
+    if proposed.len() > available && available > 0 {
+        detail_lines.extend(proposed.into_iter().take(available - 1));
+        detail_lines.push(theme.fg(&theme.warning, "… partial preview"));
+    } else {
+        detail_lines.extend(proposed.into_iter().take(available));
+    }
     let panel = BorderedBox::new(Box::new(mehh_tui::RawLines {
         lines: detail_lines,
     }))
-    .with_title("Command preview · verify before approving")
+    .with_title(if file_request && available == 0 {
+        "File request · preview limited"
+    } else if file_request {
+        "Proposed changes · waiting for approval"
+    } else {
+        "Command preview · verify before approving"
+    })
     .with_style(BorderStyle::Rounded)
     .with_border_color(&theme.warning)
     .with_title_color(&theme.warning);
@@ -352,7 +445,7 @@ fn render_selector_modal(
             if guidance.is_some() {
                 "Deny + steer"
             } else {
-                "Approval · y/Enter allow · n/Esc deny · g steer · a session · A always"
+                "↑↓ Select · Enter confirm · Esc deny · g guide"
             }
         }
     };
@@ -579,13 +672,21 @@ fn render_prompt_dock(
         editor_rows.push(RenderedLine::plain(paint_surface_row("", width, bg, theme.reset())));
     }
 
-    let mut hint = if state.is_busy {
-        "Steer (Enter) · Follow-up (Alt+Enter) · Cancel (Esc)".to_string()
+    let mut hint = if state.inspector.tab.is_some() {
+        "Esc return to draft"
+    } else if editor.autocomplete.is_some() {
+        "Esc dismiss"
+    } else if state.is_busy && width < 54 {
+        "Enter steer · Esc cancel"
+    } else if state.is_busy {
+        "Steer (Enter) · Follow-up (Alt+Enter) · Cancel (Esc)"
     } else if editor.is_empty() && width >= 58 {
-        "@ files  ·  / commands  ·  Shift+Enter newline".to_string()
+        "@ files  ·  / commands  ·  Shift+Enter newline"
+    } else if editor.is_empty() {
+        "@ files · / commands"
     } else {
-        "Prompt".to_string()
-    };
+        "Enter send"
+    }.to_string();
     if editor.lines.len() > 1 {
         hint.push_str(&format!(
             " · Ln {} · {} lines · Col {}",
@@ -786,6 +887,7 @@ pub(super) fn render_bottom_modal_or_dock(
             ));
         }
 
+        if has_tool_approval_early { return bottom_lines; }
         for bl in busy_lines {
             if bottom_lines.len() >= non_pill_budget {
                 break;

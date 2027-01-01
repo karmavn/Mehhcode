@@ -400,6 +400,8 @@ fn scrollbar_resets_sgr_before_padding_on_wrapped_inline_code() {
     let dir = temp_dir("scrollbar_bg_bleed");
     let session = make_test_session_in(dir.clone());
     let mut state = make_test_state();
+    // Exercise SGR resets even when the test runner exports NO_COLOR.
+    state.set_theme(Theme::dark());
     let editor = Editor::new().with_prefix("> ");
 
     for i in 0..20 {
@@ -871,6 +873,7 @@ fn mehh_studio_priority_footer_and_elevated_composer_cursor_and_bg() {
 fn rail_tight_heights_120x6_120x12_activity_cap_and_ansi16_blank_width() {
     let session = make_test_session();
     let mut state = make_test_state();
+    state.rail_pinned = true;
     state.push_item(TranscriptItem::User("tight rail".into()));
     let editor = Editor::new().with_prefix(" ❯ ");
 
@@ -1254,3 +1257,264 @@ fn header_job_pluralization_and_approval_header_unicode_and_blank_tool() {
 }
 
 
+
+fn studio_call(name: &str, path: &str, diff: Option<&str>) -> TranscriptItem {
+    TranscriptItem::ToolCall {
+        id: path.into(),
+        name: name.into(),
+        args_summary: path.into(),
+        status: "completed".into(),
+        is_error: false,
+        output_preview: vec![],
+        diff: diff.map(str::to_owned),
+        duration_ms: Some(2),
+    }
+}
+
+#[test]
+fn studio_review_approval_before_execution() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    let (reply_tx, _rx) = tokio::sync::oneshot::channel();
+    state.is_busy = true;
+    state.status = Some("Executing edit...".into());
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "edit".into(),
+        args: serde_json::json!({"path":"src/age.rs","oldText":"age > 18","newText":"age >= 18"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        reason: "Check this edit".into(),
+        preview: Some("src/age.rs".into()),
+        reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(
+            vec![
+                SelectItem::new("allow_once", "Allow once"),
+                SelectItem::new("deny", "Deny"),
+            ],
+            6,
+        ),
+        settings_list: None,
+    });
+    let plain = mehh_tui::strip_ansi(
+        &render_interactive_frame(&state, &Editor::new(), &session, 80, 24).join("\n"),
+    );
+    for label in [
+        "src/age.rs",
+        "- age > 18",
+        "+ age >= 18",
+        "Enter confirm",
+        "Deny",
+    ] {
+        assert!(plain.contains(label), "{plain}");
+    }
+    assert!(!plain.contains("Executing") && !plain.contains("y/Enter allow"));
+}
+
+#[tokio::test]
+async fn studio_review_changes_and_grouping() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+    editor.set_text("nháp");
+    for path in ["a.rs", "b.rs", "c.rs"] {
+        state.push_item(studio_call("read", path, None));
+    }
+    let frame = |s: &InteractiveState, session: &AgentSession, w| {
+        let rows = render_interactive_frame(s, &editor, session, w, 24);
+        assert_eq!(rows.len(), 24);
+        assert!(rows.iter().all(|row| mehh_tui::visible_width(row) <= w));
+        mehh_tui::strip_ansi(&rows.join("\n"))
+    };
+    let compact = frame(&state, &session, 120);
+    assert!(
+        compact.contains("3 reads") && !compact.contains("ACTIVITY"),
+        "{compact}"
+    );
+    state.tools_expanded = true;
+    assert!(frame(&state, &session, 80).contains("b.rs"));
+    state.push_item(studio_call("write", "new.rs", None));
+    assert!(crate::render::collect_changed_files(&state, 5)
+        .iter()
+        .any(|r| r.0 == "new.rs"));
+    state.push_item(studio_call(
+        "edit",
+        "src/edit.rs",
+        Some("@@ -1 +1 @@\n-foo\n+bar"),
+    ));
+    handle_slash_command("/diff", &mut session, &mut state, None).await;
+    for w in [32, 52, 80, 119, 120, 150] {
+        let plain = frame(&state, &session, w);
+        assert!(
+            plain.contains("Diff") && plain.contains("+bar") && plain.contains("Esc"),
+            "{plain}"
+        );
+    }
+}
+
+#[test]
+fn studio_inspector_navigation_and_priority() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+    editor.set_text("Tiếp tục kiểm tra");
+    state.push_item(TranscriptItem::Subagent {
+        id: "r".into(),
+        mode: "review".into(),
+        status: "running".into(),
+        is_error: false,
+        children: vec![SubagentChildRow {
+            child_id: "a".into(),
+            label: "tool".into(),
+            status: "running".into(),
+            detail: "read src/main.rs\x1b[2J".into(),
+        }],
+    });
+    state.push_item(studio_call("write", "first.rs", None));
+    state.push_item(studio_call(
+        "edit",
+        "second.rs",
+        Some("@@ -1 +1 @@\n-before\n+after"),
+    ));
+    state.set_theme(Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    let screen = |s: &InteractiveState, w, h| {
+        let rows = render_interactive_frame(s, &editor, &session, w, h);
+        assert_eq!(rows.len(), h);
+        assert!(rows.iter().all(|r| mehh_tui::visible_width(r) <= w
+            && !r.replace(mehh_tui::CURSOR_MARKER, "").contains('\x1b')));
+        rows.join("\n")
+    };
+    let chat = screen(&state, 120, 16);
+    assert!(chat.contains("CHANGED") && chat.contains("second.rs"));
+    let pct = crate::render::compute_context_metrics(&state, &session).ctx_pct;
+    assert_eq!(
+        chat.matches(&ctx_bar(pct, &state.theme)).count(),
+        1,
+        "keep a single context meter: {chat}"
+    );
+    assert!(state
+        .click_regions
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.action == ClickAction::Inspect(InspectorTab::Diff, Some(2))));
+    let keys = Keybindings::default_bindings();
+    assert!(crate::events::dispatch_ui_toggle_hotkey(
+        "alt+i", &keys, &mut state, &session
+    ));
+    let agents = screen(&state, 120, 24);
+    assert!(agents.contains("[Agents]") && agents.contains("read src/main.rs"));
+    state.inspector.handle_key("tab", &state.items);
+    assert!(screen(&state, 80, 24).contains("[Files]"));
+    state.inspector.handle_key("down", &state.items);
+    state.inspector.handle_key("enter", &state.items);
+    assert!(screen(&state, 80, 24).contains("first.rs"));
+    state.inspector.handle_key("[", &state.items);
+    assert!(screen(&state, 80, 24).contains("+after"));
+    if let Some(TranscriptItem::ToolCall { diff, .. }) = state.item_mut(2) {
+        *diff = Some(format!("{}+last", "+first\n".repeat(50)));
+    }
+    assert!(!screen(&state, 80, 12).contains("+last"));
+    state.inspector.handle_key("end", &state.items);
+    assert!(screen(&state, 80, 12).contains("+last"));
+    state.inspector.handle_key("tab", &state.items);
+    assert!(screen(&state, 80, 24).contains("[Info]"));
+    for w in [1, 10, 40, 119, 120, 180] {
+        for h in [1, 4, 12, 24] {
+            screen(&state, w, h);
+        }
+    }
+    state.inspector.handle_key("escape", &state.items);
+    assert!(screen(&state, 80, 24).contains("Tiếp tục kiểm tra"));
+}
+
+#[tokio::test]
+async fn studio_live_review_does_not_steer_or_hide_approval() {
+    use crate::events::{handle_busy_submit_or_notice, BusySubmitOutcome};
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.is_busy = true;
+    assert!(matches!(
+        handle_busy_submit_or_notice("/diff", false, true, false, &session, &mut state).await,
+        BusySubmitOutcome::Local
+    ));
+    assert_eq!(state.inspector.tab, Some(InspectorTab::Diff));
+    let (reply_tx, _rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "write".into(),
+        reason: "File write".into(),
+        args: serde_json::json!({"path":"test.rs","content":"hello\nworld"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        preview: Some("test.rs".into()),
+        reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![SelectItem::new("deny", "Deny")], 6),
+        settings_list: None,
+    });
+    for w in [52, 80, 120, 150] {
+        let frame = render_interactive_frame(&state, &Editor::new(), &session, w, 24);
+        let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+        assert!(plain.contains("hello") && plain.contains("Deny") && !plain.contains("[Diff]"));
+        assert!(state
+            .click_regions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r.action, ClickAction::ApproveToolChoice(_))));
+    }
+}
+
+#[tokio::test]
+async fn studio_click_opens_the_requested_live_job_and_preserves_draft() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+    state.branch_label = Some("feature/demo".into());
+    let welcome = render_interactive_frame(&state, &editor, &session, 120, 24);
+    assert!(mehh_tui::strip_ansi(&welcome.join("\n")).contains("feature/demo"));
+    let control = session.subagent_control();
+    for id in ["first", "second"] {
+        control.register(id.into(), "review".into(), CancellationToken::new());
+    }
+    state.push_item(TranscriptItem::User("review".into()));
+    editor.set_text("bản nháp");
+    render_interactive_frame(&state, &editor, &session, 120, 24);
+    let hit = state
+        .click_regions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.action == ClickAction::JobDetail("agent/second".into()))
+        .unwrap()
+        .clone();
+    let mouse = crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: hit.col_start as u16,
+        row: hit.row as u16,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = crate::events::handle_mouse_event_inner(
+        mouse,
+        &mut session,
+        &mut state,
+        &mut editor,
+        &mut WheelScrollAccelerator::default(),
+        &Keybindings::default_bindings(),
+        &tx,
+    )
+    .await;
+    assert!(matches!(&state.jobs.view, crate::jobs::View::Detail(key) if key.id == "agent/second"));
+    crate::jobs::handle_key("escape", &session, &mut state);
+    assert!(editor.lines[0].contains("bản nháp"));
+    for id in ["first", "second"] {
+        control.unregister(id);
+    }
+}

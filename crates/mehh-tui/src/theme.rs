@@ -1133,7 +1133,7 @@ pub(crate) mod tests {
             std::env::temp_dir().join(format!("mehh-theme-test-{}.json", std::process::id())),
         );
         std::fs::write(&tmp.0, r##"{"name":"custom","colors":{"dim":"#123456"}}"##).unwrap();
-        let t = Theme::load(Some(tmp.0.to_str().unwrap()));
+        let t = Theme::try_load(tmp.0.to_str().unwrap()).unwrap();
         assert_eq!(t.name, "custom");
         assert_eq!(t.dim, "\x1b[38;2;18;52;86m");
         assert_eq!(t.surface_elevated, Theme::dark().surface_elevated);
@@ -1146,7 +1146,7 @@ pub(crate) mod tests {
             std::env::temp_dir().join(format!("mehh-theme-bom-{}.json", std::process::id())),
         );
         std::fs::write(&tmp.0, "\u{feff}{\"name\":\"bommed\",\"accent\":\"#112233\"}").unwrap();
-        let t = Theme::load(Some(tmp.0.to_str().unwrap()));
+        let t = Theme::try_load(tmp.0.to_str().unwrap()).unwrap();
         assert_eq!(t.name, "bommed");
         assert_eq!(t.accent, "\x1b[38;2;17;34;51m");
     }

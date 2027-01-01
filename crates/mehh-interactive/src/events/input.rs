@@ -214,6 +214,9 @@ pub(crate) fn handle_interactive_paste_with_tx(
         }
         return false;
     }
+    if state.inspector.tab.is_some() && state.selector.is_none() {
+        return false;
+    }
     if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
         return handle_connect_input_paste(pasted, state);
     }
@@ -985,6 +988,10 @@ pub(crate) async fn handle_mouse_event_with_mcp(
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+            if state.inspector.tab.is_some() && state.selector.is_none() && !state.has_tool_approval() {
+                state.inspector.handle_key(if up { "up" } else { "down" }, &state.items);
+                return (true, None);
+            }
             if state.selector.as_ref().is_some_and(|s| s.kind == SelectorKind::ToolApproval) {
                 if state.prune_stale_tool_approval() {
                     return (true, None);
@@ -1137,7 +1144,21 @@ pub(crate) async fn handle_mouse_event_with_mcp(
                 ClickAction::OpenHelp => {
                     let _ = handle_slash_command("/help", session, state, None).await;
                 }
+                ClickAction::Inspect(tab, item) => state.inspector.open(tab, item),
+                ClickAction::CloseInspector => state.inspector.close(),
+                ClickAction::JobDetail(id) => {
+                    let jobs = crate::jobs::active_job_rows(state, session);
+                    if let Some(job) = jobs.into_iter().find(|row| row.key.id == id) {
+                        state.inspector.close();
+                        crate::jobs::open(state, session);
+                        if crate::jobs::is_open(state) {
+                            state.jobs.view = crate::jobs::View::Detail(job.key);
+                            crate::jobs::refresh(state, session);
+                        }
+                    }
+                }
                 ClickAction::OpenJobs => {
+                    state.inspector.close();
                     crate::jobs::open(state, session);
                 }
                 ClickAction::ScrollToBottom => {

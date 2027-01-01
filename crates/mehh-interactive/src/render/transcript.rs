@@ -140,6 +140,12 @@ pub(crate) fn render_tool_call_diff_lines(
         ),
         transcript_width,
     ));
+    // A single-file replacement already has a path in the tool row. Keep
+    // rename and multi-file headers; Alt+O and the reader retain raw headers.
+    let compact_header = !expanded && visible.len() >= 3
+        && visible[0].starts_with("--- ") && visible[1].starts_with("+++ ")
+        && visible[0][4..] == visible[1][4..]
+        && visible[2].starts_with("@@") && !clean_diff.lines().skip(2).any(|l| l.starts_with("--- "));
     let mut max_line_no = 0usize;
     for &line in &visible {
         if let Some((old_start, old_count, new_start, new_count)) = parse_diff_hunk_header(line) {
@@ -157,6 +163,9 @@ pub(crate) fn render_tool_call_diff_lines(
     let mut prev_hunk_del: Option<&str> = None;
     let diff_inner_w = transcript_width.saturating_sub(4).max(1);
     for (i, &line) in visible.iter().enumerate() {
+        if compact_header && i < 2 {
+            continue;
+        }
         if line.starts_with("diff --git ") {
             hunk = None;
         } else if line.starts_with("@@") {
@@ -344,17 +353,61 @@ pub(super) fn render_transcript_segments(
         .filter(|&a_idx| last_user_idx.is_none_or(|u_idx| a_idx > u_idx));
 
     let base_flags = (hide_thinking as u8) | ((state.thinking_expanded as u8) << 1);
+    // Only collapse adjacent successful exploration. Failures, edits and active
+    // calls stay visible. Leave individual cached rows intact for Alt+O.
+    let mut grouped_until = 0;
+    let pending = state.pending_approval.as_ref().filter(|p| !p.reply_tx.is_closed());
+    let waiting_idx = pending.and_then(|p| state.items.iter().rposition(|item| {
+        matches!(item, TranscriptItem::ToolCall { name, status, .. }
+            if name == &p.tool_name && status == "running")
+    }));
+    let exploration = |item: &TranscriptItem| matches!(item, TranscriptItem::ToolCall {
+        name, status, is_error: false, diff: None, ..
+    } if status == "completed" && matches!(name.as_str(), "read" | "grep" | "find" | "ls"));
     for (item_idx, item) in state.items.iter().enumerate() {
+        if item_idx < grouped_until { continue; }
         // Breathing room between turns; the transcript is a timeline, not a log dump.
         let tool = matches!(item, TranscriptItem::ToolCall { .. });
         let prev = tool && item_idx > 0 && matches!(state.items.get(item_idx - 1), Some(TranscriptItem::ToolCall { .. }));
         let next = tool && matches!(state.items.get(item_idx + 1), Some(TranscriptItem::ToolCall { .. }));
         // A new neighbour changes the branch glyph even for a cached row.
-        let base_flags = base_flags | ((prev as u8) << 4) | ((next as u8) << 5)
+        let waiting = Some(item_idx) == waiting_idx;
+        let base_flags = base_flags | ((waiting as u8) << 7) | ((prev as u8) << 4) | ((next as u8) << 5)
             | (((tool && state.tools_expanded) as u8) << 6);
         if item_idx > 0 && !prev {
             segments.push(Arc::clone(&blank_sep));
             total_transcript_lines += 1;
+        }
+        if !state.tools_expanded && exploration(item) {
+            let group = state.items.iter().skip(item_idx).take_while(|i| exploration(i));
+            let mut reads = 0;
+            let mut searches = 0;
+            for entry in group {
+                if matches!(entry, TranscriptItem::ToolCall { name, .. } if name == "read") {
+                    reads += 1;
+                } else {
+                    searches += 1;
+                }
+            }
+            grouped_until = item_idx + reads + searches;
+            if reads + searches >= 3 {
+                let mut counts = Vec::new();
+                if reads > 0 {
+                    counts.push(format!("{reads} read{}", if reads == 1 { "" } else { "s" }));
+                }
+                if searches > 0 {
+                    counts.push(format!("{searches} search{}", if searches == 1 { "" } else { "es" }));
+                }
+                let branch = if grouped_until < state.items.len() && matches!(state.items[grouped_until], TranscriptItem::ToolCall { .. }) {
+                    "├─ "
+                } else if prev { "└─ " } else { "" };
+                let line = format!("  {}{} {}  {}", theme.fg(&theme.dim, branch), theme.fg(&theme.success, "✓"),
+                    counts.join(" · "), theme.fg(&theme.dim, "Alt+O expand"));
+                segments.push(Arc::from([truncate_to_width(&line, transcript_width, "…", false)]));
+                total_transcript_lines += 1;
+                continue;
+            }
+            grouped_until = item_idx + 1;
         }
         let is_current_item = state.is_busy && item_idx + 1 == state.items.len();
         let item_rev = state.items.revision_of(item_idx);
@@ -557,10 +610,12 @@ pub(super) fn render_transcript_segments(
                 diff,
                 duration_ms,
             } => {
+                let status = if waiting { "awaiting approval" } else { status.as_str() };
                 let clean_name = mehh_tui::sanitize_terminal_text_cow(name, false);
                 let clean_status = mehh_tui::sanitize_terminal_text_cow(status, false);
                 let clean_args = mehh_tui::sanitize_terminal_text_cow(args_summary, false);
-                let sym = status_icon(status, *is_error, state.loader.frame, theme);
+                let sym = if waiting { theme.fg(&theme.warning, "◌") }
+                    else { status_icon(status, *is_error, state.loader.frame, theme) };
                 let summary_part = if !clean_args.is_empty() {
                     format!(" {}", theme.fg(&theme.accent, &clean_args))
                 } else {

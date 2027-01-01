@@ -1053,7 +1053,7 @@ fn update_autocomplete_core(
                     match item.id.as_str() {
                         "/model" | "/thinking" | "/workflow" | "/connect" => "Model",
                         "/settings" | "/theme" | "/mode" => "Setup",
-                        "/jobs" | "/queue" | "/undo" => "Work",
+                        "/jobs" | "/queue" | "/undo" | "/diff" | "/inspect" => "Work",
                         _ => "Session",
                     }
                 };

@@ -7,10 +7,26 @@ use crate::jobs::active_job_rows;
 pub(crate) const RAIL_WIDTH: usize = 28;
 pub(super) const RAIL_MIN_TERMINAL_WIDTH: usize = 120;
 
-pub(super) fn is_rail_visible(state: &InteractiveState, editor: &Editor, width: usize) -> bool {
+pub(super) fn is_rail_visible(
+    state: &InteractiveState,
+    editor: &Editor,
+    session: &AgentSession,
+    width: usize,
+) -> bool {
     width >= RAIL_MIN_TERMINAL_WIDTH
         && state.side_rail_visible
-        && !mehhcat::show_welcome(state, editor)
+        && (!state.items.is_empty() || state.is_busy)
+        && editor.autocomplete.is_none()
+        && (state.rail_pinned
+            || width >= 140
+            || state.turn_edits != (0, 0)
+            || state
+                .items
+                .iter()
+                .rev()
+                .take_while(|i| !matches!(i, TranscriptItem::User(_)))
+                .any(inspector::changed)
+            || !active_job_rows(state, session).is_empty())
         && !(state.selector.is_some() || state.has_tool_approval())
 }
 
@@ -298,6 +314,7 @@ fn split_diff_file_sections(
 }
 
 struct ChangedEntry {
+    item: usize,
     key: String,
     base: String,
     extra_files: usize,
@@ -325,11 +342,11 @@ fn collect_changed_files_in(
     state: &InteractiveState,
     cwd: Option<&std::path::Path>,
     max_files: usize,
-) -> Vec<(String, usize, usize)> {
+) -> Vec<(String, usize, usize, usize)> {
     let mut idx_by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut entries: Vec<ChangedEntry> = Vec::new();
     let start = state.turn_start_idx.unwrap_or(0).min(state.items.len());
-    for item in state.items.iter().skip(start).rev() {
+    for (idx, item) in state.items.iter().enumerate().skip(start).rev() {
         if state.turn_start_idx.is_none() && matches!(item, TranscriptItem::User(_)) {
             break;
         }
@@ -337,12 +354,16 @@ fn collect_changed_files_in(
             name,
             args_summary,
             is_error: false,
-            diff: Some(diff_str),
+            diff,
             ..
         } = item
         else {
             continue;
         };
+        if !inspector::changed(item) {
+            continue;
+        }
+        let diff_str = diff.as_deref().unwrap_or_default();
         let Some((key, base, extra_files)) = normalize_changed_file(name, args_summary, cwd) else {
             continue;
         };
@@ -368,6 +389,7 @@ fn collect_changed_files_in(
                             &mut idx_by_key,
                             max_files,
                             ChangedEntry {
+                                item: idx,
                                 key: sec_key,
                                 base: sec_base,
                                 extra_files: 0,
@@ -386,6 +408,7 @@ fn collect_changed_files_in(
             &mut idx_by_key,
             max_files,
             ChangedEntry {
+                item: idx,
                 key,
                 base,
                 extra_files,
@@ -412,7 +435,7 @@ fn collect_changed_files_in(
             if entry.extra_files > 0 {
                 clean.push_str(&format!(" (+{})", entry.extra_files));
             }
-            (clean, entry.add, entry.del)
+            (clean, entry.add, entry.del, entry.item)
         })
         .collect()
 }
@@ -422,7 +445,7 @@ pub(crate) fn collect_changed_files(
     state: &InteractiveState,
     max_files: usize,
 ) -> Vec<(String, usize, usize)> {
-    collect_changed_files_in(state, None, max_files)
+    collect_changed_files_in(state, None, max_files).into_iter().map(|(name, a, d, _)| (name, a, d)).collect()
 }
 
 pub(crate) fn render_side_rail(
@@ -436,21 +459,12 @@ pub(crate) fn render_side_rail(
     let reset = theme.reset();
 
     // 1. SESSION (always shown)
-    let model = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
     let workflow = format!("{:?}", session.workflow()).to_ascii_lowercase();
     let mut session_rows = Vec::new();
-    session_rows.push(rail_section_title("SESSION", None, theme, bg));
+    session_rows.push(rail_section_title("SESSION", Some(("Info", &theme.accent, ClickAction::Inspect(InspectorTab::Info, None))), theme, bg));
     session_rows.push(rail_line(
-        format!(
-            " {}",
-            theme.fg(
-                &theme.text,
-                &truncate_to_width(&model, RAIL_WIDTH.saturating_sub(2), "…", false)
-            )
-        ),
-        RAIL_WIDTH,
-        bg,
-        reset,
+        theme.fg(&theme.text, &format!(" {}", mehh_tui::sanitize_terminal_text(&compact_path(&session.cwd, 26), false))),
+        RAIL_WIDTH, bg, reset,
     ));
     let mut meta_parts = vec![theme.fg(&theme.accent, &workflow)];
     if let Some(branch) = &state.branch_label {
@@ -497,9 +511,9 @@ pub(crate) fn render_side_rail(
     context_rows.push(rail_section_title("CONTEXT", None, theme, bg));
     context_rows.push(rail_line(
         format!(
-            " {}  {}",
-            ctx_bar(metrics.ctx_pct, theme),
-            theme.fg(ctx_color, &format!("{}%", metrics.ctx_pct))
+            " {} / {} tokens",
+            theme.fg(ctx_color, &compact_count(metrics.ctx_tokens)),
+            compact_count(session.active_context_window())
         ),
         RAIL_WIDTH,
         bg,
@@ -562,13 +576,14 @@ pub(crate) fn render_side_rail(
         theme,
         bg,
     ));
-    if active.is_empty() {
+    let idle = active.is_empty();
+    if idle {
         activity_rows.push(rail_line(
-            format!(" {}", theme.fg(&theme.dim, "Idle")),
+            format!(" {}", theme.fg(&theme.accent, "Agents  ›")),
             RAIL_WIDTH,
             bg,
             reset,
-        ));
+        ).with_action(0, RAIL_WIDTH, ClickAction::Inspect(InspectorTab::Agents, None)));
     } else {
         for job in active.iter().take(4) {
             let icon = status_icon(&job.status, false, state.loader.frame, theme);
@@ -589,7 +604,7 @@ pub(crate) fn render_side_rail(
             left.push_clickable(
                 &theme.text,
                 &truncate_to_width(&clean_title, title_budget, "…", false),
-                ClickAction::OpenJobs,
+                ClickAction::JobDetail(job.key.id.clone()),
             );
             let built = left_right_rendered(left, right, RAIL_WIDTH);
             activity_rows.push(RenderedLine {
@@ -614,7 +629,7 @@ pub(crate) fn render_side_rail(
         }
     }
 
-    // 4. CHANGED (omitted first when vertical space is tight)
+    // 4. CHANGED links to the most recent recorded operation on each path.
     let files = collect_changed_files_in(state, Some(&session.cwd), 5);
     let (add_total, del_total) = state.turn_edits;
     let mut changed_rows = Vec::new();
@@ -625,12 +640,16 @@ pub(crate) fn render_side_rail(
         } else {
             "CHANGED".to_string()
         };
-        changed_rows.push(rail_section_title(&summary_title, None, theme, bg));
-        for (name, add, del) in files {
+        changed_rows.push(rail_section_title(&summary_title, Some(("Files", &theme.accent, ClickAction::Inspect(InspectorTab::Files, None))), theme, bg));
+        for (name, add, del, idx) in files {
             let mut right = SpanLineBuilder::new();
-            right.push_styled(&theme.tool_success, &format!("+{add}"));
-            right.push_plain(" ");
-            right.push_styled(&theme.tool_error, &format!("−{del} "));
+            if add + del == 0 {
+                right.push_styled(&theme.dim, "view › ");
+            } else {
+                right.push_styled(&theme.tool_success, &format!("+{add}"));
+                right.push_plain(" ");
+                right.push_styled(&theme.tool_error, &format!("−{del} "));
+            }
             let name_budget = RAIL_WIDTH.saturating_sub(1 + right.col);
             let mut left = SpanLineBuilder::new();
             left.push_plain(" ");
@@ -639,23 +658,32 @@ pub(crate) fn render_side_rail(
                 &truncate_to_width(&name, name_budget, "…", false),
             );
             let built = left_right_rendered(left, right, RAIL_WIDTH);
-            changed_rows.push(RenderedLine {
-                text: paint_rail_row(&built.text, RAIL_WIDTH, bg, reset),
-                regions: built.regions,
-            });
+            changed_rows.push(RenderedLine::plain(paint_rail_row(&built.text, RAIL_WIDTH, bg, reset))
+                .with_action(0, RAIL_WIDTH, ClickAction::Inspect(InspectorTab::Diff, Some(idx))));
         }
     }
 
     let mut rows = Vec::with_capacity(content_height);
-    for (idx, section) in [session_rows, context_rows, activity_rows, changed_rows]
+    // When space is tight, actual work wins over idle controls and usage.
+    let sections = if !changed_rows.is_empty() &&
+        content_height < session_rows.len() + context_rows.len() + activity_rows.len() + changed_rows.len() {
+        if idle {
+            [session_rows, changed_rows, context_rows, activity_rows]
+        } else {
+            [session_rows, activity_rows, changed_rows, context_rows]
+        }
+    } else {
+        [session_rows, context_rows, activity_rows, changed_rows]
+    };
+    for (idx, section) in sections
         .into_iter()
         .enumerate()
     {
         let remaining = content_height.saturating_sub(rows.len());
         if section.len() <= remaining {
             rows.extend(section);
-        } else if idx == 2 && remaining >= 2 {
-            // ACTIVITY: keep header + at least 1 row instead of dropping the whole section.
+        } else if idx > 0 && remaining >= 2 {
+            // Keep the section title and at least one row.
             if remaining >= 3 {
                 rows.extend(section.into_iter().take(remaining));
             } else {

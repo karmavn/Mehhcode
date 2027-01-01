@@ -234,9 +234,10 @@ pub enum TuiAction {
     OpenJobs,
     ToggleToolOutput,
     ToggleSideRail,
+    OpenInspector,
 }
 
-const ALL_TUI_ACTIONS: [TuiAction; 33] = [
+const ALL_TUI_ACTIONS: [TuiAction; 34] = [
     TuiAction::CursorLeft,
     TuiAction::CursorRight,
     TuiAction::CursorUp,
@@ -270,9 +271,10 @@ const ALL_TUI_ACTIONS: [TuiAction; 33] = [
     TuiAction::OpenJobs,
     TuiAction::ToggleToolOutput,
     TuiAction::ToggleSideRail,
+    TuiAction::OpenInspector,
 ];
 
-const _: () = assert!((TuiAction::ToggleSideRail as u32) < 64);
+const _: () = assert!((TuiAction::OpenInspector as u32) < 64);
 
 impl TuiAction {
     #[inline]
@@ -397,6 +399,7 @@ impl KeybindingsInner {
         set(TuiAction::CycleModel, vec!["alt+m".into()]);
         set(TuiAction::OpenJobs, vec!["alt+j".into()]);
         set(TuiAction::ToggleToolOutput, vec!["alt+o".into()]);
+        set(TuiAction::OpenInspector, vec!["alt+i".into()]);
         set(TuiAction::ToggleSideRail, vec!["alt+l".into()]);
 
         let compiled = std::array::from_fn(|idx| {

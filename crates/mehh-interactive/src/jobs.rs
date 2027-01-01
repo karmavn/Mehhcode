@@ -10,7 +10,7 @@ pub(crate) struct TurnStamp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct JobKey {
     generation: u64,
-    id: String,
+    pub(crate) id: String,
 }
 
 impl JobKey {

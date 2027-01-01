@@ -338,7 +338,9 @@ mod tests {
         }"##;
         std::fs::write(&test_theme_path.0, json_content).unwrap();
 
-        let loaded = Theme::load(Some(test_theme_path.0.to_str().unwrap()));
+        // Check parsed colors independently of terminal capabilities.
+        let path = test_theme_path.0.to_str().unwrap();
+        let loaded = Theme::try_load(path).unwrap();
         assert_eq!(loaded.name, "neon");
         assert_eq!(loaded.accent, "\x1b[38;2;0;255;136m");
         assert_eq!(loaded.border, "\x1b[35m");
@@ -347,11 +349,19 @@ mod tests {
         // Non-specified fields fall back to dark defaults
         assert_eq!(loaded.success, Theme::dark().success);
 
+        let terminal = |theme: Theme| {
+            if ColorProfile::from_env() == ColorProfile::None {
+                theme.with_color_profile(ColorProfile::None)
+            } else {
+                theme
+            }
+        };
+        assert_eq!(Theme::load(Some(path)), terminal(loaded));
         drop(test_theme_path);
 
         // Fallbacks for missing files or None
-        assert_eq!(Theme::load(None), Theme::dark());
-        assert_eq!(Theme::load(Some("non_existent_theme_98765")), Theme::dark());
+        assert_eq!(Theme::load(None), terminal(Theme::dark()));
+        assert_eq!(Theme::load(Some("non_existent_theme_98765")), terminal(Theme::dark()));
     }
 
     #[test]

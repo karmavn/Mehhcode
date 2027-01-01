@@ -74,7 +74,12 @@ pub(crate) fn dispatch_ui_toggle_hotkey(
     state: &mut InteractiveState,
     session: &AgentSession,
 ) -> bool {
-    if keybindings.matches(key_str, TuiAction::ToggleToolOutput) {
+    if keybindings.matches(key_str, TuiAction::OpenInspector) {
+        if !state.has_tool_approval() && state.selector.is_none() {
+            state.inspector.open(InspectorTab::Agents, None);
+        }
+        true
+    } else if keybindings.matches(key_str, TuiAction::ToggleToolOutput) {
         state.tools_expanded = !state.tools_expanded;
         true
     } else if keybindings.matches(key_str, TuiAction::ToggleThinking) {
@@ -84,7 +89,7 @@ pub(crate) fn dispatch_ui_toggle_hotkey(
         crate::jobs::open(state, session);
         true
     } else if keybindings.matches(key_str, TuiAction::ToggleSideRail) {
-        state.side_rail_visible = !state.side_rail_visible;
+        state.toggle_rail();
         true
     } else {
         false
@@ -192,6 +197,16 @@ pub(crate) async fn handle_busy_submit_or_notice(
     state: &mut InteractiveState,
 ) -> BusySubmitOutcome {
     let pasted = std::mem::take(&mut state.jobs.pasted);
+    if !force_follow_up && (matches_slash_command(trimmed, "/diff")
+        || matches_slash_command(trimmed, "/inspect"))
+    {
+        if pasted || state.has_tool_approval() || state.selector.is_some() {
+            state.jobs.pasted = pasted;
+            return BusySubmitOutcome::Rejected;
+        }
+        crate::commands::inspect_command(trimmed, state);
+        return BusySubmitOutcome::Local;
+    }
     if !force_follow_up && matches_slash_command(trimmed, "/queue") {
         if pasted {
             state.jobs.pasted = true;
@@ -1586,6 +1601,21 @@ async fn run_interactive_mode_inner(
                                 continue 'outer;
                             }
 
+                            if state.inspector.tab.is_some() && !state.has_tool_approval() {
+                                if keybindings.matches(&key_str, TuiAction::OpenJobs) {
+                                    state.inspector.close();
+                                    crate::jobs::open(&mut state, session);
+                                } else if keybindings.matches(&key_str, TuiAction::OpenInspector) {
+                                    state.inspector.close();
+                                } else {
+                                    state.inspector.handle_key(&key_str, &state.items);
+                                }
+                                render_and_mark_approval(
+                                    &mut state, &mut editor, &mut last_editor_theme_gen,
+                                    session, &mut terminal, &mut renderer,
+                                );
+                                continue 'outer;
+                            }
                             if matches!(key_str.as_str(), "ctrl+v" | "alt+v") {
                                 match mehh_coding_agent::clipboard::read_from_clipboard_async().await {
                                     Ok(content) => {

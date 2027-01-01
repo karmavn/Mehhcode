@@ -6180,6 +6180,8 @@ async fn phase3_render_and_markdown_regressions() {
     let dir = temp_dir("phase3_render_md_reg");
     let session = make_test_session_in(dir.clone());
     let mut state = make_test_state();
+    // Exercise SGR resets even when the test runner exports NO_COLOR.
+    state.set_theme(Theme::dark());
     let editor = Editor::new().with_prefix("> ");
 
     // 1. ToolApproval preview truncation preserves accurate "… (+N more lines)" indicator.
