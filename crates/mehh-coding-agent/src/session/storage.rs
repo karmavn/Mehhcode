@@ -230,7 +230,7 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
                     parent_map.insert(entry.id.clone(), entry.parent_id.clone());
                     match &entry.kind {
                         SessionEntryKind::Message { message: Message::Assistant(a) } => {
-                            recorded_usd += a.usage.cost.total.max(0.0);
+                            mehh_ai::add_finite_cost(&mut recorded_usd, a.usage.cost.total);
                         }
                         SessionEntryKind::SessionInfo { name } => {
                             let clean_name = super::clean_session_name(name.as_deref());
@@ -301,7 +301,7 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
                                     id_owned.clone(),
                                     fast.parent_id.map(|p| p.into_owned()),
                                 );
-                                if kind == "message" && trimmed.contains("\"cost\"") {
+                                if kind == "message" && line_may_have_cost_key(trimmed) {
                                     // Skip message content, including any large tool payloads.
                                     #[derive(serde::Deserialize)]
                                     struct Row { message: Report }
@@ -313,7 +313,10 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
                                     struct Cost { total: f64 }
                                     if let Ok(row) = serde_json::from_str::<Row>(trimmed) {
                                         if row.message.role == "assistant" {
-                                            recorded_usd += row.message.usage.cost.total.max(0.0);
+                                            mehh_ai::add_finite_cost(
+                                                &mut recorded_usd,
+                                                row.message.usage.cost.total,
+                                            );
                                         }
                                     }
                                 }
@@ -351,7 +354,9 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
         if let Some(h) = header {
             summaries.push(SessionSummary {
                 assistant_cost_micros: (recorded_usd.is_finite() && recorded_usd > 0.0)
-                    .then(|| (recorded_usd * 1_000_000.0).round() as u64),
+                    .then(|| recorded_usd * 1_000_000.0)
+                    .filter(|micros| micros.is_finite() && micros.round() < u64::MAX as f64)
+                    .map(|micros| micros.round() as u64),
                 path,
                 id: h.id,
                 timestamp: h.timestamp,
@@ -580,9 +585,19 @@ fn is_well_formed_json_object_line(line: &str) -> bool {
     closed_top && stack.is_empty() && !in_str && !escaped
 }
 
+fn line_may_have_cost_key(trimmed: &str) -> bool {
+    trimmed.contains("\"cost\"")
+        || trimmed.contains("\\u0063")
+        || trimmed.contains("\\u006f")
+        || trimmed.contains("\\u006F")
+        || trimmed.contains("\\u0073")
+        || trimmed.contains("\\u0074")
+}
+
 /// Extracts `(id, parentId)` from the bounded leading JSON prefix of large (>4 KiB)
-/// session lines when `"id"`, `"parentId"`, and `"type"` appear unescaped before byte 512
-/// and `"type" != "session_info"`. Returns `None` to fall back to `FastSessionLine`.
+/// session lines when `"id"`, `"parentId"`, and `"type"` appear unescaped before byte 512,
+/// `"type" != "session_info"`, and `"type" == "message"` lines do not contain `"cost"`.
+/// Returns `None` to fall back to `FastSessionLine`.
 pub(super) fn parse_fast_session_prefix(trimmed: &str) -> Option<(&str, Option<&str>)> {
     if trimmed.len() <= 4096 || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return None;
@@ -638,7 +653,7 @@ pub(super) fn parse_fast_session_prefix(trimmed: &str) -> Option<(&str, Option<&
                     return None;
                 }
                 let val = parse_unescaped_json_str(prefix, bytes, &mut pos)?;
-                if val == "session_info" {
+                if val == "session_info" || (val == "message" && line_may_have_cost_key(trimmed)) {
                     return None;
                 }
                 kind = Some(val);
@@ -1611,5 +1626,176 @@ impl SessionManager {
         let (manager, pending_write) = self.prepare_derived_session(None, None)?;
         Self::write_pending_child_async(pending_write, "cloned", "clone").await?;
         Ok(manager)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_sessions_counts_large_assistant_cost_and_guards_non_finite_cost() {
+        let dir = crate::TempTestDir::new("list_large_and_inf_cost");
+        let sess_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let header = SessionHeader {
+            kind: "session".to_string(),
+            version: 3,
+            id: "sess-cost-large".to_string(),
+            timestamp: "2026-12-01T00:00:00.000Z".to_string(),
+            cwd: "ws".to_string(),
+            parent_session: None,
+        };
+        let u1 = SessionEntry {
+            id: "u1".to_string(),
+            parent_id: None,
+            timestamp: "2026-12-01T00:00:01.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::User(mehh_ai::UserMessage {
+                    content: mehh_ai::UserContent::Text("hello".to_string()),
+                    timestamp: 1,
+                }),
+            },
+        };
+        let mut big_msg = mehh_ai::faux_assistant_message("x".repeat(5000));
+        big_msg.usage.cost.total = 0.0025;
+        let a_big = SessionEntry {
+            id: "a_big".to_string(),
+            parent_id: Some("u1".to_string()),
+            timestamp: "2026-12-01T00:00:02.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::Assistant(big_msg),
+            },
+        };
+        let a_big_line = serde_json::to_string(&a_big).unwrap();
+        assert!(a_big_line.len() > 4096);
+        assert!(parse_fast_session_prefix(&a_big_line).is_none());
+
+        let mut small_msg = mehh_ai::faux_assistant_message("ok");
+        small_msg.usage.cost.total = 0.005;
+        let a_small = SessionEntry {
+            id: "a_small".to_string(),
+            parent_id: Some("a_big".to_string()),
+            timestamp: "2026-12-01T00:00:03.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::Assistant(small_msg),
+            },
+        };
+        std::fs::write(
+            sess_dir.join("large_cost.jsonl"),
+            [
+                serde_json::to_string(&header).unwrap(),
+                serde_json::to_string(&u1).unwrap(),
+                a_big_line,
+                serde_json::to_string(&a_small).unwrap(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // Valid JSON with huge finite cost (`1e308`) must stay finite in `add_finite_cost`
+        // and yield `None` instead of overflowing `(usd * 1e6).round() as u64` to `u64::MAX`.
+        let huge_dir = dir.path().join("sessions_huge");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        let mut huge_header = header.clone();
+        huge_header.id = "sess-cost-huge".to_string();
+        let huge_line = format!(
+            r#"{{"id":"a_huge","parentId":"u1","timestamp":"2026-12-01T00:00:04.000Z","type":"message","message":{{"role":"assistant","content":[],"api":"faux","provider":"faux","model":"faux","usage":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":1e308}}}},"stopReason":"stop","timestamp":4,"pad":"{}"}}}}"#,
+            "z".repeat(4500)
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&huge_line).is_ok());
+        assert!(parse_fast_session_prefix(&huge_line).is_none());
+        std::fs::write(
+            huge_dir.join("huge_cost.jsonl"),
+            [
+                serde_json::to_string(&huge_header).unwrap(),
+                serde_json::to_string(&u1).unwrap(),
+                serde_json::to_string(&a_small).unwrap(),
+                huge_line,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // Escaped JSON key `"\u0063ost"` must bypass the fast path and still be summed.
+        let escaped_dir = dir.path().join("sessions_escaped");
+        std::fs::create_dir_all(&escaped_dir).unwrap();
+        let mut escaped_header = header.clone();
+        escaped_header.id = "sess-cost-escaped".to_string();
+        let escaped_line = format!(
+            r#"{{"id":"a_esc","parentId":"u1","timestamp":"2026-12-01T00:00:05.000Z","type":"message","message":{{"role":"assistant","content":[],"api":"faux","provider":"faux","model":"faux","usage":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"\u0063ost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.0025}}}},"stopReason":"stop","timestamp":5,"pad":"{}"}}}}"#,
+            "e".repeat(4500)
+        );
+        assert!(parse_fast_session_prefix(&escaped_line).is_none());
+        std::fs::write(
+            escaped_dir.join("escaped_cost.jsonl"),
+            [
+                serde_json::to_string(&escaped_header).unwrap(),
+                serde_json::to_string(&u1).unwrap(),
+                escaped_line,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // Two finite f64::MAX entries stay finite in add_finite_cost, and overflow in u64 micros returns None.
+        let max_dir = dir.path().join("sessions_max");
+        std::fs::create_dir_all(&max_dir).unwrap();
+        let mut max_header = header.clone();
+        max_header.id = "sess-cost-max".to_string();
+        let mut m1 = mehh_ai::faux_assistant_message("m1".repeat(2500));
+        m1.usage.cost.total = f64::MAX;
+        let a_max1 = SessionEntry {
+            id: "a_max1".to_string(),
+            parent_id: Some("u1".to_string()),
+            timestamp: "2026-12-01T00:00:02.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::Assistant(m1),
+            },
+        };
+        let mut m2 = mehh_ai::faux_assistant_message("m2");
+        m2.usage.cost.total = f64::MAX;
+        let a_max2 = SessionEntry {
+            id: "a_max2".to_string(),
+            parent_id: Some("a_max1".to_string()),
+            timestamp: "2026-12-01T00:00:03.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::Assistant(m2),
+            },
+        };
+        std::fs::write(
+            max_dir.join("max_cost.jsonl"),
+            [
+                serde_json::to_string(&max_header).unwrap(),
+                serde_json::to_string(&u1).unwrap(),
+                serde_json::to_string(&a_max1).unwrap(),
+                serde_json::to_string(&a_max2).unwrap(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let listed = list_sessions_in_dir(&sess_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].assistant_cost_micros, Some(7500));
+
+        let listed_huge = list_sessions_in_dir(&huge_dir).unwrap();
+        assert_eq!(listed_huge.len(), 1);
+        assert_eq!(
+            listed_huge[0].assistant_cost_micros, None,
+            "1e308 USD overflows u64 micros and must return None rather than u64::MAX"
+        );
+
+        let listed_escaped = list_sessions_in_dir(&escaped_dir).unwrap();
+        assert_eq!(listed_escaped.len(), 1);
+        assert_eq!(listed_escaped[0].assistant_cost_micros, Some(2500));
+
+        let listed_max = list_sessions_in_dir(&max_dir).unwrap();
+        assert_eq!(listed_max.len(), 1);
+        assert_eq!(
+            listed_max[0].assistant_cost_micros, None,
+            "f64::MAX USD overflows u64 micros and must return None rather than u64::MAX"
+        );
     }
 }

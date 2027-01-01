@@ -68,7 +68,8 @@ pub(super) fn welcome(
     let wide = width >= 80 && !picker_open;
     let margin = 2 + width.saturating_sub(96) / 2;
     let body_width = width - margin;
-    let details_width = body_width - margin - 17 - if wide { 30 } else { 0 };
+    let card_width = body_width - margin;
+    let details_width = card_width - 17 - if wide { 30 } else { 0 };
     let path = compact_path(&session.cwd, details_width);
     let path = mehh_tui::sanitize_terminal_text_cow(&path, false);
     let model = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
@@ -89,9 +90,12 @@ pub(super) fn welcome(
     for _ in 0..top {
         rows.push(RenderedLine::plain(String::new()));
     }
+    let lead = " ".repeat(margin);
     for (i, pixels) in CAT.iter().enumerate() {
         let mut left = SpanLineBuilder::new();
-        left.push_plain(&" ".repeat(margin));
+        if !wide {
+            left.push_plain(&lead);
+        }
         match (state.cat_frame, i) {
             (3, 0) => left.push_styled(&theme.accent, "▄█         ▄▄"),
             (1 | 5 | 7, 3) => left.push_styled(&theme.accent, "██▄▄███▄▄████"),
@@ -147,8 +151,18 @@ pub(super) fn welcome(
                     &format!("{:padding$}{hint}", "", padding = 11 - command.len()),
                 );
             }
-            right.push_plain(&" ".repeat(27 - right.col));
-            rows.push(left_right_rendered(left, right, body_width));
+            right.push_plain(&" ".repeat(27usize.saturating_sub(right.col)));
+            let mut built = left_right_rendered(left, right, card_width);
+            let bg = surface_bg(theme);
+            if !bg.is_empty() {
+                built.text = paint_surface_row(&built.text, card_width, bg, theme.reset());
+            }
+            built.text = format!("{lead}{}", built.text);
+            for (s, e, _) in &mut built.regions {
+                *s += margin;
+                *e += margin;
+            }
+            rows.push(built);
         } else {
             rows.push(left.finish(body_width));
         }

@@ -256,13 +256,13 @@ fn build_system_prompt_with_context_slice(
             );
         }
     }
-        if code_guidance {
-            if ["analyze", "grep", "read"].iter().all(|t| tool_names.contains(t)) {
-                rules.push("For multi-file changes locate definitions, grep callers and tests, read each relevant site and list scope and acceptance checks");
-            }
-            rules.push("When debugging, start with the smallest failing case and record rejected hypotheses");
+    if code_guidance {
+        if ["analyze", "grep", "read"].iter().all(|t| tool_names.contains(t)) {
+            rules.push("For multi-file changes locate definitions, grep callers and tests, read each relevant site and list scope and acceptance checks");
         }
-        match (has_web_search, has_web_fetch, has_web_research) {
+        rules.push("When debugging, start with the smallest failing case and record rejected hypotheses");
+    }
+    match (has_web_search, has_web_fetch, has_web_research) {
         (true, true, true) => rules.push(
             "You have live internet access via web_search, web_fetch, and web_research. Do not claim you lack internet access; use web_search for quick external queries, web_fetch for URLs, and web_research when several sources must be compared or verified.",
         ),

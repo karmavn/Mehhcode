@@ -172,8 +172,14 @@ async fn workflow_inspection_redacts_settings_and_ledger_cost_shown_once_in_tui(
     assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(text)
         if text.contains("Worker") && text.contains("512 tokens") && text.contains("12s") && text.contains('\n') && text.lines().count() >= 3)));
     let frame = render_interactive_frame(&state, &Editor::new(), &session, 120, 24);
-    let footer_plain = mehh_tui::strip_ansi(&frame[23]);
-    assert!(footer_plain.contains("cost unknown") && !footer_plain.contains("$0.0000"), "{footer_plain}");
+    let full_plain = mehh_tui::strip_ansi(&frame.join("\n"));
+    assert!(full_plain.contains("cost unknown") && !full_plain.contains("$0.0000"), "{full_plain}");
+    // With Side Rail hidden, cost falls back to the footer row.
+    state.side_rail_visible = false;
+    let frame_no_rail = render_interactive_frame(&state, &Editor::new(), &session, 120, 24);
+    let footer_no_rail = mehh_tui::strip_ansi(&frame_no_rail[23]);
+    assert!(footer_no_rail.contains("cost unknown") && !footer_no_rail.contains("$0.0000"), "{footer_no_rail}");
+    state.side_rail_visible = true;
     let mut lines = 0;
     for item in &state.items {
         if let TranscriptItem::System(text) = item {
@@ -188,7 +194,11 @@ async fn workflow_inspection_redacts_settings_and_ledger_cost_shown_once_in_tui(
     session.finish_session_switch().await;
     assert_eq!(session.cost_snapshot().unwrap(), Default::default());
     let frame_after = render_interactive_frame(&state, &Editor::new(), &session, 120, 24);
-    let footer_after = mehh_tui::strip_ansi(&frame_after[23]);
+    let full_after = mehh_tui::strip_ansi(&frame_after.join("\n"));
+    assert!(full_after.contains("$0.0000"), "{full_after}");
+    state.side_rail_visible = false;
+    let frame_after_no_rail = render_interactive_frame(&state, &Editor::new(), &session, 120, 24);
+    let footer_after = mehh_tui::strip_ansi(&frame_after_no_rail[23]);
     assert!(footer_after.contains("$0.0000"), "{footer_after}");
 }
 
@@ -356,7 +366,9 @@ async fn jobs_pasted_sticky_clear_notice_usage_and_case_insensitive() {
     );
     assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Pasted /queue is ignored"))));
 
-    // Unexpected args print Usage: /jobs both busy and idle; idle paste clears sticky flag with notice.
+    // Clearing pasted state restores normal /jobs handling; unexpected args print Usage: /jobs
+    // both busy and idle; idle paste clears sticky flag with notice.
+    state.jobs.pasted = false;
     assert_eq!(
         handle_busy_submit_or_notice("/jobs extra", false, true, false, &session, &mut state).await,
         BusySubmitOutcome::Local
@@ -369,6 +381,199 @@ async fn jobs_pasted_sticky_clear_notice_usage_and_case_insensitive() {
     assert_eq!(handle_slash_command("/jobs", &mut session, &mut state, None).await, SlashCommandOutcome::Handled);
     assert!(!state.jobs.pasted);
     assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Pasted /jobs is ignored"))));
+}
+
+#[tokio::test]
+async fn pasted_jobs_and_queue_stay_sticky_across_rejected_resubmit() {
+    use crate::events::{BusySubmitOutcome, handle_busy_submit_or_notice, handle_interactive_paste, sync_jobs_pasted};
+    let session = make_test_session();
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+
+    for (cmd, needle) in [("/jobs", "Pasted /jobs is ignored"), ("/queue", "Pasted /queue is ignored")] {
+        state.clear_items();
+        editor.clear();
+        sync_jobs_pasted(&mut state, &editor);
+        assert!(handle_interactive_paste(cmd, &session, &mut state, &mut editor));
+        assert!(state.jobs.pasted);
+
+        assert_eq!(
+            handle_busy_submit_or_notice(cmd, false, true, false, &session, &mut state).await,
+            BusySubmitOutcome::Rejected
+        );
+        assert!(state.jobs.pasted, "{cmd} must stay marked pasted after rejection");
+        // Simulate events/mod.rs restoring submitted text on BusySubmitOutcome::Rejected and pressing Enter again.
+        editor.set_text(cmd);
+        assert_eq!(
+            handle_busy_submit_or_notice(cmd, false, false, false, &session, &mut state).await,
+            BusySubmitOutcome::Rejected
+        );
+        assert!(state.jobs.pasted, "{cmd} second Enter must still be rejected as pasted");
+        let notices = state.items.iter().filter(|item| {
+            matches!(item, TranscriptItem::System(t) if t.contains(needle))
+        }).count();
+        assert_eq!(notices, 2, "{cmd}: expected two rejection notices");
+
+        editor.clear();
+        sync_jobs_pasted(&mut state, &editor);
+        assert!(!state.jobs.pasted);
+    }
+
+    // Background-busy rejection preserves pasted flag across editor restore as well.
+    state.jobs.pasted = true;
+    assert_eq!(
+        handle_busy_submit_or_notice("hello", false, false, true, &session, &mut state).await,
+        BusySubmitOutcome::Rejected
+    );
+    assert!(state.jobs.pasted);
+
+    // Idle Alt+Enter (force_follow_up == true) preserves sticky pasted flag for /jobs and /queue.
+    for cmd in ["/jobs", "/queue"] {
+        state.clear_items();
+        editor.clear();
+        sync_jobs_pasted(&mut state, &editor);
+        assert!(handle_interactive_paste(cmd, &session, &mut state, &mut editor));
+        assert!(state.jobs.pasted);
+        assert_eq!(
+            handle_busy_submit_or_notice(cmd, true, false, false, &session, &mut state).await,
+            BusySubmitOutcome::NotBusy
+        );
+        assert!(state.jobs.pasted, "{cmd} must stay marked pasted after idle Alt+Enter");
+    }
+}
+
+#[tokio::test]
+async fn denial_guidance_records_queue_preview_label() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".into(), args: serde_json::Map::new(),
+        reason: "test".into(), preview: None, reply_tx,
+    });
+    state.approval_first_rendered_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    let kb = Keybindings::default_bindings();
+    let long_guidance = format!("use read-only command {}", "x".repeat(80));
+    crate::events::handle_tool_approval_key("g", &kb, &mut session, &mut state).await;
+    for ch in long_guidance.chars() {
+        crate::events::handle_tool_approval_key(&ch.to_string(), &kb, &mut session, &mut state).await;
+    }
+    assert!(crate::events::handle_tool_approval_key("enter", &kb, &mut session, &mut state).await);
+    assert!(!reply_rx.await.unwrap());
+    let queued = crate::commands::queue_command(&session, None);
+    assert!(queued.contains("use read-only command") && queued.contains('…'), "{queued}");
+    assert_eq!(crate::events::format_modal_input_tail("Steer: ", "hello", 0), "");
+}
+
+#[tokio::test]
+async fn overflow_compacted_drops_stale_turn_stamp() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let stale_stamp = state.jobs.stamp;
+    state.jobs.advance_turn();
+    let items_before = state.items.len();
+    let entries_before = session.session().entries().len();
+    let api_key_before = session.api_key.clone();
+
+    let outcome = handle_agent_signal_async(
+        AgentSignal::OverflowCompacted(Box::new(crate::events::OverflowCompactedPayload {
+            stamp: stale_stamp,
+            original_messages: Vec::new(),
+            prep: Some(("entry-1".to_string(), 100)),
+            result: Ok("stale summary".to_string()),
+            cancelled: false,
+            prefix_persisted: false,
+            refreshed_api_key: Some(("faux".to_string(), Some("stale-key".to_string()))),
+            revoked_providers: Vec::new(),
+        })),
+        &mut session,
+        &mut state,
+        &agent_tx,
+    )
+    .await;
+    assert_eq!(outcome, SignalOutcome::Continuing);
+    assert_eq!(state.items.len(), items_before);
+    assert_eq!(session.session().entries().len(), entries_before);
+    assert_eq!(session.api_key, api_key_before);
+}
+
+#[tokio::test]
+async fn jobs_ineligible_shell_blocks_promote_and_shows_foreground_fallback() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let cwd = temp_dir("jobs_ineligible_promote");
+    let mut session = make_test_session_in(cwd.clone());
+    session.trusted = false;
+    let mut state = make_test_state();
+    let tools = mehh_tools::select_coding_tools_with_options(
+        cwd.clone(), Some(&["bash".into()]), &[], session.tool_runtime_options(),
+    ).unwrap();
+    let cmd = if cfg!(windows) {
+        "Write-Output 'ready'; [Console]::Out.Flush(); Start-Sleep -Seconds 20"
+    } else {
+        "echo ready; sleep 20"
+    };
+    let parent = tokio_util::sync::CancellationToken::new();
+    struct CleanupGuard {
+        dir: std::path::PathBuf,
+        cancel: tokio_util::sync::CancellationToken,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let _cleanup = CleanupGuard {
+        dir: cwd.clone(),
+        cancel: parent.clone(),
+    };
+    let run = tools[0].execute("call", serde_json::json!({"command":cmd}).as_object().unwrap().clone(),
+        parent, None);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("shell finished early: {result:?}"),
+        _ = async {
+            loop {
+                if !session.shell_jobs().active().is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+
+    // Active foreground shell not present in state.jobs.shells remains visible without leading middot.
+    jobs::open(&mut state, &session);
+    let fallback_item = state
+        .selector
+        .as_ref()
+        .unwrap()
+        .list
+        .items
+        .iter()
+        .find(|i| i.id.starts_with("shell/"))
+        .expect("foreground shell visible via fallback loop");
+    let fallback_desc = fallback_item.description.as_deref().unwrap_or("");
+    assert!(fallback_desc.starts_with("running · shell/"), "{fallback_desc}");
+    assert!(!fallback_desc.starts_with(" · "), "{fallback_desc}");
+
+    // Track shell and verify ineligible session disables can_promote, blocks 'b', and rejects forced 'y'.
+    apply_agent_event(&mut state, &AgentEvent::ToolExecutionStart {
+        tool_call_id: "call".into(), tool_name: "bash".into(), args: Default::default(),
+    });
+    jobs::refresh(&mut state, &session);
+    let row = jobs::job_rows(&state, &session).into_iter().next().expect("tracked shell row");
+    assert!(row.can_stop && !row.can_promote);
+    jobs::handle_key("b", &session, &mut state);
+    assert!(matches!(state.jobs.view, jobs::View::List));
+    state.jobs.view = jobs::View::Promote(row.key);
+    jobs::handle_key("y", &session, &mut state);
+    assert!(matches!(state.jobs.view, jobs::View::List));
+    assert!(state.items.iter().any(|item| matches!(item, TranscriptItem::System(t) if t.contains("Foreground only."))));
+    assert!(!session.shell_jobs().active()[0].background);
+
+    session.shell_jobs().cancel_all();
+    let _ = run.await;
+    drop(_cleanup);
 }
 
 #[tokio::test]
@@ -431,6 +636,7 @@ async fn overflow_retry_resends_expanded_file_blocks() {
 
     let outcome = handle_agent_signal_async(
         AgentSignal::OverflowCompacted(Box::new(crate::events::OverflowCompactedPayload {
+            stamp: state.jobs.stamp,
             original_messages: Vec::new(),
             prep: Some(("entry-1".to_string(), 100)),
             result: Ok("summary".to_string()),
@@ -942,6 +1148,7 @@ async fn mid_turn_overflow_failure_persists_only_trailing_error_without_duplicat
     let full_messages = vec![user, assistant_call, tool_res, overflow_err];
     let outcome = handle_agent_signal_async(
         AgentSignal::OverflowCompacted(Box::new(crate::events::OverflowCompactedPayload {
+            stamp: state.jobs.stamp,
             original_messages: full_messages,
             prep: Some(("e1".to_string(), 1000)),
             result: Err("compaction failed".to_string()),
@@ -5550,5 +5757,49 @@ async fn dc_handoff_offline() {
     assert!(post_switch_snap.contains("Level 1 toolchain check: Unknown"), "{post_switch_snap}");
     assert!(post_switch_snap.contains("Direct tests: Unknown"), "{post_switch_snap}");
     assert!(!post_switch_snap.contains("wrong cache key"), "{post_switch_snap}");
+}
+
+#[tokio::test]
+async fn toggle_side_rail_hotkey_and_open_jobs_click_dispatch() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let kb = Keybindings::default_bindings();
+    assert!(state.side_rail_visible);
+    assert!(crate::events::dispatch_ui_toggle_hotkey("alt+l", &kb, &mut state, &session));
+    assert!(!state.side_rail_visible);
+    assert!(crate::events::dispatch_ui_toggle_hotkey("alt+l", &kb, &mut state, &session));
+    assert!(state.side_rail_visible);
+    assert!(!crate::events::dispatch_ui_toggle_hotkey("x", &kb, &mut state, &session));
+    assert!(state.side_rail_visible);
+
+    // Clicking an OpenJobs region dispatches through handle_mouse_event_inner and opens Jobs modal.
+    state.click_regions.lock().unwrap().push(crate::ClickRegion {
+        row: 2,
+        col_start: 100,
+        col_end: 106,
+        action: ClickAction::OpenJobs,
+    });
+    let click = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 102,
+        row: 2,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (dirty, _) = crate::events::handle_mouse_event_inner(
+        click,
+        &mut session,
+        &mut state,
+        &mut Editor::new(),
+        &mut WheelScrollAccelerator::default(),
+        &kb,
+        &tx,
+    )
+    .await;
+    assert!(dirty);
+    assert_eq!(
+        state.selector.as_ref().map(|s| s.kind),
+        Some(SelectorKind::Jobs)
+    );
 }
 

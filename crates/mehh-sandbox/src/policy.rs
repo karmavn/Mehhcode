@@ -511,7 +511,7 @@ pub fn check_host_network_policy(
                     "{label} host '{h}' is blocked by sandbox denied_domains"
                 ));
             }
-            if h.parse::<IpAddr>().is_ok() {
+            if h.parse::<IpAddr>().is_ok() || is_numeric_or_hex_ip_like(h) {
                 return Err(format!(
                     "Direct IP {label} access to '{h}' is blocked by sandbox allowlist"
                 ));
@@ -570,4 +570,61 @@ pub fn intersect_domain_allowlists(a: &[String], b: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_numeric_or_hex_ip_like_classifies_obfuscated_ips_and_domains() {
+        for ip_like in [
+            "2130706433",
+            "2130706433.",
+            "127.0.0.1",
+            "0177.0.0.1",
+            "017700000001",
+            "0x7f000001",
+            "0x7f000001.",
+            "0X7F.0.0.1",
+            "127.0x1",
+            "127.1",
+            "127.0.1",
+            "127.1.",
+        ] {
+            assert!(
+                is_numeric_or_hex_ip_like(ip_like),
+                "expected '{ip_like}' to be treated as numeric/hex IP-like"
+            );
+        }
+
+        for domain in [
+            "example.com",
+            "example.com.",
+            "api.github.com",
+            "0xdeadbeef.example.com",
+            "123.example.com",
+            "a.b123",
+            "",
+            ".",
+        ] {
+            assert!(
+                !is_numeric_or_hex_ip_like(domain),
+                "expected '{domain}' not to be treated as numeric/hex IP-like"
+            );
+        }
+
+        let cfg = SandboxConfig {
+            network: NetworkMode::Allowlist,
+            allowed_domains: vec!["0x7f000001".to_string(), "2130706433".to_string()],
+            ..Default::default()
+        };
+        for host in ["0x7f000001", "2130706433"] {
+            let err = check_host_network_policy(&cfg, false, Some(host), "Web").unwrap_err();
+            assert!(
+                err.contains("Direct IP"),
+                "expected direct IP block for {host}, got: {err}"
+            );
+        }
+    }
 }

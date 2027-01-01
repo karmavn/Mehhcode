@@ -36,32 +36,246 @@ fn workflow_review_diff_only_shares_new_lines() {
     );
 }
 
+#[test]
+fn workflow_review_diff_hunk_boundaries_truncation_and_deletions() {
+    // `-- ` and `++ ` lines inside a hunk must not reset line numbers or act as file headers.
+    let plus_minus_lines = "--- a.rs\n+++ a.rs\n@@ -1,3 +1,3 @@\n ctx\n--- old_comment\n+++ new_comment\n+after";
+    assert_eq!(
+        added_lines(plus_minus_lines, "a.rs", false),
+        Err("incomplete_diff")
+    );
+    let balanced_plus_minus = "--- a.rs\n+++ a.rs\n@@ -1,2 +1,3 @@\n ctx\n--- old_comment\n+++ new_comment\n+after";
+    assert_eq!(
+        added_lines(balanced_plus_minus, "a.rs", true),
+        Ok("a.rs:2 ++ new_comment\na.rs:3 after".into())
+    );
+
+    // Spoofed `+++ a.rs` inside `b.rs`'s hunk must not flip selection across files even when balanced.
+    let spoofed = "--- b.rs\n+++ b.rs\n@@ -1,1 +1,3 @@\n ctx\n+++ a.rs\n+spoofed";
+    assert_eq!(added_lines(spoofed, "a.rs", true), Err("incomplete_diff"));
+    let spoofed_overflow = "--- b.rs\n+++ b.rs\n@@ -1,1 +1,2 @@\n ctx\n+++ a.rs\n+spoofed";
+    assert_eq!(
+        added_lines(spoofed_overflow, "a.rs", true),
+        Err("incomplete_diff")
+    );
+
+    // Truncation marker and premature EOF must both return incomplete_diff.
+    let truncated = "--- a.rs\n+++ a.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n... [diff truncated]";
+    assert_eq!(added_lines(truncated, "a.rs", false), Err("incomplete_diff"));
+    let truncated_mid_hunk = "--- a.rs\n+++ a.rs\n@@ -1,3 +1,3 @@\n ctx\n+new\n... [diff truncated]";
+    assert_eq!(
+        added_lines(truncated_mid_hunk, "a.rs", false),
+        Err("incomplete_diff")
+    );
+    let premature_eof = "--- a.rs\n+++ a.rs\n@@ -1,3 +1,3 @@\n ctx\n+new";
+    assert_eq!(
+        added_lines(premature_eof, "a.rs", false),
+        Err("incomplete_diff")
+    );
+
+    // Pure-deletion and mixed delete+update diffs emit explicit deletion line without leaking content.
+    let mixed = "--- a.rs\n+++ a.rs\n@@ -1,2 +0,0 @@\n-password=SECRET\n-line2\n\n--- b.rs\n+++ b.rs\n@@ -1,1 +1,1 @@\n-old\n+updated";
+    assert_eq!(
+        added_lines(mixed, "a.rs", true),
+        Ok("a.rs:1 (deleted 2 line(s))".into())
+    );
+    assert_eq!(
+        added_lines(mixed, "b.rs", true),
+        Ok("b.rs:1 updated".into())
+    );
+
+    // Standard unified-diff pure deletions (`+++ /dev/null`) stay selectable in multi mode.
+    let pure_del = "--- a.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-password=SECRET\n-line2\n\n--- b.rs\n+++ b.rs\n@@ -1,1 +1,1 @@\n-old\n+updated";
+    assert_eq!(
+        added_lines(pure_del, "a.rs", true),
+        Ok("a.rs:1 (deleted 2 line(s))".into())
+    );
+    assert_eq!(
+        added_lines(pure_del, "b.rs", true),
+        Ok("b.rs:1 updated".into())
+    );
+    let prefixed_del = "--- a/a.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-gone1\n-gone2";
+    assert_eq!(
+        added_lines(prefixed_del, "a.rs", true),
+        Err("incomplete_diff")
+    );
+    let null_del = "--- /dev/null\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gone";
+    assert_eq!(added_lines(null_del, "a.rs", true), Err("incomplete_diff"));
+    let exact_binary = "--- a.rs\n+++ a.rs\n(binary content)";
+    assert_eq!(
+        added_lines(exact_binary, "a.rs", true),
+        Err("incomplete_diff")
+    );
+    let trailing_other_binary =
+        "--- a.rs\n+++ a.rs\n@@ -1,1 +1,1 @@\n-old\n+new\nupdate blob.bin -> blob.bin (binary content)";
+    assert_eq!(
+        added_lines(trailing_other_binary, "a.rs", true),
+        Ok("a.rs:1 new".into())
+    );
+    assert_eq!(
+        added_lines(trailing_other_binary, "a.rs", false),
+        Err("incomplete_diff")
+    );
+    let trailing_same_binary =
+        "--- a.rs\n+++ a.rs\n@@ -1,1 +1,1 @@\n-old\n+new\nupdate a.rs -> a.rs (binary content)";
+    assert_eq!(
+        added_lines(trailing_same_binary, "a.rs", true),
+        Err("incomplete_diff")
+    );
+    let leading_binary = "update blob.bin -> blob.bin (binary content)";
+    assert_eq!(
+        added_lines(leading_binary, "a.rs", true),
+        Err("incomplete_diff")
+    );
+}
+
+#[tokio::test]
+async fn workflow_survey_clear_is_unverified() {
+    let worker = Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("CLEAR"),
+    ]));
+    let model = mehh_ai::faux_model();
+    let cfg = WorkflowConfig {
+        base: crate::workflow::Workflow::Deep,
+        ..Default::default()
+    };
+    let packet = ReviewPacket {
+        objective: "Check layout".into(),
+        evidence: Vec::new(),
+        checks: "NoEvidence".into(),
+    };
+    let state = Mutex::new(ReviewState::default());
+    let outcome = review_once(
+        &model,
+        worker,
+        None,
+        &cfg,
+        &packet,
+        CancellationToken::new(),
+        &state,
+    )
+    .await;
+    assert_eq!(outcome, ReviewOutcome::Unverified);
+}
+
+fn parse_hunk_range(spec: &str) -> Result<(usize, usize), &'static str> {
+    if let Some((start, len)) = spec.split_once(',') {
+        Ok((
+            start.parse::<usize>().map_err(|_| "incomplete_diff")?,
+            len.parse::<usize>().map_err(|_| "incomplete_diff")?,
+        ))
+    } else {
+        Ok((spec.parse::<usize>().map_err(|_| "incomplete_diff")?, 1))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize), &'static str> {
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("@@") {
+        return Err("incomplete_diff");
+    }
+    let old_spec = parts
+        .next()
+        .ok_or("incomplete_diff")?
+        .strip_prefix('-')
+        .ok_or("incomplete_diff")?;
+    let new_spec = parts
+        .next()
+        .ok_or("incomplete_diff")?
+        .strip_prefix('+')
+        .ok_or("incomplete_diff")?;
+    if parts.next() != Some("@@") {
+        return Err("incomplete_diff");
+    }
+    let (_old_start, old_len) = parse_hunk_range(old_spec)?;
+    let (new_start, new_len) = parse_hunk_range(new_spec)?;
+    Ok((old_len, new_start, new_len))
+}
+
 fn added_lines(diff: &str, path: &str, multi: bool) -> Result<String, &'static str> {
     let mut selected = !multi;
-    let mut number = None;
+    let mut saw_header = false;
+    let mut pending_del_path: Option<String> = None;
+    let mut number: Option<usize> = None;
+    let mut remaining_old = 0usize;
+    let mut remaining_new = 0usize;
+    let mut deleted_count = 0usize;
+    let mut first_del_line: Option<usize> = None;
     let mut evidence = String::new();
-    for line in diff.lines() {
-        if let Some(header) = line.strip_prefix("+++ ") {
-            selected = !multi || header.trim_end_matches('\r').replace('\\', "/") == path;
-            number = None;
-        } else if line.starts_with("--- ") {
-            number = None;
-        } else if selected && line.starts_with("@@ ") {
-            number = Some(
-                line.split_whitespace()
-                    .nth(2)
-                    .ok_or("incomplete_diff")?
-                    .strip_prefix('+')
-                    .ok_or("incomplete_diff")?
-                    .split(',')
-                    .next()
-                    .ok_or("incomplete_diff")?
-                    .parse::<usize>()
-                    .map_err(|_| "incomplete_diff")?,
-            );
-        } else if let Some(n) = number {
-            if let Some(code) = line.strip_prefix('+') {
-                if !safe(code) || mehh_sandbox::redact_secrets(code).0 != code {
+    for raw_line in diff.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if remaining_old == 0 && remaining_new == 0 {
+            if line == "... [diff truncated]" {
+                return Err("incomplete_diff");
+            }
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(header) = line.strip_prefix("+++ ") {
+                saw_header = true;
+                let norm = header.replace('\\', "/");
+                selected = if !multi {
+                    true
+                } else if norm == "/dev/null" {
+                    pending_del_path.as_deref() == Some(path)
+                } else {
+                    norm == path
+                };
+                pending_del_path = None;
+                number = None;
+            } else if let Some(header) = line.strip_prefix("--- ") {
+                saw_header = true;
+                if multi {
+                    selected = false;
+                    let norm = header.replace('\\', "/");
+                    pending_del_path = if norm == "/dev/null" {
+                        None
+                    } else {
+                        Some(norm)
+                    };
+                }
+                number = None;
+            } else if line.starts_with("@@ ") {
+                pending_del_path = None;
+                let (old_len, new_start, new_len) = parse_hunk_header(line)?;
+                remaining_old = old_len;
+                remaining_new = new_len;
+                number = if selected { Some(new_start) } else { None };
+            } else if (selected
+                && (line == "(file exceeded diff size limit)"
+                    || line == "(diff omitted: file exceeds 4 MiB diff limit)"
+                    || line == "(binary content)"))
+                || (line.ends_with(" (binary content)")
+                    && if multi {
+                        !saw_header
+                            || line
+                                .strip_suffix(" (binary content)")
+                                .is_some_and(|prefix| {
+                                    prefix
+                                        .replace('\\', "/")
+                                        .split_whitespace()
+                                        .any(|tok| tok == path)
+                                })
+                    } else {
+                        selected
+                    })
+            {
+                return Err("incomplete_diff");
+            }
+            continue;
+        }
+        // Inside a hunk: never interpret `--- ` / `+++ ` as file headers.
+        if line.starts_with('\\') {
+            continue;
+        }
+        if let Some(code) = line.strip_prefix('+') {
+            if remaining_new == 0 {
+                return Err("incomplete_diff");
+            }
+            remaining_new -= 1;
+            if selected {
+                let n = number.ok_or("incomplete_diff")?;
+                if !safe(code) {
                     return Err("unsafe_content");
                 }
                 if !code.trim().is_empty() {
@@ -73,13 +287,45 @@ fn added_lines(diff: &str, path: &str, multi: bool) -> Result<String, &'static s
                         return Err("incomplete_diff");
                     }
                 }
-            }
-            if line.starts_with(['+', ' ']) {
                 number = n.checked_add(1);
             }
+        } else if line.starts_with('-') {
+            if remaining_old == 0 {
+                return Err("incomplete_diff");
+            }
+            remaining_old -= 1;
+            if selected {
+                let n = number.ok_or("incomplete_diff")?;
+                deleted_count = deleted_count.saturating_add(1);
+                if first_del_line.is_none() {
+                    first_del_line = Some(n.max(1));
+                }
+            }
+        } else if line.starts_with(' ') {
+            if remaining_old == 0 || remaining_new == 0 {
+                return Err("incomplete_diff");
+            }
+            remaining_old -= 1;
+            remaining_new -= 1;
+            if selected {
+                let n = number.ok_or("incomplete_diff")?;
+                number = n.checked_add(1);
+            }
+        } else {
+            return Err("incomplete_diff");
         }
     }
+    if remaining_old != 0 || remaining_new != 0 {
+        return Err("incomplete_diff");
+    }
     if evidence.is_empty() {
+        if deleted_count > 0 {
+            let line_no = first_del_line.unwrap_or(1);
+            let note = format!("{path}:{line_no} (deleted {deleted_count} line(s))");
+            if note.len() <= 2048 {
+                return Ok(note);
+            }
+        }
         Err("incomplete_diff")
     } else {
         Ok(evidence)
@@ -306,7 +552,11 @@ pub(crate) async fn review_once(
     let reply = msg.text_content();
     let reply = reply.trim();
     if reply == "CLEAR" {
-        return ReviewOutcome::Clear;
+        return if packet.evidence.is_empty() {
+            ReviewOutcome::Unverified
+        } else {
+            ReviewOutcome::Clear
+        };
     }
     if reply.is_empty() || reply.len() > 2048 || !safe(reply) {
         return ReviewOutcome::Unverified;
@@ -334,6 +584,7 @@ pub(crate) struct ReviewState {
     edits: std::collections::BTreeMap<String, String>,
     incomplete: bool,
     pub skip_reason: Option<&'static str>,
+    pub pair_disallowed: bool,
     pub survey_advice: Option<String>,
     failed: std::collections::VecDeque<([u8; 32], usize)>,
     revision: usize,
@@ -412,9 +663,7 @@ impl ReviewState {
         }
         let evidence = if ctx.tool_call.name == "write" {
             match ctx.args.get("content").and_then(|v| v.as_str()) {
-                Some(text) if !safe(text) || mehh_sandbox::redact_secrets(text).0 != *text => {
-                    Err("unsafe_content")
-                }
+                Some(text) if !safe(text) => Err("unsafe_content"),
                 Some(text) if !text.trim().is_empty() && text.len() <= 1800 => Ok(text
                     .lines()
                     .enumerate()
@@ -558,15 +807,23 @@ impl SubagentTool {
                 .clone(),
             is_read_only: Some(true),
             cwd: self.cwd.clone(),
-            origin: None,
+            origin: Some("workflow:review".into()),
         };
         if !matches!(
             self.inspection_manager.as_ref()?.inspect(&inspect).await,
             crate::tool_inspection::InspectionVerdict::Allow
         ) {
+            crate::audit::record_blocked_tool_call(
+                self.audit_log.as_deref(),
+                self.sandbox_config.as_ref(),
+                &id,
+                "subagent",
+                &inspect.args,
+                "",
+            );
             return None;
         }
-        let (provider, key) = {
+        let (provider, mut key) = {
             let roles = lock_recover(self.lead_worker.as_ref()?);
             if roles.lead_model != route.lead || roles.worker_model.as_ref()? != &route.worker {
                 return None;
@@ -576,9 +833,22 @@ impl SubagentTool {
         if !matches!(
             provider.provider_kind(),
             "faux" | "openai-completions" | "openai-responses" | "anthropic"
-        ) || (provider.provider_kind() != "faux" && key.as_deref().is_none_or(str::is_empty))
-        {
+        ) {
             return None;
+        }
+        if provider.provider_kind() != "faux" && key.as_deref().is_none_or(str::is_empty) {
+            let resolved = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                res = Self::resolve_cached_api_key(
+                    &self.api_key_cache,
+                    &self.api_key_inflight,
+                    &route.worker.provider,
+                    self.auth_file.as_deref(),
+                    self.models_file.as_deref(),
+                ) => res.ok().flatten(),
+            };
+            key = Some(resolved.filter(|k| !k.is_empty())?);
         }
         let provider = crate::usage_ledger::maybe_meter_provider(
             provider,

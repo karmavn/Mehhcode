@@ -104,7 +104,7 @@ pub struct CliArgs {
     #[arg(long, value_name = "WORKFLOW", help_heading = "Model & Provider")]
     pub workflow: Option<String>,
     /// Run one read-only survey before a deep workflow.
-    #[arg(long, requires = "workflow")]
+    #[arg(long, requires = "workflow", help_heading = "Model & Provider")]
     pub survey: bool,
 
     #[arg(
@@ -376,14 +376,6 @@ pub struct CliArgs {
         help_heading = "Sandbox & Permissions"
     )]
     pub sandbox_backend: Option<String>,
-}
-
-#[test]
-fn workflow_cli_is_explicit() {
-    use clap::Parser;
-    assert!(CliArgs::try_parse_from(["mehh", "--workflow", "code"]).is_ok());
-    let args = CliArgs::try_parse_from(["mehh", "--workflow", "rust-review"]).unwrap();
-    assert_eq!(args.workflow.as_deref(), Some("rust-review"));
 }
 
 fn validate_session_id(id: &str) -> anyhow::Result<()> {
@@ -1556,5 +1548,12 @@ mod tests {
                 "expected '{expected}' in CLI help:\n{help}"
             );
         }
+    }
+
+    #[test]
+    fn workflow_cli_is_explicit() {
+        assert!(CliArgs::try_parse_from(["mehh", "--workflow", "code"]).is_ok());
+        let args = CliArgs::try_parse_from(["mehh", "--workflow", "rust-review"]).unwrap();
+        assert_eq!(args.workflow.as_deref(), Some("rust-review"));
     }
 }

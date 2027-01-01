@@ -1,26 +1,86 @@
 use crate::*;
 use super::{make_test_session, make_test_session_in, make_test_state, temp_dir};
 
-#[test]
-fn jobs_render_priority_and_width() {
-    let mut session = make_test_session();
+#[tokio::test]
+async fn jobs_render_priority_and_width() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let cwd = temp_dir("jobs_render_shell");
+    let mut session = make_test_session_in(cwd.clone());
     let mut state = make_test_state();
     let _child = session.subagent_control().register(
         "中文/Việ̂t/very-long-directory-name".into(), "review".into(), Default::default(),
     );
+    let tools = mehh_tools::select_coding_tools_with_options(
+        cwd.clone(), Some(&["bash".into()]), &[], session.tool_runtime_options(),
+    ).unwrap();
+    let cmd = if cfg!(windows) {
+        "Write-Output 'ready'; [Console]::Out.Flush(); Start-Sleep -Seconds 20"
+    } else {
+        "echo ready; sleep 20"
+    };
+    let parent = tokio_util::sync::CancellationToken::new();
+    struct CleanupGuard {
+        dir: std::path::PathBuf,
+        cancel: tokio_util::sync::CancellationToken,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let _cleanup = CleanupGuard {
+        dir: cwd.clone(),
+        cancel: parent.clone(),
+    };
+    let run = tools[0].execute("call", serde_json::json!({"command":cmd}).as_object().unwrap().clone(),
+        parent, None);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("shell finished before render test: {result:?}"),
+        _ = async {
+            loop {
+                if !session.shell_jobs().active().is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
     let mut editor = Editor::new();
     editor.set_text("bản nháp");
     let draft_before = editor.text();
     jobs::open(&mut state, &session);
+    {
+        let items = &state.selector.as_ref().unwrap().list.items;
+        assert_eq!(items.len(), 2);
+        let shell_item = items.iter().find(|i| i.id.starts_with("shell/")).expect("shell row");
+        let desc = shell_item.description.as_deref().unwrap_or("");
+        assert!(desc.starts_with("running · shell/"), "{desc}");
+        assert!(!desc.starts_with(" · "), "{desc}");
+    }
     let sizes = [(40, 12), (80, 24), (100, 30), (160, 40)];
     for (width, height) in sizes {
         let frame = render_interactive_frame(&state, &editor, &session, width, height);
         let plain = mehh_tui::strip_ansi(&frame.join("\n"));
-        assert!(plain.contains("Jobs") && plain.contains("review"), "{plain}");
+        assert!(plain.contains("Jobs") && plain.contains("review") && plain.contains("shell"), "{plain}");
         assert!(frame.iter().all(|l| mehh_tui::visible_width(l) <= width), "{plain}");
     }
     let list_wide = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 100, 24).join("\n"));
     assert!(list_wide.contains("s Steer") && list_wide.contains("x Stop"), "{list_wide}");
+
+    // Exercise View::Promote rendering for the shell/... row across narrow and wide terminals.
+    let shell_key = jobs::job_rows(&state, &session).pop().expect("shell key").key;
+    state.jobs.view = jobs::View::Promote(shell_key);
+    jobs::refresh(&mut state, &session);
+    for width in [40, 80, 100] {
+        let frame = render_interactive_frame(&state, &editor, &session, width, 24);
+        let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+        assert!(plain.contains("Jobs · Promote") && plain.contains("Run in background"), "w={width}: {plain}");
+        if width >= 80 {
+            assert!(plain.contains("y Move to background"), "w={width}: {plain}");
+        }
+        assert!(frame.iter().all(|l| mehh_tui::visible_width(l) <= width), "w={width}: {plain}");
+    }
+    jobs::open(&mut state, &session);
 
     // Exercise Detail, Stop, and Steer sub-views including narrow tail visibility and secret masking.
     jobs::handle_key("enter", &session, &mut state);
@@ -84,6 +144,10 @@ fn jobs_render_priority_and_width() {
     state.denial_guidance = Some("sk-ant-secret99".into());
     let masked_approval = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 60, 24).join("\n"));
     assert!(masked_approval.contains("[sensitive input blocked]") && !masked_approval.contains("sk-ant-secret99"), "{masked_approval}");
+
+    session.shell_jobs().cancel_all();
+    let _ = run.await;
+    drop(_cleanup);
 }
 
 #[test]
@@ -658,4 +722,535 @@ fn incremental_streaming_markdown_live_stream_never_freezes_on_none_hash_and_thi
     assert!(entry.text_hash.is_some());
     assert!(entry.item_hash.is_some());
 }
+
+#[tokio::test]
+async fn mehh_studio_side_rail_visibility_toggle_and_click_offsets() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let editor = Editor::new().with_prefix(" ❯ ");
+
+    // Welcome screen keeps rail hidden even at 120 cols.
+    let welcome = render_interactive_frame(&state, &editor, &session, 120, 24);
+    assert!(!mehh_tui::strip_ansi(&welcome.join("\n")).contains("SESSION"));
+
+    // Active transcript enables rail at >= 120 cols and hides it at 119 cols.
+    state.branch_label = Some("main".into());
+    state.turn_edits = (4, 1);
+    state.push_item(TranscriptItem::User("check rail".into()));
+    state.push_item(TranscriptItem::ToolCall {
+        id: "e1".into(),
+        name: "edit".into(),
+        status: "completed".into(),
+        is_error: false,
+        args_summary: "crates/mehh-interactive/src/render.rs".into(),
+        output_preview: vec![],
+        diff: Some("@@ -10,2 +10,2 @@\n-let old = 1;\n+let new = 2;".into()),
+        duration_ms: Some(12),
+    });
+
+    let frame_119 = render_interactive_frame(&state, &editor, &session, 119, 24);
+    let plain_119 = mehh_tui::strip_ansi(&frame_119.join("\n"));
+    assert!(!plain_119.contains("ACTIVITY"), "rail must stay hidden at 119 cols");
+    assert!(frame_119.iter().all(|l| mehh_tui::visible_width(l) <= 119));
+
+    let frame_120 = render_interactive_frame(&state, &editor, &session, 120, 24);
+    assert_eq!(frame_120.len(), 24);
+    assert!(frame_120.iter().all(|l| mehh_tui::visible_width(l) <= 120));
+    let plain_120 = mehh_tui::strip_ansi(&frame_120.join("\n"));
+    for label in ["SESSION", "CONTEXT", "ACTIVITY", "CHANGED", "render.rs", "Alt+L rail"] {
+        assert!(plain_120.contains(label), "missing rail label {label:?}:\n{plain_120}");
+    }
+    // Dual-gutter diff (`old new │`) and inline highlight background with row tint restored.
+    assert!(plain_120.contains(" 10     │ -let old = 1;"), "{plain_120}");
+    assert!(plain_120.contains("     10 │ +let new = 2;"), "{plain_120}");
+    let joined_raw = frame_120.join("\n");
+    assert!(joined_raw.contains(&state.theme.diff_add_hi_bg));
+    assert!(joined_raw.contains(&state.theme.diff_del_hi_bg));
+
+    // Rail click regions sit strictly inside the right 28 columns (col >= left_w + 1 == 92).
+    let open_jobs_region = state
+        .click_regions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.action == ClickAction::OpenJobs && r.col_start >= 92)
+        .cloned()
+        .expect("expected OpenJobs click region inside side rail");
+    assert!(open_jobs_region.col_end <= 120);
+
+    // /rail and /sidebar toggle cleanly and hide the rail at 120 cols.
+    assert_eq!(
+        handle_slash_command("/rail", &mut session, &mut state, None).await,
+        SlashCommandOutcome::Handled
+    );
+    assert!(!state.side_rail_visible);
+    let hidden = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 120, 24).join("\n"));
+    assert!(!hidden.contains("ACTIVITY"));
+    assert_eq!(
+        handle_slash_command("/sidebar", &mut session, &mut state, None).await,
+        SlashCommandOutcome::Handled
+    );
+    assert!(state.side_rail_visible);
+    assert!(state.keybindings.matches("alt+l", mehh_tui::TuiAction::ToggleSideRail));
+
+    // Opening a modal hides the rail even at 120 cols.
+    crate::jobs::open(&mut state, &session);
+    let modal_plain = mehh_tui::strip_ansi(&render_interactive_frame(&state, &editor, &session, 120, 24).join("\n"));
+    assert!(!modal_plain.contains("CHANGED  +4"), "rail must hide behind modal:\n{modal_plain}");
+}
+
+#[test]
+fn mehh_studio_priority_footer_and_elevated_composer_cursor_and_bg() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("hello".into()));
+    let mut editor = Editor::new()
+        .with_prefix(" ❯ ")
+        .with_placeholder("Ask Mehhcode…");
+
+    // Priority-collapse footer across narrow and wide widths never overflows and keeps /help.
+    for width in [40usize, 52, 60, 80, 100, 119, 120, 160] {
+        let frame = render_interactive_frame(&state, &editor, &session, width, 24);
+        assert_eq!(frame.len(), 24);
+        assert!(
+            frame.iter().all(|l| mehh_tui::visible_width(l) <= width),
+            "overflow at width={width}"
+        );
+        let footer = mehh_tui::strip_ansi(&frame[23]);
+        assert!(footer.contains("ctx ") && footer.contains('%'), "w={width}: {footer}");
+        if width >= 52 {
+            assert!(footer.contains("/help"), "w={width}: {footer}");
+        }
+    }
+
+    // Elevated composer keeps surface_elevated active after placeholder reset and never duplicates `❯`.
+    state.set_theme(mehh_tui::Theme::dark());
+    let frame_120 = render_interactive_frame(&state, &editor, &session, 120, 24);
+    let composer_row = frame_120
+        .iter()
+        .find(|l| mehh_tui::strip_ansi(l).contains("Ask Mehhcode"))
+        .expect("composer row missing");
+    let composer_plain = mehh_tui::strip_ansi(composer_row);
+    assert_eq!(composer_plain.matches('❯').count(), 1, "duplicate prompt prefix: {composer_plain:?}");
+    let bg = state.theme.surface_elevated.as_str();
+    assert!(
+        composer_row.contains(&format!("\x1b[0m{bg}")),
+        "surface_elevated dropped after reset in composer: {composer_row:?}"
+    );
+    // On Ansi16, surface_bg stays transparent so dark surfaces do not collapse to solid black.
+    state.set_theme(mehh_tui::Theme::dark().with_color_profile(mehh_tui::ColorProfile::Ansi16));
+    let frame_ansi16 = render_interactive_frame(&state, &editor, &session, 120, 24);
+    let composer_ansi16 = frame_ansi16
+        .iter()
+        .find(|l| mehh_tui::strip_ansi(l).contains("Ask Mehhcode"))
+        .expect("composer row missing on Ansi16");
+    assert!(
+        !composer_ansi16.contains("\x1b[40m"),
+        "Ansi16 composer should not paint solid black surface_elevated: {composer_ansi16:?}"
+    );
+
+    // Long draft with cursor at exact EOL of left_w (91) must keep CURSOR_MARKER inside [0, 91).
+    editor.set_text(&"x".repeat(88));
+    let raw = format!(" ❯ {}{}", "x".repeat(88), mehh_tui::CURSOR_MARKER);
+    let clamped = mehh_tui::clamp_eol_cursor_marker(&raw, 91);
+    let pos = clamped.find(mehh_tui::CURSOR_MARKER).expect("cursor marker lost");
+    assert!(
+        mehh_tui::visible_width(&clamped[pos + mehh_tui::CURSOR_MARKER.len()..]) > 0,
+        "cursor marker remained at EOL and would invert rail separator"
+    );
+
+    // NO_COLOR emits zero SGR even with Side Rail visible at 120 cols.
+    state.set_theme(mehh_tui::Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    let plain_frame = render_interactive_frame(&state, &editor, &session, 120, 24);
+    for line in &plain_frame {
+        assert!(!line.contains("\x1b["), "NO_COLOR frame leaked SGR: {line:?}");
+    }
+}
+
+#[test]
+fn rail_tight_heights_120x6_120x12_activity_cap_and_ansi16_blank_width() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("tight rail".into()));
+    let editor = Editor::new().with_prefix(" ❯ ");
+
+    // 120x6: header=1, footer=1, content_height=4 -> only SESSION fits.
+    let frame_6 = render_interactive_frame(&state, &editor, &session, 120, 6);
+    assert_eq!(frame_6.len(), 6);
+    assert!(frame_6.iter().all(|l| mehh_tui::visible_width(l) <= 120));
+    let plain_6 = mehh_tui::strip_ansi(&frame_6.join("\n"));
+    assert!(plain_6.contains("SESSION"), "{plain_6}");
+    assert!(!plain_6.contains("CONTEXT"), "{plain_6}");
+    assert!(!plain_6.contains("ACTIVITY"), "{plain_6}");
+    assert!(!plain_6.contains("CHANGED"), "{plain_6}");
+
+    // 120x12: header=2, footer=1, content_height=9 -> SESSION + CONTEXT fit; ACTIVITY/CHANGED omitted.
+    let frame_12 = render_interactive_frame(&state, &editor, &session, 120, 12);
+    assert_eq!(frame_12.len(), 12);
+    assert!(frame_12.iter().all(|l| mehh_tui::visible_width(l) <= 120));
+    let plain_12 = mehh_tui::strip_ansi(&frame_12.join("\n"));
+    assert!(plain_12.contains("SESSION"), "{plain_12}");
+    assert!(plain_12.contains("CONTEXT"), "{plain_12}");
+    assert!(!plain_12.contains("ACTIVITY"), "{plain_12}");
+    assert!(!plain_12.contains("CHANGED"), "{plain_12}");
+
+    // ACTIVITY partial capping when 2 or 3 rows remain after SESSION + CONTEXT.
+    let _job1 = session.subagent_control().register("j1".into(), "coding".into(), Default::default());
+    let _job2 = session.subagent_control().register("j2".into(), "review".into(), Default::default());
+    let metrics = crate::render::compute_context_metrics(&state, &session);
+    let extra = usize::from(crate::render::sandbox_badge(&session, &state.theme).is_some());
+
+    let rail_0_left = crate::render::render_side_rail(&state, &session, 8 + extra, &metrics);
+    let plain_0_left = mehh_tui::strip_ansi(&rail_0_left.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join("\n"));
+    assert!(!plain_0_left.contains("ACTIVITY"), "{plain_0_left}");
+
+    let rail_2_left = crate::render::render_side_rail(&state, &session, 10 + extra, &metrics);
+    assert_eq!(rail_2_left.len(), 10 + extra);
+    let tail_2: Vec<String> = rail_2_left.iter().skip(8 + extra).map(|r| mehh_tui::strip_ansi(&r.text)).collect();
+    assert!(tail_2[0].contains("ACTIVITY"), "expected header without divider: {tail_2:?}");
+    assert!(tail_2[1].contains('j') || tail_2[1].contains("coding") || tail_2[1].contains("review"), "expected 1 activity row: {tail_2:?}");
+
+    let rail_3_left = crate::render::render_side_rail(&state, &session, 11 + extra, &metrics);
+    assert_eq!(rail_3_left.len(), 11 + extra);
+    let tail_3: Vec<String> = rail_3_left.iter().skip(8 + extra).map(|r| mehh_tui::strip_ansi(&r.text)).collect();
+    assert!(tail_3[0].contains('─'), "expected divider when 3 rows left: {tail_3:?}");
+    assert!(tail_3[1].contains("ACTIVITY"), "{tail_3:?}");
+    assert!(tail_3[2].contains('j') || tail_3[2].contains("coding") || tail_3[2].contains("review"), "{tail_3:?}");
+
+    // Ansi16 blank rows must still be RAIL_WIDTH spaces, never "" and never SGR 40.
+    state.set_theme(mehh_tui::Theme::dark().with_color_profile(mehh_tui::ColorProfile::Ansi16));
+    let rail_ansi16 = crate::render::render_side_rail(&state, &session, 26, &metrics);
+    assert_eq!(rail_ansi16.len(), 26);
+    for row in &rail_ansi16 {
+        assert_eq!(mehh_tui::visible_width(&row.text), crate::render::RAIL_WIDTH, "row={:?}", row.text);
+        assert!(!row.text.contains("\x1b[40m"), "row={:?}", row.text);
+    }
+}
+
+#[test]
+fn paint_surface_row_truncates_preserves_cursor_and_patches_sgr_resets() {
+    let bg = "\x1b[48;2;30;32;40m";
+    let reset = "\x1b[0m";
+
+    // Over-width truncation preserves visible width and CURSOR_MARKER inside [0, width).
+    let long = format!("{}x", "a".repeat(20));
+    let trunc = crate::render::paint_surface_row(&long, 10, bg, reset);
+    assert_eq!(mehh_tui::visible_width(&trunc), 10);
+    let with_cursor = format!("{}{}", "b".repeat(12), mehh_tui::CURSOR_MARKER);
+    let cur_row = crate::render::paint_surface_row(&with_cursor, 8, bg, reset);
+    assert_eq!(mehh_tui::visible_width(&cur_row), 8);
+    let pos = cur_row.find(mehh_tui::CURSOR_MARKER).expect("cursor marker lost");
+    assert!(mehh_tui::visible_width(&cur_row[pos + mehh_tui::CURSOR_MARKER.len()..]) > 0);
+
+    // Patches \x1b[m, \x1b[0;31m, \x1b[49m, \x1b[31;49m without redundant bg before pad spaces.
+    for seq in ["\x1b[m", "\x1b[0;31m", "\x1b[49m", "\x1b[31;49m"] {
+        let input = format!("hi{seq}");
+        let painted = crate::render::paint_surface_row(&input, 6, bg, reset);
+        assert!(painted.contains(&format!("{seq}{bg}")), "missing bg restore for {seq:?}: {painted:?}");
+        assert_eq!(painted.matches(bg).count(), 2, "redundant bg for {seq:?}: {painted:?}");
+        assert_eq!(mehh_tui::visible_width(&painted), 6);
+    }
+
+    // Preserves inner bg and ignores 0/49 inside 38;2;r;g;b foreground colors.
+    let inner_bg = "\x1b[48;2;1;2;3m";
+    let painted_inner = crate::render::paint_surface_row(&format!("{inner_bg}hi"), 6, bg, reset);
+    assert!(painted_inner.contains(&format!("{inner_bg}hi{bg}    {reset}")), "{painted_inner:?}");
+    let fg_with_49 = "\x1b[38;2;255;0;49mhi";
+    let painted_fg = crate::render::paint_surface_row(fg_with_49, 6, bg, reset);
+    assert_eq!(painted_fg.matches(bg).count(), 1, "false bg restore on 38;2;255;0;49m: {painted_fg:?}");
+
+    // Colon SGR subparams for inner bg and fg colors containing 49.
+    let colon_inner = "hi\x1b[0;48:2::1:2:3mxy";
+    let painted_colon_inner = crate::render::paint_surface_row(colon_inner, 6, bg, reset);
+    assert_eq!(
+        painted_colon_inner,
+        format!("{bg}hi\x1b[0;48:2::1:2:3mxy{bg}  {reset}"),
+        "{painted_colon_inner:?}"
+    );
+    let colon_cleared = "hi\x1b[48:2::1:2:3;49mxy";
+    let painted_colon_cleared = crate::render::paint_surface_row(colon_cleared, 6, bg, reset);
+    assert_eq!(
+        painted_colon_cleared,
+        format!("{bg}hi\x1b[48:2::1:2:3;49m{bg}xy  {reset}"),
+        "{painted_colon_cleared:?}"
+    );
+    let colon_fg_49 = "hi\x1b[38:2::255:0:49mxy";
+    let painted_colon_fg = crate::render::paint_surface_row(colon_fg_49, 6, bg, reset);
+    assert_eq!(painted_colon_fg.matches(bg).count(), 1, "{painted_colon_fg:?}");
+
+    // pad == 0 with trailing reset avoids redundant {bg} immediately before {reset}.
+    let trailing_reset = crate::render::paint_surface_row("hi\x1b[0m", 2, bg, reset);
+    assert_eq!(trailing_reset, format!("{bg}hi\x1b[0m{reset}"), "{trailing_reset:?}");
+
+    // raw_w == width with EOL CURSOR_MARKER pulls marker strictly inside [0, width) for both bg and no-bg.
+    let eol_cursor = format!("{}{}", "c".repeat(8), mehh_tui::CURSOR_MARKER);
+    let eol_painted = crate::render::paint_surface_row(&eol_cursor, 8, bg, reset);
+    assert_eq!(mehh_tui::visible_width(&eol_painted), 8);
+    let eol_pos = eol_painted.find(mehh_tui::CURSOR_MARKER).expect("cursor marker lost");
+    assert!(mehh_tui::visible_width(&eol_painted[eol_pos + mehh_tui::CURSOR_MARKER.len()..]) > 0);
+    let eol_nobg = crate::render::paint_surface_row(&eol_cursor, 8, "", reset);
+    assert!(!eol_nobg.contains("\x1b[48;"));
+    assert_eq!(mehh_tui::visible_width(&eol_nobg), 8);
+    let nobg_pos = eol_nobg.find(mehh_tui::CURSOR_MARKER).expect("cursor marker lost on no-bg");
+    assert!(mehh_tui::visible_width(&eol_nobg[nobg_pos + mehh_tui::CURSOR_MARKER.len()..]) > 0);
+}
+
+#[test]
+fn collect_changed_files_normalizes_summaries_and_accumulates_edits() {
+    let mut state = make_test_state();
+    let push_tc = |s: &mut InteractiveState, id: &str, name: &str, args: &str, diff: &str| {
+        s.push_item(TranscriptItem::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            status: "completed".into(),
+            is_error: false,
+            args_summary: args.into(),
+            output_preview: vec![],
+            diff: Some(diff.into()),
+            duration_ms: Some(1),
+        });
+    };
+
+    // Oldest edit to a.rs should still sum even with > 5 distinct files added after it.
+    push_tc(&mut state, "1", "edit", "./src\\a.rs", "@@ -1,1 +1,2 @@\n-old\n+n1\n+n2");
+    push_tc(&mut state, "2", "edit", "src/b.rs", "@@ -1,0 +1,1 @@\n+b");
+    push_tc(&mut state, "3", "edit", "src/c.rs", "@@ -1,0 +1,1 @@\n+c");
+    push_tc(&mut state, "4", "edit", "src/d.rs", "@@ -1,0 +1,1 @@\n+d");
+    push_tc(&mut state, "5", "edit", "src/e.rs", "@@ -1,0 +1,1 @@\n+e");
+    push_tc(&mut state, "6", "apply_patch", "src/old.rs -> src/a.rs (+2 more)", "@@ -2,1 +2,1 @@\n-x\n+y");
+    push_tc(&mut state, "7", "call_deferred_tool", "edit src/a.rs", "@@ -3,0 +3,1 @@\n+z");
+    push_tc(&mut state, "8", "undo_edit", "last_tx --force", "@@ -1,1 +1,0 @@\n-ignored");
+    push_tc(&mut state, "9", "call_deferred_tool", "undo_edit last_tx --force", "@@ -1,1 +1,0 @@\n-ignored");
+    push_tc(&mut state, "10", "undo_edit", "<invalid undo_edit args>", "@@ -1,1 +1,0 @@\n-ignored");
+    push_tc(&mut state, "11", "undo_edit", "src/a.rs", "@@ -4,1 +4,0 @@\n-u");
+    push_tc(&mut state, "12", "apply_patch", "old_name.rs -> new_name.rs", "@@ -1,0 +1,2 @@\n+p1\n+p2");
+
+    let files = crate::render::collect_changed_files(&state, 5);
+    assert_eq!(files[0], ("new_name.rs".to_string(), 2, 0));
+    assert_eq!(files[1], ("a.rs".to_string(), 4, 3));
+    assert!(!files.iter().any(|(n, _, _)| n.contains("last_tx") || n.contains("invalid") || n.contains("more)")), "{files:?}");
+    assert_eq!(files.len(), 5);
+}
+
+#[test]
+fn collect_changed_files_filters_errors_respects_turn_scope_splits_patches_and_disambiguates() {
+    let mut state = make_test_state();
+    let push_tc = |s: &mut InteractiveState, id: &str, name: &str, is_error: bool, args: &str, diff: &str| {
+        s.push_item(TranscriptItem::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            status: if is_error { "error" } else { "completed" }.into(),
+            is_error,
+            args_summary: args.into(),
+            output_preview: vec![],
+            diff: Some(diff.into()),
+            duration_ms: Some(1),
+        });
+    };
+
+    // Prior-turn edit excluded both when turn_start_idx is None (User boundary) and when Some(idx).
+    push_tc(&mut state, "old", "edit", false, "src/old_turn.rs", "@@ -1,0 +1,1 @@\n+old");
+    state.push_item(TranscriptItem::User("current turn".into()));
+    let turn_start = state.items.len() - 1;
+    push_tc(&mut state, "err", "edit", true, "src/failed.rs", "@@ -1,0 +1,5 @@\n+a\n+b\n+c\n+d\n+e");
+    push_tc(
+        &mut state,
+        "patch",
+        "apply_patch",
+        false,
+        "src/a.rs (+1 more)",
+        concat!(
+            "--- src/a.rs\n",
+            "+++ src/a.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "-old\n",
+            "+n1\n",
+            "+n2\n",
+            "--- tests/a.rs\n",
+            "+++ tests/a.rs\n",
+            "@@ -1,2 +1,1 @@\n",
+            "-x\n",
+            "-y\n",
+            "+z\n",
+        ),
+    );
+    push_tc(&mut state, "nohdr", "apply_patch", false, "src/first.rs (+2 more)", "@@ -1,0 +1,1 @@\n+f");
+
+    let unscoped = crate::render::collect_changed_files(&state, 5);
+    assert_eq!(
+        unscoped,
+        vec![
+            ("first.rs (+2)".to_string(), 1, 0),
+            ("src/a.rs".to_string(), 2, 1),
+            ("tests/a.rs".to_string(), 1, 2),
+        ]
+    );
+
+    // Mid-turn User message does not hide earlier edits inside turn_start_idx scope.
+    state.turn_start_idx = Some(turn_start);
+    state.push_item(TranscriptItem::User("steer".into()));
+    push_tc(&mut state, "after", "edit", false, "src/after.rs", "@@ -1,0 +1,1 @@\n+s");
+    let scoped = crate::render::collect_changed_files(&state, 5);
+    assert_eq!(
+        scoped,
+        vec![
+            ("after.rs".to_string(), 1, 0),
+            ("first.rs (+2)".to_string(), 1, 0),
+            ("src/a.rs".to_string(), 2, 1),
+            ("tests/a.rs".to_string(), 1, 2),
+        ]
+    );
+
+    // Rail strips session.cwd prefix and renders cache hit % without exceeding RAIL_WIDTH.
+    let session = make_test_session();
+    let abs_after = session.cwd.join("src").join("after.rs").to_string_lossy().into_owned();
+    push_tc(&mut state, "abs", "edit", false, &abs_after, "@@ -2,0 +2,1 @@\n+abs");
+    state.total_input_tokens = 1000;
+    state.total_output_tokens = 200;
+    state.total_cache_read_tokens = 800;
+    let metrics = crate::render::compute_context_metrics(&state, &session);
+    let rail = crate::render::render_side_rail(&state, &session, 30, &metrics);
+    let plain_lines: Vec<String> = rail.iter().map(|r| mehh_tui::strip_ansi(&r.text)).collect();
+    assert!(plain_lines.iter().all(|l| mehh_tui::visible_width(l) <= crate::render::RAIL_WIDTH), "{plain_lines:?}");
+    let joined = plain_lines.join("\n");
+    assert!(joined.contains("80% cache"), "{joined}");
+    assert_eq!(joined.matches("after.rs").count(), 1, "expected cwd-stripped merge for after.rs:\n{joined}");
+    let after_row = plain_lines
+        .iter()
+        .find(|l| l.contains("after.rs"))
+        .expect("missing after.rs row");
+    assert!(after_row.contains("+2") && after_row.contains("−0"), "{after_row}");
+}
+
+#[test]
+fn diff_rendering_handles_large_line_numbers_in_hunk_markers_and_wrap_emphasis() {
+    let diff = concat!(
+        "diff --git a/a.rs b/a.rs\n",
+        "--- a/a.rs\n",
+        "+++ b/a.rs\n",
+        "@@ -999,4 +999,4 @@\n",
+        "---\n",
+        "--- comment\n",
+        " ctx\n",
+        "-old\n",
+        "\\ No newline at end of file\n",
+        "++y\n",
+        "+++ b/not-header\n",
+        "+new\n",
+        "diff --git a/b.rs b/b.rs\n",
+        "--- b/b.rs\n",
+        "+++ b/b.rs\n",
+    );
+    assert_eq!(crate::render::diff_counts(diff), (3, 3));
+
+    let dark = mehh_tui::Theme::dark();
+    let mut lines = Vec::new();
+    crate::render::render_tool_call_diff_lines(diff, 80, &dark, &mut lines, true);
+    let plain_lines: Vec<String> = lines.iter().map(|l| mehh_tui::strip_ansi(l)).collect();
+    let joined = plain_lines.join("\n");
+    assert!(joined.contains(" 999      │ ---"), "{joined}");
+    assert!(joined.contains("1000      │ --- comment"), "{joined}");
+    assert!(joined.contains("1001  999 │  ctx"), "{joined}");
+    assert!(joined.contains("1002      │ -old"), "{joined}");
+    assert!(joined.contains("     1000 │ ++y"), "{joined}");
+    assert!(joined.contains("     1001 │ +++ b/not-header"), "{joined}");
+    assert!(joined.contains("     1002 │ +new"), "{joined}");
+    assert!(plain_lines.iter().any(|l| l.trim() == "\\ No newline at end of file"), "{joined}");
+    assert!(!plain_lines.iter().any(|l| l.contains("│ --- b/b.rs") || l.contains("│ +++ b/b.rs")), "{joined}");
+
+    // Every gutter bar `│` aligns at the exact same column for <1000 and >=1000 line numbers.
+    let bar_cols: Vec<usize> = plain_lines
+        .iter()
+        .filter_map(|l| l.find('│').map(|idx| mehh_tui::visible_width(&l[..idx])))
+        .collect();
+    assert!(bar_cols.len() >= 7, "{plain_lines:?}");
+    assert!(bar_cols.iter().all(|&c| c == bar_cols[0]), "misaligned gutters: {bar_cols:?}\n{joined}");
+
+    // Custom theme with hi_bg and empty line_bg emits \x1b[49m so highlight bg doesn't bleed.
+    let mut custom = mehh_tui::Theme::dark();
+    custom.diff_add_bg = String::new();
+    custom.diff_add_hi_bg = "\x1b[48;2;10;60;20m".to_string();
+    let emph = crate::render::emphasize_change("+abc_def_ghi", "-abc_XYZ_ghi", &custom, &custom.diff_add_hi_bg, "");
+    assert!(emph.contains("\x1b[49m_ghi"), "{emph:?}");
+
+    // NFD Vietnamese combining marks are compared by grapheme cluster, not individual code points.
+    let nfd = crate::render::emphasize_change("+vie\u{0323}\u{0302}t", "-vie\u{0302}t", &dark, &dark.diff_add_hi_bg, &dark.diff_add_bg);
+    assert!(nfd.contains(&format!("{}{}e\u{0323}\u{0302}{}", dark.diff_add_hi_bg, dark.bold_open(), dark.bold_close())), "{nfd:?}");
+
+    // Wrapping mid-emphasize_change preserves hi_bg & bold on continuation and indents past gutter.
+    let wrap_diff = format!(
+        "@@ -10,1 +10,1 @@\n-prefix {} suffix\n+prefix {} suffix",
+        "alpha_beta_".repeat(5),
+        "gamma_delta_".repeat(5),
+    );
+    let mut wrap_lines = Vec::new();
+    crate::render::render_tool_call_diff_lines(&wrap_diff, 64, &dark, &mut wrap_lines, true);
+    assert!(wrap_lines.iter().all(|l| mehh_tui::visible_width(l) <= 64), "{wrap_lines:?}");
+    let add_rows: Vec<&String> = wrap_lines
+        .iter()
+        .filter(|l| l.contains(&dark.diff_add_bg))
+        .collect();
+    assert!(add_rows.len() >= 2, "expected wrapped add line: {add_rows:?}");
+    let cont_plain = mehh_tui::strip_ansi(add_rows[1]);
+    assert!(cont_plain.starts_with(&" ".repeat(14)), "expected 4 + 10-col continuation indent: {cont_plain:?}");
+    let hi_bg_params = dark.diff_add_hi_bg.strip_prefix("\x1b[").unwrap().trim_end_matches('m');
+    assert!(
+        add_rows[1].contains(hi_bg_params)
+            && (add_rows[1].contains("\x1b[1;") || add_rows[1].contains(dark.bold_open())),
+        "{add_rows:?}"
+    );
+    assert!(add_rows[1].ends_with(dark.reset()), "{add_rows:?}");
+
+    // Hunkless +++foo / ---bar (no trailing space) match diff_counts styling.
+    let hunkless = "+++foo\n---bar";
+    assert_eq!(crate::render::diff_counts(hunkless), (1, 1));
+    let mut hl_lines = Vec::new();
+    crate::render::render_tool_call_diff_lines(hunkless, 60, &dark, &mut hl_lines, true);
+    assert!(hl_lines.iter().any(|l| l.contains(&dark.diff_add_bg) && mehh_tui::strip_ansi(l).contains("+++foo")), "{hl_lines:?}");
+    assert!(hl_lines.iter().any(|l| l.contains(&dark.diff_del_bg) && mehh_tui::strip_ansi(l).contains("---bar")), "{hl_lines:?}");
+}
+
+#[test]
+fn header_job_pluralization_and_approval_header_unicode_and_blank_tool() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("jobs".into()));
+    let editor = Editor::new().with_prefix(" ❯ ");
+
+    let _j1 = session.subagent_control().register("one".into(), "coding".into(), Default::default());
+    let f1 = render_interactive_frame(&state, &editor, &session, 100, 24);
+    let h1 = mehh_tui::strip_ansi(&f1[0]);
+    assert!(h1.contains("[1 job]") && !h1.contains("[1 jobs]"), "{h1}");
+
+    let _j2 = session.subagent_control().register("two".into(), "review".into(), Default::default());
+    let f2 = render_interactive_frame(&state, &editor, &session, 100, 24);
+    let h2 = mehh_tui::strip_ansi(&f2[0]);
+    assert!(h2.contains("[2 jobs]"), "{h2}");
+
+    // Empty tool name must not emit trailing or double middots; Unicode name must not overflow.
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "   ".into(),
+        args: serde_json::Map::new(),
+        reason: "needs check".into(),
+        preview: Some("echo ok".into()),
+        reply_tx: tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![SelectItem::new("allow_once", "Allow once"), SelectItem::new("deny", "Deny")], 4),
+        settings_list: None,
+    });
+    let frame_blank = render_interactive_frame(&state, &editor, &session, 60, 20);
+    let plain_blank = mehh_tui::strip_ansi(&frame_blank.join("\n"));
+    assert!(!plain_blank.contains("·  ·") && !plain_blank.contains("Tool request  ·  "), "{plain_blank}");
+    assert!(frame_blank.iter().all(|l| mehh_tui::visible_width(l) <= 60));
+
+    if let Some(ref mut pending) = state.pending_approval {
+        pending.tool_name = "công_cụ_tiếng_việt".into();
+    }
+    let frame_uni = render_interactive_frame(&state, &editor, &session, 60, 20);
+    assert!(frame_uni.iter().all(|l| mehh_tui::visible_width(l) <= 60));
+}
+
 

@@ -1,6 +1,6 @@
 # Mehhcode · Tiến độ kiểm chứng harness
 
-Theo [lộ trình](../specs/2026-12-30-mehhcode-harness-roadmap.md) trên Windows. Các dòng dưới đây ghi nhận phần đã triển khai và phạm vi test. Checklist gốc còn bao gồm nghiệm thu trên máy khác, thử với dịch vụ thật và các bước phát hành.
+Theo [lộ trình](../specs/2026-12-30-mehhcode-harness-roadmap.md) trên Windows (số đo harness ghi nhận ngày 2026-12-30; số đo giao diện MehhCat xem [2026-12-31-mehhcat-tui.md](2026-12-31-mehhcat-tui.md), ngày 2026-12-31). Các dòng dưới đây ghi nhận phần đã triển khai và phạm vi test. Checklist gốc còn bao gồm nghiệm thu trên máy khác, thử với dịch vụ thật và các bước phát hành.
 
 | Mục | Phần đã triển khai | Đã kiểm tra |
 |---|---|---|
@@ -19,7 +19,7 @@ Theo [lộ trình](../specs/2026-12-30-mehhcode-harness-roadmap.md) trên Window
 | C4 | Preset global, giới hạn tool và cặp provider | Bootstrap, hiển thị, reload đồng bộ và bất đồng bộ không mở rộng quyền |
 | C5 | Điều kiện review của adaptive, deep và survey | Ma trận định tuyến, giới hạn lượt |
 | C6 | Reviewer không có tool, giới hạn dữ liệu, token và thời gian | Vòng lặp hai model giả lập với prompt dạng khối, lọc diff |
-| C7 | So sánh theo cặp tách khỏi Baseline A | 57 test Python, gồm dữ liệu mô phỏng và phát hiện sửa kết quả |
+| C7 | So sánh theo cặp tách khỏi Baseline A; đồng bộ danh sách 9 `skip_reason` không null trong `tools/bench/harbor_agent.py` | 62 test Python (`python -B -m unittest discover -s tools/bench`, 2026-12-31), gồm dữ liệu mô phỏng, kiểm tra lệch `skip_reason` với Rust, tách suite Harbor và phát hiện sửa kết quả |
 | B4 | Xác nhận chạy nền, giới hạn hai lệnh, thu hồi theo phiên | Trạng thái job và từ chối khi thiếu cô lập. Chưa nghiệm thu Unix |
 
 ## Các điều kiện còn mở

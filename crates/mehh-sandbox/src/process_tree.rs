@@ -15,16 +15,12 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        // SAFETY: `kill(pid, 0)` is the standard POSIX libc symbol taking `(i32, i32) -> i32`.
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
         const ESRCH: i32 = 3;
         if pid == 0 || pid > i32::MAX as u32 {
             return false;
         }
         // SAFETY: signal `0` performs a liveness/permission check without delivering a signal.
-        let rc = unsafe { kill(pid as i32, 0) };
+        let rc = unsafe { unix_kill(pid as i32, 0) };
         if rc == 0 {
             return true;
         }
@@ -215,7 +211,8 @@ fn enqueue_taskkill(pid: u32) {
 }
 
 #[cfg(unix)]
-extern "C" {
+// SAFETY: `kill(pid, sig)` is the standard POSIX libc symbol taking `(i32, i32) -> i32`.
+unsafe extern "C" {
     #[link_name = "kill"]
     fn unix_kill(pid: i32, sig: i32) -> i32;
 }

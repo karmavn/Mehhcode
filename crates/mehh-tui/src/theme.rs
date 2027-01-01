@@ -119,6 +119,24 @@ pub struct Theme {
     pub diff_add_bg: String,
     #[serde(default)]
     pub diff_del_bg: String,
+    /// Inline emphasis background for changed spans inside added/removed diff lines.
+    #[serde(default)]
+    pub diff_add_hi_bg: String,
+    #[serde(default)]
+    pub diff_del_hi_bg: String,
+    /// Syntax highlighting tokens for fenced code blocks.
+    #[serde(default)]
+    pub syn_keyword: String,
+    #[serde(default)]
+    pub syn_function: String,
+    #[serde(default)]
+    pub syn_string: String,
+    #[serde(default)]
+    pub syn_type: String,
+    #[serde(default)]
+    pub syn_number: String,
+    #[serde(default)]
+    pub syn_comment: String,
     pub tool_pending: String,
     pub tool_success: String,
     pub tool_error: String,
@@ -136,18 +154,6 @@ impl Default for Theme {
     fn default() -> Self {
         Self::dark()
     }
-}
-
-#[test]
-fn mehhcat_palette_uses_theme_tokens() {
-    let dark = Theme::dark();
-    assert_eq!(dark.accent, hex_to_fg_ansi("#B4A1FF").unwrap());
-    assert_eq!(dark.success, hex_to_fg_ansi("#78E6C3").unwrap());
-    assert_eq!(dark.border_accent, dark.accent);
-    assert_eq!(dark.tool_success, dark.success);
-    assert_ne!(Theme::light().accent, dark.accent);
-    let plain = dark.with_color_profile(ColorProfile::None);
-    assert!(plain.accent.is_empty() && plain.success.is_empty());
 }
 
 /// Parse a 3- or 6-digit hex string into (r, g, b) bytes.
@@ -519,6 +525,14 @@ impl Theme {
             surface_elevated: "\x1b[48;2;30;32;40m".to_string(),
             diff_add_bg: "\x1b[48;2;22;43;32m".to_string(),
             diff_del_bg: "\x1b[48;2;45;24;28m".to_string(),
+            diff_add_hi_bg: "\x1b[48;2;36;82;52m".to_string(),
+            diff_del_hi_bg: "\x1b[48;2;88;38;44m".to_string(),
+            syn_keyword: "\x1b[38;2;198;120;221m".to_string(),
+            syn_function: "\x1b[38;2;121;192;255m".to_string(),
+            syn_string: "\x1b[38;2;165;214;255m".to_string(),
+            syn_type: "\x1b[38;2;255;166;87m".to_string(),
+            syn_number: "\x1b[38;2;126;231;135m".to_string(),
+            syn_comment: "\x1b[3;38;2;130;137;146m".to_string(),
             tool_pending: "\x1b[38;2;251;191;36m".to_string(),
             tool_success: "\x1b[38;2;120;230;195m".to_string(),
             tool_error: "\x1b[38;2;248;113;113m".to_string(),
@@ -551,6 +565,14 @@ impl Theme {
             surface_elevated: "\x1b[48;2;244;244;245m".to_string(),
             diff_add_bg: "\x1b[48;2;220;252;231m".to_string(),
             diff_del_bg: "\x1b[48;2;254;226;226m".to_string(),
+            diff_add_hi_bg: "\x1b[48;2;167;243;208m".to_string(),
+            diff_del_hi_bg: "\x1b[48;2;254;202;202m".to_string(),
+            syn_keyword: "\x1b[38;2;130;80;223m".to_string(),
+            syn_function: "\x1b[38;2;5;80;174m".to_string(),
+            syn_string: "\x1b[38;2;10;48;105m".to_string(),
+            syn_type: "\x1b[38;2;149;56;0m".to_string(),
+            syn_number: "\x1b[38;2;17;99;41m".to_string(),
+            syn_comment: "\x1b[3;38;2;104;112;122m".to_string(),
             tool_pending: "\x1b[38;2;161;98;7m".to_string(),
             tool_success: "\x1b[38;2;9;113;88m".to_string(),
             tool_error: "\x1b[38;2;185;28;28m".to_string(),
@@ -570,16 +592,43 @@ impl Theme {
     /// The terminal owns the canvas. Tint the foreground, selection and raised surfaces.
     pub fn from_name(name: &str) -> Self {
         let name = name.to_ascii_lowercase();
-        let [accent, text, muted, ok, warn, error, surface, selected] = match name.as_str() {
+        let (base, diff_pair, syn) = match name.as_str() {
             "light" => return Self::light(),
-            "catppuccin-mocha" => ["cba6f7","cdd6f4","a6adc8","a6e3a1","f9e2af","f38ba8","1e1e2e","45475a"],
-            "tokyo-night" => ["7aa2f7","c0caf5","9aa5ce","9ece6a","e0af68","f7768e","1a1b26","283457"],
-            "dracula" => ["ff79c6","f8f8f2","bd93f9","50fa7b","f1fa8c","ff5555","282a36","44475a"],
-            "nord" => ["88c0d0","eceff4","a4b4cd","a3be8c","ebcb8b","bf616a","2e3440","434c5e"],
-            "gruvbox" => ["fabd2f","ebdbb2","bdae93","b8bb26","fe8019","fb4934","282828","504945"],
-            "oled-black" => ["57e7ff","ffffff","a1a1aa","6af5b0","ffcf65","ff6464","000000","193443"],
+            "catppuccin-mocha" => (
+                ["cba6f7", "cdd6f4", "a6adc8", "a6e3a1", "f9e2af", "f38ba8", "1e1e2e", "45475a"],
+                ["24342d", "36232c", "335442", "5e3341"],
+                ["cba6f7", "89b4fa", "a6e3a1", "f9e2af", "fab387", "838699"],
+            ),
+            "tokyo-night" => (
+                ["7aa2f7", "c0caf5", "9aa5ce", "9ece6a", "e0af68", "f7768e", "1a1b26", "283457"],
+                ["22322b", "35222c", "31503c", "5b3242"],
+                ["bb9af7", "7aa2f7", "9ece6a", "2ac3de", "ff9e64", "7c83a3"],
+            ),
+            "dracula" => (
+                ["ff79c6", "f8f8f2", "bd93f9", "50fa7b", "f1fa8c", "ff5555", "282a36", "44475a"],
+                ["20372b", "3d2329", "2e5c40", "6b303a"],
+                ["ff79c6", "50fa7b", "f1fa8c", "8be9fd", "bd93f9", "8491b8"],
+            ),
+            "nord" => (
+                ["88c0d0", "eceff4", "a4b4cd", "a3be8c", "ebcb8b", "bf616a", "2e3440", "434c5e"],
+                ["2b3933", "3d2c31", "3f5946", "633d46"],
+                ["81a1c1", "88c0d0", "a3be8c", "8fbcbb", "b691af", "949dae"],
+            ),
+            "gruvbox" => (
+                ["fabd2f", "ebdbb2", "bdae93", "b8bb26", "fe8019", "fb4934", "282828", "504945"],
+                ["2d3522", "3d2322", "44532a", "68302c"],
+                ["fb5642", "b8bb26", "fabd2f", "8ec07c", "d3869b", "9b8d7f"],
+            ),
+            "oled-black" => (
+                ["57e7ff", "ffffff", "a1a1aa", "6af5b0", "ffcf65", "ff6464", "000000", "193443"],
+                ["0d2a20", "321417", "1b503a", "5e2128"],
+                ["c084fc", "57e7ff", "6af5b0", "ffcf65", "f472b6", "75757e"],
+            ),
             _ => return Self::dark(),
         };
+        let [accent, text, muted, ok, warn, error, surface, selected] = base;
+        let [d_add, d_del, d_add_hi, d_del_hi] = diff_pair;
+        let [s_kw, s_fn, s_str, s_ty, s_num, s_com] = syn;
         let fg = |hex: &str| hex_to_fg_ansi(&format!("#{hex}")).unwrap_or_default();
         let bg = |hex: &str| hex_to_bg_ansi(&format!("#{hex}")).unwrap_or_default();
         let mut t = Self::dark();
@@ -604,6 +653,19 @@ impl Theme {
         t.user_bg = bg(surface);
         t.surface_elevated = bg(surface);
         t.selected_bg = bg(selected);
+        t.diff_add_bg = bg(d_add);
+        t.diff_del_bg = bg(d_del);
+        t.diff_add_hi_bg = bg(d_add_hi);
+        t.diff_del_hi_bg = bg(d_del_hi);
+        t.syn_keyword = fg(s_kw);
+        t.syn_function = fg(s_fn);
+        t.syn_string = fg(s_str);
+        t.syn_type = fg(s_ty);
+        t.syn_number = fg(s_num);
+        t.syn_comment = fg(s_com)
+            .strip_prefix("\x1b[")
+            .map(|r| format!("\x1b[3;{r}"))
+            .unwrap_or_default();
         t
     }
 
@@ -709,40 +771,90 @@ impl Theme {
 
     /// Return a copy of this theme adapted to `profile` (downsampling RGB SGR sequences or
     /// stripping all SGR tokens when `ColorProfile::None`).
+    fn for_each_token_mut(&mut self, mut f: impl FnMut(&mut String)) {
+        // Exhaustive destructure guarantees newly added Theme color fields never miss downsampling or NO_COLOR stripping.
+        let Self {
+            name: _,
+            accent,
+            border,
+            border_accent,
+            border_muted,
+            success,
+            error,
+            warning,
+            muted,
+            dim,
+            text,
+            thinking_text,
+            user_prefix,
+            user_bg,
+            surface_elevated,
+            diff_add_bg,
+            diff_del_bg,
+            diff_add_hi_bg,
+            diff_del_hi_bg,
+            syn_keyword,
+            syn_function,
+            syn_string,
+            syn_type,
+            syn_number,
+            syn_comment,
+            tool_pending,
+            tool_success,
+            tool_error,
+            selected_bg,
+            md_heading,
+            md_code,
+            md_quote,
+            md_link,
+            color_profile: _,
+        } = self;
+        for tok in [
+            accent,
+            border,
+            border_accent,
+            border_muted,
+            success,
+            error,
+            warning,
+            muted,
+            dim,
+            text,
+            thinking_text,
+            user_prefix,
+            user_bg,
+            surface_elevated,
+            diff_add_bg,
+            diff_del_bg,
+            diff_add_hi_bg,
+            diff_del_hi_bg,
+            syn_keyword,
+            syn_function,
+            syn_string,
+            syn_type,
+            syn_number,
+            syn_comment,
+            tool_pending,
+            tool_success,
+            tool_error,
+            selected_bg,
+            md_heading,
+            md_code,
+            md_quote,
+            md_link,
+        ] {
+            f(tok);
+        }
+    }
+
     pub fn with_color_profile(mut self, profile: ColorProfile) -> Self {
         self.color_profile = profile;
         if profile == ColorProfile::TrueColor {
             return self;
         }
-        let tokens = [
-            &mut self.accent,
-            &mut self.border,
-            &mut self.border_accent,
-            &mut self.border_muted,
-            &mut self.success,
-            &mut self.error,
-            &mut self.warning,
-            &mut self.muted,
-            &mut self.dim,
-            &mut self.text,
-            &mut self.thinking_text,
-            &mut self.user_prefix,
-            &mut self.user_bg,
-            &mut self.surface_elevated,
-            &mut self.diff_add_bg,
-            &mut self.diff_del_bg,
-            &mut self.tool_pending,
-            &mut self.tool_success,
-            &mut self.tool_error,
-            &mut self.selected_bg,
-            &mut self.md_heading,
-            &mut self.md_code,
-            &mut self.md_quote,
-            &mut self.md_link,
-        ];
-        for tok in tokens {
+        self.for_each_token_mut(|tok| {
             *tok = downsample_sgr_token(tok, profile);
-        }
+        });
         self
     }
 
@@ -942,6 +1054,14 @@ impl Theme {
         apply_color!(user_bg, "userBg", "user_bg", true);
         apply_color!(diff_add_bg, "diffAddBg", "diff_add_bg", true);
         apply_color!(diff_del_bg, "diffDelBg", "diff_del_bg", true);
+        apply_color!(diff_add_hi_bg, "diffAddHiBg", "diff_add_hi_bg", true);
+        apply_color!(diff_del_hi_bg, "diffDelHiBg", "diff_del_hi_bg", true);
+        apply_color!(syn_keyword, "synKeyword", "syn_keyword", false);
+        apply_color!(syn_function, "synFunction", "syn_function", false);
+        apply_color!(syn_string, "synString", "syn_string", false);
+        apply_color!(syn_type, "synType", "syn_type", false);
+        apply_color!(syn_number, "synNumber", "syn_number", false);
+        apply_color!(syn_comment, "synComment", "syn_comment", false);
         apply_color!(tool_pending, "toolPending", "tool_pending", false);
         apply_color!(tool_success, "toolSuccess", "tool_success", false);
         apply_color!(tool_error, "toolError", "tool_error", false);
@@ -975,6 +1095,18 @@ impl Theme {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn mehhcat_palette_uses_theme_tokens() {
+        let dark = Theme::dark();
+        assert_eq!(dark.accent, hex_to_fg_ansi("#B4A1FF").unwrap());
+        assert_eq!(dark.success, hex_to_fg_ansi("#78E6C3").unwrap());
+        assert_eq!(dark.border_accent, dark.accent);
+        assert_eq!(dark.tool_success, dark.success);
+        assert_ne!(Theme::light().accent, dark.accent);
+        let plain = dark.with_color_profile(ColorProfile::None);
+        assert!(plain.accent.is_empty() && plain.success.is_empty());
+    }
 
     #[test]
     fn contrast_tokens_match_spec() {
@@ -1229,13 +1361,16 @@ pub(crate) mod tests {
 
     #[test]
     fn theme_with_color_profile_none_emits_zero_sgr_across_select_list_and_markdown() {
-        let plain_theme = Theme::dark().with_color_profile(ColorProfile::None);
+        let mut plain_theme = Theme::dark().with_color_profile(ColorProfile::None);
         assert_eq!(plain_theme.color_profile, ColorProfile::None);
         assert_eq!(plain_theme.reset(), "");
         assert_eq!(plain_theme.bold_open(), "");
+        plain_theme.for_each_token_mut(|tok| {
+            assert!(tok.is_empty(), "NO_COLOR theme token leaked SGR: {tok:?}");
+        });
 
         let md = crate::render_markdown(
-            "# Title\n\n- **bold** _italic_ ~~strike~~ `code` [link](https://example.com)\n\n> quote\n\n| a | b |\n| - | - |\n| 1 | 2 |\n",
+            "# Title\n\n- **bold** _italic_ ~~strike~~ `code` [link](https://example.com)\n\n```rust\npub fn hi() { let x = 1; }\n```\n\n> quote\n\n| a | b |\n| - | - |\n| 1 | 2 |\n",
             &plain_theme,
             60,
         );
@@ -1323,5 +1458,152 @@ pub(crate) mod tests {
         assert_eq!(convert_sgr_params("38;5;196", ColorProfile::Ansi16), "91");
         assert_eq!(convert_sgr_params("48;5;21", ColorProfile::Ansi16), "104");
         assert_eq!(convert_sgr_params("38:2::255:0:0", ColorProfile::Ansi16), "91");
+    }
+
+    #[test]
+    fn json_override_supports_diff_hi_and_syntax_tokens_in_camel_and_snake_case() {
+        let mut camel = Theme::dark();
+        let val_camel: serde_json::Value = serde_json::from_str(
+            r##"{
+                "colors": {
+                    "diffAddHiBg": "#010203",
+                    "diffDelHiBg": "#040506",
+                    "synKeyword": "#111213",
+                    "synFunction": "#141516",
+                    "synString": "#171819",
+                    "synType": "#1a1b1c",
+                    "synNumber": "#1d1e1f",
+                    "synComment": ""
+                }
+            }"##,
+        )
+        .unwrap();
+        Theme::apply_json_value(&mut camel, &val_camel);
+        assert_eq!(camel.diff_add_hi_bg, "\x1b[48;2;1;2;3m");
+        assert_eq!(camel.diff_del_hi_bg, "\x1b[48;2;4;5;6m");
+        assert_eq!(camel.syn_keyword, "\x1b[38;2;17;18;19m");
+        assert_eq!(camel.syn_function, "\x1b[38;2;20;21;22m");
+        assert_eq!(camel.syn_string, "\x1b[38;2;23;24;25m");
+        assert_eq!(camel.syn_type, "\x1b[38;2;26;27;28m");
+        assert_eq!(camel.syn_number, "\x1b[38;2;29;30;31m");
+        assert_eq!(camel.syn_comment, "");
+
+        let mut snake = Theme::dark();
+        let val_snake: serde_json::Value = serde_json::from_str(
+            r##"{
+                "colors": {
+                    "diff_add_hi_bg": "#0a0b0c",
+                    "diff_del_hi_bg": "#0d0e0f",
+                    "syn_keyword": "#212223",
+                    "syn_function": "#242526",
+                    "syn_string": "#272829",
+                    "syn_type": "#2a2b2c",
+                    "syn_number": "#2d2e2f",
+                    "syn_comment": "#313233"
+                }
+            }"##,
+        )
+        .unwrap();
+        Theme::apply_json_value(&mut snake, &val_snake);
+        assert_eq!(snake.diff_add_hi_bg, "\x1b[48;2;10;11;12m");
+        assert_eq!(snake.diff_del_hi_bg, "\x1b[48;2;13;14;15m");
+        assert_eq!(snake.syn_keyword, "\x1b[38;2;33;34;35m");
+        assert_eq!(snake.syn_function, "\x1b[38;2;36;37;38m");
+        assert_eq!(snake.syn_string, "\x1b[38;2;39;40;41m");
+        assert_eq!(snake.syn_type, "\x1b[38;2;42;43;44m");
+        assert_eq!(snake.syn_number, "\x1b[38;2;45;46;47m");
+        assert_eq!(snake.syn_comment, "\x1b[38;2;49;50;51m");
+    }
+
+    #[test]
+    fn all_presets_downsample_cleanly_and_meet_wcag_contrast_on_surface_elevated() {
+        fn parse_sgr_rgb(sgr: &str) -> (u8, u8, u8) {
+            let inner = sgr
+                .strip_prefix("\x1b[")
+                .and_then(|s| s.strip_suffix('m'))
+                .unwrap_or_else(|| panic!("invalid SGR: {sgr:?}"));
+            let parts: Vec<&str> = inner.split(';').collect();
+            for w in parts.windows(5) {
+                if (w[0] == "38" || w[0] == "48") && w[1] == "2" {
+                    return (
+                        w[2].parse().unwrap(),
+                        w[3].parse().unwrap(),
+                        w[4].parse().unwrap(),
+                    );
+                }
+            }
+            panic!("missing RGB tuple in SGR: {sgr:?}");
+        }
+        fn rel_lum((r, g, b): (u8, u8, u8)) -> f64 {
+            let ch = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+        }
+        fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+            let la = rel_lum(a);
+            let lb = rel_lum(b);
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+
+        for &preset in Theme::PRESETS {
+            let t = Theme::from_name(preset);
+            assert!(
+                t.syn_comment.starts_with("\x1b[3;"),
+                "{preset} syn_comment must be italic: {:?}",
+                t.syn_comment
+            );
+            let bg = parse_sgr_rgb(&t.surface_elevated);
+            for (label, tok) in [
+                ("syn_keyword", &t.syn_keyword),
+                ("syn_function", &t.syn_function),
+                ("syn_string", &t.syn_string),
+                ("syn_type", &t.syn_type),
+                ("syn_number", &t.syn_number),
+                ("syn_comment", &t.syn_comment),
+                ("md_code", &t.md_code),
+            ] {
+                let ratio = contrast(parse_sgr_rgb(tok), bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset}.{label} contrast {ratio:.2}:1 < 4.5 ({tok:?} on {:?})",
+                    t.surface_elevated
+                );
+            }
+
+            let mut none = t.clone().with_color_profile(ColorProfile::None);
+            none.for_each_token_mut(|tok| {
+                assert!(tok.is_empty(), "{preset} None leaked SGR: {tok:?}");
+            });
+
+            let mut p256 = t.clone().with_color_profile(ColorProfile::Ansi256);
+            p256.for_each_token_mut(|tok| {
+                assert!(!tok.contains(";2;"), "{preset} Ansi256 leaked RGB: {tok:?}");
+            });
+            assert!(
+                p256.syn_comment.starts_with("\x1b[3;38;5;"),
+                "{preset} Ansi256 lost italic: {:?}",
+                p256.syn_comment
+            );
+
+            let mut p16 = t.clone().with_color_profile(ColorProfile::Ansi16);
+            p16.for_each_token_mut(|tok| {
+                assert!(!tok.contains(";2;") && !tok.contains(";5;"), "{preset} Ansi16 leaked extended SGR: {tok:?}");
+            });
+            assert!(
+                p16.syn_comment.starts_with("\x1b[3;"),
+                "{preset} Ansi16 lost italic: {:?}",
+                p16.syn_comment
+            );
+        }
+
+        // Distinct syn_function vs syn_number on dark and light
+        assert_ne!(Theme::dark().syn_function, Theme::dark().syn_number);
+        assert_ne!(Theme::light().syn_function, Theme::light().syn_number);
     }
 }

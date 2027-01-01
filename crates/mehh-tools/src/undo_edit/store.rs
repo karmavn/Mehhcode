@@ -15,11 +15,14 @@ pub(super) enum StoredSnapshot {
         target: PathBuf,
         tx_id: Option<u64>,
         permissions: Option<std::fs::Permissions>,
-        /// Hash of the content the recorded edit produced. `None` for
-        /// snapshots recorded through `push_snapshot`, which captures only
-        /// pre-edit bytes and therefore cannot prove the current file is
-        /// still the content that edit produced.
+        /// Hash of the content the recorded edit produced. `None` for both
+        /// standalone snapshots recorded through `push_snapshot` (which cannot
+        /// prove the current file is still the content that edit produced) and
+        /// recorded deletions (distinguished by `expected_deleted: true`).
         post_hash: Option<[u8; 32]>,
+        /// `true` when recorded via `UndoOp::RestoreExisted { expected_post_hash: None, .. }`,
+        /// indicating the file is expected to be absent on disk.
+        expected_deleted: bool,
     },
     DidNotExist {
         target: PathBuf,
@@ -50,6 +53,7 @@ impl StoredSnapshot {
                 tx_id,
                 permissions,
                 post_hash: None,
+                expected_deleted: false,
             },
             FileSnapshot::DidNotExist { target } => Self::DidNotExist {
                 target,

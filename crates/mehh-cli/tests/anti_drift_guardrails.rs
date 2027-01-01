@@ -3060,10 +3060,196 @@ fn dual_core_security_and_wiring_invariants() {
                 .is_some_and(|a| a.trim() == "true"),
         "observe_after_tool_call must forward trusted, not literal true"
     );
+    fn is_callable_brace_header(header: &str) -> bool {
+        let h = header.trim();
+        if h.is_empty() {
+            return false;
+        }
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let first_tok = h.split(|c: char| !is_ident(c)).next().unwrap_or("");
+        if matches!(first_tok, "if" | "else" | "match" | "while" | "for" | "loop") {
+            return false;
+        }
+        let bytes = h.as_bytes();
+        let mut pos = 0usize;
+        while pos < h.len() {
+            let Some(rel) = h[pos..].find(is_ident) else {
+                break;
+            };
+            let start = pos + rel;
+            let len = h[start..]
+                .find(|c: char| !is_ident(c))
+                .unwrap_or(h.len() - start);
+            let end = start + len;
+            if &h[start..end] == "fn" && !(start >= 2 && &bytes[start - 2..start] == b"r#") {
+                return true;
+            }
+            pos = end;
+        }
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'|' {
+                let trimmed_prefix = h[..i].trim_end();
+                let boundary_ok = match trimmed_prefix.as_bytes().last().copied() {
+                    None => true,
+                    Some(b'=' | b'(' | b',' | b':' | b';' | b'{' | b'[' | b'<') => true,
+                    Some(_) => {
+                        let last_word = trimmed_prefix
+                            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("");
+                        matches!(last_word, "move" | "async" | "return")
+                    }
+                };
+                if boundary_ok {
+                    let close = if bytes.get(i + 1) == Some(&b'|') {
+                        Some(i + 1)
+                    } else {
+                        bytes[i + 1..]
+                            .iter()
+                            .position(|&b| b == b'|')
+                            .map(|rel| i + 1 + rel)
+                    };
+                    if let Some(c) = close {
+                        let tail = h[c + 1..].trim();
+                        if tail.is_empty() || tail.starts_with("->") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn has_dirty_assignment(stmt: &str) -> bool {
+        let compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("self.dirty&=")
+            || compact.contains("self.dirty^=")
+            || compact.contains("self.dirty|=")
+            || compact.contains("&mutself.dirty")
+        {
+            return true;
+        }
+        for pat in ["self.dirty=", "*self="] {
+            let mut rest = compact.as_str();
+            while let Some(pos) = rest.find(pat) {
+                let after = rest.as_bytes().get(pos + pat.len()).copied();
+                if after != Some(b'=') {
+                    return true;
+                }
+                rest = &rest[pos + pat.len() + 1..];
+            }
+        }
+        false
+    }
+
+    fn body_sets_dirty_unconditionally(b: &str) -> bool {
+        let mut depth = 0usize;
+        let mut callable_stack: Vec<bool> = Vec::new();
+        let mut stmt = String::new();
+        let mut saw_dirty_true = false;
+        let mut ident = String::new();
+        for ch in b.chars() {
+            let in_callable = callable_stack.last().copied().unwrap_or(false);
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ident.push(ch);
+            } else {
+                if ident == "return" && !saw_dirty_true && depth >= 1 && !in_callable {
+                    return false;
+                }
+                ident.clear();
+            }
+            match ch {
+                '{' => {
+                    let nested_callable =
+                        depth >= 1 && (in_callable || is_callable_brace_header(&stmt));
+                    callable_stack.push(nested_callable);
+                    depth += 1;
+                    stmt.clear();
+                }
+                '}' => {
+                    if saw_dirty_true && has_dirty_assignment(&stmt) {
+                        return false;
+                    }
+                    depth = depth.saturating_sub(1);
+                    callable_stack.pop();
+                    stmt.clear();
+                }
+                ';' if depth >= 1 => {
+                    let compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
+                    if depth == 1 && !in_callable && compact == "self.dirty=true" {
+                        saw_dirty_true = true;
+                    } else if saw_dirty_true && has_dirty_assignment(&stmt) {
+                        return false;
+                    }
+                    stmt.clear();
+                }
+                '?' if depth >= 1 && !in_callable && !saw_dirty_true => {
+                    return false;
+                }
+                _ if depth >= 1 => {
+                    stmt.push(ch);
+                }
+                _ => {}
+            }
+        }
+        if saw_dirty_true && has_dirty_assignment(&stmt) {
+            return false;
+        }
+        saw_dirty_true
+    }
+
+    assert!(body_sets_dirty_unconditionally("{ self.dirty = true; self.l1_passed = None; }"));
+    assert!(body_sets_dirty_unconditionally(
+        "{ let _ = || { return 1; }; self.dirty = true; }"
+    ));
+    assert!(body_sets_dirty_unconditionally(
+        "{ let _ = (|| -> Option<()> { foo()?; Some(()) })(); self.dirty = true; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally("{ foo()?; self.dirty = true; }"));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ if cond { return; } self.dirty = true; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ self.dirty = true; self.dirty = false; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ self.dirty = true; if cond { self.dirty = false; } }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ if a || b { return; } self.dirty = true; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ if fn_flag { return; } self.dirty = true; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ if r#fn { return; } self.dirty = true; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ let x = r#fn { return; }; self.dirty = true; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ self.dirty = true; self.dirty &= false; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ self.dirty = true; self.dirty ^= true; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ self.dirty = true; self.dirty |= false; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ self.dirty = true; let _ = &mut self.dirty; }"
+    ));
+    assert!(!body_sets_dirty_unconditionally(
+        "{ self.dirty = true; *self = Self::default(); }"
+    ));
+
     let mark_body = extract_fn_body(&vs_views.code_only, "fn mark_unverified_code_edit(");
+    let mark_sets_dirty_unconditionally = mark_body.is_some_and(body_sets_dirty_unconditionally);
     let marks_dirty = obs_body.contains("st.dirty = true")
-        || (obs_body.contains("st.mark_unverified_code_edit()")
-            && mark_body.is_some_and(|b| b.contains("self.dirty = true")));
+        || (obs_body.contains("st.mark_unverified_code_edit()") && mark_sets_dirty_unconditionally);
     assert!(
         obs_body.contains("!cancel.is_cancelled()")
             && marks_dirty

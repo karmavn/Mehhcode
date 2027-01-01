@@ -687,7 +687,14 @@ async fn run_stage1_local_inner(
             }
             Err(RedirectError::Terminal(outcome)) => return outcome,
             Err(RedirectError::Transient(detail)) => {
-                return Stage1Outcome::TerminalError(detail);
+                let status_prefix = format!("HTTP {status}");
+                let msg = if detail.starts_with(&status_prefix) {
+                    detail
+                } else {
+                    let reason = response.status().canonical_reason().unwrap_or("Error");
+                    format!("HTTP {status} {reason} challenge retry failed: {detail}")
+                };
+                return Stage1Outcome::TerminalError(msg);
             }
         }
     }
@@ -1260,7 +1267,10 @@ mod tests {
             .execute("cf_terminal", p_cf, CancellationToken::new(), None)
             .await
             .expect_err("transient CF retry failure must error once stage-2 is retired");
-        assert!(!err_cf.is_empty());
+        assert!(
+            err_cf.contains("HTTP 403"),
+            "expected preserved HTTP 403 status in retry error, got: {err_cf}"
+        );
     }
 
     #[tokio::test]

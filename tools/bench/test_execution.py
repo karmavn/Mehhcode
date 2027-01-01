@@ -624,6 +624,21 @@ class ExecutionTests(unittest.TestCase):
                         config=bad_path, manifest=manifest, suite='dev', tier='standard', execute=None,
                     ))
 
+            # 4b. _check_workflow accepts non-str/bytes Sequence (tuple) and rejects str/bytes.
+            run._check_workflow({'behavior_argv': ('--harness-profile', 'guided', '--workflow', 'adaptive')}, cand_lock, spec=True)
+            for bad_argv in ('--workflow adaptive', b'--workflow adaptive'):
+                with self.assertRaises(ValueError):
+                    run._check_workflow({'behavior_argv': bad_argv}, cand_lock, spec=True)
+
+            # 4c. _cmd_workflow emits a clear error when output directory does not exist yet.
+            missing_err = io.StringIO()
+            with redirect_stderr(missing_err):
+                rc_missing = run._cmd_workflow(SimpleNamespace(
+                    config=config, manifest=manifest, suite='dev', tier='standard', execute=None,
+                ))
+            self.assertEqual(rc_missing, 2)
+            self.assertIn('--execute reference', missing_err.getvalue())
+
             # 5. Replay rejects unexpected keys (including 'harbor_error'), missing keys, and non-dict lines with ValueError (never TypeError).
             async def fake_trial(task, spec):
                 lock = spec['workflow_lock']
@@ -661,12 +676,22 @@ class ExecutionTests(unittest.TestCase):
         valid_wf = dict(lock, unpriced_calls=0, extra_calls=1, skip_reason=None)
         invalid_wf = dict(lock, unpriced_calls=0, extra_calls=1, skip_reason=None, leak='sk-secret')
 
-        # _sanitize_raw_evidence preserves validated workflow (as a copy) and drops invalid workflow.
+        # _sanitize_raw_evidence preserves validated workflow (as a copy), drops invalid workflow, and records workflow_error.
         kept = run._sanitize_raw_evidence({'schema_version': 1, 'workflow': valid_wf})
         self.assertEqual(kept['workflow'], valid_wf)
         self.assertIsNot(kept['workflow'], valid_wf)
+        self.assertNotIn('workflow_error', kept)
         dropped = run._sanitize_raw_evidence({'schema_version': 1, 'workflow': invalid_wf})
         self.assertNotIn('workflow', dropped)
+        self.assertIn('leak', dropped['workflow_error'])
+        self.assertNotIn('sk-secret', dropped['workflow_error'])
+        bad_skip = run._sanitize_raw_evidence({
+            'schema_version': 1,
+            'workflow': dict(valid_wf, skip_reason='mystery_skip'),
+        })
+        self.assertNotIn('workflow', bad_skip)
+        self.assertIn('skip_reason', bad_skip['workflow_error'])
+        self.assertIn('mystery_skip', bad_skip['workflow_error'])
 
         def make_spec(task_id: str):
             return dict(
@@ -1137,6 +1162,23 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
             (root / '3-bundle' / 'trials.json').write_text(json.dumps(b_dev_harbor), encoding='utf-8')
 
+            # Workflow marker inside 3-bundle/trials.json must be rejected in compare --stage 3-final.
+            wf_lock = {'name': 'adaptive', 'config_digest': 'sha256:' + 'e' * 64}
+            wf_bundle = [
+                dict(
+                    b_dev_harbor[0],
+                    workflow=dict(wf_lock, extra_calls=0, unpriced_calls=0, skip_reason='no_worker'),
+                ),
+                *b_dev_harbor[1:],
+            ]
+            (root / '3-bundle' / 'trials.json').write_text(json.dumps(wf_bundle), encoding='utf-8')
+            wf_err = io.StringIO()
+            with redirect_stderr(wf_err):
+                rc_wf = run.main(['compare', '--stage', '3-final', '--against', 'C', '--manifest', str(mpath)])
+            self.assertEqual(rc_wf, 2)
+            self.assertIn('Workflow', wf_err.getvalue())
+            (root / '3-bundle' / 'trials.json').write_text(json.dumps(b_dev_harbor), encoding='utf-8')
+
             # Swapped C holdout digest relative to C dev/harbor must fail.
             c_swapped_ho = [
                 dict(r, binary_digest='sha256:' + '8' * 64) if r['suite'] == 'holdout' else r
@@ -1182,3 +1224,58 @@ class ExecutionTests(unittest.TestCase):
             self.assertFalse(prof_report['evaluate_pty'])
             self.assertFalse(prof_report['evaluate_cache_warmer'])
             self.assertEqual(prof_report['denominator'], 0)
+
+    def test_bench_agent_sidecar_with_non_null_skip_reason(self):
+        import types
+
+        fake_base_mod = types.ModuleType('harbor.agents.base')
+
+        class FakeBaseAgent:
+            def __init__(self, **_kwargs):
+                pass
+
+        fake_base_mod.BaseAgent = FakeBaseAgent
+        fake_agents_mod = types.ModuleType('harbor.agents')
+        fake_harbor_mod = types.ModuleType('harbor')
+        modules = {
+            'harbor': fake_harbor_mod,
+            'harbor.agents': fake_agents_mod,
+            'harbor.agents.base': fake_base_mod,
+        }
+        with patch.dict(sys.modules, modules):
+            sys.modules.pop('bench_harbor_plugin', None)
+            import bench_harbor_plugin
+
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / 'sidecar.json'
+                lock = dict(name='adaptive', config_digest='sha256:' + 'b' * 64)
+                sidecar = dict(
+                    schema_version=1,
+                    exit_status=0,
+                    incomplete_calls=0,
+                    usage={'main': dict(input=10, cached=2, cache_write=0, output=5, cost_usd=0.02)},
+                    workflow=dict(lock, extra_calls=0, unpriced_calls=0, skip_reason='unattributed_change'),
+                )
+                spec = dict(
+                    task_id='t1',
+                    trial=1,
+                    provider='faux',
+                    binary='/tmp/mehh',
+                    binary_digest='sha256:' + 'a' * 64,
+                    behavior_argv=['-p', '--workflow', 'adaptive'],
+                    timeout_s=30,
+                )
+
+                async def fake_invoke(environment, instruction, **kwargs):
+                    Path(kwargs['destination']).write_text(json.dumps(sidecar), encoding='utf-8')
+                    return 0
+
+                with patch.object(bench_harbor_plugin, 'invoke', side_effect=fake_invoke):
+                    agent = bench_harbor_plugin.BenchAgent(spec=spec, destination=dest)
+                    asyncio.run(agent.run('fix bug', object(), object()))
+                written = harbor_agent._read_sidecar_json(dest)
+                harbor_agent.validate_sidecar(written)
+                score = harbor_agent.score_harbor_trial(sidecar=written, reward=1.0, verifier_ok=True)
+                self.assertTrue(score['solved'])
+                self.assertFalse(score['missing_data'])
+                self.assertEqual(written['workflow']['skip_reason'], 'unattributed_change')

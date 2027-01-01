@@ -1,6 +1,6 @@
 # Design Principles
 
-Durable trade-off principles distilled from the last 100 non-merge commits in `d:\Mehhcode` (total non-merge commits: 261; mined range: `19c3f76`..`871f04d`, 2026-12-16 to 2026-12-28).
+Durable trade-off principles distilled from the last 100 non-merge commits in this repository (total non-merge commits: 261; mined range: `19c3f76`..`871f04d`, 2026-12-16 to 2026-12-28).
 Use these when choosing between two plausible designs before asking the user. Record any maintainer override in the **Corrections Log** below.
 
 ---

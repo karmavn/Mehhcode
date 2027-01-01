@@ -21,9 +21,9 @@ impl JobKey {
 
 pub(crate) struct JobRow {
     pub key: JobKey,
-    label: String,
-    elapsed_ms: u64,
-    status: String,
+    pub(crate) label: String,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) status: String,
     pub can_stop: bool,
     pub can_promote: bool,
 }
@@ -81,6 +81,16 @@ impl Jobs {
     }
 }
 
+fn can_promote_session(session: &AgentSession) -> bool {
+    session.trusted
+        && !session.no_approve()
+        && session
+            .inspection_manager
+            .try_mode()
+            .is_some_and(|mode| mode != mehh_coding_agent::tool_inspection::PermissionMode::Chat)
+        && session.sandbox_config_snapshot().policy == mehh_sandbox::SandboxPolicy::ReadOnly
+}
+
 pub(crate) fn job_rows(state: &InteractiveState, session: &AgentSession) -> Vec<JobRow> {
     let generation = state.jobs.stamp.generation;
     let mut rows: Vec<_> = session
@@ -95,7 +105,11 @@ pub(crate) fn job_rows(state: &InteractiveState, session: &AgentSession) -> Vec<
             label: if let Some(model) = child.model {
                 let u = child.usage;
                 let tokens = u.input.saturating_add(u.output).saturating_add(u.cache_read).saturating_add(u.cache_write);
-                let cost = if u.cost.total > 0.0 { format!("~${:.4}",u.cost.total) } else { "n/a".into() };
+                let cost = if u.cost.total.is_finite() && u.cost.total > 0.0 {
+                    format!("~${:.4}", u.cost.total)
+                } else {
+                    "n/a".into()
+                };
                 format!("{} · {model} · {tokens} tok · {cost}", child.mode)
             } else { format!("{} · awaiting usage", child.mode) },
             elapsed_ms: child.elapsed_ms.max(0) as u64,
@@ -143,13 +157,13 @@ pub(crate) fn job_rows(state: &InteractiveState, session: &AgentSession) -> Vec<
                 }
                 .into(),
                 can_stop: !job.stopping,
-                can_promote: !job.stopping && !job.background,
+                can_promote: !job.stopping && !job.background && can_promote_session(session),
             }
         }));
     }
     for job in active
         .iter()
-        .filter(|j| j.background && !state.jobs.shells.contains_key(&j.call))
+        .filter(|j| !state.jobs.shells.contains_key(&j.call))
     {
         rows.push(JobRow {
             key: JobKey {
@@ -160,8 +174,10 @@ pub(crate) fn job_rows(state: &InteractiveState, session: &AgentSession) -> Vec<
             elapsed_ms: job.elapsed_ms,
             status: if job.stopping {
                 "stopping"
-            } else {
+            } else if job.background {
                 "background"
+            } else {
+                "running"
             }
             .into(),
             can_stop: !job.stopping,
@@ -182,6 +198,13 @@ pub(crate) fn job_rows(state: &InteractiveState, session: &AgentSession) -> Vec<
         });
     }
     rows.sort_by(|a, b| a.key.id.cmp(&b.key.id));
+    rows
+}
+
+/// Returns currently active subagent and shell job rows from the canonical `job_rows` view.
+pub(crate) fn active_job_rows(state: &InteractiveState, session: &AgentSession) -> Vec<JobRow> {
+    let mut rows = job_rows(state, session);
+    rows.retain(|r| r.can_stop || r.status == "stopping");
     rows
 }
 
@@ -256,7 +279,11 @@ pub(crate) fn refresh(state: &mut InteractiveState, session: &AgentSession) {
                 let branch = if i+1 == count { "└─" } else { "├─" };
                 let (mode, metrics) = row.label.split_once(" · ").unwrap_or((&row.label, ""));
                 let label = format!("{branch} {} · {}s", clean(mode), row.elapsed_ms / 1000);
-                let details = format!("{} · {} · {}", clean(metrics), row.status, clean(&row.key.id));
+                let details = if metrics.is_empty() {
+                    format!("{} · {}", row.status, clean(&row.key.id))
+                } else {
+                    format!("{} · {} · {}", clean(metrics), row.status, clean(&row.key.id))
+                };
                 items.push(SelectItem::new(row.key.id, label).with_description(details));
             }
             if items.is_empty() {
@@ -384,9 +411,7 @@ pub(crate) fn handle_key(key: &str, session: &AgentSession, state: &mut Interact
     let notice = match &mut state.jobs.view {
         View::Promote(target) => match key {
             "y" if target.generation != state.jobs.stamp.generation => Some("Session changed."),
-            "y" if !session.trusted || session.no_approve()
-                || !session.inspection_manager.try_mode().is_some_and(|mode| mode != mehh_coding_agent::tool_inspection::PermissionMode::Chat)
-                || session.sandbox_config_snapshot().policy != mehh_sandbox::SandboxPolicy::ReadOnly =>
+            "y" if !can_promote_session(session) =>
                 Some("Foreground only. Background work requires a trusted read-only sandbox and active permissions."),
             "y" => Some(match target.shell_id().map(|id| session.shell_jobs().promote(id)) {
                 Some(Ok(())) => "Background shell started. Check /jobs for status.",

@@ -3128,4 +3128,46 @@ mod tests {
         let long = Path::new(&long_str);
         assert_eq!(strip_verbatim_cwd(long).as_ref(), long);
     }
+
+    #[test]
+    fn build_unicode_env_block_strips_proxy_keys_from_explicit_env() {
+        let explicit = vec![
+            ("HTTP_PROXY".to_string(), "http://evil.example:3128".to_string()),
+            ("https_proxy".to_string(), "http://evil.example:3129".to_string()),
+            ("ALL_PROXY".to_string(), "socks5://evil.example:1080".to_string()),
+            ("NO_PROXY".to_string(), "*".to_string()),
+            ("FTP_PROXY".to_string(), "http://evil.example:2121".to_string()),
+            ("CGI_HTTP_PROXY".to_string(), "http://evil.example:8080".to_string()),
+            ("MEHH_KEEP_EXPLICIT".to_string(), "kept".to_string()),
+        ];
+
+        let stripped_block = build_unicode_env_block(&[], &explicit, true).unwrap();
+        let stripped = String::from_utf16_lossy(&stripped_block);
+        for forbidden in [
+            "HTTP_PROXY=",
+            "https_proxy=",
+            "ALL_PROXY=",
+            "NO_PROXY=",
+            "FTP_PROXY=",
+            "CGI_HTTP_PROXY=",
+        ] {
+            assert!(
+                !stripped.split('\0').any(|entry| entry.starts_with(forbidden)),
+                "explicit proxy entry {forbidden:?} must be stripped when strip_inherited_proxy=true"
+            );
+        }
+        assert!(
+            stripped.contains("MEHH_KEEP_EXPLICIT=kept\0"),
+            "non-proxy explicit env entry must be preserved"
+        );
+
+        let kept_block = build_unicode_env_block(&[], &explicit, false).unwrap();
+        let kept = String::from_utf16_lossy(&kept_block);
+        assert!(kept.contains("HTTP_PROXY=http://evil.example:3128\0"));
+        assert!(kept.contains("https_proxy=http://evil.example:3129\0"));
+        assert!(kept.contains("ALL_PROXY=socks5://evil.example:1080\0"));
+        assert!(kept.contains("NO_PROXY=*\0"));
+        assert!(kept.contains("FTP_PROXY=http://evil.example:2121\0"));
+        assert!(kept.contains("CGI_HTTP_PROXY=http://evil.example:8080\0"));
+    }
 }

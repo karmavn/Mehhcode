@@ -212,12 +212,58 @@ def validate_workflow_lock(lock):
         raise ValueError('Invalid workflow lock')
 
 
+ALLOWED_WORKFLOW_SKIP_REASONS = (
+    None,
+    'profile_or_trust',
+    'no_worker',
+    'no_eligible_review',
+    'pair_disallowed',
+    'unsafe_content',
+    'incomplete_diff',
+    'unattributed_change',
+    'undo_invalidated',
+    'missing_edit_evidence',
+)
+
+
+def _safe_workflow_key(key):
+    if isinstance(key, str):
+        cleaned = _ANSI_ESCAPE_RE.sub('', key)
+        cleaned = ''.join(ch for ch in cleaned if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+        if cleaned != key:
+            return f'<invalid_key len={len(key)}>'
+        redacted = _SECRET_PREFIX_RE.sub('[REDACTED]', cleaned)
+        if len(redacted) <= 40 and re.fullmatch(r'(?:\[REDACTED\]|[A-Za-z0-9_.-])+', redacted):
+            return redacted
+        return f'<invalid_key len={len(key)}>'
+    return f'<type={type(key).__name__}>'
+
+
+def _safe_workflow_value(val, *, allow_enum=False):
+    if type(val) is int:
+        return str(val)
+    if allow_enum and isinstance(val, str) and re.fullmatch(r'[a-z_]{1,40}', val):
+        redacted = _SECRET_PREFIX_RE.sub('[REDACTED]', val)
+        return repr(redacted)
+    return f'type={type(val).__name__}'
+
+
 def validate_workflow(marker):
-    if (not isinstance(marker, dict)
-            or set(marker) != {'name', 'config_digest', 'extra_calls', 'skip_reason', 'unpriced_calls'}
-            or not _is_nonneg_int(marker['extra_calls']) or not _is_nonneg_int(marker['unpriced_calls'])
-            or marker['skip_reason'] not in (None, 'profile_or_trust', 'no_worker', 'no_eligible_review')):
-        raise ValueError('Invalid workflow metrics')
+    expected_keys = {'name', 'config_digest', 'extra_calls', 'skip_reason', 'unpriced_calls'}
+    if not isinstance(marker, dict):
+        raise ValueError(f'Invalid workflow metrics: expected dict, got {type(marker).__name__}')
+    if set(marker) != expected_keys:
+        extra = [_safe_workflow_key(k) for k in sorted(set(marker) - expected_keys, key=str)]
+        missing = sorted(expected_keys - set(marker))
+        raise ValueError(f'Invalid workflow metrics: unexpected keys {extra!r}, missing keys {missing!r}')
+    if not _is_nonneg_int(marker['extra_calls']):
+        raise ValueError(f"Invalid workflow metrics: extra_calls={_safe_workflow_value(marker['extra_calls'])}")
+    if not _is_nonneg_int(marker['unpriced_calls']):
+        raise ValueError(f"Invalid workflow metrics: unpriced_calls={_safe_workflow_value(marker['unpriced_calls'])}")
+    if marker['skip_reason'] not in ALLOWED_WORKFLOW_SKIP_REASONS:
+        raise ValueError(
+            f"Invalid workflow metrics: skip_reason={_safe_workflow_value(marker['skip_reason'], allow_enum=True)}"
+        )
     validate_workflow_lock({key: marker[key] for key in ('name', 'config_digest')})
 
 
@@ -327,7 +373,33 @@ HARBOR_REVISION = '36742e1723f8266add9a302756ebaa9bfff97a02'
 
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_SECRET_PREFIX_RE = re.compile(r"(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,})")
+_SECRET_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"(?i:Bearer)\s+[\"']?(?=[A-Za-z0-9._~+/:=-]*(?:[0-9._~+/:=-]|[a-z][A-Z]))[A-Za-z0-9._~+/:=-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{4,}\.ey[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"|sk-[A-Za-z0-9_-]{8,}"
+    r"|(?:sk|rk)_live_[A-Za-z0-9_-]{12,}"
+    r"|whsec_[A-Za-z0-9_-]{12,}"
+    r"|AIza[A-Za-z0-9_-]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|gl(?:pat|oas|rt)-[A-Za-z0-9_-]{12,}"
+    r"|xox[bpsa]-[A-Za-z0-9_-]{12,}"
+    r"|xai-[A-Za-z0-9_-]{8,}"
+    r"|fw_[A-Za-z0-9_-]{8,}"
+    r"|csk-[A-Za-z0-9_-]{8,}"
+    r"|pplx-[A-Za-z0-9_-]{8,}"
+    r"|(?:hf|gsk)_[A-Za-z0-9_-]{16,}"
+    r"|npm_[A-Za-z0-9_-]{16,}"
+    r"|pypi-[A-Za-z0-9_-]{16,}"
+    r"|do[po]_v1_[A-Za-z0-9_-]{16,}"
+    r"|ABSK[A-Za-z0-9_+/=-]{16,}"
+    r"|bedrock-api-key-[A-Za-z0-9_+/=-]{12,}"
+    r"|ya29\.[A-Za-z0-9_.-]{20,}"
+    r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r")"
+)
 
 
 def _sanitize_stderr(raw: object, env: Mapping[str, Any] | None = None) -> str:

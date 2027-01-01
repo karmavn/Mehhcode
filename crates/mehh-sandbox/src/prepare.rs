@@ -372,7 +372,7 @@ impl SandboxPlan {
                     .chain(extra_writable_roots.iter())
                     .map(|r| strip_verbatim_for_cmp(r))
                     .collect();
-                let (hop, resolved_root) =
+                let (hop, resolved_root, _) =
                     path_through_writable_symlink_and_resolve(&anchored_raw, &check_roots)?;
                 if hop || resolved_root != canon_root {
                     return Err(SandboxError::new(format!(
@@ -419,7 +419,44 @@ impl SandboxPlan {
                 out.push(p);
             }
         };
-        let check_protected_list = |inputs: &[PathBuf], label: &str, relax_workspace_symlinks: bool| -> Result<Vec<PathBuf>, SandboxError> {
+        #[cfg(any(target_os = "linux", test))]
+        let mut deny_read_symlinks: Vec<(PathBuf, DenyReadSymlinkState)> = Vec::new();
+        #[cfg(any(target_os = "linux", test))]
+        let mut record_deny_read_symlink =
+            |link_path: &Path, resolved_target: &Path, writable_roots: &[PathBuf]| {
+                if deny_read_symlinks.iter().any(|(l, _)| l == link_path) {
+                    return;
+                }
+                match std::fs::canonicalize(link_path) {
+                    Ok(canon) => {
+                        deny_read_symlinks
+                            .push((link_path.to_path_buf(), DenyReadSymlinkState::Live(canon)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let norm_resolved = strip_verbatim_for_cmp(resolved_target);
+                        let target_in_writable = writable_roots
+                            .iter()
+                            .any(|root| path_starts_with_norm(&norm_resolved, root));
+                        if !target_in_writable {
+                            if let Ok(raw_target) = std::fs::read_link(link_path) {
+                                deny_read_symlinks.push((
+                                    link_path.to_path_buf(),
+                                    DenyReadSymlinkState::Dangling(raw_target),
+                                ));
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            };
+        #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_mut))]
+        let mut check_protected_list = |inputs: &[PathBuf],
+                                        label: &str,
+                                        relax_workspace_symlinks: bool,
+                                        record_symlinks: bool|
+         -> Result<Vec<PathBuf>, SandboxError> {
+            #[cfg(not(any(target_os = "linux", test)))]
+            let _ = record_symlinks;
             let mut resolved_out = Vec::with_capacity(inputs.len());
             for path in inputs {
                 let reanchored = if self.cwd != cwd {
@@ -439,7 +476,7 @@ impl SandboxPlan {
                             .iter()
                             .any(|root| path_starts_with_norm(&strip_verbatim_for_cmp(check_path), root))
                 };
-                let (through_symlink, resolved) =
+                let (through_symlink, resolved, leaf_is_symlink) =
                     path_through_writable_symlink_and_resolve(check_path, &norm_writable_roots)?;
                 if through_symlink {
                     if !is_relaxed_monorepo_entry {
@@ -450,9 +487,19 @@ impl SandboxPlan {
                     }
                     // For monorepo symlinked `.env*` entries in WorkspaceWrite,
                     // mask both the symlink path and its canonical resolved target without failing setup.
-                    let resolved_target =
-                        path_through_writable_symlink_and_resolve(check_path, &[])?.1;
-                    if std::fs::symlink_metadata(check_path).is_ok() {
+                    let (_, resolved_target, resolved_leaf_is_symlink) =
+                        path_through_writable_symlink_and_resolve(check_path, &[])?;
+                    if resolved_leaf_is_symlink {
+                        #[cfg(any(target_os = "linux", test))]
+                        if record_symlinks {
+                            record_deny_read_symlink(
+                                check_path,
+                                &resolved_target,
+                                &norm_writable_roots,
+                            );
+                        }
+                        push_unique(&mut resolved_out, check_path.to_path_buf());
+                    } else if std::fs::symlink_metadata(check_path).is_ok() {
                         push_unique(&mut resolved_out, check_path.to_path_buf());
                     }
                     push_unique(&mut resolved_out, resolved_target);
@@ -460,18 +507,24 @@ impl SandboxPlan {
                 }
                 // In ReadOnly mode, also include an existing symlink path itself alongside its
                 // resolved target so neither the link nor the target can be accessed.
-                if norm_writable_roots.is_empty()
-                    && std::fs::symlink_metadata(check_path)
-                        .is_ok_and(|m| m.file_type().is_symlink())
-                {
+                // Note: ReadOnly symlink state is recorded here (relaxed monorepo `.env*`
+                // entries in WorkspaceWrite are recorded above); bwrap re-checks by path,
+                // leaving a residual path-based TOCTTOU window between validation and exec.
+                if norm_writable_roots.is_empty() && leaf_is_symlink {
+                    #[cfg(any(target_os = "linux", test))]
+                    if record_symlinks {
+                        record_deny_read_symlink(check_path, &resolved, &norm_writable_roots);
+                    }
                     push_unique(&mut resolved_out, check_path.to_path_buf());
                 }
                 push_unique(&mut resolved_out, resolved);
             }
             Ok(resolved_out)
         };
-        let protected_paths = check_protected_list(&protected_inputs, "protected path", writable_cwd)?;
-        let deny_read_paths = check_protected_list(&deny_read_inputs, "protected path", writable_cwd)?;
+        let protected_paths =
+            check_protected_list(&protected_inputs, "protected path", writable_cwd, false)?;
+        let deny_read_paths =
+            check_protected_list(&deny_read_inputs, "protected path", writable_cwd, true)?;
         let missing_protected_paths = protected_paths
             .iter()
             .filter(|p| !p.exists())
@@ -509,6 +562,8 @@ impl SandboxPlan {
             protected_paths,
             missing_protected_paths,
             deny_read_paths,
+            #[cfg(any(target_os = "linux", test))]
+            deny_read_symlinks,
         })
     }
 }
@@ -560,12 +615,21 @@ fn is_forbidden_writable_root(canon: &Path) -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DenyReadSymlinkState {
+    Live(PathBuf),
+    Dangling(PathBuf),
+}
+
 pub struct PreparedSandbox {
     cwd: PathBuf,
     extra_writable_roots: Vec<PathBuf>,
     protected_paths: Vec<PathBuf>,
     missing_protected_paths: Vec<PathBuf>,
     deny_read_paths: Vec<PathBuf>,
+    #[cfg(any(target_os = "linux", test))]
+    deny_read_symlinks: Vec<(PathBuf, DenyReadSymlinkState)>,
 }
 
 impl PreparedSandbox {
@@ -584,6 +648,13 @@ impl PreparedSandbox {
     pub fn deny_read_paths(&self) -> &[PathBuf] {
         &self.deny_read_paths
     }
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn deny_read_symlink_state(&self, path: &Path) -> Option<&DenyReadSymlinkState> {
+        self.deny_read_symlinks
+            .iter()
+            .find(|(link, _)| link == path)
+            .map(|(_, state)| state)
+    }
     #[cfg(test)]
     pub(crate) fn for_test_with_cwd(cwd: PathBuf) -> Self {
         Self::for_test_with_roots(cwd, Vec::new())
@@ -597,6 +668,7 @@ impl PreparedSandbox {
             protected_paths: Vec::new(),
             missing_protected_paths: Vec::new(),
             deny_read_paths: Vec::new(),
+            deny_read_symlinks: Vec::new(),
         }
     }
 }
@@ -733,7 +805,7 @@ pub(crate) fn find_env_files(root: &Path) -> Vec<PathBuf> {
 fn path_through_writable_symlink_and_resolve(
     path: &Path,
     norm_writable_roots: &[PathBuf],
-) -> Result<(bool, PathBuf), SandboxError> {
+) -> Result<(bool, PathBuf, bool), SandboxError> {
     const MAX_SYMLINK_HOPS: usize = 40;
 
     enum WalkStep {
@@ -785,6 +857,7 @@ fn path_through_writable_symlink_and_resolve(
     let mut missing = false;
     let mut symlink_hops = 0usize;
     let mut active_symlink_depth = 0usize;
+    let mut leaf_is_symlink = false;
 
     while let Some(step) = pending.pop_front() {
         match step {
@@ -804,19 +877,19 @@ fn path_through_writable_symlink_and_resolve(
                     }
                 }
                 if active_symlink_depth > 0 && in_writable(&cur) {
-                    return Ok((true, cur));
+                    return Ok((true, cur, false));
                 }
             }
             WalkStep::ExitSymlink => {
                 if active_symlink_depth > 0 && in_writable(&cur) {
-                    return Ok((true, cur));
+                    return Ok((true, cur, false));
                 }
                 active_symlink_depth = active_symlink_depth.saturating_sub(1);
             }
             WalkStep::Normal(seg) => {
                 let next = cur.join(&seg);
                 if active_symlink_depth > 0 && in_writable(&next) {
-                    return Ok((true, next));
+                    return Ok((true, next, false));
                 }
                 if missing {
                     cur = next;
@@ -825,7 +898,10 @@ fn path_through_writable_symlink_and_resolve(
                 match std::fs::symlink_metadata(&next) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         if in_writable(&cur) || in_writable(&next) {
-                            return Ok((true, next));
+                            return Ok((true, next, false));
+                        }
+                        if active_symlink_depth == 0 && pending.is_empty() {
+                            leaf_is_symlink = true;
                         }
                         symlink_hops += 1;
                         if symlink_hops > MAX_SYMLINK_HOPS {
@@ -880,7 +956,7 @@ fn path_through_writable_symlink_and_resolve(
             }
         }
     }
-    Ok((false, cur))
+    Ok((false, cur, leaf_is_symlink))
 }
 
 pub(crate) fn is_non_secret_aws_config_key(key: &str) -> bool {

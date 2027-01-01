@@ -1,5 +1,7 @@
 # Mehhcode 03 · OpenAI, GLM và phối hợp model Implementation Plan
 
+> **Trạng thái:** Xem [2026-12-30-mehhcode-status.md](2026-12-30-mehhcode-status.md) để biết tiến độ triển khai và kiểm chứng mới nhất.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Tận dụng đúng giao thức của model, biết từng lượt tốn gì và chỉ nhờ model khác khi có lý do kiểm chứng được.

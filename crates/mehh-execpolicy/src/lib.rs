@@ -1423,6 +1423,7 @@ fn best_effort_segments_for_dialect(
     let mut current: Vec<String> = Vec::new();
     let mut token = String::new();
     let mut has_token = false;
+    let mut token_quoted = false;
     let mut at_word_start = true;
     let mut skip_redir_target = false;
     let mut quote: Option<BestEffortQuote> = None;
@@ -1530,6 +1531,7 @@ fn best_effort_segments_for_dialect(
                     if has_token {
                         flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
+                        token_quoted = false;
                     }
                     chars.next();
                     while let Some(c) = chars.next() {
@@ -1549,6 +1551,7 @@ fn best_effort_segments_for_dialect(
                         if has_token {
                             flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                             has_token = false;
+                            token_quoted = false;
                         }
                         if !current.is_empty() {
                             segments.push(std::mem::take(&mut current));
@@ -1572,6 +1575,7 @@ fn best_effort_segments_for_dialect(
                         token.push(c);
                     } else {
                         quote = Some(BestEffortQuote::Single);
+                        token_quoted = true;
                     }
                     has_token = true;
                     at_word_start = false;
@@ -1581,17 +1585,20 @@ fn best_effort_segments_for_dialect(
                         token.push(c);
                     } else {
                         quote = Some(BestEffortQuote::Double);
+                        token_quoted = true;
                     }
                     has_token = true;
                     at_word_start = false;
                 }
                 '\'' => {
                     quote = Some(BestEffortQuote::Single);
+                    token_quoted = true;
                     has_token = true;
                     at_word_start = false;
                 }
                 '"' => {
                     quote = Some(BestEffortQuote::Double);
+                    token_quoted = true;
                     has_token = true;
                     at_word_start = false;
                 }
@@ -1606,6 +1613,7 @@ fn best_effort_segments_for_dialect(
                             consume_crlf_or_lf(&mut chars, next);
                         } else {
                             token.push(next);
+                            token_quoted = true;
                             has_token = true;
                         }
                     }
@@ -1631,6 +1639,7 @@ fn best_effort_segments_for_dialect(
                             consume_crlf_or_lf(&mut chars, next);
                         } else {
                             token.push(next);
+                            token_quoted = true;
                             has_token = true;
                         }
                     }
@@ -1640,7 +1649,9 @@ fn best_effort_segments_for_dialect(
                     if has_token {
                         flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
+                        token_quoted = false;
                     }
+                    skip_redir_target = false;
                     at_word_start = true;
                 }
                 '\\' => {
@@ -1652,6 +1663,7 @@ fn best_effort_segments_for_dialect(
                             consume_crlf_or_lf(&mut chars, next);
                         } else {
                             token.push(next);
+                            token_quoted = true;
                             has_token = true;
                         }
                     }
@@ -1688,6 +1700,7 @@ fn best_effort_segments_for_dialect(
                     if has_token {
                         flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
+                        token_quoted = false;
                     }
                     if !current.is_empty() {
                         segments.push(std::mem::take(&mut current));
@@ -1696,11 +1709,12 @@ fn best_effort_segments_for_dialect(
                     at_word_start = false;
                 }
                 '<' | '>' => {
-                    // Drop fd-prefix digits attached directly to a redirection
+                    // Drop unquoted fd-prefix digits attached directly to a redirection
                     // (e.g. `2>/dev/null`), and skip the redirection target
                     // without splitting the surrounding command segment.
                     if has_token {
                         if !skip_redir_target
+                            && !token_quoted
                             && !token.is_empty()
                             && token.chars().all(|c| c.is_ascii_digit())
                         {
@@ -1709,6 +1723,7 @@ fn best_effort_segments_for_dialect(
                             flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         }
                         has_token = false;
+                        token_quoted = false;
                     }
                     let single_gt = ch == '>' && !matches!(chars.peek(), Some('<' | '>' | '&'));
                     if single_gt && dialect == ShellDialect::Posix && chars.peek() == Some(&'|') {
@@ -1729,6 +1744,7 @@ fn best_effort_segments_for_dialect(
                     if has_token {
                         flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
+                        token_quoted = false;
                     }
                     if !current.is_empty() {
                         segments.push(std::mem::take(&mut current));
@@ -1740,6 +1756,7 @@ fn best_effort_segments_for_dialect(
                     if has_token {
                         flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
                         has_token = false;
+                        token_quoted = false;
                     }
                     at_word_start = true;
                 }
@@ -3371,6 +3388,64 @@ mod tests {
         let segs = best_effort_segments_for_dialect("cmd >out,rm", ShellDialect::Cmd, 0, &mut overflowed);
         assert!(!overflowed);
         assert_eq!(segs, vec![vec!["cmd".to_string(), "rm".to_string()]]);
+
+        for cmd_sep in ["cmd > ,rm", "cmd > ;rm", "cmd > =rm"] {
+            let mut sep_ov = false;
+            let sep_segs =
+                best_effort_segments_for_dialect(cmd_sep, ShellDialect::Cmd, 0, &mut sep_ov);
+            assert!(!sep_ov);
+            assert_eq!(
+                sep_segs,
+                vec![vec!["cmd".to_string(), "rm".to_string()]],
+                "{cmd_sep}"
+            );
+        }
+
+        for quoted_num in ["rm '2'>/dev/null", "rm \"2\">/dev/null", "rm \\2>/dev/null"] {
+            let mut q_ov = false;
+            let q_segs =
+                best_effort_segments_for_dialect(quoted_num, ShellDialect::Posix, 0, &mut q_ov);
+            assert!(!q_ov);
+            assert_eq!(
+                q_segs,
+                vec![vec!["rm".to_string(), "2".to_string()]],
+                "{quoted_num}"
+            );
+        }
+
+        for (dialect, cmd, expected) in [
+            (ShellDialect::Cmd, r#"rm "2">NUL"#, vec!["rm", "2"]),
+            (ShellDialect::Cmd, "rm ^2>NUL", vec!["rm", "2"]),
+            (ShellDialect::Cmd, "rm 2^3>NUL", vec!["rm", "23"]),
+            (ShellDialect::Cmd, r#"rm 2"3">NUL"#, vec!["rm", "23"]),
+            (ShellDialect::Cmd, "echo foo 2>NUL", vec!["echo", "foo"]),
+            (ShellDialect::PowerShell, "rm '2'>$null", vec!["rm", "2"]),
+            (ShellDialect::PowerShell, r#"rm "2">$null"#, vec!["rm", "2"]),
+            (ShellDialect::PowerShell, "rm `2>$null", vec!["rm", "2"]),
+            (ShellDialect::PowerShell, "rm 2`3>$null", vec!["rm", "23"]),
+            (
+                ShellDialect::PowerShell,
+                "echo foo 2>$null",
+                vec!["echo", "foo"],
+            ),
+            (ShellDialect::Posix, r#"rm 2"3">/dev/null"#, vec!["rm", "23"]),
+            (ShellDialect::Posix, r"rm 2\3>/dev/null", vec!["rm", "23"]),
+        ] {
+            let mut ov = false;
+            let segs = best_effort_segments_for_dialect(cmd, dialect, 0, &mut ov);
+            assert!(!ov, "{dialect:?}: {cmd}");
+            assert_eq!(
+                segs,
+                vec![expected.into_iter().map(str::to_string).collect::<Vec<_>>()],
+                "{dialect:?}: {cmd}"
+            );
+        }
+
+        let mut fd_ov = false;
+        let fd_segs =
+            best_effort_segments_for_dialect("echo foo 2>/dev/null", ShellDialect::Posix, 0, &mut fd_ov);
+        assert!(!fd_ov);
+        assert_eq!(fd_segs, vec![vec!["echo".to_string(), "foo".to_string()]]);
 
         let mut posix_ov = false;
         let posix_segs = best_effort_segments_for_dialect(

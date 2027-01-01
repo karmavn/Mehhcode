@@ -84,12 +84,25 @@ fn render_tool_approval_preview(
         name if mehh_execpolicy::is_shell_tool(name) => "Shell command",
         _ => "Tool request",
     };
+    let clean_tool_trimmed = clean_tool.trim();
+    let impact_w = mehh_tui::visible_width(impact);
+    let tool_w = mehh_tui::visible_width(clean_tool_trimmed);
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    let need_w = if clean_tool_trimmed.is_empty() {
+        impact_w + 15
+    } else {
+        impact_w + tool_w + 20
+    };
+    if wrap_w >= need_w {
+        parts.push(theme.fg(&theme.dim, "PERMISSION"));
+    }
+    parts.push(theme.fg(&theme.warning, impact));
+    if !clean_tool_trimmed.is_empty() {
+        parts.push(theme.fg(&theme.text, clean_tool_trimmed));
+    }
+    let header_text = parts.join("  ·  ");
     detail_lines.push(truncate_to_width(
-        &format!(
-            "{}  ·  {}",
-            theme.fg(&theme.warning, impact),
-            theme.fg(&theme.text, &clean_tool),
-        ),
+        &header_text,
         wrap_w,
         "...",
         false,
@@ -104,14 +117,15 @@ fn render_tool_approval_preview(
                 clean_preview.lines().next().map(str::to_string)
             });
             if let Some(first) = first_line {
-                detail_lines.push(truncate_to_width(&first, wrap_w, "...", false));
+                let first_styled = theme.fg(&theme.accent, &first);
+                detail_lines.push(truncate_to_width(&first_styled, wrap_w, "...", false));
             } else {
                 let reason_styled = theme.fg(&theme.muted, &clean_reason);
                 detail_lines.push(truncate_to_width(&reason_styled, wrap_w, "...", false));
             }
         } else {
             let reason_styled = theme.fg(&theme.muted, &clean_reason);
-            if inner_preview_max == 2 || pending.preview.is_some() {
+            if pending.preview.is_some() {
                 detail_lines.push(truncate_to_width(&reason_styled, wrap_w, "...", false));
             } else {
                 for rl in wrap_text_with_ansi(&reason_styled, wrap_w) {
@@ -540,52 +554,68 @@ fn render_prompt_dock(
     queue_line: Option<RenderedLine>,
 ) -> Vec<RenderedLine> {
     let theme = &state.theme;
+    // Elevated Composer (no outer rounded box): 1 top hairline rule + Editor lines on
+    // `surface_elevated` (keeping Editor's existing `" ❯ "` prefix!) + 1 quiet hint line.
     // Prompt dock has highest priority when no modal is open:
     // Dock > Autocomplete > Queue > Busy status.
-    let inner_dock_w = width.saturating_sub(2);
     let dock_target = (height / 3).clamp(1, 8);
     let dock_inner_max = dock_target.min(non_pill_budget.saturating_sub(2).max(1));
-    let mut dock_title = if state.is_busy {
+    let bg = surface_bg(theme);
+    let top_color = if state.is_busy {
+        theme.warning.as_str()
+    } else if !theme.border_accent.is_empty() {
+        theme.border_accent.as_str()
+    } else {
+        theme.border_muted.as_str()
+    };
+    let top_rule = RenderedLine::plain(theme.fg(top_color, &horizontal_rule(width)));
+
+    let mut editor_rows: Vec<RenderedLine> = editor
+        .render_with_options(width, theme, dock_inner_max)
+        .into_iter()
+        .map(|raw| RenderedLine::plain(paint_surface_row(&raw, width, bg, theme.reset())))
+        .collect();
+    if editor_rows.is_empty() {
+        editor_rows.push(RenderedLine::plain(paint_surface_row("", width, bg, theme.reset())));
+    }
+
+    let mut hint = if state.is_busy {
         "Steer (Enter) · Follow-up (Alt+Enter) · Cancel (Esc)".to_string()
     } else if editor.is_empty() && width >= 58 {
-        "@ files   ·   / commands   ·   Shift+Enter newline".to_string()
+        "@ files  ·  / commands  ·  Shift+Enter newline".to_string()
     } else {
         "Prompt".to_string()
     };
     if editor.lines.len() > 1 {
-        dock_title.push_str(&format!(
+        hint.push_str(&format!(
             " · Ln {} · {} lines · Col {}",
             editor.cursor_row + 1,
             editor.lines.len(),
             editor.cursor_col + 1
         ));
     }
-    let dock_border = if state.is_busy {
-        theme.warning.as_str()
-    } else {
-        theme.border.as_str()
-    };
-    let dock_lines = editor.render_with_options(inner_dock_w, theme, dock_inner_max);
-    let dock = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: dock_lines }))
-        .with_style(BorderStyle::Rounded)
-        .with_border_color(dock_border)
-        .with_title_color(theme.text.as_str())
-        .with_title(dock_title);
-    let dock_box: Vec<RenderedLine> = dock
-        .render(width)
-        .into_iter()
-        .map(RenderedLine::plain)
-        .collect();
+    let hint_line = RenderedLine::plain(truncate_to_width(
+        &theme.fg(&theme.dim, &format!(" {hint}")),
+        width,
+        "…",
+        false,
+    ));
+
+    let mut dock_box = Vec::with_capacity(editor_rows.len() + 2);
+    dock_box.push(top_rule);
+    dock_box.extend(editor_rows);
+    dock_box.push(hint_line);
 
     let mut rem = non_pill_budget.saturating_sub(dock_box.len());
     let mut ac_box: Vec<RenderedLine> = Vec::new();
     if rem >= 3 {
         if let Some(ref ac) = editor.autocomplete {
+            let ac_inner_w = width.saturating_sub(2);
             let ac_max_vis = ac.max_visible.min((rem - 2).min(7));
             let filtered = ac.filtered_indices();
             let ac_total = filtered.len();
             let (ac_lines, vis_start, vis_end) =
-                ac.render_with_filtered(inner_dock_w, theme, ac_max_vis, &filtered);
+                ac.render_with_filtered(ac_inner_w, theme, ac_max_vis, &filtered);
             if !ac_lines.is_empty() {
                 let pos = if ac_total == 0 {
                     0

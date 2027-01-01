@@ -811,6 +811,7 @@ pub struct AgentSession {
     pub(crate) review_state: Arc<Mutex<crate::workflow::review::ReviewState>>,
     pub(crate) review_tool: Mutex<std::sync::Weak<crate::subagent::SubagentTool>>,
     pub(crate) review_targets: Option<(Model, Model)>,
+    pub(crate) configured_review_targets: Option<(Model, Model)>,
     pub survey: bool,
     global_l1_authority: Option<crate::harness_policy::GlobalL1Authority>,
     session_policy: crate::harness_policy::SessionHarnessPolicy,
@@ -1304,6 +1305,7 @@ impl AgentSession {
             review_state: Default::default(),
             review_tool: Default::default(),
             review_targets: None,
+            configured_review_targets: None,
             survey: false,
             session_policy: initial_session_policy,
             turn_policy: Arc::new(Mutex::new(initial_turn_policy)),
@@ -3141,14 +3143,19 @@ impl AgentSession {
             let mut lw = mehh_ai::lock_recover(&self.lead_worker);
             lw.lead_turns = self.settings.lead_turns.unwrap_or(1);
             lw.sticky = self.settings.sticky_lead_worker.unwrap_or(true);
-            if let Some((m, p, key)) = prepared.worker_target {
-                lw.worker_model = Some(m);
-                lw.worker_provider = Some(p);
-                lw.worker_api_key = key;
-            } else {
-                lw.worker_model = None;
-                lw.worker_provider = None;
-                lw.worker_api_key = None;
+            // Named workflows pin worker selection away from project settings
+            // (bootstrap.rs strips project workerModel on startup); only reload
+            // lead_turns/sticky here so project workerModel cannot leak back.
+            if self.workflow_name.is_none() {
+                if let Some((m, p, key)) = prepared.worker_target {
+                    lw.worker_model = Some(m);
+                    lw.worker_provider = Some(p);
+                    lw.worker_api_key = key;
+                } else {
+                    lw.worker_model = None;
+                    lw.worker_provider = None;
+                    lw.worker_api_key = None;
+                }
             }
         }
 
@@ -3442,6 +3449,28 @@ impl AgentSession {
             // identity for in-flight references. Locked by
             // set_approval_handler_and_set_model_take_effect_in_existing_subagent_without_rebuilding.
             let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
+            self.review_targets = match self.configured_review_targets.as_ref() {
+                Some((lead, worker)) if *lead == self.model => {
+                    let allowed = self.workflow_config.as_ref().is_some_and(|cfg| {
+                        crate::workflow::provider_pair_allowed(
+                            &lead.provider,
+                            &worker.provider,
+                            &cfg.allowed_provider_pairs,
+                        )
+                    });
+                    let worker_matches = mgr.worker_model.as_ref().is_some_and(|w| w == worker);
+                    if allowed && worker_matches {
+                        Some((lead.clone(), worker.clone()))
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => None,
+                None => self
+                    .review_targets
+                    .take()
+                    .filter(|(lead, _)| *lead == self.model),
+            };
             mgr.lead_model = self.model.clone();
             mgr.lead_provider = self.provider.clone();
         }

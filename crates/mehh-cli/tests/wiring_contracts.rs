@@ -1005,6 +1005,7 @@ fn ui_hotkeys_advertised_in_help_have_handlers_in_events() {
 
     for (action, name) in [
         (TuiAction::CycleModel, "TuiAction::CycleModel"),
+        (TuiAction::ToggleSideRail, "TuiAction::ToggleSideRail"),
         (TuiAction::ToggleThinking, "TuiAction::ToggleThinking"),
         (TuiAction::Interrupt, "TuiAction::Interrupt"),
         (TuiAction::ClearOrExit, "TuiAction::ClearOrExit"),

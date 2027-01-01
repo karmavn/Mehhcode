@@ -1210,18 +1210,16 @@ enum ResolveTargetError {
     DnsFailed { timed_out: bool, message: String },
 }
 
-async fn resolve_and_validate_target(
+fn validate_target_policy(
     host: &str,
     port: u16,
     is_connect: bool,
     policy: &ProxyPolicy,
-) -> Result<Vec<SocketAddr>, ResolveTargetError> {
+) -> Result<(), ResolveTargetError> {
     match policy.mode {
-        NetworkMode::Off => {
-            return Err(ResolveTargetError::PolicyBlocked(
-                "network disabled by sandbox policy".to_string(),
-            ));
-        }
+        NetworkMode::Off => Err(ResolveTargetError::PolicyBlocked(
+            "network disabled by sandbox policy".to_string(),
+        )),
         NetworkMode::Allowlist => {
             if host.parse::<IpAddr>().is_ok() || crate::policy::is_numeric_or_hex_ip_like(host) {
                 return Err(ResolveTargetError::PolicyBlocked(
@@ -1262,6 +1260,7 @@ async fn resolve_and_validate_target(
                     )));
                 }
             }
+            Ok(())
         }
         NetworkMode::Full => {
             if policy
@@ -1273,8 +1272,18 @@ async fn resolve_and_validate_target(
                     "domain is denied by sandbox policy".to_string(),
                 ));
             }
+            Ok(())
         }
     }
+}
+
+async fn resolve_and_validate_target(
+    host: &str,
+    port: u16,
+    is_connect: bool,
+    policy: &ProxyPolicy,
+) -> Result<Vec<SocketAddr>, ResolveTargetError> {
+    validate_target_policy(host, port, is_connect, policy)?;
 
     let addrs = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
@@ -1373,25 +1382,48 @@ impl<'a, R: AsyncRead + Unpin> PrefixedReader<'a, R> {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout"))?
     }
 
-    async fn read_line_crlf(&mut self, max_len: usize) -> std::io::Result<Vec<u8>> {
+    async fn read_line_crlf(
+        &mut self,
+        max_len: usize,
+        timeout: Duration,
+    ) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let n = self.read_more(&mut byte).await?;
+            let n = if self.offset < self.prefix.len() {
+                byte[0] = self.prefix[self.offset];
+                self.offset += 1;
+                1
+            } else {
+                tokio::time::timeout_at(deadline, self.inner.read(&mut byte))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "chunk line timeout")
+                    })??
+            };
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "unexpected EOF in chunked framing",
                 ));
             }
-            line.push(byte[0]);
+            let b = byte[0];
+            if (b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t')) || b == 0x7f {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunk line contains invalid control character",
+                ));
+            }
+            line.push(b);
             if line.len() > max_len {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "chunk header line too large",
                 ));
             }
-            if byte[0] == b'\n' {
+            if b == b'\n' {
                 return Ok(line);
             }
         }
@@ -1431,10 +1463,13 @@ where
             let mut buf = [0u8; 8192];
             while remaining > 0 {
                 let to_read = (remaining.min(buf.len() as u64)) as usize;
-                let n = tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, reader.read_more(&mut buf[..to_read]))
-                    .await
-                    .map_err(|_| "Client body read timeout")?
-                    .map_err(|_| "Client body read failed")?;
+                let n = reader.read_more(&mut buf[..to_read]).await.map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        "Client body read timeout"
+                    } else {
+                        "Client body read failed"
+                    }
+                })?;
                 if n == 0 {
                     return Err("Truncated HTTP request body");
                 }
@@ -1451,7 +1486,7 @@ where
             let mut buf = [0u8; 8192];
             loop {
                 let size_line = reader
-                    .read_line_crlf(1024)
+                    .read_line_crlf(1024, HEADER_READ_TIMEOUT)
                     .await
                     .map_err(|_| "Malformed chunked request body")?;
                 if !size_line.ends_with(b"\r\n") {
@@ -1484,7 +1519,7 @@ where
                     let mut trailer_bytes: usize = 0;
                     loop {
                         let trailer = reader
-                            .read_line_crlf(4096)
+                            .read_line_crlf(4096, HEADER_READ_TIMEOUT)
                             .await
                             .map_err(|_| "Malformed chunked trailer")?;
                         if !trailer.ends_with(b"\r\n") {
@@ -1686,15 +1721,24 @@ where
         } => (host, port, false, Some(rewritten_head), body_framing),
     };
 
-    if !is_connect && body_framing == RequestBodyFraming::None && !reader.buffer().is_empty() {
-        write_http_error(
-            reader.get_mut(),
-            "400 Bad Request",
-            None,
-            "Pipelined HTTP requests are not supported by sandbox proxy",
-        )
-        .await;
-        return Err(());
+    if !is_connect {
+        // Reject pipelined bytes beyond declared Content-Length (or any tail for
+        // bodiless requests) before DNS/connect or sending rewritten headers upstream.
+        let pipelined = match body_framing {
+            RequestBodyFraming::None => !reader.buffer().is_empty(),
+            RequestBodyFraming::ContentLength(total) => (reader.buffer().len() as u64) > total,
+            RequestBodyFraming::Chunked => false,
+        };
+        if pipelined {
+            write_http_error(
+                reader.get_mut(),
+                "400 Bad Request",
+                None,
+                "Pipelined HTTP requests are not supported by sandbox proxy",
+            )
+            .await;
+            return Err(());
+        }
     }
 
     let target_addrs = match resolve_and_validate_target(&host, port, is_connect, policy).await {
@@ -1728,22 +1772,6 @@ where
     let mut client = reader.into_inner();
 
     if let Some(head) = rewritten_head {
-        // Reject pipelined bytes beyond declared Content-Length before sending `head`.
-        let pipelined = match body_framing {
-            RequestBodyFraming::None => !buffered_tail.is_empty(),
-            RequestBodyFraming::ContentLength(total) => (buffered_tail.len() as u64) > total,
-            RequestBodyFraming::Chunked => false,
-        };
-        if pipelined {
-            write_http_error(
-                &mut client,
-                "400 Bad Request",
-                None,
-                "Pipelined HTTP requests are not supported by sandbox proxy",
-            )
-            .await;
-            return Err(());
-        }
         if tokio::time::timeout(CONNECT_TIMEOUT, upstream.write_all(&head))
             .await
             .map_or(true, |r| r.is_err())
@@ -1786,6 +1814,61 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_http_port_policy_blocks_arbitrary_ports_but_allows_80_and_allowlisted() {
+        let policy = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["example.invalid".to_string()],
+            allowed_connect_ports: vec![443],
+            ..Default::default()
+        };
+
+        // Plain HTTP to port 80 (implicit) and 443 (allowlisted), and CONNECT to 443, are allowed.
+        assert!(validate_target_policy("example.invalid", 80, false, &policy).is_ok());
+        assert!(validate_target_policy("example.invalid", 443, false, &policy).is_ok());
+        assert!(validate_target_policy("example.invalid", 443, true, &policy).is_ok());
+
+        // Plain HTTP to an arbitrary port on an allowlisted domain is blocked.
+        match validate_target_policy("example.invalid", 2375, false, &policy) {
+            Err(ResolveTargetError::PolicyBlocked(msg)) => {
+                assert!(msg.contains("2375"), "unexpected block reason: {msg}");
+            }
+            _ => panic!("plain HTTP to port 2375 must be policy-blocked"),
+        }
+
+        // CONNECT to a port outside the allowlist stays blocked.
+        match validate_target_policy("example.invalid", 80, true, &policy) {
+            Err(ResolveTargetError::PolicyBlocked(msg)) => {
+                assert!(msg.contains("80"), "unexpected block reason: {msg}");
+            }
+            _ => panic!("CONNECT to port 80 must be policy-blocked when only 443 is allowed"),
+        }
+
+        // Non-allowlisted domains are blocked.
+        match validate_target_policy("blocked.invalid", 443, true, &policy) {
+            Err(ResolveTargetError::PolicyBlocked(msg)) => {
+                assert!(
+                    msg.contains("allowlist"),
+                    "unexpected non-allowlisted domain block reason: {msg}"
+                );
+            }
+            _ => panic!("non-allowlisted domain must be policy-blocked"),
+        }
+
+        // Direct private IPs are blocked.
+        for ip in ["127.0.0.1", "10.0.0.1"] {
+            match validate_target_policy(ip, 443, true, &policy) {
+                Err(ResolveTargetError::PolicyBlocked(msg)) => {
+                    assert!(
+                        msg.contains("direct IP"),
+                        "unexpected private IP block reason for {ip}: {msg}"
+                    );
+                }
+                _ => panic!("direct private IP {ip} must be policy-blocked"),
+            }
+        }
+    }
 
     #[test]
     fn default_public_ip_blocks_isatap_inside_global_unicast() {
@@ -2104,5 +2187,244 @@ mod tests {
             ok_text.starts_with("HTTP/1.1 502") || ok_text.starts_with("HTTP/1.1 504"),
             "port 80 on allowlisted domain must pass port check: {ok_text}"
         );
+    }
+
+    #[test]
+    fn parse_proxy_request_rejects_unsupported_http_version_and_non_digit_content_length() {
+        let h2 = vec!["GET http://example.com/ HTTP/2.0".to_string()];
+        assert!(matches!(
+            parse_proxy_request(&h2),
+            Err("Unsupported HTTP version")
+        ));
+
+        for bad_len in ["+5", "-5", "5a", ""] {
+            let req = vec![
+                "POST http://example.com/ HTTP/1.1".to_string(),
+                "Host: example.com".to_string(),
+                format!("Content-Length: {bad_len}"),
+            ];
+            assert!(
+                matches!(parse_proxy_request(&req), Err("Invalid Content-Length header")),
+                "expected Content-Length '{bad_len}' to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn allowlist_blocks_numeric_and_hex_ip_hosts_and_full_enforces_denied_domains() {
+        let allow_policy = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["0x7f000001".to_string(), "2130706433".to_string()],
+            ..Default::default()
+        };
+        for host in ["0x7f000001", "2130706433"] {
+            match resolve_and_validate_target(host, 443, true, &allow_policy).await {
+                Err(ResolveTargetError::PolicyBlocked(msg)) => {
+                    assert!(
+                        msg.contains("direct IP"),
+                        "unexpected block reason for {host}: {msg}"
+                    );
+                }
+                _ => panic!("numeric/hex IP host {host} must be blocked in Allowlist"),
+            }
+        }
+
+        let full_policy = ProxyPolicy {
+            mode: NetworkMode::Full,
+            denied_domains: vec!["*.blocked.example".to_string()],
+            ..Default::default()
+        };
+        match resolve_and_validate_target("api.blocked.example", 443, true, &full_policy).await {
+            Err(ResolveTargetError::PolicyBlocked(msg)) => {
+                assert!(
+                    msg.contains("denied"),
+                    "unexpected block reason in Full mode: {msg}"
+                );
+            }
+            _ => panic!("denied_domains must block matching host in NetworkMode::Full"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_header_lines_rejects_control_characters() {
+        for bad in [b'\x00', b'\x0b', b'\x7f'] {
+            let mut raw = b"GET http://example.com/ HTTP/1.1\r\nX-Test: a".to_vec();
+            raw.push(bad);
+            raw.extend_from_slice(b"b\r\n\r\n");
+            let mut reader = BufReader::new(std::io::Cursor::new(raw));
+            assert_eq!(
+                read_header_lines(&mut reader).await,
+                Err("Proxy header contains invalid control character"),
+                "control byte 0x{bad:02x} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_line_crlf_rejects_control_characters_and_allows_tab_crlf() {
+        for bad in [b'\x00', b'\x0b', b'\x1f', b'\x7f'] {
+            let mut raw = b"5".to_vec();
+            raw.push(bad);
+            raw.extend_from_slice(b"\r\n");
+
+            let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+            let mut from_prefix = PrefixedReader::new(&raw, &mut empty);
+            let err = from_prefix
+                .read_line_crlf(64, HEADER_READ_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("invalid control character"),
+                "prefix control byte 0x{bad:02x}: {err}"
+            );
+
+            let mut inner = std::io::Cursor::new(raw);
+            let mut from_inner = PrefixedReader::new(&[], &mut inner);
+            let err = from_inner
+                .read_line_crlf(64, HEADER_READ_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("invalid control character"),
+                "inner control byte 0x{bad:02x}: {err}"
+            );
+        }
+
+        let mut inner = std::io::Cursor::new(b"\t;ext\r\n".to_vec());
+        let mut reader = PrefixedReader::new(b"5", &mut inner);
+        let line = reader
+            .read_line_crlf(64, HEADER_READ_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(line, b"5\t;ext\r\n");
+    }
+
+    #[tokio::test]
+    async fn read_line_crlf_enforces_cumulative_deadline() {
+        let (mut writer, mut server) = tokio::io::duplex(64);
+        let drip = tokio::spawn(async move {
+            for &b in b"abcdefghij\r\n" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if writer.write_all(&[b]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut reader = PrefixedReader::new(&[], &mut server);
+        let err = reader
+            .read_line_crlf(64, Duration::from_millis(140))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("chunk line timeout"),
+            "unexpected timeout error: {err}"
+        );
+        drip.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_proxy_conn_rejects_pipelined_content_length_before_sending_upstream() {
+        use tokio::io::AsyncReadExt;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let policy = ProxyPolicy {
+            mode: NetworkMode::Full,
+            allow_private_ips: true,
+            ..Default::default()
+        };
+        let blocked = Mutex::new(BlockedLog::default());
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = format!(
+            "POST http://{upstream_addr}/ HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Length: 3\r\n\r\nabcGET /smuggled HTTP/1.1\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let proxy_task = tokio::spawn(async move {
+            handle_proxy_conn(server, &policy, &blocked).await
+        });
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 400 Bad Request") && text.contains("Pipelined"),
+            "expected 400 pipelining rejection, got: {text}"
+        );
+        assert!(proxy_task.await.unwrap().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), upstream.accept())
+                .await
+                .is_err(),
+            "pipelined Content-Length request must not connect or send bytes upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_proxy_conn_delivers_plain_http_response_without_early_upstream_shutdown() {
+        use tokio::io::AsyncReadExt;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (conn, _) = upstream.accept().await.unwrap();
+            let mut reader = BufReader::new(conn);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading proxied request headers");
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = [0u8; 5];
+            reader.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"hello");
+
+            let mut conn = reader.into_inner();
+            let mut probe = [0u8; 1];
+            let probe_res =
+                tokio::time::timeout(Duration::from_millis(50), conn.read(&mut probe)).await;
+            assert!(
+                probe_res.is_err(),
+                "proxy must not half-close upstream before reading response: {probe_res:?}"
+            );
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld")
+                .await
+                .unwrap();
+            conn.flush().await.unwrap();
+            let _ = conn.shutdown().await;
+        });
+
+        let policy = ProxyPolicy {
+            mode: NetworkMode::Full,
+            allow_private_ips: true,
+            ..Default::default()
+        };
+        let blocked = Mutex::new(BlockedLog::default());
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = format!(
+            "POST http://{upstream_addr}/echo HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Length: 5\r\n\r\nhello"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let proxy_task = tokio::spawn(async move {
+            handle_proxy_conn(server, &policy, &blocked).await
+        });
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK") && text.ends_with("\r\n\r\nworld"),
+            "unexpected proxied response: {text}"
+        );
+        assert!(proxy_task.await.unwrap().is_ok());
+        upstream_task.await.unwrap();
     }
 }

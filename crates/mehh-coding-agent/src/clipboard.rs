@@ -482,12 +482,12 @@ fn is_supported_text_mime(line: &str) -> bool {
         let Some((k, v)) = p.split_once('=') else {
             return false;
         };
-        let key: String = k.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let val: String = v.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let key = k.trim();
+        let val = v.trim();
         let unquoted = val
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(&val);
+            .unwrap_or(val);
         key == "charset" && unquoted == "utf-8"
     })
 }

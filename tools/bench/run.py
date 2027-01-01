@@ -561,20 +561,28 @@ def summarize_workflow_pairs(reference: list[dict], candidate: list[dict]) -> di
     pairs = pair_trials(reference, candidate)
     check_distinct_artifacts(pairs)
     for ref, cand in pairs:
-        for key in ('tier', 'effective_harness_profile', 'raw_harness_profile'):
+        for key in ('tier', 'effective_harness_profile', 'raw_harness_profile', 'image_digest', 'manifest_digest'):
             if _require_non_empty(ref, key, 'reference') != _require_non_empty(cand, key, 'candidate'):
                 raise ValueError(f'Workflow drift on {key}')
-        for key in ('image_digest', 'manifest_digest', 'build_variant', 'bundle_mechanisms', 'no_mcp'):
-            if ref.get(key) != cand.get(key):
-                raise ValueError(f'Workflow drift on {key}')
-        if ref['behavior_argv'][:-2] != cand['behavior_argv'][:-2]:
-            raise ValueError('Non-workflow arguments differ')
+        if type(ref.get('no_mcp')) is not bool or type(cand.get('no_mcp')) is not bool:
+            raise ValueError('Workflow trial missing boolean no_mcp')
+        if ref['no_mcp'] != cand['no_mcp']:
+            raise ValueError('Workflow drift on no_mcp')
+        for key in ('build_variant', 'bundle_mechanisms'):
+            if ref.get(key) is not None or cand.get(key) is not None:
+                raise ValueError(f'Workflow trials require {key}=None')
 
-    def metrics(rows):
-        lock = rows[0].get('workflow_lock')
-        harbor_agent.validate_workflow_lock(lock)
+    ref_lock = pairs[0][0].get('workflow_lock')
+    cand_lock = pairs[0][1].get('workflow_lock')
+    harbor_agent.validate_workflow_lock(ref_lock)
+    harbor_agent.validate_workflow_lock(cand_lock)
+    if ref_lock['name'] != 'default' or cand_lock['name'] == 'default':
+        raise ValueError('Expected default control and distinct workflow')
+
+    def metrics(rows, lock):
         walls = []
-        solved = cached = inputs = unpriced = 0
+        solved = cached = inputs = unpriced = total_extra_calls = trials_with_extra_calls = 0
+        skip_reasons: dict[str, int] = {}
         for row in rows:
             if row['agent'] != 'mehh' or row.get('workflow_lock') != lock:
                 raise ValueError('Mixed workflow trials')
@@ -592,23 +600,44 @@ def summarize_workflow_pairs(reference: list[dict], candidate: list[dict]) -> di
             tokens = _trial_tokens(row)
             cached += tokens['cached']
             inputs += tokens['input'] + tokens['cached'] + tokens['cache_write']
-            unpriced += row['workflow']['unpriced_calls']
+            wf = row['workflow']
+            unpriced += wf['unpriced_calls']
+            extra = wf['extra_calls']
+            total_extra_calls += extra
+            if extra > 0:
+                trials_with_extra_calls += 1
+            reason = wf['skip_reason']
+            if reason is not None:
+                skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
         walls.sort()
         total = None if unpriced else math.fsum(_trial_cost(row) for row in rows)
         return dict(**lock, solved=solved, solve_rate=solved / len(rows),
                     p50_ms=_quantile(walls, .5), p95_ms=_quantile(walls, .95),
                     cache_rate=cached / inputs if inputs else None, unpriced_calls=unpriced,
+                    total_extra_calls=total_extra_calls,
+                    trials_with_extra_calls=trials_with_extra_calls,
+                    skip_reasons=dict(sorted(skip_reasons.items())),
                     total_cost_usd=total, cost_per_solved=total / solved if solved and not unpriced else None)
 
-    ref_stats, cand_stats = metrics(reference), metrics(candidate)
-    if ref_stats['name'] != 'default' or cand_stats['name'] == 'default':
-        raise ValueError('Expected default control and distinct workflow')
-    wins = sum(c['solved'] and not r['solved'] for r, c in pairs)
-    losses = sum(r['solved'] and not c['solved'] for r, c in pairs)
-    return dict(pairs=len(pairs), wins=wins, losses=losses, ties=len(pairs) - wins - losses,
-                solve_rate_delta=(wins - losses) / len(pairs),
-                pricing_asymmetry=bool(ref_stats['unpriced_calls']) != bool(cand_stats['unpriced_calls']),
-                reference=ref_stats, candidate=cand_stats)
+    def summarize_group(group_pairs):
+        ref_stats = metrics([r for r, _ in group_pairs], ref_lock)
+        cand_stats = metrics([c for _, c in group_pairs], cand_lock)
+        wins = sum(c['solved'] and not r['solved'] for r, c in group_pairs)
+        losses = sum(r['solved'] and not c['solved'] for r, c in group_pairs)
+        return dict(pairs=len(group_pairs), wins=wins, losses=losses, ties=len(group_pairs) - wins - losses,
+                    solve_rate_delta=(wins - losses) / len(group_pairs),
+                    pricing_asymmetry=bool(ref_stats['unpriced_calls']) != bool(cand_stats['unpriced_calls']),
+                    reference=ref_stats, candidate=cand_stats)
+
+    overall = summarize_group(pairs)
+    for ref, cand in pairs:
+        if list(ref['behavior_argv'])[:-2] != list(cand['behavior_argv'])[:-2]:
+            raise ValueError('Non-workflow arguments differ')
+    by_suite: dict[str, list[tuple[dict, dict]]] = {}
+    for pair in pairs:
+        by_suite.setdefault(pair[0]['suite'], []).append(pair)
+    overall['suites'] = {suite: summarize_group(by_suite[suite]) for suite in sorted(by_suite)}
+    return overall
 
 
 def _trial_cost(row: Mapping[str, Any]) -> float:
@@ -865,8 +894,8 @@ def _sanitize_raw_evidence(raw: Any) -> dict[str, Any] | None:
     if "workflow" in raw:
         try:
             harbor_agent.validate_workflow(raw["workflow"])
-        except ValueError:
-            pass
+        except ValueError as err:
+            out["workflow_error"] = harbor_agent._sanitize_stderr(str(err))[:256]
         else:
             out["workflow"] = dict(raw["workflow"])
     return out
@@ -1281,8 +1310,11 @@ def _baseline_matrix(manifest, path, suite_filter=None, variant=None, tier_filte
 def _check_workflow(row, lock=None, *, spec=False):
     for field in ('behavior_argv', 'extra_argv', 'argv'):
         argv = row.get(field, [])
-        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
-            raise ValueError('Invalid workflow argv')
+        if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence) or not all(isinstance(arg, str) for arg in argv):
+            raise ValueError(
+                f'Invalid workflow argv in {field}: expected sequence of str, got {type(argv).__name__}'
+            )
+        argv = list(argv)
         flags = [i for i, arg in enumerate(argv) if arg.split('=', 1)[0] == '--workflow']
         if flags or (spec and lock and field == 'behavior_argv'):
             if not lock or flags != [len(argv) - 2] or argv[-2:] != ['--workflow', lock['name']]:
@@ -1485,6 +1517,12 @@ def _cmd_workflow(args):
         jobs = list(_workflow_jobs(manifest, args.manifest, args.suite, args.tier, config[side]))
         if args.execute:
             return asyncio.run(_execute_jobs(jobs, out, config[side]))
+        if not out.is_dir():
+            sys.stderr.write(
+                f"Missing workflow evidence directory for side {side!r}: {out}\n"
+                f"Run with --execute reference and --execute candidate first (missing {side!r}).\n"
+            )
+            return 2
         for name in ('trials.json', 'raw.jsonl'):
             _assert_not_symlink_or_reparse(out / name, name)
         if os.path.lexists(out / 'running.lock'):
@@ -1892,6 +1930,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             bundle_rows = json.loads(bundle_trials_path.read_text(encoding="utf-8"))
             if not isinstance(bundle_rows, list) or not all(isinstance(r, dict) for r in bundle_rows):
                 raise ValueError(f"3-bundle trials must be a JSON list of objects: {bundle_trials_path}")
+            for row in bundle_rows:
+                _check_workflow(row)
             # Require strict suite segregation and uniform matching binary digests per tier across ALL rows.
             allowed_bundle_suites = {"dev", "terminal_bench", "swe_bench_verified"}
             if not cand_rows or any(r.get("suite") != "holdout" for r in cand_rows):

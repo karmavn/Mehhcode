@@ -4,6 +4,7 @@ use std::borrow::Cow;
 mod dock;
 mod markdown;
 pub(crate) mod mehhcat;
+mod rail;
 mod transcript;
 
 use dock::render_bottom_modal_or_dock;
@@ -16,6 +17,10 @@ pub(crate) use markdown::{
     find_safe_markdown_split, find_safe_markdown_split_from, find_safe_markdown_split_with_html,
     render_markdown_incremental, render_markdown_incremental_streaming, SplitScanResult,
 };
+#[cfg(test)]
+pub(crate) use rail::{collect_changed_files, render_side_rail, RAIL_WIDTH};
+#[cfg(test)]
+pub(crate) use transcript::{emphasize_change, render_tool_call_diff_lines};
 use transcript::render_transcript_segments;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,11 +126,60 @@ pub(super) fn tool_duration_label(duration_ms: Option<u64>) -> String {
     }
 }
 
+pub(super) fn parse_diff_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+    if !line.starts_with("@@") {
+        return None;
+    }
+    let mut parts = line.split_whitespace().skip(1);
+    let parse_range = |tok: &str, prefix: char| -> Option<(usize, usize)> {
+        let rest = tok.strip_prefix(prefix)?;
+        match rest.split_once(',') {
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((rest.parse().ok()?, 1)),
+        }
+    };
+    let (old_start, old_count) = parse_range(parts.next()?, '-')?;
+    let (new_start, new_count) = parse_range(parts.next()?, '+')?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
 pub(crate) fn diff_counts(diff: &str) -> (usize, usize) {
     let mut counts = (0, 0);
+    let mut hunk: Option<(usize, usize)> = None;
     for line in diff.lines() {
-        if line.starts_with('+') && !line.starts_with("+++ ") { counts.0 += 1; }
-        if line.starts_with('-') && !line.starts_with("--- ") { counts.1 += 1; }
+        if line.starts_with("diff --git ") {
+            hunk = None;
+            continue;
+        }
+        if line.starts_with("@@") {
+            hunk = parse_diff_hunk_header(line).map(|(_, old_rem, _, new_rem)| (old_rem, new_rem));
+            continue;
+        }
+        if let Some((old_rem, new_rem)) = &mut hunk {
+            if *old_rem > 0 || *new_rem > 0 {
+                if line.starts_with('+') {
+                    counts.0 += 1;
+                    *new_rem = new_rem.saturating_sub(1);
+                } else if line.starts_with('-') {
+                    counts.1 += 1;
+                    *old_rem = old_rem.saturating_sub(1);
+                } else if line.starts_with(' ') {
+                    *old_rem = old_rem.saturating_sub(1);
+                    *new_rem = new_rem.saturating_sub(1);
+                }
+                continue;
+            }
+        }
+        if line.starts_with("--- ") || line.starts_with("+++ ") {
+            hunk = None;
+            continue;
+        }
+        if line.starts_with('+') && !line.starts_with("+++ ") {
+            counts.0 += 1;
+        }
+        if line.starts_with('-') && !line.starts_with("--- ") {
+            counts.1 += 1;
+        }
     }
     counts
 }
@@ -509,14 +563,333 @@ pub(super) fn elapsed_label(started: Option<std::time::Instant>, now: std::time:
     }
 }
 
+pub(super) fn surface_bg(theme: &Theme) -> &str {
+    // On `Ansi16`, dark RGB surfaces collapse to SGR 40 (solid black); keep chrome transparent there.
+    if matches!(
+        theme.color_profile,
+        mehh_tui::ColorProfile::None | mehh_tui::ColorProfile::Ansi16
+    ) {
+        ""
+    } else {
+        theme.surface_elevated.as_str()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SgrBg {
+    Unchanged,
+    Surface,
+    Inner,
+    Cleared,
+}
+
+fn classify_sgr_bg(seq: &str, surface_bg: &str) -> SgrBg {
+    if seq == surface_bg {
+        return SgrBg::Surface;
+    }
+    let Some(params) = seq.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m')) else {
+        return SgrBg::Unchanged;
+    };
+    if params.is_empty() {
+        return SgrBg::Cleared;
+    }
+    let mut state = SgrBg::Unchanged;
+    let mut parts = params.split(';');
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            state = SgrBg::Cleared;
+            continue;
+        }
+        if part.starts_with("48:") {
+            state = SgrBg::Inner;
+            continue;
+        }
+        match part.parse::<u16>() {
+            Ok(0) | Ok(49) => state = SgrBg::Cleared,
+            Ok(38) | Ok(58) => match parts.next() {
+                Some("5") => {
+                    let _ = parts.next();
+                }
+                Some("2") => {
+                    let _ = parts.next();
+                    let _ = parts.next();
+                    let _ = parts.next();
+                }
+                _ => {}
+            },
+            Ok(48) => {
+                match parts.next() {
+                    Some("5") => {
+                        let _ = parts.next();
+                    }
+                    Some("2") => {
+                        let _ = parts.next();
+                        let _ = parts.next();
+                        let _ = parts.next();
+                    }
+                    _ => {}
+                }
+                state = SgrBg::Inner;
+            }
+            Ok(40..=47) | Ok(100..=107) => state = SgrBg::Inner,
+            _ => {}
+        }
+    }
+    state
+}
+
+pub(super) fn paint_surface_row(line: &str, width: usize, bg: &str, reset: &str) -> String {
+    let raw_w = mehh_tui::visible_width(line);
+    let (fitted, body_w): (Cow<'_, str>, usize) = if raw_w > width
+        || (raw_w == width && line.contains(mehh_tui::CURSOR_MARKER))
+    {
+        let clamped = mehh_tui::clamp_eol_cursor_marker(line, width);
+        let w = mehh_tui::visible_width(&clamped);
+        (clamped, w)
+    } else {
+        (Cow::Borrowed(line), raw_w)
+    };
+    if bg.is_empty() {
+        return fitted.into_owned();
+    }
+    let pad = width.saturating_sub(body_w);
+    let mut out = String::with_capacity(bg.len() * 2 + fitted.len() + pad + reset.len());
+    out.push_str(bg);
+    let mut surface_bg_active = true;
+    let mut inner_bg_active = false;
+    if !fitted.contains('\x1b') {
+        out.push_str(&fitted);
+    } else {
+        let mut i = 0;
+        while i < fitted.len() {
+            let Some(rel_esc) = fitted[i..].find('\x1b') else {
+                let rest = &fitted[i..];
+                if !rest.is_empty() && !surface_bg_active && !inner_bg_active {
+                    out.push_str(bg);
+                    surface_bg_active = true;
+                }
+                out.push_str(rest);
+                break;
+            };
+            if rel_esc > 0 {
+                if !surface_bg_active && !inner_bg_active {
+                    out.push_str(bg);
+                    surface_bg_active = true;
+                }
+                out.push_str(&fitted[i..i + rel_esc]);
+                i += rel_esc;
+            }
+            let code_len = mehh_tui::ansi_code_len(&fitted, i);
+            if code_len == 0 {
+                out.push('\x1b');
+                i += 1;
+                continue;
+            }
+            let seq = &fitted[i..i + code_len];
+            out.push_str(seq);
+            i += code_len;
+            if seq.starts_with("\x1b[") && seq.ends_with('m') {
+                match classify_sgr_bg(seq, bg) {
+                    SgrBg::Unchanged => {}
+                    SgrBg::Surface => {
+                        surface_bg_active = true;
+                        inner_bg_active = false;
+                    }
+                    SgrBg::Inner => {
+                        surface_bg_active = false;
+                        inner_bg_active = true;
+                    }
+                    SgrBg::Cleared => {
+                        surface_bg_active = false;
+                        inner_bg_active = false;
+                    }
+                }
+            }
+        }
+    }
+    if pad > 0 {
+        if !surface_bg_active {
+            out.push_str(bg);
+        }
+        out.extend(std::iter::repeat_n(' ', pad));
+    }
+    out.push_str(reset);
+    out
+}
+
+pub(super) fn sandbox_badge<'a>(
+    session: &AgentSession,
+    theme: &'a Theme,
+) -> Option<(&'static str, &'a str)> {
+    let sb = session.try_sandbox_config()?;
+    Some(match (sb.policy, sb.network) {
+        (mehh_sandbox::SandboxPolicy::ReadOnly, mehh_sandbox::NetworkMode::Off) => {
+            ("[sb:ro]", theme.accent.as_str())
+        }
+        (mehh_sandbox::SandboxPolicy::ReadOnly, _) => ("[sb:ro+net]", theme.warning.as_str()),
+        (mehh_sandbox::SandboxPolicy::WorkspaceWrite, mehh_sandbox::NetworkMode::Off) => {
+            ("[sb:ws]", theme.dim.as_str())
+        }
+        (mehh_sandbox::SandboxPolicy::WorkspaceWrite, _) => {
+            ("[sb:ws+net]", theme.warning.as_str())
+        }
+        (mehh_sandbox::SandboxPolicy::DangerFullAccess, _) => {
+            ("[sb:full]", theme.warning.as_str())
+        }
+    })
+}
+
+pub(super) struct ContextMetrics {
+    pub ctx_pct: u64,
+    pub cost_label: String,
+    pub turn_tps: Option<f64>,
+}
+
+pub(super) fn compute_context_metrics(
+    state: &InteractiveState,
+    session: &AgentSession,
+) -> ContextMetrics {
+    let overhead_tokens = session.effective_overhead_tokens() as u64;
+    let entry_count = session.session().entries().len();
+    let leaf_id = session.session().leaf_id();
+    let ctx_tokens = {
+        let mut guard = state
+            .cached_ctx_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cached_hit = guard.as_ref().and_then(|c| {
+            (c.overhead_tokens == overhead_tokens
+                && c.entry_count == entry_count
+                && c.leaf_id.as_deref() == leaf_id)
+                .then_some(c.total)
+        });
+        if let Some(cached) = cached_hit {
+            cached
+        } else {
+            let fresh = session
+                .session()
+                .estimate_effective_context_tokens(overhead_tokens as usize)
+                as u64;
+            *guard = Some(super::state::CachedContextTokens {
+                overhead_tokens,
+                entry_count,
+                leaf_id: leaf_id.map(str::to_string),
+                total: fresh,
+            });
+            fresh
+        }
+    };
+    let ctx_pct = ctx_tokens
+        .saturating_mul(100)
+        .div_ceil(session.active_context_window().max(1))
+        .min(999);
+    let cost_label = match session.cost_snapshot() {
+        Some(cost) if cost.unpriced_calls > 0 || cost.incomplete_calls > 0 => {
+            if cost.known_usd == 0.0 {
+                "cost unknown".to_string()
+            } else {
+                format!("~${:.4}+", cost.known_usd)
+            }
+        }
+        Some(cost) => format!("${:.4}", cost.known_usd),
+        None => format!("${:.4}", state.total_cost),
+    };
+    let tokens = state
+        .total_output_tokens
+        .saturating_sub(state.turn_output_start);
+    let turn_tps = if tokens > 0 {
+        let start = *mehh_ai::lock_recover(&state.turn_started_at);
+        let end = *mehh_ai::lock_recover(&state.turn_completed_at);
+        match (start, end) {
+            (Some(s), Some(e)) => {
+                let secs = e.saturating_duration_since(s).as_secs_f64();
+                (secs > 0.0).then_some(tokens as f64 / secs)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    ContextMetrics {
+        ctx_pct,
+        cost_label,
+        turn_tps,
+    }
+}
+
+struct PrioritySeg<'a> {
+    priority: u8,
+    color: &'a str,
+    text: String,
+    action: Option<ClickAction>,
+}
+
+/// Drops whole lower-priority segments instead of clipping mid-metric, emitting into `SpanLineBuilder`.
+fn fit_priority_segments(
+    segs: Vec<PrioritySeg<'_>>,
+    sep: &str,
+    sep_color: &str,
+    max_width: usize,
+) -> SpanLineBuilder {
+    let sep_w = mehh_tui::visible_width(sep);
+    let widths: Vec<usize> = segs.iter().map(|s| mehh_tui::visible_width(&s.text)).collect();
+    let mut keep = vec![true; segs.len()];
+    let total_width = |keep: &[bool]| -> usize {
+        let mut w = 0usize;
+        let mut any = false;
+        for (idx, &on) in keep.iter().enumerate() {
+            if !on {
+                continue;
+            }
+            if any {
+                w += sep_w;
+            }
+            w += widths[idx];
+            any = true;
+        }
+        w
+    };
+    while total_width(&keep) > max_width {
+        let Some((drop_idx, _)) = segs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .min_by_key(|(i, s)| (s.priority, std::cmp::Reverse(*i)))
+        else {
+            break;
+        };
+        keep[drop_idx] = false;
+    }
+    let mut builder = SpanLineBuilder::new();
+    let mut first = true;
+    for (idx, seg) in segs.into_iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        if !first && !sep.is_empty() {
+            builder.push_styled(sep_color, sep);
+        }
+        if let Some(action) = seg.action {
+            builder.push_clickable(seg.color, &seg.text, action);
+        } else {
+            builder.push_styled(seg.color, &seg.text);
+        }
+        first = false;
+    }
+    builder
+}
+
 pub(super) fn render_user_turn(text: &str, width: usize, theme: &Theme) -> Vec<String> {
     if width == 0 {
         return vec![String::new()];
     }
+    if width == 1 {
+        return vec![theme.fg(&theme.user_prefix, "▎")];
+    }
     let clean = mehh_tui::sanitize_terminal_text_cow(text, true);
     let expanded = expand_tabs_cow(&clean);
     let inner = width.saturating_sub(4).max(1);
-    let max_body_w = width.saturating_sub(1);
+    let max_body_w = width.saturating_sub(2);
     wrap_text_with_ansi(&expanded, inner)
         .into_iter()
         .map(|line| {
@@ -526,19 +899,20 @@ pub(super) fn render_user_turn(text: &str, width: usize, theme: &Theme) -> Vec<S
                 line
             };
             let body_w = mehh_tui::visible_width(&line);
-            let pad = width.saturating_sub(1 + body_w);
+            let pad = width.saturating_sub(2 + body_w);
             let mut row = String::with_capacity(
                 theme.user_prefix.len()
                     + theme.user_bg.len()
                     + theme.text.len()
                     + line.len()
                     + pad
-                    + 16,
+                    + 20,
             );
             row.push_str(&theme.user_prefix);
-            row.push('▌');
+            row.push('▎');
             row.push_str(theme.reset());
             row.push_str(&theme.user_bg);
+            row.push(' ');
             row.push_str(&theme.text);
             row.push_str(&line);
             row.extend(std::iter::repeat_n(' ', pad));
@@ -592,6 +966,7 @@ fn render_header(
     width: usize,
     height: usize,
     no_provider: bool,
+    rail_visible: bool,
 ) -> Vec<RenderedLine> {
     let theme = &state.theme;
     let onboarding = no_provider && state.items.is_empty() && !state.is_busy
@@ -678,41 +1053,82 @@ fn render_header(
                 right.push_clickable(&theme.muted, "/sessions", ClickAction::OpenSessionSwitcher);
             }
         }
+        if !rail_visible {
+            let active_count = crate::jobs::active_job_rows(state, session).len();
+            if active_count > 0 && left.col + right.col + 12 <= width {
+                let job_label = if active_count == 1 {
+                    "[1 job]".to_string()
+                } else {
+                    format!("[{active_count} jobs]")
+                };
+                left.push_plain(" ");
+                left.push_clickable(&theme.warning, &job_label, ClickAction::OpenJobs);
+            }
+        }
         if !no_provider && left.col + right.col + 14 <= width {
             left.push_plain("  ");
             left.push_clickable(&theme.accent, "/connect", ClickAction::OpenConnectProvider);
         }
 
+        let bg = surface_bg(theme);
+        let paint_hdr = |mut built: RenderedLine| {
+            if !bg.is_empty() {
+                built.text = paint_surface_row(&built.text, width, bg, theme.reset());
+            }
+            built
+        };
+
         if height <= 6 {
-            vec![left_right_rendered(left, right, width)]
+            vec![paint_hdr(left_right_rendered(left, right, width))]
         } else {
-            let mut info = Vec::new();
-            if let Some(branch) = &state.branch_label {
-                info.push(theme.fg(&theme.muted, &format!("git {}", truncate_to_width(branch, 24, "…", false))));
-            }
-            let (add, del) = state.turn_edits;
-            if add + del > 0 {
-                info.push(format!("edits {} {}", theme.fg(&theme.tool_success, &format!("+{add}")), theme.fg(&theme.tool_error, &format!("−{del}"))));
-            }
-            if state.is_busy {
-                let n = session.subagent_control().list().len();
-                if n > 0 { info.push(theme.fg(&theme.success, &format!("{n} agents"))); }
-            }
-            let tokens = state.total_output_tokens.saturating_sub(state.turn_output_start);
-            if tokens > 0 {
-                let start = *mehh_ai::lock_recover(&state.turn_started_at);
-                let end = *mehh_ai::lock_recover(&state.turn_completed_at);
-                if let (Some(start), Some(end)) = (start, end) {
-                    let seconds = end.saturating_duration_since(start).as_secs_f64();
-                    if seconds > 0.0 {
-                        info.push(theme.fg(&theme.dim, &format!("turn avg {:.1} tok/s", tokens as f64 / seconds)));
+            let sep_line = if rail_visible {
+                theme.fg(&theme.border_muted, &horizontal_rule(width))
+            } else {
+                let mut info = Vec::new();
+                if let Some(branch) = &state.branch_label {
+                    info.push(theme.fg(
+                        &theme.muted,
+                        &format!("git {}", truncate_to_width(branch, 24, "…", false)),
+                    ));
+                }
+                let (add, del) = state.turn_edits;
+                if add + del > 0 {
+                    info.push(format!(
+                        "edits {} {}",
+                        theme.fg(&theme.tool_success, &format!("+{add}")),
+                        theme.fg(&theme.tool_error, &format!("−{del}"))
+                    ));
+                }
+                if state.is_busy {
+                    let n = session.subagent_control().list().len();
+                    if n > 0 {
+                        info.push(theme.fg(&theme.success, &format!("{n} agents")));
                     }
                 }
-            }
-            let sep_line = if info.is_empty() { theme.fg(&theme.border_muted, &horizontal_rule(width)) }
-                else { info.join("  ·  ") };
+                let tokens = state
+                    .total_output_tokens
+                    .saturating_sub(state.turn_output_start);
+                if tokens > 0 {
+                    let start = *mehh_ai::lock_recover(&state.turn_started_at);
+                    let end = *mehh_ai::lock_recover(&state.turn_completed_at);
+                    if let (Some(start), Some(end)) = (start, end) {
+                        let seconds = end.saturating_duration_since(start).as_secs_f64();
+                        if seconds > 0.0 {
+                            info.push(theme.fg(
+                                &theme.dim,
+                                &format!("turn avg {:.1} tok/s", tokens as f64 / seconds),
+                            ));
+                        }
+                    }
+                }
+                if info.is_empty() {
+                    theme.fg(&theme.border_muted, &horizontal_rule(width))
+                } else {
+                    info.join("  ·  ")
+                }
+            };
             vec![
-                left_right_rendered(left, right, width),
+                paint_hdr(left_right_rendered(left, right, width)),
                 RenderedLine::plain(truncate_to_width(&sep_line, width, "", false)),
             ]
         }
@@ -723,9 +1139,12 @@ fn render_footer(
     state: &InteractiveState,
     session: &AgentSession,
     width: usize,
+    rail_visible: bool,
+    metrics: &ContextMetrics,
 ) -> Vec<RenderedLine> {
     let theme = &state.theme;
-    // 2. Footer with a live context-window meter and clickable controls.
+    // 2. Footer with a live context-window meter and priority-collapsing segments
+    //    so narrow terminals drop whole low-priority segments instead of clipping mid-metric.
     let thinking_profile = mehh_ai::model_thinking_profile(&session.model);
     let effective_thinking = session.effective_thinking_level();
     let thinking_str = if !thinking_profile.supported {
@@ -737,41 +1156,7 @@ fn render_footer(
     };
     let thinking_active = thinking_profile.supported
         && effective_thinking.is_some_and(|l| l != ThinkingLevel::Off);
-    let overhead_tokens = session.effective_overhead_tokens() as u64;
-    let entry_count = session.session().entries().len();
-    let leaf_id = session.session().leaf_id();
-    let ctx_tokens = {
-        let mut guard = state
-            .cached_ctx_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let cached_hit = guard.as_ref().and_then(|c| {
-            (c.overhead_tokens == overhead_tokens
-                && c.entry_count == entry_count
-                && c.leaf_id.as_deref() == leaf_id)
-                .then_some(c.total)
-        });
-        if let Some(cached) = cached_hit {
-            cached
-        } else {
-            let fresh = session
-                .session()
-                .estimate_effective_context_tokens(overhead_tokens as usize)
-                as u64;
-            *guard = Some(super::state::CachedContextTokens {
-                overhead_tokens,
-                entry_count,
-                leaf_id: leaf_id.map(str::to_string),
-                total: fresh,
-            });
-            fresh
-        }
-    };
-    let ctx_pct = ctx_tokens
-        .saturating_mul(100)
-        .div_ceil(session.active_context_window().max(1))
-        .min(999);
-    // The header already carries provider/model; the footer keeps live metrics only.
+    let ctx_pct = metrics.ctx_pct;
     let ctx_display_color = if ctx_pct >= 85 {
         &theme.error
     } else if ctx_pct >= 70 {
@@ -795,60 +1180,88 @@ fn render_footer(
     f_left.push_plain(" ");
     f_left.push_prestyled(&ctx_bar(ctx_pct, theme));
 
-    let cost_label = match session.cost_snapshot() {
-        Some(cost) if cost.unpriced_calls > 0 || cost.incomplete_calls > 0 => {
-            if cost.known_usd == 0.0 {
-                "cost unknown".to_string()
-            } else {
-                format!("~${:.4}+", cost.known_usd)
-            }
-        }
-        Some(cost) => format!("${:.4}", cost.known_usd),
-        None => format!("${:.4}", state.total_cost),
-    };
-    let mut f_right = SpanLineBuilder::new();
-    let usage_label = if state.total_cache_read_tokens > 0 && state.total_input_tokens > 0 {
-        let hit_pct =
-            (state.total_cache_read_tokens as f64 / state.total_input_tokens as f64) * 100.0;
-        format!(
-            "{} in ({hit_pct:.0}% cache) / {} out · {cost_label} · ",
-            compact_count(state.total_input_tokens),
-            compact_count(state.total_output_tokens),
-        )
+    let right_budget = width.saturating_sub(f_left.col + 2);
+    let mut r_segs: Vec<PrioritySeg<'_>> = Vec::new();
+    if rail_visible {
+        // When the Side Rail is visible, omit duplicated tokens/cost/sandbox metrics
+        // and surface compact hotkey hints instead.
+        r_segs.push(PrioritySeg {
+            priority: 1,
+            color: &theme.dim,
+            text: "Alt+O diff".into(),
+            action: None,
+        });
+        r_segs.push(PrioritySeg {
+            priority: 2,
+            color: &theme.dim,
+            text: "Alt+J jobs".into(),
+            action: Some(ClickAction::OpenJobs),
+        });
+        r_segs.push(PrioritySeg {
+            priority: 3,
+            color: &theme.dim,
+            text: "Alt+L rail".into(),
+            action: None,
+        });
+        r_segs.push(PrioritySeg {
+            priority: 255,
+            color: &theme.accent,
+            text: "/help".into(),
+            action: Some(ClickAction::OpenHelp),
+        });
     } else {
-        format!(
-            "{} in / {} out · {cost_label} · ",
-            compact_count(state.total_input_tokens),
-            compact_count(state.total_output_tokens),
-        )
-    };
-    if width >= f_left.col + mehh_tui::visible_width(&usage_label) + 7 {
-        f_right.push_styled(&theme.dim, &usage_label);
-    } else if width >= 40 {
-        f_right.push_styled(&theme.dim, &format!("{cost_label} · "));
-    }
-    f_right.push_clickable(&theme.accent, "/help", ClickAction::OpenHelp);
-
-    if let Some(sb) = session.try_sandbox_config() {
-        let (sb_label, sb_color) = match (sb.policy, sb.network) {
-            (mehh_sandbox::SandboxPolicy::ReadOnly, mehh_sandbox::NetworkMode::Off) => {
-                ("[sb:ro]", &theme.accent)
-            }
-            (mehh_sandbox::SandboxPolicy::ReadOnly, _) => ("[sb:ro+net]", &theme.warning),
-            (mehh_sandbox::SandboxPolicy::WorkspaceWrite, mehh_sandbox::NetworkMode::Off) => {
-                ("[sb:ws]", &theme.dim)
-            }
-            (mehh_sandbox::SandboxPolicy::WorkspaceWrite, _) => ("[sb:ws+net]", &theme.warning),
-            (mehh_sandbox::SandboxPolicy::DangerFullAccess, _) => ("[sb:full]", &theme.warning),
+        let usage_label = if state.total_cache_read_tokens > 0 && state.total_input_tokens > 0 {
+            let hit_pct =
+                (state.total_cache_read_tokens as f64 / state.total_input_tokens as f64) * 100.0;
+            format!(
+                "{} in ({hit_pct:.0}% cache) / {} out",
+                compact_count(state.total_input_tokens),
+                compact_count(state.total_output_tokens),
+            )
+        } else {
+            format!(
+                "{} in / {} out",
+                compact_count(state.total_input_tokens),
+                compact_count(state.total_output_tokens),
+            )
         };
-        let badge_w = mehh_tui::visible_width(sb_label);
-        if f_left.col + 3 + badge_w + f_right.col + 2 <= width {
-            f_left.push_styled(&theme.dim, " · ");
-            f_left.push_clickable(sb_color, sb_label, ClickAction::OpenSandboxStatus);
+        r_segs.push(PrioritySeg {
+            priority: 1,
+            color: &theme.dim,
+            text: usage_label,
+            action: None,
+        });
+        r_segs.push(PrioritySeg {
+            priority: 2,
+            color: &theme.dim,
+            text: metrics.cost_label.clone(),
+            action: None,
+        });
+        r_segs.push(PrioritySeg {
+            priority: 255,
+            color: &theme.accent,
+            text: "/help".into(),
+            action: Some(ClickAction::OpenHelp),
+        });
+    }
+    let f_right = fit_priority_segments(r_segs, " · ", &theme.dim, right_budget);
+
+    if !rail_visible {
+        if let Some((sb_label, sb_color)) = sandbox_badge(session, theme) {
+            let badge_w = mehh_tui::visible_width(sb_label);
+            if f_left.col + 3 + badge_w + f_right.col + 2 <= width {
+                f_left.push_styled(&theme.dim, " · ");
+                f_left.push_clickable(sb_color, sb_label, ClickAction::OpenSandboxStatus);
+            }
         }
     }
 
-    vec![left_right_rendered(f_left, f_right, width)]
+    let mut built = left_right_rendered(f_left, f_right, width);
+    let bg = surface_bg(theme);
+    if !bg.is_empty() {
+        built.text = paint_surface_row(&built.text, width, bg, theme.reset());
+    }
+    vec![built]
 }
 
 // Only decode the fixed PNG signature and IHDR prefix, even for multi-MiB images.
@@ -974,8 +1387,46 @@ struct FrameCompositionInput<'a> {
     header_lines: Vec<RenderedLine>,
     bottom_lines: Vec<RenderedLine>,
     footer_lines: Vec<RenderedLine>,
+    rail_lines: Option<Vec<RenderedLine>>,
     segments: &'a [Arc<[String]>],
     total_transcript_lines: usize,
+}
+
+fn stitch_left_sep_and_rail(
+    line: &str,
+    left_w: usize,
+    sep: Option<&str>,
+    rail: Option<&str>,
+    reset: &str,
+) -> String {
+    let line_w = mehh_tui::visible_width(line);
+    let mut out = if line_w <= left_w {
+        let pad = left_w - line_w;
+        let needs_reset =
+            !reset.is_empty() && line.as_bytes().contains(&0x1b) && !line.ends_with(reset);
+        let mut s = String::with_capacity(
+            line.len()
+                + usize::from(needs_reset) * reset.len()
+                + pad
+                + sep.map_or(0, str::len)
+                + rail.map_or(0, str::len),
+        );
+        s.push_str(line);
+        if needs_reset {
+            s.push_str(reset);
+        }
+        s.extend(std::iter::repeat_n(' ', pad));
+        s
+    } else {
+        mehh_tui::truncate_to_width_known(line, line_w, left_w, "...", true)
+    };
+    if let Some(marker) = sep {
+        out.push_str(marker);
+    }
+    if let Some(rail_text) = rail {
+        out.push_str(rail_text);
+    }
+    out
 }
 
 fn push_chrome_lines(
@@ -1019,12 +1470,21 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
         header_lines,
         mut bottom_lines,
         footer_lines,
+        mut rail_lines,
         segments,
         total_transcript_lines,
     } = input;
     let theme = &state.theme;
+    let rail_visible = rail_lines.is_some();
+    let left_w = if rail_visible {
+        width.saturating_sub(rail::RAIL_WIDTH + 1)
+    } else {
+        width
+    };
 
-    let layout_sig = (width << 2)
+    let layout_sig = transcript_width.wrapping_shl(4)
+        | (usize::from(rail_visible) << 3)
+        | (usize::from(state.tools_expanded) << 2)
         | (usize::from(state.thinking_expanded) << 1)
         | usize::from(hide_thinking);
     let prev_layout = state.last_render_layout.swap(layout_sig, Ordering::Relaxed);
@@ -1074,15 +1534,15 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
         let pill = scroll_pill_text(anchored.min(max_scroll), max_scroll, anchor);
         let pill_line = truncate_to_width(
             &theme.fg(&theme.warning, &pill),
-            width,
+            left_w,
             "...",
             false,
         );
         let mut line = RenderedLine::plain(pill_line);
         if !has_modal {
-            line = line.with_action(0, width, ClickAction::ScrollToBottom);
+            line = line.with_action(0, left_w, ClickAction::ScrollToBottom);
         } else if has_dismissable_modal {
-            line = line.with_action(0, width, ClickAction::CloseModal);
+            line = line.with_action(0, left_w, ClickAction::CloseModal);
         }
         Some(line)
     } else {
@@ -1104,49 +1564,16 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
         slice_transcript_segments(segments, total_transcript_lines, 0, total_transcript_lines)
     };
 
-    if total_transcript_lines > available_height && available_height > 0 && width > 1 {
-        let shown = visible_transcript.len();
-        let thumb_marker = theme.fg(&theme.accent, "┃");
-        let track_marker = theme.fg(&theme.border_muted, "│");
-        for (row, line) in visible_transcript.iter_mut().enumerate() {
-            let marker = scrollbar_char(row, shown, total_transcript_lines, anchored);
-            let colored = if marker == '┃' {
-                &thumb_marker
-            } else {
-                &track_marker
-            };
-            let line_w = mehh_tui::visible_width(line);
-            if line_w <= transcript_width {
-                let pad = transcript_width - line_w;
-                let reset = theme.reset();
-                let needs_reset = !reset.is_empty()
-                    && line.as_bytes().contains(&0x1b)
-                    && !line.ends_with(reset);
-                let mut out = String::with_capacity(
-                    line.len() + usize::from(needs_reset) * 4 + pad + colored.len(),
-                );
-                out.push_str(line);
-                if needs_reset {
-                    out.push_str(reset);
-                }
-                out.extend(std::iter::repeat_n(' ', pad));
-                out.push_str(colored);
-                *line = out;
-            } else {
-                let base = mehh_tui::truncate_to_width_known(
-                    line,
-                    line_w,
-                    transcript_width,
-                    "...",
-                    true,
-                );
-                let mut out = String::with_capacity(base.len() + colored.len());
-                out.push_str(&base);
-                out.push_str(colored);
-                *line = out;
-            }
-        }
-    }
+    let scrollable = total_transcript_lines > available_height && available_height > 0 && left_w > 0;
+    let shown_transcript = visible_transcript.len();
+    let thumb_marker = theme.fg(&theme.accent, "┃");
+    let track_marker = theme.fg(&theme.border_muted, "│");
+    let rail_sep_color = if !theme.border.is_empty() {
+        theme.border.as_str()
+    } else {
+        theme.border_muted.as_str()
+    };
+    let rail_sep_marker = theme.fg(rail_sep_color, "│");
 
     // Anchor the prompt dock and footer to the bottom row. Without this pad the
     // editor sits directly under the header and drifts down with every message.
@@ -1154,6 +1581,7 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
 
     let mut frame = Vec::with_capacity(height);
     let mut regions = Vec::new();
+    let reset = theme.reset();
 
     push_chrome_lines(
         header_lines,
@@ -1164,9 +1592,22 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
         has_dismissable_modal,
     );
 
-    for line in visible_transcript {
+    let mut mid_idx = 0usize;
+    let mut rail_iter = rail_lines.take().map(IntoIterator::into_iter);
+    let rail_col_offset = left_w + 1;
+    let max_bottom_rows = height.saturating_sub(
+        frame.len()
+            + visible_transcript.len()
+            + usize::from(scroll_pill_line.is_some())
+            + footer_lines.len(),
+    );
+    let mut push_row_with_rail = |line: String,
+                                  sep: Option<&str>,
+                                  line_w: usize,
+                                  row_regions: Vec<(usize, usize, ClickAction)>,
+                                  dismiss_bg: bool| {
         let row = frame.len();
-        if has_dismissable_modal {
+        if dismiss_bg {
             regions.push(ClickRegion {
                 row,
                 col_start: 0,
@@ -1174,12 +1615,7 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
                 action: ClickAction::CloseModal,
             });
         }
-        frame.push(line);
-    }
-
-    if let Some(pill) = scroll_pill_line {
-        let row = frame.len();
-        for (col_start, col_end, action) in pill.regions {
+        for (col_start, col_end, action) in row_regions {
             regions.push(ClickRegion {
                 row,
                 col_start,
@@ -1187,25 +1623,80 @@ fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
                 action,
             });
         }
-        frame.push(pill.text);
+        let rl = rail_iter.as_mut().and_then(Iterator::next);
+        let row_text = if sep.is_some() || rl.is_some() {
+            stitch_left_sep_and_rail(
+                &line,
+                line_w,
+                sep,
+                rl.as_ref().map(|r| r.text.as_str()),
+                reset,
+            )
+        } else {
+            line
+        };
+        if let Some(r) = &rl {
+            for (s, e, action) in &r.regions {
+                let ns = s.saturating_add(rail_col_offset);
+                let ne = e.saturating_add(rail_col_offset).min(width);
+                if ns < width && ne > ns {
+                    regions.push(ClickRegion {
+                        row,
+                        col_start: ns,
+                        col_end: ne,
+                        action: action.clone(),
+                    });
+                }
+            }
+        }
+        frame.push(row_text);
+    };
+
+    for line in visible_transcript {
+        let sep = if scrollable && mid_idx < shown_transcript && (rail_visible || width > 1) {
+            if scrollbar_char(mid_idx, shown_transcript, total_transcript_lines, anchored) == '┃' {
+                Some(thumb_marker.as_str())
+            } else {
+                Some(track_marker.as_str())
+            }
+        } else if rail_visible {
+            Some(rail_sep_marker.as_str())
+        } else {
+            None
+        };
+        push_row_with_rail(
+            line,
+            sep,
+            if rail_visible { left_w } else { transcript_width },
+            Vec::new(),
+            has_dismissable_modal,
+        );
+        mid_idx += 1;
     }
 
-    let max_bottom_rows = height.saturating_sub(frame.len() + footer_lines.len());
+    if let Some(pill) = scroll_pill_line {
+        push_row_with_rail(
+            pill.text,
+            rail_visible.then_some(rail_sep_marker.as_str()),
+            left_w,
+            pill.regions,
+            false,
+        );
+    }
+
     if bottom_lines.len() > max_bottom_rows {
         bottom_lines.truncate(max_bottom_rows);
     }
     for bl in bottom_lines {
-        let row = frame.len();
-        for (col_start, col_end, action) in bl.regions {
-            regions.push(ClickRegion {
-                row,
-                col_start,
-                col_end,
-                action,
-            });
-        }
-        frame.push(bl.text);
+        push_row_with_rail(
+            bl.text,
+            rail_visible.then_some(rail_sep_marker.as_str()),
+            left_w,
+            bl.regions,
+            false,
+        );
     }
+    drop(push_row_with_rail);
 
     push_chrome_lines(
         footer_lines,
@@ -1241,13 +1732,38 @@ pub fn render_interactive_frame(
     let height = height.max(1);
     let is_faux = session.model.provider.eq_ignore_ascii_case("faux");
     let no_provider = state.connected_provider_count == 0 && !is_faux;
+    let rail_visible = rail::is_rail_visible(state, editor, width);
+    let left_w = if rail_visible {
+        width.saturating_sub(rail::RAIL_WIDTH + 1)
+    } else {
+        width
+    };
+    let metrics = compute_context_metrics(state, session);
 
-    let header_lines = render_header(state, editor, session, width, height, no_provider);
-    let footer_lines = render_footer(state, session, width);
+    let header_lines = render_header(
+        state,
+        editor,
+        session,
+        width,
+        height,
+        no_provider,
+        rail_visible,
+    );
+    let footer_lines = render_footer(state, session, width, rail_visible, &metrics);
     let fixed_chrome = header_lines.len() + footer_lines.len();
-    let bottom_lines = render_bottom_modal_or_dock(state, editor, session, width, height, fixed_chrome);
+    let bottom_lines =
+        render_bottom_modal_or_dock(state, editor, session, left_w, height, fixed_chrome);
+    let content_height = height.saturating_sub(fixed_chrome);
+    let rail_lines = rail_visible
+        .then(|| rail::render_side_rail(state, session, content_height, &metrics));
 
-    let transcript_width = if width > 1 { width - 1 } else { width.max(1) };
+    let transcript_width = if rail_visible {
+        left_w
+    } else if width > 1 {
+        width - 1
+    } else {
+        width.max(1)
+    };
     let hide_thinking = session.settings.hide_thinking_block.unwrap_or(false);
     let (segments, total_transcript_lines) =
         render_transcript_segments(state, transcript_width, hide_thinking);
@@ -1261,6 +1777,7 @@ pub fn render_interactive_frame(
         header_lines,
         bottom_lines,
         footer_lines,
+        rail_lines,
         segments: &segments,
         total_transcript_lines,
     })
@@ -1351,31 +1868,44 @@ mod tests {
         let mut editor = Editor::new();
         editor.set_text("draft");
 
-        let width = 80usize;
-        let height = 24usize;
-        let header_lines = render_header(&state, &editor, &session, width, height, false);
-        let footer_lines = render_footer(&state, &session, width);
-        let fixed_chrome = header_lines.len() + footer_lines.len();
-        let bottom_lines =
-            render_bottom_modal_or_dock(&state, &editor, &session, width, height, fixed_chrome);
-        let transcript_width = width - 1;
-        let (segments, total_transcript_lines) =
-            render_transcript_segments(&state, transcript_width, false);
+        for width in [80usize, 120usize] {
+            let height = 24usize;
+            let rail_visible = rail::is_rail_visible(&state, &editor, width);
+            let left_w = if rail_visible {
+                width.saturating_sub(rail::RAIL_WIDTH + 1)
+            } else {
+                width
+            };
+            let metrics = compute_context_metrics(&state, &session);
+            let header_lines =
+                render_header(&state, &editor, &session, width, height, false, rail_visible);
+            let footer_lines = render_footer(&state, &session, width, rail_visible, &metrics);
+            let fixed_chrome = header_lines.len() + footer_lines.len();
+            let bottom_lines =
+                render_bottom_modal_or_dock(&state, &editor, &session, left_w, height, fixed_chrome);
+            let rail_lines = rail_visible.then(|| {
+                rail::render_side_rail(&state, &session, height.saturating_sub(fixed_chrome), &metrics)
+            });
+            let transcript_width = if rail_visible { left_w } else { width - 1 };
+            let (segments, total_transcript_lines) =
+                render_transcript_segments(&state, transcript_width, false);
 
-        let composed = compose_frame_with_regions(FrameCompositionInput {
-            state: &state,
-            width,
-            height,
-            transcript_width,
-            hide_thinking: false,
-            header_lines,
-            bottom_lines,
-            footer_lines,
-            segments: &segments,
-            total_transcript_lines,
-        });
-        let expected = render_interactive_frame(&state, &editor, &session, width, height);
-        assert_eq!(composed, expected);
+            let composed = compose_frame_with_regions(FrameCompositionInput {
+                state: &state,
+                width,
+                height,
+                transcript_width,
+                hide_thinking: false,
+                header_lines,
+                bottom_lines,
+                footer_lines,
+                rail_lines,
+                segments: &segments,
+                total_transcript_lines,
+            });
+            let expected = render_interactive_frame(&state, &editor, &session, width, height);
+            assert_eq!(composed, expected, "mismatch at width={width}");
+        }
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }

@@ -731,19 +731,73 @@ fn sanitize_handoff_path_list(
     Ok(out)
 }
 
-fn neutralize_handoff_closing_tag(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let needle = "</parent_handoff>";
-    if !lower.contains(needle) {
-        return input.to_string();
+fn find_handoff_closing_tag(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    const NAME: &[u8] = b"parent_handoff";
+    let mut i = from;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            return None;
+        };
+        let start = i + rel;
+        let mut j = start + 1;
+        while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'\x0b') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'/') {
+            i = start + 1;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'\x0b') {
+            j += 1;
+        }
+        let Some(name_slice) = j.checked_add(NAME.len()).and_then(|end| bytes.get(j..end)) else {
+            return None;
+        };
+        if !name_slice.eq_ignore_ascii_case(NAME) {
+            i = start + 1;
+            continue;
+        }
+        j += NAME.len();
+        let after_name = j;
+        while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'\x0b') {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'>') {
+            return Some((start, j + 1));
+        }
+        if j > after_name || matches!(bytes.get(j), Some(b'/' | b'"' | b'\'')) {
+            let mut k = j;
+            while k < bytes.len() && !matches!(bytes[k], b'>' | b'<') {
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b'>') {
+                return Some((start, k + 1));
+            }
+        }
+        i = start + 1;
     }
+    None
+}
+
+fn neutralize_handoff_closing_tag(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let Some((mut start, mut end)) = find_handoff_closing_tag(bytes, 0) else {
+        return input.to_string();
+    };
     let mut out = String::with_capacity(input.len() + 8);
     let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find(needle) {
-        let match_start = pos + rel;
-        out.push_str(&input[pos..match_start]);
+    loop {
+        out.push_str(&input[pos..start]);
         out.push_str("&lt;/parent_handoff&gt;");
-        pos = match_start + needle.len();
+        pos = end;
+        match find_handoff_closing_tag(bytes, pos) {
+            Some((s, e)) => {
+                start = s;
+                end = e;
+            }
+            None => break,
+        }
     }
     out.push_str(&input[pos..]);
     out
@@ -964,7 +1018,12 @@ impl AgentTool for SubagentTool {
         };
         let mode = mode_normalized.as_str();
 
-        let custom_sys = params.get("system_prompt").and_then(|v| v.as_str());
+        let custom_sys = match params.get("system_prompt") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or_else(|| {
+                "Invalid 'system_prompt' parameter: expected a string".to_string()
+            })?),
+        };
         let model_tier_normalized = match params.get("model_tier") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -1017,7 +1076,7 @@ impl AgentTool for SubagentTool {
         };
 
         let timeout = match params.get("timeout_secs") {
-            None => self.timeout,
+            None | Some(Value::Null) => self.timeout,
             Some(v) => {
                 let secs = v
                     .as_u64()
@@ -1072,6 +1131,18 @@ impl AgentTool for SubagentTool {
 
             {
                 let control = self.control();
+                struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        for h in &self.0 {
+                            h.abort();
+                        }
+                    }
+                }
+                // Declare `abort_guard` before `_batch_cancel_guard` so LIFO drop
+                // sets `batch_cancel` synchronously before aborting tasks, letting
+                // task `Drop` handlers immediately see `is_cancelled() == true`.
+                let mut abort_guard = AbortOnDrop(Vec::with_capacity(task_prompts.len()));
                 // Detached batch tasks must die with the caller's future, not
                 // keep running after the tool call has cancelled or dropped.
                 let batch_cancel = cancel.child_token();
@@ -1089,19 +1160,12 @@ impl AgentTool for SubagentTool {
                 let parent_handoff_shared = parent_handoff.clone();
                 let mut child_manifests: Vec<SubagentManifest> = Vec::new();
                 let mut child_started_ats: Vec<Arc<AtomicI64>> = Vec::new();
+                let mut child_active_models: Vec<Arc<Mutex<String>>> = Vec::new();
                 // Each child's own terminal status, tracked independently of
                 // the aggregate so `details.subagent.children` can report it.
                 let mut child_statuses: Vec<SubagentStatus> = Vec::new();
                 let mut child_events: Vec<Arc<Mutex<Vec<SubagentEvent>>>> = Vec::new();
                 let mut task_ids: Vec<String> = Vec::new();
-                struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
-                impl Drop for AbortOnDrop {
-                    fn drop(&mut self) {
-                        for h in &self.0 {
-                            h.abort();
-                        }
-                    }
-                }
                 async fn finalize_batch_pre_run_failure(
                     cwd: &Path,
                     manifest: &mut SubagentManifest,
@@ -1129,7 +1193,6 @@ impl AgentTool for SubagentTool {
                     }
                     ChildRunFailure::new(err, Usage::default())
                 }
-                let mut abort_guard = AbortOnDrop(Vec::with_capacity(task_prompts.len()));
                 let mut pending = futures::stream::FuturesUnordered::new();
 
                 for (idx, task_p) in task_prompts.iter().enumerate() {
@@ -1153,6 +1216,9 @@ impl AgentTool for SubagentTool {
                     child_manifests.push(task_manifest_for_task.clone());
                     let started_at_atomic = Arc::new(AtomicI64::new(0));
                     child_started_ats.push(started_at_atomic.clone());
+                    let active_model_id_slot =
+                        Arc::new(Mutex::new(task_manifest_for_task.model_id.clone()));
+                    child_active_models.push(active_model_id_slot.clone());
                     child_statuses.push(SubagentStatus::Running);
                     // Shared with the spawned task so the parent can finalize
                     // the manifest from the child's live event log even when
@@ -1247,6 +1313,7 @@ impl AgentTool for SubagentTool {
                                 steering_queue: Some(handle.steering_queue.clone()),
                                 parent_handoff: parent_handoff_owned.as_deref(),
                                 cache_session_id: Some(batch_cache_id_owned.as_str()),
+                                active_model_id: Some(active_model_id_slot),
                             },
                             handle.cancel.clone(),
                             on_update_child,
@@ -1307,10 +1374,28 @@ impl AgentTool for SubagentTool {
                             if actual_start > 0 {
                                 child_manifest.created_at_ms = actual_start;
                             }
+                            let switched_model =
+                                mehh_ai::lock_recover(&child_active_models[idx]).clone();
+                            if !switched_model.is_empty() {
+                                child_manifest.model_id = switched_model;
+                            }
                             // Finalize from the shared event log, not the
                             // initial snapshot: the panicked task's in-flight
                             // events (started/tool_started) live there.
                             let shared_events = child_events[idx].clone();
+                            if actual_start > 0 {
+                                if let Some(first) = shared_events
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .first_mut()
+                                {
+                                    if first.kind == SubagentEventKind::Started
+                                        && first.at_ms <= child_manifests[idx].created_at_ms
+                                    {
+                                        first.at_ms = actual_start;
+                                    }
+                                }
+                            }
                             if let Err(e) = SubagentTool::finalize_subagent_manifest_async(
                                 &self.cwd,
                                 &mut child_manifest,
@@ -1427,6 +1512,7 @@ impl AgentTool for SubagentTool {
                     steering_queue: Some(handle.steering_queue.clone()),
                     parent_handoff: parent_handoff.as_deref(),
                     cache_session_id: None,
+                    active_model_id: None,
                 },
                 handle.cancel.clone(),
                 on_update,
@@ -1576,6 +1662,22 @@ mod mode_artifact_tests {
         assert!(handoff.contains("Objective:\nVerify planner scope"));
         assert!(handoff.contains("- lib.rs"));
         assert!(!handoff.contains("outside.rs"));
+        assert_eq!(
+            neutralize_handoff_closing_tag("</parent_handoff/>"),
+            "&lt;/parent_handoff&gt;"
+        );
+        assert_eq!(
+            neutralize_handoff_closing_tag("</parent_handoff\"x\">"),
+            "&lt;/parent_handoff&gt;"
+        );
+        assert_eq!(
+            neutralize_handoff_closing_tag("</parent_handoff'x'>"),
+            "&lt;/parent_handoff&gt;"
+        );
+        assert_eq!(
+            neutralize_handoff_closing_tag("</parent_handoff_extra>"),
+            "</parent_handoff_extra>"
+        );
 
         // Verify artifact creation and pruning via prune_old_manifests_preserving.
         let store = crate::subagent_lifecycle::agent_store_dir(dir.path());

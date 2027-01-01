@@ -96,9 +96,77 @@ mod tests {
             RouteDecision::Direct
         );
     }
+
+    #[test]
+    fn workflow_pair_disallowed_clears_worker_and_metrics() {
+        let dir = crate::TempTestDir::new("workflow_pair_disallowed");
+        let mut session = AgentSession::new_with_trust(
+            dir.path().into(),
+            mehh_ai::faux_model(),
+            std::sync::Arc::new(mehh_ai::FauxProvider::new()),
+            crate::SessionManager::in_memory(dir.path()),
+            crate::Settings {
+                harness_profile: Some(HarnessProfile::Guided),
+                ..Default::default()
+            },
+            true,
+        );
+        {
+            let mut roles = mehh_ai::lock_recover(&session.lead_worker);
+            let mut worker = mehh_ai::faux_model();
+            worker.provider = "other-provider".into();
+            worker.id = "worker-1".into();
+            roles.worker_model = Some(worker);
+            roles.worker_provider = Some(std::sync::Arc::new(mehh_ai::FauxProvider::new()));
+            roles.worker_api_key = Some("sk-temp".into());
+        }
+        session.configure_workflow(WorkflowConfig {
+            base: Workflow::Adaptive,
+            ..Default::default()
+        });
+        {
+            let roles = mehh_ai::lock_recover(&session.lead_worker);
+            assert!(roles.worker_model.is_none());
+            assert!(roles.worker_provider.is_none());
+            assert!(roles.worker_api_key.is_none());
+        }
+        assert!(mehh_ai::lock_recover(&session.review_state).pair_disallowed);
+        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
+        assert!(ALL_SKIP_REASONS.contains(&"pair_disallowed"));
+        assert_eq!(ALL_SKIP_REASONS.len(), 9);
+
+        // mark_workflow_pair_disallowed persists even if skip_reason is cleared directly.
+        mehh_ai::lock_recover(&session.review_state).skip_reason = None;
+        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
+        mehh_ai::lock_recover(&session.review_state).pair_disallowed = false;
+        assert_eq!(session.workflow_metrics().1, Some("no_worker"));
+        session.mark_workflow_pair_disallowed();
+        assert!(mehh_ai::lock_recover(&session.review_state).pair_disallowed);
+        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
+
+        // Reconfiguring with no worker clears stale pair_disallowed state so metrics report no_worker.
+        session.configure_workflow(WorkflowConfig {
+            base: Workflow::Adaptive,
+            ..Default::default()
+        });
+        assert!(!mehh_ai::lock_recover(&session.review_state).pair_disallowed);
+        assert_eq!(session.workflow_metrics().1, Some("no_worker"));
+    }
 }
 
 use crate::{AgentSession, HarnessProfile};
+
+pub const ALL_SKIP_REASONS: &[&str] = &[
+    "profile_or_trust",
+    "no_worker",
+    "no_eligible_review",
+    "pair_disallowed",
+    "unsafe_content",
+    "incomplete_diff",
+    "unattributed_change",
+    "undo_invalidated",
+    "missing_edit_evidence",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -309,11 +377,19 @@ impl AgentSession {
             roles.worker_provider = None;
             roles.worker_api_key = None;
             self.review_targets = None;
+            self.configured_review_targets = None;
             let mut state = mehh_ai::lock_recover(&self.review_state);
+            state.pair_disallowed = true;
             if state.skip_reason.is_none() {
                 state.skip_reason = Some("pair_disallowed");
             }
         }
+    }
+
+    pub fn mark_workflow_pair_disallowed(&self) {
+        let mut state = mehh_ai::lock_recover(&self.review_state);
+        state.pair_disallowed = true;
+        state.skip_reason = Some("pair_disallowed");
     }
 
     pub fn configure_workflow(&mut self, config: WorkflowConfig) {
@@ -330,14 +406,32 @@ impl AgentSession {
                     &config.allowed_provider_pairs,
                 ) =>
             {
+                let mut state = mehh_ai::lock_recover(&self.review_state);
+                state.pair_disallowed = false;
+                if state.skip_reason == Some("pair_disallowed") {
+                    state.skip_reason = None;
+                }
                 Some((roles.lead_model.clone(), m))
             }
             Some(_) => {
-                mehh_ai::lock_recover(&self.review_state).skip_reason = Some("pair_disallowed");
+                roles.worker_model = None;
+                roles.worker_provider = None;
+                roles.worker_api_key = None;
+                let mut state = mehh_ai::lock_recover(&self.review_state);
+                state.pair_disallowed = true;
+                state.skip_reason = Some("pair_disallowed");
                 None
             }
-            None => None,
+            None => {
+                let mut state = mehh_ai::lock_recover(&self.review_state);
+                state.pair_disallowed = false;
+                if state.skip_reason == Some("pair_disallowed") {
+                    state.skip_reason = None;
+                }
+                None
+            }
         };
+        self.configured_review_targets = self.review_targets.clone();
         drop(roles);
         self.workflow = config.base;
         self.workflow_config = Some(config);
@@ -373,7 +467,7 @@ impl AgentSession {
         } else if !self.trusted || !self.code_guidance() {
             Some("profile_or_trust")
         } else if self.review_targets.is_none() {
-            if state.skip_reason == Some("pair_disallowed") {
+            if state.pair_disallowed || state.skip_reason == Some("pair_disallowed") {
                 Some("pair_disallowed")
             } else {
                 Some("no_worker")

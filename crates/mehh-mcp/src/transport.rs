@@ -500,6 +500,34 @@ fn prune_stale_mcp_dirs_in_at(base: &Path, max_age: Duration, now: std::time::Sy
     }
 }
 
+fn create_mcp_sandbox_cwd_at(parent: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let create_new_dir = |path: &Path| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(false)
+                .mode(0o700)
+                .create(path)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(path)
+        }
+    };
+    create_new_dir(parent)?;
+    if let Err(err) = std::fs::write(parent.join(".owner.pid"), std::process::id().to_string()) {
+        let _ = std::fs::remove_dir_all(parent);
+        return Err(err.into());
+    }
+    let dir = parent.join("mehh-mcp-cwd");
+    if let Err(err) = create_new_dir(&dir) {
+        let _ = std::fs::remove_dir_all(parent);
+        return Err(err.into());
+    }
+    Ok(dir)
+}
+
 fn prepare_mcp_sandbox_cwd_in(
     cwd: Option<&Path>,
     temp_base: &Path,
@@ -512,21 +540,9 @@ fn prepare_mcp_sandbox_cwd_in(
                 MCP_TEMP_DIR_MAX_AGE,
                 std::time::SystemTime::now(),
             );
+            std::fs::create_dir_all(temp_base)?;
             let parent = temp_base.join(format!("mehh-mcp-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&parent)?;
-            let _ = std::fs::write(parent.join(".owner.pid"), std::process::id().to_string());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
-            }
-            let dir = parent.join("mehh-mcp-cwd");
-            std::fs::create_dir_all(&dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-            }
+            let dir = create_mcp_sandbox_cwd_at(&parent)?;
             Ok((dir, Some(parent)))
         }
     }
@@ -1961,6 +1977,12 @@ mod tests {
             let without_ext = dir.path().join("mcp_tool").to_string_lossy().into_owned();
             let resolved = resolve_windows_command(&without_ext, &HashMap::new(), None);
             assert_eq!(resolved, script);
+            let rel_resolved =
+                resolve_windows_command("./mcp_tool", &HashMap::new(), Some(dir.path()));
+            assert_eq!(
+                std::fs::canonicalize(&rel_resolved).unwrap(),
+                std::fs::canonicalize(&script).unwrap()
+            );
         }
     }
 
@@ -2000,6 +2022,38 @@ mod tests {
         assert!(dir.exists());
         if let Some(p) = cleanup_parent {
             let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
+    #[test]
+    fn create_mcp_sandbox_cwd_rejects_preexisting_parent_and_sets_0700_on_unix() {
+        let temp_base = crate::TempTestDir::new("mcp_nonrec");
+        let existing = temp_base.path().join("mehh-mcp-existing");
+        std::fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        std::fs::write(&sentinel, b"keep").unwrap();
+
+        let err = create_mcp_sandbox_cwd_at(&existing).unwrap_err();
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .expect("expected io::Error for pre-existing parent");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(sentinel.exists(), "pre-existing directory must not be deleted");
+        assert!(
+            !existing.join(".owner.pid").exists(),
+            "must not write .owner.pid into pre-existing directory"
+        );
+
+        let fresh_parent = temp_base.path().join("mehh-mcp-fresh");
+        let fresh_dir = create_mcp_sandbox_cwd_at(&fresh_parent).unwrap();
+        assert!(fresh_dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&fresh_parent, &fresh_dir] {
+                let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "expected mode 0o700 on {}", p.display());
+            }
         }
     }
 }

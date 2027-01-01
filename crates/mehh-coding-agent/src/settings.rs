@@ -619,6 +619,7 @@ impl SettingsManager {
     }
 
     /// Merges two settings structs, with non-None fields in `overlay` overriding `base`.
+    /// `workflows` always stays global-only and is retained from `base`.
     pub fn merge(base: Settings, overlay: Settings) -> Settings {
         Settings {
             default_provider: overlay.default_provider.or(base.default_provider),

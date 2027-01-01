@@ -2008,8 +2008,10 @@ impl AgentSession {
         // Fresh external prompt resets the semantic window (Task 16). Overflow
         let mut review = mehh_ai::lock_recover(&self.review_state);
         let calls = review.calls;
+        let pair_disallowed = review.pair_disallowed;
         *review = Default::default();
         review.calls = calls;
+        review.pair_disallowed = pair_disallowed;
         review.signals.remaining_calls = self.workflow_config().map_or(0, |cfg| cfg.calls());
         review.signals.has_distinct_worker = self.review_targets.is_some();
         review.signals.requested_survey = self.survey;

@@ -1,5 +1,7 @@
 # Mehhcode 01 · Refactor và debug Implementation Plan
 
+> **Trạng thái:** Xem [2026-12-30-mehhcode-status.md](2026-12-30-mehhcode-status.md) để biết tiến độ triển khai và kiểm chứng mới nhất.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Bật thử workflow code trong bản thường và đưa một thay đổi liên crate đến trạng thái có thể xác minh rồi hoàn tác có kiểm soát.

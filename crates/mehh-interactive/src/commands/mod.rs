@@ -80,6 +80,8 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/find", "Search messages and tool previews in this chat"),
     ("/hotkeys", "Show all keyboard shortcuts"),
     ("/jobs", "Inspect running shells and subagents"),
+    ("/rail", "Toggle live activity side rail (wide terminals)"),
+    ("/sidebar", "Alias for /rail"),
     ("/reload", "Reload settings, skills, prompts, and theme"),
     ("/clear", "Clear terminal transcript"),
     ("/exit", "Exit interactive mode"),
@@ -650,6 +652,7 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         (TuiAction::ToggleThinking, "Toggle thinking expansion"),
         (TuiAction::CycleModel, "Cycle scoped models"),
         (TuiAction::OpenJobs, "Inspect running jobs"),
+        (TuiAction::ToggleSideRail, "Toggle live activity side rail"),
         (TuiAction::ToggleToolOutput, "Expand or fold tool previews and diffs"),
         (TuiAction::HistoryPrev, "Previous history item"),
         (TuiAction::HistoryNext, "Next history item"),
@@ -741,6 +744,7 @@ Commands:
     /help                          Show this help message
     /hotkeys                       Show all keyboard shortcuts
     /jobs                          Inspect running shells and subagents
+    /rail or /sidebar              Toggle live activity side rail (>= 120 cols)
     /copy [code N]                 Copy last reply or its Nth code block
     /find text                     Search chat and tool previews
     /reload                        Reload settings, skills, prompts, and theme
@@ -755,6 +759,7 @@ Keybindings:
   Ctrl+Z         Undo last edit
   Ctrl+T         Expand / collapse thinking block
   Alt+M          Cycle through scoped models (--models)
+  Alt+L          Toggle live activity side rail (>= 120 cols)
   Ctrl+C         Interrupt the turn, clear the input, or exit on an empty prompt
   Esc            Interrupt the turn, clear the input, or close active picker
   Up / Down      Navigate history (Alt+P / Alt+N), Ctrl+R search, picker, or autocomplete";
@@ -1986,6 +1991,16 @@ Keybindings:
         }
         "/hotkeys" => {
             state.push_item(TranscriptItem::System(format_hotkeys(&state.keybindings)));
+            SlashCommandOutcome::Handled
+        }
+        "/rail" | "/sidebar" => {
+            state.side_rail_visible = !state.side_rail_visible;
+            let status = if state.side_rail_visible {
+                "Side rail enabled (shown when terminal width >= 120 cols)."
+            } else {
+                "Side rail hidden."
+            };
+            state.push_item(TranscriptItem::System(status.to_string()));
             SlashCommandOutcome::Handled
         }
         "/reload" => {

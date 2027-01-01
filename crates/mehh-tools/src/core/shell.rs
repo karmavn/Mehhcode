@@ -1258,16 +1258,25 @@ pub(crate) async fn execute_shell_tool(
         }
     };
 
-    if let Some(j) = job.as_mut() {
-        j.status = if outcome.aborted_reason.is_some() { "timed out" }
-            else if outcome.exit_status.as_ref().is_some_and(std::process::ExitStatus::success) { "exited" }
-            else { "failed" };
-    }
-    let cancelled = job.is_some_and(|job| job.cancel.is_cancelled());
-    if cancelled {
-        outcome.text = "(no output)".into();
-        outcome.aborted_reason = Some("Command aborted".into());
-        outcome.sent_bytes = 0;
+    let job_cancelled = job.as_ref().is_some_and(|job| job.cancel.is_cancelled());
+    let cancelled = apply_job_cancellation(&mut outcome, job_cancelled, sandbox_cfg.policy);
+    if let Some(mut j) = job {
+        j.cancelled = Some(cancelled);
+        j.status = if let Some(ref reason) = outcome.aborted_reason {
+            if reason.starts_with("Command timed out") {
+                "timed out"
+            } else {
+                "aborted"
+            }
+        } else if outcome
+            .exit_status
+            .as_ref()
+            .is_some_and(std::process::ExitStatus::success)
+        {
+            "exited"
+        } else {
+            "failed"
+        };
     }
     if compact && !outcome.text.is_empty() && outcome.text != "(no output)" {
         let folded = fold_compact_shell_output(&outcome.text);
@@ -1872,13 +1881,8 @@ fn attach_context_savings_details(
     }
 }
 
-fn finalize_shell_tool_result(
-    outcome: ShellOutcome,
-    sandbox_policy: mehh_sandbox::SandboxPolicy,
-) -> Result<mehh_agent::AgentToolResult, String> {
-    let raw_bytes = outcome.raw_bytes;
-    let sent_bytes = outcome.sent_bytes;
-    let exit_code = outcome.exit_status.as_ref().and_then(|s| {
+fn outcome_exit_code(exit_status: Option<&std::process::ExitStatus>) -> Option<i32> {
+    exit_status.and_then(|s| {
         if let Some(code) = s.code() {
             return Some(code);
         }
@@ -1891,7 +1895,64 @@ fn finalize_shell_tool_result(
         {
             None
         }
-    });
+    })
+}
+
+fn apply_job_cancellation(
+    outcome: &mut ShellOutcome,
+    job_cancelled: bool,
+    sandbox_policy: mehh_sandbox::SandboxPolicy,
+) -> bool {
+    // Only cancel-suppress outcomes that were actually aborted or lacked an exit status;
+    // do not discard completed exit output if cancellation arrived after the child exited.
+    if !job_cancelled || (outcome.aborted_reason.is_none() && outcome.exit_status.is_some()) {
+        return false;
+    }
+    let blocked_network = outcome
+        .sandbox
+        .as_ref()
+        .map(|s| s.blocked_network.as_slice())
+        .unwrap_or(&[]);
+    let exit_code = outcome_exit_code(outcome.exit_status.as_ref());
+    let is_sandbox_denial = if sandbox_policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+        false
+    } else if exit_code.is_some() {
+        mehh_sandbox::classify_violation(&outcome.text, exit_code, blocked_network).is_some()
+    } else {
+        // Without an exit status, generic phrases like "permission denied" are too noisy
+        // on cancelled commands; require blocked network attempts, explicit wrapper markers,
+        // or high-confidence Windows Job Object limit markers.
+        !blocked_network.is_empty() || {
+            let low = outcome.text.to_ascii_lowercase();
+            low.contains("bwrap:")
+                || low.contains("sandbox-exec:")
+                || low.contains("x-mehh-sandbox-blocked")
+                || low.contains("blocked by mehhcode sandbox")
+                || low.contains("status_commitment_limit")
+                || low.contains("0xc000012d")
+                || low.contains("activeprocesslimit")
+        }
+    };
+    if outcome.aborted_reason.is_none() {
+        outcome.aborted_reason = Some("Command aborted".into());
+    }
+    if !is_sandbox_denial {
+        outcome.text = "(no output)".into();
+        outcome.raw_bytes = 0;
+        outcome.sent_bytes = 0;
+        outcome.spilled_path = None;
+        outcome.spilled_bytes = 0;
+    }
+    true
+}
+
+fn finalize_shell_tool_result(
+    outcome: ShellOutcome,
+    sandbox_policy: mehh_sandbox::SandboxPolicy,
+) -> Result<mehh_agent::AgentToolResult, String> {
+    let raw_bytes = outcome.raw_bytes;
+    let sent_bytes = outcome.sent_bytes;
+    let exit_code = outcome_exit_code(outcome.exit_status.as_ref());
     let blocked_network = outcome
         .sandbox
         .as_ref()
@@ -2572,7 +2633,11 @@ where
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                action = SelectAction::Cancelled;
+                action = if exit_status.is_some() {
+                    SelectAction::GraceExpired
+                } else {
+                    SelectAction::Cancelled
+                };
                 break;
             }
             _ = &mut deadline, if exit_status.is_none() => {
@@ -2893,7 +2958,6 @@ async fn run_shell_windows_sandboxed(
     drop(rx);
     // Terminate any detached descendants in the sandbox Job Object and perform
     // bounded teardown of reader threads and wait handle so Win32 handles close promptly.
-    let _ = action.interrupted();
     child_arc.terminate();
     child_guard.disarm();
     if exit_status.is_none() {
@@ -2949,6 +3013,43 @@ mod tests {
         assert!(matches!(result.action, SelectAction::Cancelled | SelectAction::TimedOut));
         drop(job);
         assert!(jobs.active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_during_post_exit_grace_preserves_exit_status_and_output() {
+        use std::future::Future;
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.send((false, b"done\n".to_vec())).await.unwrap();
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
+
+        let mut fut = Box::pin(drive_subprocess_streaming(
+            &mut rx,
+            deadline,
+            &cancel,
+            None,
+            true,
+            None,
+            false,
+            std::future::ready(Ok(exit_status_for_code(0))),
+        ));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "stream should wait in post-exit grace while pipe sender stays open"
+        );
+
+        // Cancel arrives after child exited (exit_status is already Some(0)).
+        cancel.cancel();
+        let result = fut.await.unwrap();
+        assert!(matches!(result.action, SelectAction::GraceExpired));
+        assert!(result.action.interrupted());
+        assert!(result.action.aborted_reason(10_000).is_none());
+        assert_eq!(result.exit_status.and_then(|s| s.code()), Some(0));
+        let (text, _) = result.captured.format_with_truncated();
+        assert_eq!(text, "done\n");
     }
 
     #[cfg(unix)]
@@ -3262,6 +3363,277 @@ mod tests {
         assert_eq!(details["shellState"], "interrupted");
         assert_eq!(details["sandbox"]["blockedNetwork"][0]["host"], "evil.example");
         assert_eq!(details["sandbox"]["violation"]["kind"], "network_blocked");
+    }
+
+    #[test]
+    fn apply_job_cancellation_preserves_post_exit_output_and_clears_active_cancel_spill() {
+        let spill = std::path::PathBuf::from("/tmp/mehh-test-spill.log");
+
+        // 1. Turn cancel arrived after child already exited cleanly: keep output and spill.
+        let mut completed = ShellOutcome {
+            text: "all tests passed".to_string(),
+            raw_bytes: 2048,
+            sent_bytes: 16,
+            exit_status: Some(exit_status_for_code(0)),
+            aborted_reason: None,
+            sandbox: None,
+            spilled_path: Some(spill.clone()),
+            spilled_bytes: 2048,
+        };
+        assert!(!apply_job_cancellation(
+            &mut completed,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(completed.text, "all tests passed");
+        assert!(completed.aborted_reason.is_none());
+        assert_eq!(completed.spilled_path.as_deref(), Some(spill.as_path()));
+        assert_eq!(completed.spilled_bytes, 2048);
+        assert_eq!(completed.raw_bytes, 2048);
+
+        // 2. Active cancel with spilled_path: discard text and clear all spill/byte counters.
+        let mut active = ShellOutcome {
+            text: "partial noisy output".to_string(),
+            raw_bytes: 4096,
+            sent_bytes: 20,
+            exit_status: None,
+            aborted_reason: Some("Command aborted".to_string()),
+            sandbox: None,
+            spilled_path: Some(spill.clone()),
+            spilled_bytes: 4096,
+        };
+        assert!(apply_job_cancellation(
+            &mut active,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(active.text, "(no output)");
+        assert_eq!(active.raw_bytes, 0);
+        assert_eq!(active.sent_bytes, 0);
+        assert!(active.spilled_path.is_none());
+        assert_eq!(active.spilled_bytes, 0);
+        let active_res =
+            finalize_shell_tool_result(active, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+                .unwrap();
+        let active_text = match &active_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!("expected text"),
+        };
+        assert_eq!(active_text, "Command aborted");
+        assert!(!active_text.contains("Full output saved to"));
+        assert!(active_res
+            .details
+            .as_ref()
+            .and_then(|d| d.get("spilledPath"))
+            .is_none());
+
+        // 3. Active cancel on timeout preserves timeout reason rather than overwriting with "Command aborted".
+        let mut timed_out = ShellOutcome {
+            text: "partial".to_string(),
+            raw_bytes: 7,
+            sent_bytes: 7,
+            exit_status: None,
+            aborted_reason: Some("Command timed out after 500ms".to_string()),
+            sandbox: None,
+            spilled_path: Some(spill.clone()),
+            spilled_bytes: 7,
+        };
+        assert!(apply_job_cancellation(
+            &mut timed_out,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(
+            timed_out.aborted_reason.as_deref(),
+            Some("Command timed out after 500ms")
+        );
+        assert!(timed_out.spilled_path.is_none());
+
+        // 4. Sandbox denial diagnostic text is preserved so classify_violation still fires.
+        let mut denied = ShellOutcome {
+            text: "Read-only file system".to_string(),
+            raw_bytes: 21,
+            sent_bytes: 21,
+            exit_status: Some(exit_status_for_code(1)),
+            aborted_reason: Some("Command aborted".to_string()),
+            sandbox: Some(ShellSandboxOutcome {
+                policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                network: mehh_sandbox::NetworkMode::Off,
+                status: Some(mehh_sandbox::SandboxStatus::active("test")),
+                blocked_network: Vec::new(),
+                secrets_redacted: 0,
+            }),
+            spilled_path: None,
+            spilled_bytes: 0,
+        };
+        assert!(apply_job_cancellation(
+            &mut denied,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(denied.text, "Read-only file system");
+        let denied_res =
+            finalize_shell_tool_result(denied, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+                .unwrap();
+        assert!(!denied_res.details.unwrap()["sandbox"]["violation"].is_null());
+
+        // 5. Without exit_code or blocked_network, generic "permission denied" on a cancelled
+        //    command is suppressed instead of emitting a spurious sandbox remediation hint.
+        let mut noisy_cancel = ShellOutcome {
+            text: "ls: /root: Permission denied".to_string(),
+            raw_bytes: 28,
+            sent_bytes: 28,
+            exit_status: None,
+            aborted_reason: Some("Command aborted".to_string()),
+            sandbox: Some(ShellSandboxOutcome {
+                policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                network: mehh_sandbox::NetworkMode::Off,
+                status: Some(mehh_sandbox::SandboxStatus::active("test")),
+                blocked_network: Vec::new(),
+                secrets_redacted: 0,
+            }),
+            spilled_path: Some(spill.clone()),
+            spilled_bytes: 28,
+        };
+        assert!(apply_job_cancellation(
+            &mut noisy_cancel,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(noisy_cancel.text, "(no output)");
+        assert_eq!(noisy_cancel.raw_bytes, 0);
+        assert_eq!(noisy_cancel.sent_bytes, 0);
+        assert!(noisy_cancel.spilled_path.is_none());
+        assert_eq!(noisy_cancel.spilled_bytes, 0);
+        let noisy_res =
+            finalize_shell_tool_result(noisy_cancel, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+                .unwrap();
+        assert!(noisy_res.details.unwrap()["sandbox"]["violation"].is_null());
+
+        // 6. Without exit_code, explicit wrapper markers and blocked_network are still preserved.
+        let mut bwrap_cancel = ShellOutcome {
+            text: "bwrap: Operation not permitted".to_string(),
+            raw_bytes: 30,
+            sent_bytes: 30,
+            exit_status: None,
+            aborted_reason: Some("Command aborted".to_string()),
+            sandbox: Some(ShellSandboxOutcome {
+                policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                network: mehh_sandbox::NetworkMode::Off,
+                status: Some(mehh_sandbox::SandboxStatus::active("test")),
+                blocked_network: Vec::new(),
+                secrets_redacted: 0,
+            }),
+            spilled_path: None,
+            spilled_bytes: 0,
+        };
+        assert!(apply_job_cancellation(
+            &mut bwrap_cancel,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(bwrap_cancel.text, "bwrap: Operation not permitted");
+        let bwrap_res =
+            finalize_shell_tool_result(bwrap_cancel, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+                .unwrap();
+        assert!(!bwrap_res.details.unwrap()["sandbox"]["violation"].is_null());
+
+        let mut net_cancel = ShellOutcome {
+            text: "curl: failed".to_string(),
+            raw_bytes: 12,
+            sent_bytes: 12,
+            exit_status: None,
+            aborted_reason: Some("Command aborted".to_string()),
+            sandbox: Some(ShellSandboxOutcome {
+                policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                network: mehh_sandbox::NetworkMode::Allowlist,
+                status: Some(mehh_sandbox::SandboxStatus::active("test")),
+                blocked_network: vec![mehh_sandbox::BlockedNetworkAttempt {
+                    host: "blocked.example".to_string(),
+                    port: 443,
+                    reason: "not allowlisted".to_string(),
+                    timestamp_ms: 1,
+                }],
+                secrets_redacted: 0,
+            }),
+            spilled_path: None,
+            spilled_bytes: 0,
+        };
+        assert!(apply_job_cancellation(
+            &mut net_cancel,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(net_cancel.text, "curl: failed");
+
+        // 7. DangerFullAccess suppresses cancelled output regardless of aborted_reason text.
+        let mut full_access = ShellOutcome {
+            text: "some output".to_string(),
+            raw_bytes: 11,
+            sent_bytes: 11,
+            exit_status: None,
+            aborted_reason: Some("sandbox denied".to_string()),
+            sandbox: None,
+            spilled_path: Some(spill.clone()),
+            spilled_bytes: 11,
+        };
+        assert!(apply_job_cancellation(
+            &mut full_access,
+            true,
+            mehh_sandbox::SandboxPolicy::DangerFullAccess
+        ));
+        assert_eq!(full_access.text, "(no output)");
+        assert!(full_access.spilled_path.is_none());
+
+        // 8. Under WorkspaceWrite without exit_status or markers, aborted_reason substrings alone
+        //    do not preserve cancelled output.
+        let mut reason_only = ShellOutcome {
+            text: "partial output".to_string(),
+            raw_bytes: 14,
+            sent_bytes: 14,
+            exit_status: None,
+            aborted_reason: Some("sandbox denied".to_string()),
+            sandbox: Some(ShellSandboxOutcome {
+                policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                network: mehh_sandbox::NetworkMode::Off,
+                status: Some(mehh_sandbox::SandboxStatus::active("test")),
+                blocked_network: Vec::new(),
+                secrets_redacted: 0,
+            }),
+            spilled_path: Some(spill),
+            spilled_bytes: 14,
+        };
+        assert!(apply_job_cancellation(
+            &mut reason_only,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(reason_only.text, "(no output)");
+        assert!(reason_only.spilled_path.is_none());
+
+        // 9. Without exit_status, high-confidence Windows Job Object limit markers are preserved.
+        let mut job_limit_cancel = ShellOutcome {
+            text: "STATUS_COMMITMENT_LIMIT (0xC000012D)".to_string(),
+            raw_bytes: 36,
+            sent_bytes: 36,
+            exit_status: None,
+            aborted_reason: Some("Command aborted".to_string()),
+            sandbox: Some(ShellSandboxOutcome {
+                policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                network: mehh_sandbox::NetworkMode::Off,
+                status: Some(mehh_sandbox::SandboxStatus::active("test")),
+                blocked_network: Vec::new(),
+                secrets_redacted: 0,
+            }),
+            spilled_path: None,
+            spilled_bytes: 0,
+        };
+        assert!(apply_job_cancellation(
+            &mut job_limit_cancel,
+            true,
+            mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        ));
+        assert_eq!(job_limit_cancel.text, "STATUS_COMMITMENT_LIMIT (0xC000012D)");
     }
 
     #[test]

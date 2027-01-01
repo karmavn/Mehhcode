@@ -195,6 +195,199 @@ async fn undo_preview_checks_drift_without_mutation() {
 }
 
 #[tokio::test]
+async fn undo_preview_handles_move_transaction_and_detects_drift() {
+    let dir = crate::TempTestDir::new("undo_preview_move");
+    let from = dir.path().join("old.txt");
+    let to = dir.path().join("new.txt");
+    std::fs::write(&to, b"moved_content").unwrap();
+    let store = EditUndoStore::new();
+    let cancel = CancellationToken::new();
+    let policy = PathPolicy::Unrestricted;
+
+    assert!(store.push_transaction(
+        "rename old -> new".into(),
+        vec![UndoOp::RevertMove {
+            from_key: get_mutation_queue_key(&from),
+            to_key: get_mutation_queue_key(&to),
+            from_path: from.clone(),
+            to_path: to.clone(),
+            from_target: from.clone(),
+            to_target: to.clone(),
+            pre_bytes: Arc::from(b"orig_content".as_slice()),
+            post_hash: mehh_ai::sha256_bytes(b"moved_content"),
+            permissions: None,
+        }],
+    ));
+
+    let clean = store
+        .preview_last_transaction(&policy, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!clean.has_drift);
+    assert_eq!(clean.paths.len(), 2);
+    assert!(!from.exists());
+    assert_eq!(std::fs::read(&to).unwrap(), b"moved_content");
+
+    std::fs::write(&to, b"manual_edit").unwrap();
+    let drifted = store
+        .preview_last_transaction(&policy, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(drifted.has_drift);
+    assert_eq!(clean.id, drifted.id);
+    assert!(!from.exists());
+    assert_eq!(std::fs::read(&to).unwrap(), b"manual_edit");
+}
+
+#[tokio::test]
+async fn undo_preview_errors_on_retargeted_symlink_and_asymmetric_policies() {
+    fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlinks are not supported on this platform",
+            ))
+        }
+    }
+
+    let dir = crate::TempTestDir::new("undo_preview_policy_symlink");
+    let allowed = dir.path().join("allowed");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let cancel = CancellationToken::new();
+    let restricted = PathPolicy::WorkspaceOnly(vec![allowed.clone()]);
+
+    // Asymmetric read vs write policy rejection on an outside file.
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&outside_file, b"after").unwrap();
+    let store_policy = EditUndoStore::new();
+    assert!(store_policy.push_single_file_tx(
+        get_mutation_queue_key(&outside_file),
+        outside_file.clone(),
+        crate::core::context::canonicalize_lossy(&outside_file),
+        Some(b"before".to_vec()),
+        mehh_ai::sha256_bytes(b"after"),
+        "outside edit".into(),
+    ));
+    assert!(
+        store_policy
+            .preview_with_policies(&restricted, &PathPolicy::Unrestricted, &cancel)
+            .await
+            .is_err(),
+        "read policy must reject outside target even when write policy is Unrestricted"
+    );
+    assert!(
+        store_policy
+            .preview_with_policies(&PathPolicy::Unrestricted, &restricted, &cancel)
+            .await
+            .is_err(),
+        "write policy must reject outside target even when read policy is Unrestricted"
+    );
+
+    // Requested path inside `allowed` with recorded_target outside `allowed` must be rejected
+    // by both read and write policies even without relying on symlinks.
+    let inside_alias = allowed.join("alias.txt");
+    std::fs::write(&inside_alias, b"after").unwrap();
+    let store_recorded_outside = EditUndoStore::new();
+    assert!(store_recorded_outside.push_single_file_tx(
+        get_mutation_queue_key(&inside_alias),
+        inside_alias.clone(),
+        crate::core::context::canonicalize_lossy(&outside_file),
+        Some(b"before".to_vec()),
+        mehh_ai::sha256_bytes(b"after"),
+        "recorded target outside edit".into(),
+    ));
+    assert!(
+        store_recorded_outside
+            .preview_with_policies(&restricted, &PathPolicy::Unrestricted, &cancel)
+            .await
+            .is_err(),
+        "read policy must reject path inside allowed when recorded target is outside allowed"
+    );
+    assert!(
+        store_recorded_outside
+            .preview_with_policies(&PathPolicy::Unrestricted, &restricted, &cancel)
+            .await
+            .is_err(),
+        "write policy must reject path inside allowed when recorded target is outside allowed"
+    );
+
+    // Retargeted symlink must return Err (distinct from Ok(Some(UndoPreview { has_drift: true }))).
+    let target_a = allowed.join("a.txt");
+    let target_b = allowed.join("b.txt");
+    let link = allowed.join("link.txt");
+    std::fs::write(&target_a, b"after").unwrap();
+    std::fs::write(&target_b, b"other").unwrap();
+    if let Err(e) = create_file_symlink(&target_a, &link) {
+        eprintln!("skipping symlink retarget preview check: cannot create symlinks ({e})");
+        return;
+    }
+
+    let store_link = EditUndoStore::new();
+    assert!(store_link.push_single_file_tx(
+        get_mutation_queue_key(&link),
+        link.clone(),
+        crate::core::context::canonicalize_lossy(&target_a),
+        Some(b"before".to_vec()),
+        mehh_ai::sha256_bytes(b"after"),
+        "symlink edit".into(),
+    ));
+    let _ = std::fs::remove_file(&link);
+    create_file_symlink(&target_b, &link).unwrap();
+
+    let err = store_link
+        .preview_last_transaction(&restricted, &cancel)
+        .await
+        .expect_err("retargeted symlink must fail preview instead of reporting drift");
+    assert!(
+        err.contains("target changed"),
+        "expected target changed error, got: {err}"
+    );
+
+    // Symlink inside `allowed` whose resolved/recorded target is outside `allowed` must be
+    // rejected by both read and write policies.
+    let escape_link = allowed.join("escape_link.txt");
+    create_file_symlink(&outside_file, &escape_link).unwrap();
+    let store_escape = EditUndoStore::new();
+    assert!(store_escape.push_single_file_tx(
+        get_mutation_queue_key(&escape_link),
+        escape_link.clone(),
+        crate::core::context::canonicalize_lossy(&outside_file),
+        Some(b"before".to_vec()),
+        mehh_ai::sha256_bytes(b"after"),
+        "escaping symlink edit".into(),
+    ));
+    assert!(
+        store_escape
+            .preview_with_policies(&restricted, &PathPolicy::Unrestricted, &cancel)
+            .await
+            .is_err(),
+        "read policy must reject symlink inside allowed resolving outside allowed"
+    );
+    assert!(
+        store_escape
+            .preview_with_policies(&PathPolicy::Unrestricted, &restricted, &cancel)
+            .await
+            .is_err(),
+        "write policy must reject symlink inside allowed resolving outside allowed"
+    );
+}
+
+#[tokio::test]
 async fn undo_last_transaction_handles_delete_drift_clear_and_syncs_per_file_stack() {
     let dir = crate::TempTestDir::new("undo_tx_delete_drift");
 
@@ -2574,4 +2767,140 @@ async fn single_file_undo_refuses_to_delete_created_file_without_post_hash() {
         .await
         .unwrap();
     assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn single_file_undo_missing_file_without_post_hash_fails_closed_unless_forced() {
+    let dir = crate::TempTestDir::new("undo_single_missing_no_hash");
+    let store = std::sync::Arc::new(EditUndoStore::new());
+    let file = dir.path().join("missing.txt");
+    assert!(store.push_snapshot(
+        &file,
+        FileSnapshot::Existed {
+            bytes: b"original".to_vec(),
+            timestamp_ms: 1,
+            target: file.clone(),
+            permissions: None,
+        },
+    ));
+
+    let undo_tool = UndoEditTool::new(dir.path().to_path_buf(), store.clone());
+    let err = undo_tool
+        .execute(
+            "undo_missing_no_hash",
+            json!({ "path": "missing.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("no post-edit hash"),
+        "expected missing post_hash error (distinct from external deletion), got: {err}"
+    );
+    assert!(!file.exists(), "refused undo must not recreate missing file");
+
+    undo_tool
+        .execute(
+            "undo_missing_no_hash_force",
+            json!({ "path": "missing.txt", "force": true })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn single_file_undo_after_apply_patch_delete_restores_without_force() {
+    let dir = crate::TempTestDir::new("undo_single_apply_patch_delete");
+    let deleted = dir.path().join("deleted.txt");
+    std::fs::write(&deleted, b"keep me").unwrap();
+
+    let store = Arc::new(EditUndoStore::new());
+    let patch_tool =
+        crate::ApplyPatchTool::new(dir.path().to_path_buf()).with_undo_store(store.clone());
+    let undo_tool = UndoEditTool::new(dir.path().to_path_buf(), store.clone());
+
+    patch_tool
+        .execute(
+            "patch_delete",
+            json!({
+                "patch": "*** Begin Patch\n*** Delete File: deleted.txt\n*** End Patch\n"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("apply_patch delete succeeds");
+    assert!(!deleted.exists());
+
+    // Single-file undo of a recorded deletion succeeds without force=true even after tx detach.
+    let tx_id = store.lock_inner().transactions.back().unwrap().id;
+    store.lock_inner().detach_tx_from_snapshots(tx_id);
+
+    // If the deleted file exists on disk again, refuse without force=true using the deletion message.
+    std::fs::write(&deleted, b"recreated").unwrap();
+    let recreated_err = undo_tool
+        .execute(
+            "undo_deleted_recreated",
+            json!({ "path": "deleted.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        recreated_err,
+        "Refusing to undo deletion of deleted.txt: file exists on disk (pass force=true to overwrite)"
+    );
+    assert_eq!(std::fs::read(&deleted).unwrap(), b"recreated");
+    std::fs::remove_file(&deleted).unwrap();
+
+    undo_tool
+        .execute(
+            "undo_deleted",
+            json!({ "path": "deleted.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("single-file undo of apply_patch delete must succeed without force=true");
+    assert_eq!(std::fs::read(&deleted).unwrap(), b"keep me");
+
+    // Standalone unhashed snapshot of a missing file must still fail closed without force=true.
+    let unhashed = dir.path().join("unhashed.txt");
+    assert!(store.push_snapshot(
+        &unhashed,
+        FileSnapshot::Existed {
+            bytes: b"standalone".to_vec(),
+            timestamp_ms: 1,
+            target: unhashed.clone(),
+            permissions: None,
+        },
+    ));
+    let err = undo_tool
+        .execute(
+            "undo_unhashed",
+            json!({ "path": "unhashed.txt" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("no post-edit hash"),
+        "standalone unhashed snapshot must fail closed, got: {err}"
+    );
+    assert!(!unhashed.exists());
 }

@@ -95,6 +95,7 @@ pub enum ClickAction {
     NewSession,
     OpenSettings,
     OpenHelp,
+    OpenJobs,
     ScrollToBottom,
     SelectModalRow(usize),
     ClickSettingsRow {
@@ -516,6 +517,7 @@ pub struct InteractiveState {
     pub(crate) turn_completed_at: Mutex<Option<std::time::Instant>>,
     pub(crate) thinking_expanded: bool,
     pub(crate) tools_expanded: bool,
+    pub(crate) side_rail_visible: bool,
     pub(crate) branch_label: Option<String>,
     pub(crate) turn_edits: (usize, usize),
     pub(crate) turn_output_start: u64,
@@ -706,6 +708,7 @@ impl InteractiveState {
             turn_completed_at: Mutex::new(None),
             thinking_expanded: false,
             tools_expanded: false,
+            side_rail_visible: true,
             branch_label: None,
             turn_edits: (0, 0),
             turn_output_start: 0,

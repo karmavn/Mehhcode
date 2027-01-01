@@ -1,14 +1,11 @@
 use std::borrow::Cow;
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::ansi::{
-    ansi_code_len, sanitize_terminal_text_cow, truncate_to_width, visible_width,
-    wrap_text_with_ansi,
+    sanitize_terminal_text_cow, truncate_to_width, visible_width, wrap_text_with_ansi,
 };
 use super::filter_cache::ListFilterCache;
 use crate::theme::Theme;
-use crate::tui::{Component, CURSOR_MARKER};
+use crate::tui::Component;
 
 /// Plain or padded text component with ANSI-safe word wrapping.
 #[derive(Debug, Clone)]
@@ -146,38 +143,6 @@ impl BorderedBox {
     }
 }
 
-fn insert_cursor_before_last_visible_grapheme(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut last_idx: Option<usize> = None;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            let len = ansi_code_len(s, i);
-            if len > 0 {
-                i += len;
-                continue;
-            }
-        }
-        let chunk_end = crate::ansi::next_ansi_pos(s, i);
-        for (rel_s, g) in s[i..chunk_end].grapheme_indices(true) {
-            if visible_width(g) > 0 {
-                last_idx = Some(i + rel_s);
-            }
-        }
-        i = chunk_end;
-    }
-    let mut out = String::with_capacity(s.len() + CURSOR_MARKER.len());
-    if let Some(idx) = last_idx {
-        out.push_str(&s[..idx]);
-        out.push_str(CURSOR_MARKER);
-        out.push_str(&s[idx..]);
-    } else {
-        out.push_str(s);
-        out.push_str(CURSOR_MARKER);
-    }
-    out
-}
-
 impl Component for BorderedBox {
     fn render(&self, width: usize) -> Vec<String> {
         if width < 3 {
@@ -267,45 +232,8 @@ impl Component for BorderedBox {
                 } else {
                     Cow::Borrowed(raw_line)
                 };
-                let line = cleaned_line.as_ref();
-                let line_w = visible_width(line);
-                let (fitted, fitted_w) = if line_w > inner_width {
-                    let has_cursor = line.contains(CURSOR_MARKER);
-                    let mut truncated = truncate_to_width(line, inner_width, "", false);
-                    let mut w = visible_width(&truncated);
-                    if has_cursor {
-                        if w >= inner_width {
-                            let needs_reposition = match truncated.find(CURSOR_MARKER) {
-                                None => true,
-                                Some(pos) => {
-                                    visible_width(&truncated[pos + CURSOR_MARKER.len()..]) == 0
-                                }
-                            };
-                            if needs_reposition {
-                                let stripped = truncated.replace(CURSOR_MARKER, "");
-                                truncated = insert_cursor_before_last_visible_grapheme(&stripped);
-                                w = visible_width(&truncated);
-                            }
-                        } else if !truncated.contains(CURSOR_MARKER) {
-                            truncated.push_str(CURSOR_MARKER);
-                        }
-                    }
-                    (Cow::Owned(truncated), w)
-                } else if line_w == inner_width {
-                    if let Some(pos) = line.find(CURSOR_MARKER) {
-                        if visible_width(&line[pos + CURSOR_MARKER.len()..]) == 0 {
-                            let stripped = line.replace(CURSOR_MARKER, "");
-                            let adjusted = insert_cursor_before_last_visible_grapheme(&stripped);
-                            (Cow::Owned(adjusted), line_w)
-                        } else {
-                            (Cow::Borrowed(line), line_w)
-                        }
-                    } else {
-                        (Cow::Borrowed(line), line_w)
-                    }
-                } else {
-                    (Cow::Borrowed(line), line_w)
-                };
+                let fitted = crate::tui::clamp_eol_cursor_marker(cleaned_line.as_ref(), inner_width);
+                let fitted_w = visible_width(fitted.as_ref());
                 let pad = inner_width.saturating_sub(fitted_w);
                 let mut row = String::with_capacity(
                     border_edge.len() * 2 + fitted.len() + pad + 16,
@@ -773,6 +701,7 @@ impl Component for SelectList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CURSOR_MARKER;
 
     #[test]
     fn bordered_box_child_text_does_not_inherit_border_color() {

@@ -555,6 +555,20 @@ fn is_supported_vision_image_mime(mime: &str) -> bool {
     )
 }
 
+fn safe_mime(mime: &str) -> String {
+    let cleaned: String = strip_ansi_control_and_bidi(mime, false)
+        .chars()
+        .filter(|&c| {
+            !c.is_ascii_whitespace()
+                && !matches!(
+                    c,
+                    '[' | ']' | '<' | '>' | '"' | '\'' | '`' | '\u{200B}' | '\u{2028}' | '\u{2029}'
+                )
+        })
+        .collect();
+    truncate_utf8_with_ellipsis(cleaned, 64)
+}
+
 async fn push_capped_image(
     data: String,
     mime_type: String,
@@ -563,13 +577,9 @@ async fn push_capped_image(
     total_image_bytes: &mut usize,
 ) {
     if !is_supported_vision_image_mime(&mime_type) {
-        let safe_mime: String = mime_type
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
+        let safe = safe_mime(&mime_type);
         text_parts.push(format!(
-            "[image {safe_mime} omitted: unsupported MIME type]"
+            "[image {safe} omitted: unsupported MIME type]"
         ));
         return;
     }
@@ -588,11 +598,20 @@ async fn push_capped_image(
     };
     let new_total = total_image_bytes.saturating_add(normalized.len());
     if new_total > MCP_RESOURCE_MAX_BYTES {
-        text_parts.push(format!(
-            "[image {mime_type} omitted: {} bytes exceeds {} byte cap]",
-            normalized.len(),
-            MCP_RESOURCE_MAX_BYTES
-        ));
+        if *total_image_bytes == 0 {
+            text_parts.push(format!(
+                "[image {mime_type} omitted: {} bytes exceeds {} byte cap]",
+                normalized.len(),
+                MCP_RESOURCE_MAX_BYTES
+            ));
+        } else {
+            text_parts.push(format!(
+                "[image {mime_type} omitted: {} bytes would bring cumulative image size to {} bytes, exceeding {} byte cap]",
+                normalized.len(),
+                new_total,
+                MCP_RESOURCE_MAX_BYTES
+            ));
+        }
         return;
     }
     if decode_base64_maybe_blocking(&normalized).await.is_err() {
@@ -635,7 +654,8 @@ pub async fn convert_mcp_result_with_saver(
                 .await;
             }
             McpContentBlock::Audio { mime_type, .. } => {
-                text_parts.push(format!("[audio {mime_type} omitted]"));
+                let safe = safe_mime(&mime_type);
+                text_parts.push(format!("[audio {safe} omitted]"));
             }
             McpContentBlock::ResourceLink { name, uri, .. } => {
                 text_parts.push(format!("{name}: {uri}"));
@@ -1431,10 +1451,11 @@ impl AgentTool for ReadMcpResourceTool {
                         )
                         .await;
                     } else if is_text_mime_type(&mime_base) {
+                        let safe = safe_mime(mime);
                         let max_b64_len = MCP_DISK_WRITE_MAX_BYTES.div_ceil(3).saturating_mul(4);
                         if blob.len() > max_b64_len {
                             text_parts.push(format!(
-                                "[text resource {mime} omitted: encoded size {} bytes exceeds {} byte cap]",
+                                "[text resource {safe} omitted: encoded size {} bytes exceeds {} byte cap]",
                                 blob.len(),
                                 MCP_DISK_WRITE_MAX_BYTES
                             ));
@@ -1443,18 +1464,19 @@ impl AgentTool for ReadMcpResourceTool {
                                 Ok(data) => match String::from_utf8(data) {
                                     Ok(text) => text_parts.push(text),
                                     Err(_) => {
-                                        text_parts.push(format!("[binary resource {mime} omitted]"))
+                                        text_parts.push(format!("[binary resource {safe} omitted]"))
                                     }
                                 },
                                 Err(e) => {
                                     text_parts.push(format!(
-                                        "[resource {mime} failed to decode base64: {e}]"
+                                        "[resource {safe} failed to decode base64: {e}]"
                                     ));
                                 }
                             }
                         }
                     } else {
-                        text_parts.push(format!("[binary resource {mime} omitted]"));
+                        let safe = safe_mime(mime);
+                        text_parts.push(format!("[binary resource {safe} omitted]"));
                     }
                 }
             }
@@ -1509,3 +1531,98 @@ impl AgentTool for ReadMcpResourceTool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod safe_mime_and_cap_tests {
+    use super::*;
+
+    #[test]
+    fn safe_mime_strips_ansi_csi_osc_controls_bidi_and_truncates() {
+        assert_eq!(safe_mime("image/\x1b[31mpng\x1b[0m"), "image/png");
+        assert_eq!(
+            safe_mime("image/\x1b]8;;https://evil.test\x07svg\x1b]0;title\x1b\\+xml"),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            safe_mime("image/\u{009B}2Jx\r\n\t\x7f-custom"),
+            "image/x-custom"
+        );
+        assert_eq!(
+            safe_mime("image/\u{202E}gnp\u{202C}\u{2066}x\u{2069}"),
+            "image/gnpx"
+        );
+        assert_eq!(
+            safe_mime("image/p n[g]<\"'`>\u{200B}\u{2028}\u{2029}"),
+            "image/png"
+        );
+
+        let long = format!("image/{}", "a".repeat(80));
+        let truncated = safe_mime(&long);
+        assert!(truncated.len() <= 64);
+        assert!(truncated.ends_with("..."));
+
+        let multibyte = format!("image/{}", "é".repeat(40));
+        let mb_truncated = safe_mime(&multibyte);
+        assert_eq!(mb_truncated, format!("image/{}...", "é".repeat(27)));
+        assert!(mb_truncated.len() <= 64);
+    }
+
+    #[tokio::test]
+    async fn push_capped_image_reports_cumulative_and_single_cap_messages() {
+        let img_60k = "AAAA".repeat(15_000); // 60_000 valid base64 bytes
+        let mut images = Vec::new();
+        let mut text_parts = Vec::new();
+        let mut total = 0usize;
+
+        push_capped_image(
+            img_60k.clone(),
+            "image/png".to_string(),
+            &mut images,
+            &mut text_parts,
+            &mut total,
+        )
+        .await;
+        assert_eq!(images.len(), 1);
+        assert_eq!(total, 60_000);
+        assert!(text_parts.is_empty());
+
+        push_capped_image(
+            img_60k,
+            "image/png".to_string(),
+            &mut images,
+            &mut text_parts,
+            &mut total,
+        )
+        .await;
+        assert_eq!(images.len(), 1);
+        assert_eq!(total, 60_000);
+        assert_eq!(text_parts.len(), 1);
+        assert!(
+            text_parts[0].contains("would bring cumulative image size to 120000 bytes, exceeding 102400 byte cap"),
+            "unexpected cumulative message: {}",
+            text_parts[0]
+        );
+
+        // Single image exceeding cap (>100KB, <=200KB) uses non-cumulative message.
+        let img_120k = "AAAA".repeat(30_000);
+        let mut images2 = Vec::new();
+        let mut text_parts2 = Vec::new();
+        let mut total2 = 0usize;
+        push_capped_image(
+            img_120k,
+            "image/png".to_string(),
+            &mut images2,
+            &mut text_parts2,
+            &mut total2,
+        )
+        .await;
+        assert!(images2.is_empty());
+        assert_eq!(text_parts2.len(), 1);
+        assert!(
+            text_parts2[0].contains("120000 bytes exceeds 102400 byte cap")
+                && !text_parts2[0].contains("cumulative"),
+            "unexpected single-image cap message: {}",
+            text_parts2[0]
+        );
+    }
+}

@@ -864,6 +864,7 @@ async fn run_child_prompt_preserves_typed_child_error_when_manifest_writes_ok() 
                 steering_queue: None,
                 parent_handoff: None,
                 cache_session_id: None,
+                active_model_id: None,
             },
             cancel,
             None,
@@ -1589,6 +1590,7 @@ async fn run_child_prompt_preserves_partial_usage_on_force_finalize_error() {
                 steering_queue: None,
                 parent_handoff: None,
                 cache_session_id: None,
+                active_model_id: None,
             },
             CancellationToken::new(),
             None,
@@ -1685,6 +1687,7 @@ async fn run_child_prompt_drop_guard_cancels_child_token_during_force_finalize()
                 steering_queue: None,
                 parent_handoff: None,
                 cache_session_id: None,
+                active_model_id: None,
             },
             child_cancel_for_drop,
             None,
@@ -2458,6 +2461,69 @@ async fn review_regression_validation_and_handoff_path_escape() {
         format_handoff_path("dir/</parent_handoff>/f.rs"),
         "dir/&lt;/parent_handoff&gt;/f.rs"
     );
+    assert_eq!(
+        neutralize_handoff_closing_tag("a</ parent_handoff\t\n>b</PARENT_HANDOFF  >c"),
+        "a&lt;/parent_handoff&gt;b&lt;/parent_handoff&gt;c"
+    );
+    assert_eq!(
+        neutralize_handoff_closing_tag("<parent_handoff>keep</not_it>"),
+        "<parent_handoff>keep</not_it>"
+    );
+
+    // Non-string system_prompt must error rather than be silently ignored.
+    let mut bad_sys = Map::new();
+    bad_sys.insert("prompt".into(), json!("hi"));
+    bad_sys.insert("system_prompt".into(), json!(42));
+    assert!(
+        sub.execute("tc_sys", bad_sys, CancellationToken::new(), None)
+            .await
+            .is_err(),
+        "expected non-string system_prompt to error"
+    );
+
+    // timeout_secs: null is treated identically to omitted timeout_secs.
+    let mut null_timeout = Map::new();
+    null_timeout.insert("prompt".into(), json!("hi"));
+    null_timeout.insert("timeout_secs".into(), Value::Null);
+    let _ = sub
+        .execute("tc_to_null", null_timeout, CancellationToken::new(), None)
+        .await
+        .expect("timeout_secs: null should be accepted like omitted");
+}
+
+#[test]
+fn scratchpad_schema_and_l1_unscoped_dedup() {
+    use super::scratchpad::{NoteReadTool, NoteWriteTool};
+    let pad = Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+    let w_schema = NoteWriteTool { pad: pad.clone() }.parameters();
+    let r_schema = NoteReadTool { pad }.parameters();
+    assert_eq!(w_schema["properties"]["key"]["maxLength"], json!(128));
+    assert_eq!(r_schema["properties"]["key"]["maxLength"], json!(128));
+
+    let warnings = Mutex::new(Vec::new());
+    super::runner::apply_l1_scope_report(
+        &warnings,
+        crate::post_edit_check::L1ScopeReport {
+            passed: Vec::new(),
+            failed: vec![(None, "check failed".into())],
+        },
+        false,
+    );
+    super::runner::apply_l1_scope_report(
+        &warnings,
+        crate::post_edit_check::L1ScopeReport {
+            passed: Vec::new(),
+            failed: vec![
+                (None, "check failed".into()),
+                (None, "other failure".into()),
+            ],
+        },
+        false,
+    );
+    let list = warnings.lock().unwrap();
+    assert_eq!(list.len(), 2, "unscoped duplicate warning must deduplicate: {list:?}");
+    assert_eq!(list[0], (None, "check failed".into()));
+    assert_eq!(list[1], (None, "other failure".into()));
 }
 
 #[tokio::test]

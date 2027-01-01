@@ -3329,6 +3329,7 @@ async fn public_env_templates_allowed_while_real_env_and_mixed_commands_stay_blo
     assert!(!is_protected_resolved_path("/work/.env.sample"));
     assert!(!is_protected_resolved_path("/work/.env.template"));
     assert!(is_protected_resolved_path("/work/.env.example.local"));
+    assert!(is_protected_resolved_path("/work/.env.example:ads"));
     assert!(is_protected_resolved_path("/work/.mehh/.env.example"));
 
     for blocked in [
@@ -3427,6 +3428,9 @@ async fn smart_approve_allows_read_only_git_flags_and_blocks_dangerous_git_flags
         "git show :0:../secret.txt",
         "git show :0:/etc/passwd",
         "git diff HEAD:a..HEAD:../secret.txt",
+        "git log -L1,1:../sibling",
+        "git diff --relative=..",
+        "git status --ignored",
     ] {
         let ctx = ctx_for("bash", Some(needs_approval), None, &cwd, false);
         assert!(

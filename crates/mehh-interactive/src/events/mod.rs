@@ -68,6 +68,29 @@ pub(super) use input::{
     handle_mouse_event, handle_mouse_event_inner, handle_non_approval_selector_key,
 };
 
+pub(crate) fn dispatch_ui_toggle_hotkey(
+    key_str: &str,
+    keybindings: &Keybindings,
+    state: &mut InteractiveState,
+    session: &AgentSession,
+) -> bool {
+    if keybindings.matches(key_str, TuiAction::ToggleToolOutput) {
+        state.tools_expanded = !state.tools_expanded;
+        true
+    } else if keybindings.matches(key_str, TuiAction::ToggleThinking) {
+        state.thinking_expanded = !state.thinking_expanded;
+        true
+    } else if keybindings.matches(key_str, TuiAction::OpenJobs) {
+        crate::jobs::open(state, session);
+        true
+    } else if keybindings.matches(key_str, TuiAction::ToggleSideRail) {
+        state.side_rail_visible = !state.side_rail_visible;
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn restore_pending_editor_text(
     state: &mut InteractiveState,
     editor: &mut Editor,
@@ -171,6 +194,7 @@ pub(crate) async fn handle_busy_submit_or_notice(
     let pasted = std::mem::take(&mut state.jobs.pasted);
     if !force_follow_up && matches_slash_command(trimmed, "/queue") {
         if pasted {
+            state.jobs.pasted = true;
             state.push_item(TranscriptItem::System(
                 "Pasted /queue is ignored; type /queue directly.".to_string(),
             ));
@@ -189,6 +213,7 @@ pub(crate) async fn handle_busy_submit_or_notice(
     }
     if !force_follow_up && matches_slash_command(trimmed, "/jobs") {
         if pasted {
+            state.jobs.pasted = true;
             state.push_item(TranscriptItem::System(
                 "Pasted /jobs is ignored; type /jobs directly.".to_string(),
             ));
@@ -212,10 +237,12 @@ pub(crate) async fn handle_busy_submit_or_notice(
         return if queue_busy_submission(trimmed, force_follow_up, session, state).await {
             BusySubmitOutcome::Queued
         } else {
+            state.jobs.pasted = pasted;
             BusySubmitOutcome::Rejected
         };
     }
     if background_busy {
+        state.jobs.pasted = pasted;
         state.push_item(TranscriptItem::System(
             "Wait for the current background operation to finish before submitting.".to_string(),
         ));
@@ -226,10 +253,14 @@ pub(crate) async fn handle_busy_submit_or_notice(
         || state.mcp_reconnect_handle.is_some())
         && state.pending_startup_prompt.is_some()
     {
+        state.jobs.pasted = pasted;
         state.push_item(TranscriptItem::System(
             "Wait for the initial MCP connection before submitting another prompt.".to_string(),
         ));
         return BusySubmitOutcome::Rejected;
+    }
+    if force_follow_up {
+        state.jobs.pasted = pasted;
     }
     BusySubmitOutcome::NotBusy
 }
@@ -1235,7 +1266,10 @@ async fn run_interactive_mode_inner(
                     cat_since = tokio::time::Instant::now();
                 }
                 match evt {
-                    Event::FocusGained => state.terminal_focused = true,
+                    Event::FocusGained => {
+                        state.terminal_focused = true;
+                        cat_since = tokio::time::Instant::now();
+                    }
                     Event::FocusLost => state.terminal_focused = false,
                     Event::Resize(_new_cols, _new_rows) => {
                         for _ in 0..32 {
@@ -1287,6 +1321,7 @@ async fn run_interactive_mode_inner(
                             );
                             continue 'outer;
                         }
+                        let had_modal = state.selector.is_some();
                         let (mut dirty, spawned) = handle_mouse_event_with_mcp(
                             mouse,
                             session,
@@ -1298,6 +1333,10 @@ async fn run_interactive_mode_inner(
                             mcp_manager.as_deref_mut(),
                         )
                         .await;
+                        if had_modal && state.selector.is_none() {
+                            state.cat_frame = 0;
+                            cat_since = tokio::time::Instant::now();
+                        }
                         keybindings = state.keybindings.clone();
                         dirty |= drained_any || restored_draft || warmed_ac || reconnected;
                         if let Some(handle) = spawned {
@@ -1602,26 +1641,7 @@ async fn run_interactive_mode_inner(
                                 }
                             }
 
-                            let toggle_tools = keybindings.matches(&key_str, TuiAction::ToggleToolOutput);
-                            if toggle_tools || keybindings.matches(&key_str, TuiAction::ToggleThinking) {
-                                if toggle_tools {
-                                    state.tools_expanded = !state.tools_expanded;
-                                } else {
-                                    state.thinking_expanded = !state.thinking_expanded;
-                                }
-                                render_and_mark_approval(
-                                    &mut state,
-                                    &mut editor,
-                                    &mut last_editor_theme_gen,
-                                    session,
-                                    &mut terminal,
-                                    &mut renderer,
-                                );
-                                continue 'outer;
-                            }
-
-                            if keybindings.matches(&key_str, TuiAction::OpenJobs) {
-                                crate::jobs::open(&mut state, session);
+                            if dispatch_ui_toggle_hotkey(&key_str, &keybindings, &mut state, session) {
                                 render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
@@ -2473,7 +2493,12 @@ async fn run_interactive_mode_inner(
             }
         }
     }
-    session.shell_jobs().shutdown().await;
+    if tokio::time::timeout(Duration::from_secs(3), session.shell_jobs().shutdown())
+        .await
+        .is_err()
+    {
+        session.shell_jobs().cancel_all();
+    }
     if let Some(pending) = state.pending_approval.take() {
         let _ = pending.reply_tx.send(false);
     }

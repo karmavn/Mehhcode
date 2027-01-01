@@ -3,6 +3,7 @@ pub mod components;
 pub mod fuzzy;
 pub mod keys;
 pub mod paste_burst;
+pub mod syntax;
 pub mod theme;
 pub mod tui;
 pub mod wheel_scroll;
@@ -22,10 +23,11 @@ pub use components::{
 pub use fuzzy::{fuzzy_filter, fuzzy_filter_indexed, fuzzy_match, suggest_closest, FuzzyMatch};
 pub use keys::{matches_key, normalize_crossterm_key, Keybindings, TuiAction};
 pub use paste_burst::PasteBurst;
+pub use syntax::highlight_code_lines;
 pub use theme::{hex_to_bg_ansi, hex_to_fg_ansi, ColorProfile, Theme};
 pub use tui::{
-    composite_tui_line, Component, CrosstermTerminal, MockTerminal, Terminal, TuiRenderer,
-    CURSOR_MARKER,
+    clamp_eol_cursor_marker, composite_tui_line, Component, CrosstermTerminal, MockTerminal,
+    Terminal, TuiRenderer, CURSOR_MARKER,
 };
 pub use wheel_scroll::{WheelScrollAccelerator, WheelScrollLines};
 
@@ -274,7 +276,7 @@ mod tests {
         assert!(!lines.is_empty());
         assert!(lines.iter().any(|l| l.contains("Heading 1")));
         assert!(lines.iter().any(|l| l.contains("item 1")));
-        assert!(lines.iter().any(|l| l.contains("main()")));
+        assert!(lines.iter().any(|l| strip_ansi(l).contains("main()")));
     }
 
     #[test]

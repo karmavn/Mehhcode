@@ -295,6 +295,7 @@ impl EditUndoStore {
                             tx_id: Some(tx_id),
                             permissions: permissions.clone(),
                             post_hash: *expected_post_hash,
+                            expected_deleted: expected_post_hash.is_none(),
                         },
                     );
                 }
@@ -615,7 +616,13 @@ impl EditUndoStore {
             for target in targets {
                 read.validate(&target.path)?;
                 write.validate(&target.path)?;
-                if crate::core::context::canonicalize_lossy(&target.path) != crate::core::context::canonicalize_lossy(&target.recorded_target) {
+                read.validate(&target.recorded_target)?;
+                write.validate(&target.recorded_target)?;
+                let current_target =
+                    crate::core::fs::resolve_write_target_checked(&target.path).await?;
+                read.validate(&current_target)?;
+                write.validate(&current_target)?;
+                if !crate::core::fs::targets_match(&current_target, &target.recorded_target) {
                     return Err("Undo target changed during preview".into());
                 }
                 paths.push(target.path);
@@ -994,6 +1001,7 @@ impl UndoEditTool {
                     target: recorded_target,
                     permissions,
                     post_hash,
+                    expected_deleted,
                     ..
                 } => {
                     if !crate::core::fs::targets_match(&current_target, &recorded_target) {
@@ -1017,6 +1025,11 @@ impl UndoEditTool {
                         }
                         Ok(_) => {
                             if !force {
+                                if expected_deleted {
+                                    return Err(format!(
+                                        "Refusing to undo deletion of {path_owned}: file exists on disk (pass force=true to overwrite)"
+                                    ));
+                                }
                                 let Some(expected) = post_hash else {
                                     return Err(format!(
                                         "Refusing to undo {path_owned}: file exists on disk and no post-edit hash was recorded (pass force=true to overwrite)"
@@ -1058,9 +1071,14 @@ impl UndoEditTool {
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            if !force && post_hash.is_some() {
+                            if !force && !expected_deleted {
+                                if post_hash.is_some() {
+                                    return Err(format!(
+                                        "Refusing to undo {path_owned}: file was deleted externally since the edit (pass force=true to restore)"
+                                    ));
+                                }
                                 return Err(format!(
-                                    "Refusing to undo {path_owned}: file was deleted externally since the edit (pass force=true to restore)"
+                                    "Refusing to undo {path_owned}: file is missing on disk and no post-edit hash was recorded (pass force=true to restore)"
                                 ));
                             }
                             None

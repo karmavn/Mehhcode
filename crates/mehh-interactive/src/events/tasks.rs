@@ -867,6 +867,7 @@ pub(crate) fn start_overflow_compaction(
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::OverflowCompacted(Box::new(
                     OverflowCompactedPayload {
+                        stamp,
                         original_messages,
                         prep: Some(prep_meta),
                         result: compact_res,

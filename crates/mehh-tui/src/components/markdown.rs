@@ -620,98 +620,60 @@ impl<'a> MarkdownRenderState<'a> {
                 self.in_code_block = false;
                 let clean_code = sanitize_markdown_text(&self.code_block_buf, true);
                 let effective_w = self.effective_block_width();
-                let mut block_lines = Vec::new();
-                let mut raw_iter = clean_code.lines();
-                let mut first_or_empty = raw_iter.next().or(Some(""));
+                let lang = self.code_block_lang.trim();
+                let use_bg = !matches!(
+                    self.theme.color_profile,
+                    crate::theme::ColorProfile::None | crate::theme::ColorProfile::Ansi16
+                );
+                let bg = if use_bg {
+                    self.theme.surface_elevated.as_str()
+                } else {
+                    ""
+                };
+                let highlighted =
+                    crate::syntax::highlight_code_lines(&clean_code, lang, self.theme, bg);
+                let mut block_lines = Vec::with_capacity(highlighted.len() + 1);
 
-                if effective_w < 5 {
-                    while let Some(line) = first_or_empty {
-                        for wrapped in wrap_text_with_ansi(line, effective_w) {
-                            block_lines.push(format!(
-                                "{}{wrapped}{}",
-                                self.code_color, self.reset
-                            ));
+                if effective_w < 3 {
+                    for line in highlighted {
+                        for wrapped in wrap_text_with_ansi(&line, effective_w) {
+                            block_lines.push(format!("{wrapped}{}", self.reset));
                         }
-                        first_or_empty = raw_iter.next();
                     }
                 } else {
-                    let middle_w = effective_w - 2;
-                    let inner_w = effective_w - 4;
-                    let (lang_tag, lang_w) = if self.code_block_lang.trim().is_empty() {
-                        (String::new(), 0)
+                    let inner_w = effective_w - 2;
+                    let bar_color = if !self.theme.border_accent.is_empty() {
+                        self.theme.border_accent.as_str()
                     } else {
-                        crate::ansi::truncate_to_width_with_width(
-                            &format!(" {} ", self.code_block_lang.trim()),
-                            middle_w.saturating_sub(1),
-                            "…",
-                            false,
-                        )
+                        self.border_color
                     };
-                    let right_dashes = middle_w.saturating_sub(1 + lang_w);
-                    let mut top = String::with_capacity(
-                        self.border_color.len() + lang_tag.len() + right_dashes * 3 + 12,
-                    );
-                    top.push_str(self.border_color);
-                    top.push_str("┌─");
-                    top.push_str(&lang_tag);
-                    top.extend(std::iter::repeat_n('─', right_dashes));
-                    top.push('┐');
-                    top.push_str(self.reset);
-                    block_lines.push(top);
-
-                    while let Some(line) = first_or_empty {
-                        let line_w = visible_width(line);
-                        if line_w <= inner_w
-                            && !line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
-                        {
-                            let pad = inner_w - line_w;
-                            let mut row = String::with_capacity(
-                                self.border_color.len() * 2
-                                    + self.code_color.len()
-                                    + line.len()
-                                    + pad
-                                    + 24,
-                            );
-                            row.push_str(self.border_color);
-                            row.push('│');
-                            row.push_str(self.reset);
-                            row.push(' ');
-                            row.push_str(self.code_color);
-                            row.push_str(line);
-                            row.extend(std::iter::repeat_n(' ', pad));
-                            row.push_str(self.reset);
-                            row.push(' ');
-                            row.push_str(self.border_color);
-                            row.push('│');
-                            row.push_str(self.reset);
-                            block_lines.push(row);
+                    if !lang.is_empty() {
+                        let lang_label =
+                            crate::ansi::truncate_to_width(lang, inner_w, "…", false);
+                        let label_color = if !self.theme.dim.is_empty() {
+                            self.theme.dim.as_str()
                         } else {
-                            let wrapped = wrap_text_with_ansi(line, inner_w);
-                            for wline in wrapped {
-                                let fitted =
-                                    crate::ansi::truncate_to_width(&wline, inner_w, "", true);
-                                block_lines.push(format!(
-                                    "{}│{} {}{fitted}{} {}│{}",
-                                    self.border_color,
-                                    self.reset,
-                                    self.code_color,
-                                    self.reset,
-                                    self.border_color,
-                                    self.reset
-                                ));
-                            }
-                        }
-                        first_or_empty = raw_iter.next();
+                            self.code_color
+                        };
+                        block_lines.push(format!(
+                            "{bar_color}│{} {bg}{label_color}{lang_label}{}",
+                            self.reset, self.reset
+                        ));
                     }
-
-                    let mut bottom =
-                        String::with_capacity(self.border_color.len() + middle_w * 3 + 12);
-                    bottom.push_str(self.border_color);
-                    bottom.push('└');
-                    bottom.extend(std::iter::repeat_n('─', middle_w));
-                    bottom.push('┘');
-                    bottom.push_str(self.reset);
-                    block_lines.push(bottom);
+                    // Borderless left-gutter code block: no trailing right border, no right-edge
+                    // space padding, and no `\x1b[K` so mouse drag-copy stays clean and Side Rail
+                    // columns to the right are never cleared. Terminate every wrapped physical line
+                    // with `self.reset` so syntax fg/italic styles cannot bleed into adjacent rails.
+                    // Note: at `effective_w == 3` (`inner_w == 1`), an indivisible width-2 glyph
+                    // cannot be split by `wrap_text_with_ansi` and is emitted intact.
+                    for line in highlighted {
+                        for wrapped in wrap_text_with_ansi(&line, inner_w) {
+                            block_lines.push(format!(
+                                "{bar_color}│{} {wrapped}{}",
+                                self.reset, self.reset
+                            ));
+                        }
+                    }
                 }
 
                 drop(clean_code);
@@ -1600,14 +1562,14 @@ mod tests {
         );
         let list_plain: Vec<String> = list_blocks.iter().map(|l| strip_ansi(l)).collect();
         assert!(list_plain.iter().any(|l| l == "- │ quoted"), "{list_plain:?}");
-        assert!(list_plain.iter().any(|l| l.starts_with("- ┌")), "{list_plain:?}");
+        assert!(list_plain.iter().any(|l| l.starts_with("- │ code")), "{list_plain:?}");
         assert!(list_plain.iter().any(|l| l == "- - sub"), "{list_plain:?}");
         assert!(list_blocks.iter().all(|l| visible_width(l) <= 30), "{list_blocks:?}");
 
         // 10. Blockquote enclosing a list item starting with a codeblock places outer quote bar before list marker
         let quoted_list_code = render_markdown("> - ```\n>   code\n>   ```", &Theme::dark(), 30);
         let qlc_plain: Vec<String> = quoted_list_code.iter().map(|l| strip_ansi(l)).collect();
-        assert!(qlc_plain.iter().any(|l| l.starts_with("│ - ┌")), "{qlc_plain:?}");
+        assert!(qlc_plain.iter().any(|l| l.starts_with("│ - │")), "{qlc_plain:?}");
     }
 
     #[test]
@@ -1676,5 +1638,123 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert!(out[0].ends_with("\x1b[0m"), "{out:?}");
+    }
+
+    #[test]
+    fn borderless_code_block_has_no_right_border_or_padding_and_terminates_wrapped_lines() {
+        let theme = Theme::dark();
+        let src = "```rust\nlet x = \"abcdefghij klmnop qrstuv\";\n```";
+        let lines = render_markdown(src, &theme, 20);
+        assert!(lines.len() >= 3, "expected lang header and wrapped lines: {lines:?}");
+        for line in &lines {
+            let plain = strip_ansi(line);
+            assert!(plain.starts_with("│ "), "missing left gutter: {plain:?}");
+            assert!(!plain.ends_with('│'), "unexpected trailing right border: {plain:?}");
+            assert!(!plain.ends_with(' '), "unexpected right-edge padding space: {plain:?}");
+            assert!(line.ends_with("\x1b[0m"), "wrapped line missing reset: {line:?}");
+            assert!(!line.contains("\x1b[K"), "must not emit EL erase: {line:?}");
+        }
+    }
+
+    #[test]
+    fn code_block_narrow_widths_1_2_3_stay_bounded_and_truncate_lang() {
+        let theme = Theme::dark();
+        let src = "```rust\nlet a = 1;\n```";
+        for w in [1usize, 2, 3] {
+            let lines = render_markdown(src, &theme, w);
+            assert!(!lines.is_empty(), "w={w}");
+            for line in &lines {
+                assert!(
+                    visible_width(line) <= w,
+                    "w={w} overflowed ({}): {line:?}",
+                    visible_width(line)
+                );
+                assert!(line.ends_with("\x1b[0m"), "w={w} missing reset: {line:?}");
+            }
+            if w == 3 {
+                assert_eq!(strip_ansi(&lines[0]), "│ …", "lang must truncate to ellipsis at w=3");
+            }
+        }
+    }
+
+    #[test]
+    fn code_block_ansi16_omits_surface_elevated_bg() {
+        let ansi16 = Theme::dark().with_color_profile(crate::theme::ColorProfile::Ansi16);
+        assert!(!ansi16.surface_elevated.is_empty());
+        let src = "```rust\nlet x = 1;\n```";
+        let lines = render_markdown(src, &ansi16, 40);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(
+                !line.contains(&ansi16.surface_elevated),
+                "Ansi16 code block must omit surface_elevated bg: {line:?}"
+            );
+            assert!(
+                !line.contains("\x1b[48;") && !line.contains("\x1b[100m") && !line.contains("\x1b[40m"),
+                "Ansi16 code block leaked bg escape: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_block_surface_elevated_bg_persists_onto_wrapped_continuation_lines() {
+        let theme = Theme::dark();
+        let mut expected_tracker = crate::ansi::AnsiCodeTracker::default();
+        expected_tracker.process(&theme.surface_elevated);
+        let expected_bg = expected_tracker
+            .bg_color
+            .expect("dark theme has surface_elevated bg");
+
+        let src = "```rust\nlet x = \"abcdefghij klmnop qrstuv\";\n```";
+        let lines = render_markdown(src, &theme, 20);
+        assert!(lines.len() >= 3, "expected wrapped continuation lines: {lines:?}");
+        for (idx, line) in lines.iter().enumerate().skip(2) {
+            let gutter_end = line.find('│').expect("missing left gutter");
+            let after_gutter = &line[gutter_end + '│'.len_utf8()..];
+            let mut tracker = crate::ansi::AnsiCodeTracker::default();
+            let mut i = 0;
+            let mut saw_code_char = false;
+            while i < after_gutter.len() {
+                if after_gutter.as_bytes()[i] == 0x1b {
+                    let len = crate::ansi::ansi_code_len(after_gutter, i);
+                    if len > 0 {
+                        tracker.process(&after_gutter[i..i + len]);
+                        i += len;
+                        continue;
+                    }
+                }
+                let ch = after_gutter[i..].chars().next().unwrap();
+                if ch != ' ' {
+                    saw_code_char = true;
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            assert!(saw_code_char, "continuation line {idx} has no code text: {line:?}");
+            assert_eq!(
+                tracker.bg_color.as_ref(),
+                Some(&expected_bg),
+                "continuation line {idx} lost surface_elevated bg: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_block_lang_header_strips_ansi_osc_and_bidi_escapes() {
+        let theme = Theme::dark();
+        let mut st = MarkdownRenderState::new(&theme, 40);
+        let dirty_lang = "rust\x1b[31m\x1b]0;pwned\x07\u{202E}X";
+        st.handle_event(Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
+            dirty_lang.into(),
+        ))));
+        st.handle_event(Event::Text("let x = 1;".into()));
+        st.handle_event(Event::End(TagEnd::CodeBlock));
+        let lines = st.finish();
+        assert!(!lines.is_empty());
+        let header = &lines[0];
+        assert!(!header.contains("\x1b[31m"), "{header:?}");
+        assert!(!header.contains("pwned"), "{header:?}");
+        assert!(!header.contains('\u{202E}'), "{header:?}");
+        assert_eq!(strip_ansi(header), "│ rustX");
     }
 }

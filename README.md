@@ -2,7 +2,7 @@
 
 Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, combining multi-provider LLM streaming, built-in codebase tools, MCP integration, and fail-closed execution governance.
 
-### Coding workflows
+## Coding workflows
 
 Choose a workflow on startup. Use `/workflow` to inspect the active profile, tools and review status.
 
@@ -16,7 +16,7 @@ Choose a workflow on startup. Use `/workflow` to inspect the active profile, too
 
 Automatic review requires a trusted Guided session, a distinct configured worker and permission to use `subagent`. The worker receives a bounded text request without tools. Automatic review can incur provider charges. Use `/session` to inspect costs and coverage. Incomplete usage and unknown prices prevent an exact total.
 
-Define named workflows in the global `~/.mehh/agent/settings.json`. Replace the example model IDs with registered models, then run `mehh --workflow rust-review`. The CLI model options take priority. Automatic cross-provider routing requires an explicit `allowedProviderPairs` entry such as `team>local`.
+Define named workflows in the global `~/.mehh/agent/settings.json`. Replace the example model IDs with registered models, then run `mehh --workflow rust-review`. The CLI model options take priority; pass both `--provider` and `--model` together when overriding a named workflow's `lead`. Automatic cross-provider routing requires an explicit `allowedProviderPairs` entry such as `team>local`.
 
 ```json
 {
@@ -36,7 +36,9 @@ Define named workflows in the global `~/.mehh/agent/settings.json`. Replace the 
 
 Use `/workflow` to inspect the selected models, tool access and review limits. Reloading can tighten these limits. Start a new session to change the preset, switch its models or expand access.
 
-### Live terminal controls
+Minimal keeps its existing behavior. Use `/session` to see direct test evidence separately from Level 1 checks. Interrupted and background commands provide no test verdict. Benchmark builds only support the default workflow.
+
+## Live terminal controls
 
 Start `mehh` with an empty session to see MehhCat. Use a terminal of at least 52 columns and 17 rows for the pixel logo, or 80 columns for the side-by-side shortcuts. The mascot blinks, flicks an ear and falls asleep after about 21 seconds. Typing wakes it up. During a conversation the compact face follows the current activity.
 
@@ -54,8 +56,6 @@ Open `/theme` to preview `dark`, `light`, `catppuccin-mocha`, `tokyo-night`, `dr
 - Use `/undo --preview` before `/undo` to check for external edits. Only the last recorded edit transaction in the current session is covered. Shell effects remain on disk.
 
 For GLM, configure a separate provider in global `models.json` with `api` set to `openai-completions`. Use the compatible base URL issued for your Coding Plan or the regular API endpoint for pay-as-you-go access. Select that provider in `/connect` and use its own credential. Set explicit token limits and prices when your deployment differs from the family defaults.
-
-Minimal keeps its existing behavior. Use `/session` to see direct test evidence separately from Level 1 checks. Interrupted and background commands provide no test verdict. Benchmark builds only support the default workflow.
 
 ## Core Capabilities
 

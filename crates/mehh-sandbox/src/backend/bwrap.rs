@@ -6,7 +6,7 @@ use crate::backend::{cwd_access, CwdAccess};
 #[cfg(any(target_os = "linux", test))]
 use crate::policy::NetworkMode;
 #[cfg(any(target_os = "linux", test))]
-use crate::prepare::{PreparedSandbox, SandboxPlan};
+use crate::prepare::{DenyReadSymlinkState, PreparedSandbox, SandboxPlan};
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const CONTAINER_PROXY_SOCKET_PATH: &str = "/run/mehh-sandbox/proxy.sock";
@@ -269,13 +269,40 @@ pub(crate) fn linux_wrapper_args_with_wsl_drives(
     for path in deny_paths {
         // Avoid mounting `/dev/null` or tmpfs inside a directory already masked
         // with a read-only tmpfs (prevents `EROFS` on nested `.env*` dirs).
-        if denied_dirs.iter().any(|d| path != d && path.starts_with(d)) {
+        if denied_dirs.iter().any(|d| path.starts_with(d)) {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             continue;
         };
         if meta.file_type().is_symlink() {
+            // Residual path-based TOCTTOU window exists between this check and `bwrap` exec.
+            let expected_matches = match prepared.deny_read_symlink_state(path) {
+                Some(DenyReadSymlinkState::Live(expected_target)) => {
+                    // Expected live symlink recorded during `prepare()` whose canonical
+                    // target is unchanged and also present in `deny_read_paths`.
+                    std::fs::canonicalize(path).ok().as_deref() == Some(expected_target.as_path())
+                }
+                Some(DenyReadSymlinkState::Dangling(expected_raw_target)) => {
+                    // Pre-existing dangling symlink pointing outside writable roots:
+                    // skip only while it remains dangling with the exact raw link target.
+                    std::fs::canonicalize(path).is_err()
+                        && std::fs::read_link(path).ok().as_deref()
+                            == Some(expected_raw_target.as_path())
+                }
+                None => false,
+            };
+            if expected_matches {
+                continue;
+            }
+            // Fail closed on symlink TOCTTOU (path was not a symlink at prepare
+            // time, or its target changed/dangled/materialized): force `--ro-bind /dev/null`
+            // so bwrap either refuses the symlink/dir destination or masks it
+            // with `/dev/null` instead of silently skipping the deny entry.
+            let rendered = path.to_string_lossy().into_owned();
+            args.push("--ro-bind".to_string());
+            args.push("/dev/null".to_string());
+            args.push(rendered);
             continue;
         }
         let rendered = path.to_string_lossy().into_owned();
@@ -358,4 +385,329 @@ pub(crate) fn linux_wrapper_args_with_wsl_drives(
     }
     args.push("--".to_string());
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::SandboxPolicy;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_test_dir(label: &str) -> TempDirGuard {
+        let dir = std::env::temp_dir().join(format!(
+            "mehh-bwrap-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    #[test]
+    fn nested_env_dirs_mask_only_parent_with_tmpfs_and_remount_ro() {
+        let dir = unique_test_dir("nested_env");
+        let parent_env = dir.0.join(".env");
+        let nested_env_dir = parent_env.join("sub").join(".env");
+        let nested_env_file = parent_env.join(".env.local");
+        std::fs::create_dir_all(&nested_env_dir).unwrap();
+        std::fs::write(&nested_env_file, b"SECRET=1").unwrap();
+
+        let plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, dir.0.clone());
+        let prepared = plan.prepare().unwrap();
+        let args = linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+
+        let parent_s = prepared.cwd().join(".env").to_string_lossy().into_owned();
+        let nested_dir_s = prepared
+            .cwd()
+            .join(".env")
+            .join("sub")
+            .join(".env")
+            .to_string_lossy()
+            .into_owned();
+        let nested_file_s = prepared
+            .cwd()
+            .join(".env")
+            .join(".env.local")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["--tmpfs", &parent_s, "--remount-ro", &parent_s]),
+            "parent .env dir must be masked with --tmpfs + --remount-ro: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == &nested_dir_s),
+            "nested .env dir must not be mounted separately under masked parent: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == &nested_file_s),
+            "nested .env.local file must not be mounted separately under masked parent: {args:?}"
+        );
+    }
+
+    #[test]
+    fn symlink_entries_skip_expected_symlinks_and_fail_closed_on_tocttou_swap() {
+        let dir = unique_test_dir("symlink_tocttou");
+        let target = dir.0.join(".env.local");
+        let link = dir.0.join(".env");
+        let swap_target = dir.0.join("decoy.txt");
+        let swapped_env = dir.0.join("swap.env");
+        std::fs::write(&target, b"SECRET=1").unwrap();
+        std::fs::write(&swap_target, b"DECOY=2").unwrap();
+        std::fs::write(&swapped_env, b"ORIG=3").unwrap();
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if !linked {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (symlink_entries_skip_expected_symlinks_and_fail_closed_on_tocttou_swap): Windows symlink privilege unavailable");
+                return;
+            }
+        }
+
+        let plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.0.clone());
+        let prepared = plan.prepare().unwrap();
+        let link_canon = prepared.cwd().join(".env");
+        let target_canon = prepared.cwd().join(".env.local");
+        let swapped_canon = prepared.cwd().join("swap.env");
+        assert_eq!(
+            prepared.deny_read_symlink_state(&link_canon),
+            Some(&DenyReadSymlinkState::Live(target_canon.clone()))
+        );
+        assert_eq!(prepared.deny_read_symlink_state(&swapped_canon), None);
+
+        // Simulate a TOCTTOU swap after `prepare()` completed.
+        std::fs::remove_file(&swapped_env).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&swap_target, &swapped_env).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&swap_target, &swapped_env).unwrap();
+
+        let args = linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+        let link_s = link_canon.to_string_lossy().into_owned();
+        let target_s = target_canon.to_string_lossy().into_owned();
+        let swapped_s = swapped_canon.to_string_lossy().into_owned();
+
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &link_s]),
+            "expected symlink recorded in prepare() must be skipped: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &target_s]),
+            "canonical target of expected symlink must be masked: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &swapped_s]),
+            "TOCTTOU symlink swap must fail closed with --ro-bind /dev/null: {args:?}"
+        );
+    }
+
+    #[test]
+    fn retargeted_expected_symlink_fails_closed() {
+        let dir = unique_test_dir("retargeted_symlink");
+        let orig_target = dir.0.join(".env.local");
+        let other_secret = dir.0.join("other_secret.txt");
+        let link = dir.0.join(".env");
+        std::fs::write(&orig_target, b"ORIG=1").unwrap();
+        std::fs::write(&other_secret, b"OTHER=2").unwrap();
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&orig_target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&orig_target, &link).is_ok();
+        if !linked {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (retargeted_expected_symlink_fails_closed): Windows symlink privilege unavailable");
+                return;
+            }
+        }
+
+        let plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.0.clone());
+        let prepared = plan.prepare().unwrap();
+        let link_canon = prepared.cwd().join(".env");
+        let orig_canon = prepared.cwd().join(".env.local");
+        assert_eq!(
+            prepared.deny_read_symlink_state(&link_canon),
+            Some(&DenyReadSymlinkState::Live(orig_canon))
+        );
+
+        // Retarget the expected symlink to a different file after `prepare()`.
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other_secret, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&other_secret, &link).unwrap();
+
+        let args = linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+        let link_s = link_canon.to_string_lossy().into_owned();
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &link_s]),
+            "retargeted expected symlink must fail closed with --ro-bind /dev/null: {args:?}"
+        );
+    }
+
+    #[test]
+    fn preexisting_dangling_symlink_outside_writable_roots_is_skipped() {
+        let dir = unique_test_dir("dangling_skip");
+        let outside_dir = unique_test_dir("dangling_skip_outside");
+        let missing_outside = outside_dir.0.join("missing.env");
+        let link = dir.0.join(".env");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&missing_outside, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&missing_outside, &link).is_ok();
+        if !linked {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (preexisting_dangling_symlink_outside_writable_roots_is_skipped): Windows symlink privilege unavailable");
+                return;
+            }
+        }
+
+        let plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.0.clone());
+        let prepared = plan.prepare().unwrap();
+        let link_canon = prepared.cwd().join(".env");
+        assert_eq!(
+            prepared.deny_read_symlink_state(&link_canon),
+            Some(&DenyReadSymlinkState::Dangling(missing_outside))
+        );
+
+        let args = linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+        let link_s = link_canon.to_string_lossy().into_owned();
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &link_s]),
+            "pre-existing dangling symlink pointing outside writable roots must be skipped: {args:?}"
+        );
+    }
+
+    #[test]
+    fn preexisting_dangling_symlink_retargeted_or_made_live_fails_closed() {
+        let dir = unique_test_dir("dangling_mutated");
+        let outside_dir = unique_test_dir("dangling_mutated_outside");
+        let missing_outside = outside_dir.0.join("missing.env");
+        let other_missing = outside_dir.0.join("other_missing.env");
+        let link = dir.0.join(".env");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&missing_outside, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&missing_outside, &link).is_ok();
+        if !linked {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (preexisting_dangling_symlink_retargeted_or_made_live_fails_closed): Windows symlink privilege unavailable");
+                return;
+            }
+        }
+
+        let plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.0.clone());
+        let prepared = plan.prepare().unwrap();
+        let link_canon = prepared.cwd().join(".env");
+        let link_s = link_canon.to_string_lossy().into_owned();
+
+        // Retarget dangling symlink to a different nonexistent path.
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other_missing, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&other_missing, &link).unwrap();
+
+        let args_retargeted = linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+        assert!(
+            args_retargeted
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &link_s]),
+            "retargeted dangling symlink must fail closed with --ro-bind /dev/null: {args_retargeted:?}"
+        );
+
+        // Restore original raw link target, then materialize it into a live file.
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&missing_outside, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&missing_outside, &link).unwrap();
+        std::fs::write(&missing_outside, b"LIVE=1").unwrap();
+
+        let args_live = linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+        assert!(
+            args_live
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &link_s]),
+            "dangling symlink made live must fail closed with --ro-bind /dev/null: {args_live:?}"
+        );
+    }
+
+    #[test]
+    fn previously_live_symlink_turned_dangling_fails_closed() {
+        let dir = unique_test_dir("live_turned_dangling");
+        let target = dir.0.join(".env.local");
+        let link = dir.0.join(".env");
+        std::fs::write(&target, b"SECRET=1").unwrap();
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if !linked {
+            #[cfg(unix)]
+            panic!("symlink creation must succeed on Unix");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIPPED (previously_live_symlink_turned_dangling_fails_closed): Windows symlink privilege unavailable");
+                return;
+            }
+        }
+
+        let plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.0.clone());
+        let prepared = plan.prepare().unwrap();
+        let link_canon = prepared.cwd().join(".env");
+        let target_canon = prepared.cwd().join(".env.local");
+        assert_eq!(
+            prepared.deny_read_symlink_state(&link_canon),
+            Some(&DenyReadSymlinkState::Live(target_canon))
+        );
+
+        // Delete the target after `prepare()` so the previously-live symlink now dangles.
+        std::fs::remove_file(&target).unwrap();
+
+        let args = linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+        let link_s = link_canon.to_string_lossy().into_owned();
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &link_s]),
+            "previously-live symlink turned dangling must fail closed with --ro-bind /dev/null: {args:?}"
+        );
+    }
 }

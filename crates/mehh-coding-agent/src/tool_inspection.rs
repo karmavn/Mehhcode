@@ -1357,11 +1357,12 @@ pub(crate) fn is_protected_path_component(component: &str) -> bool {
     } else {
         component
     };
+    let has_ads = without_drive.contains(':');
     let base = without_drive
         .split_once(':')
         .map_or(without_drive, |(head, _)| head);
     let component = base.trim_end_matches(['.', ' ']);
-    if mehh_sandbox::is_public_env_template_name(component) {
+    if !has_ads && mehh_sandbox::is_public_env_template_name(component) {
         return false;
     }
     component.eq_ignore_ascii_case(".mehh")
@@ -2070,6 +2071,18 @@ impl PermissionInspector {
         }
         let args = &segs[0][2..];
         let mut after_double_dash = false;
+        // Reject external/absolute/home paths and parent traversal segments
+        // both directly and after any git `<rev>:` prefix or flag `:`/`=` separator
+        // (e.g. `:0:../secret.txt`, `-L1,1:../sibling`, `--relative=..`).
+        let has_unsafe_path = |p: &str| {
+            p.starts_with('/')
+                || p.starts_with('\\')
+                || p.starts_with('~')
+                || (p.len() >= 2
+                    && p.as_bytes()[0].is_ascii_alphabetic()
+                    && p.as_bytes()[1] == b':')
+                || p.split(['/', '\\']).any(|seg| seg == "..")
+        };
         for tok in args {
             if !after_double_dash && tok == "--" {
                 after_double_dash = true;
@@ -2117,6 +2130,11 @@ impl PermissionInspector {
                     || lower.starts_with("--work-tree=")
                     || bundled_blocked
                     || (prefix != "git rev-parse" && lower == "--git-dir")
+                    || (prefix == "git status"
+                        && (lower == "--ignored" || lower.starts_with("--ignored=")))
+                    || tok
+                        .match_indices([':', '='])
+                        .any(|(i, _)| has_unsafe_path(&tok[i + 1..]))
                 {
                     return false;
                 }
@@ -2129,17 +2147,6 @@ impl PermissionInspector {
             if prefix == "git branch" {
                 return false;
             }
-            // Reject external/absolute/home paths and parent traversal segments
-            // both directly and after any git `<rev>:` prefix (e.g. `:0:../secret.txt`).
-            let has_unsafe_path = |p: &str| {
-                p.starts_with('/')
-                    || p.starts_with('\\')
-                    || p.starts_with('~')
-                    || (p.len() >= 2
-                        && p.as_bytes()[0].is_ascii_alphabetic()
-                        && p.as_bytes()[1] == b':')
-                    || p.split(['/', '\\']).any(|seg| seg == "..")
-            };
             if has_unsafe_path(tok)
                 || tok.match_indices(':').any(|(i, _)| has_unsafe_path(&tok[i + 1..]))
             {

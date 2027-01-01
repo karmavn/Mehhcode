@@ -1137,6 +1137,9 @@ pub(crate) async fn handle_mouse_event_with_mcp(
                 ClickAction::OpenHelp => {
                     let _ = handle_slash_command("/help", session, state, None).await;
                 }
+                ClickAction::OpenJobs => {
+                    crate::jobs::open(state, session);
+                }
                 ClickAction::ScrollToBottom => {
                     state.scroll_offset = 0;
                     state.scroll_anchor.store(0, Ordering::Relaxed);
@@ -1374,6 +1377,21 @@ pub(crate) fn apply_modal_text_key(
     }
 }
 
+fn format_queue_label(raw_msg: &str, attached_count: usize) -> String {
+    if raw_msg.is_empty() && attached_count > 0 {
+        format!(
+            "[{} image{} attached]",
+            attached_count,
+            if attached_count == 1 { "" } else { "s" }
+        )
+    } else if is_sensitive_prompt_entry(raw_msg) {
+        "[redacted]".into()
+    } else {
+        let clean = mehh_tui::sanitize_terminal_text(raw_msg, false);
+        mehh_tui::truncate_to_width(&clean.replace(['\n', '\r'], " "), 80, "…", false)
+    }
+}
+
 /// Formats single-line modal input text for display, masking sensitive content.
 pub(crate) fn format_modal_text_display(text: &str) -> String {
     if is_sensitive_prompt_entry(text) {
@@ -1385,6 +1403,9 @@ pub(crate) fn format_modal_text_display(text: &str) -> String {
 
 /// Renders a single-line modal input keeping the end of the text and cursor `▏` visible within `max_width`.
 pub(crate) fn format_modal_input_tail(prefix: &str, text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
     const CURSOR: &str = "▏";
     let display = format_modal_text_display(text);
     let prefix_w = mehh_tui::visible_width(prefix);
@@ -1448,7 +1469,8 @@ pub(crate) async fn handle_tool_approval_key(
                         .as_ref()
                         .is_some_and(|p| !p.reply_tx.is_closed())
                     {
-                        session.steer(guidance);
+                        let label = format_queue_label(&guidance, 0);
+                        session.enqueue_input(false, guidance, Vec::new(), label, 0);
                         let deny = ToolApprovalDecision {
                             allow: false,
                             persist_rule: false,
@@ -1741,20 +1763,7 @@ pub(crate) async fn queue_busy_submission(
         return false;
     }
     let attached_count = std::mem::take(&mut state.pending_images).len();
-    let label = if raw_msg.is_empty() && attached_count > 0 {
-        format!(
-            "[{} image{} attached]",
-            attached_count,
-            if attached_count == 1 { "" } else { "s" }
-        )
-    } else {
-        if is_sensitive_prompt_entry(&raw_msg) {
-            "[redacted]".into()
-        } else {
-            let clean = mehh_tui::sanitize_terminal_text(&raw_msg, false);
-            mehh_tui::truncate_to_width(&clean.replace(['\n', '\r'], " "), 80, "…", false)
-        }
-    };
+    let label = format_queue_label(&raw_msg, attached_count);
     let attachments = attached_count + expanded_images + expanded_files;
     session.enqueue_input(is_follow_up, expanded_text, blocks, label.clone(), attachments);
     if is_follow_up {

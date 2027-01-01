@@ -113,7 +113,7 @@ impl SubagentControl {
                 usage: h.usage.clone(),
                 agent_id: h.agent_id.clone(),
                 mode: h.mode.clone(),
-                elapsed_ms: now.saturating_sub(h.started_ms),
+                elapsed_ms: now.saturating_sub(h.started_ms).max(0),
             })
             .collect()
     }
@@ -185,5 +185,22 @@ mod tests {
         assert!(control.steer("sub-p", "hello"));
         assert!(control.kill("sub-p"));
         assert!(control.list().is_empty());
+    }
+
+    #[test]
+    fn list_clamps_negative_elapsed_on_backward_clock_jump() {
+        let control = SubagentControl::new(1);
+        let mut handle = control.register("sub-clock".into(), "research".into(), CancellationToken::new());
+        handle.started_ms = now_ms().saturating_add(60_000);
+        control
+            .children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut("sub-clock")
+            .unwrap()
+            .started_ms = handle.started_ms;
+        let summaries = control.list();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].elapsed_ms, 0);
     }
 }

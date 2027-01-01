@@ -9,6 +9,79 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub const CURSOR_MARKER: &str = "\x1b_mehh:c\x07";
 
+fn insert_cursor_before_last_visible_grapheme(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut last_idx: Option<usize> = None;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let len = ansi_code_len(s, i);
+            if len > 0 {
+                i += len;
+                continue;
+            }
+        }
+        let chunk_end = crate::ansi::next_ansi_pos(s, i);
+        for (rel_s, g) in s[i..chunk_end].grapheme_indices(true) {
+            if visible_width(g) > 0 {
+                last_idx = Some(i + rel_s);
+            }
+        }
+        i = chunk_end;
+    }
+    let mut out = String::with_capacity(s.len() + CURSOR_MARKER.len());
+    if let Some(idx) = last_idx {
+        out.push_str(&s[..idx]);
+        out.push_str(CURSOR_MARKER);
+        out.push_str(&s[idx..]);
+    } else {
+        out.push_str(s);
+        out.push_str(CURSOR_MARKER);
+    }
+    out
+}
+
+/// Truncate `line` to `max_width` display columns while keeping `CURSOR_MARKER` strictly
+/// inside `[0, max_width)` so the fake cursor never inverts an adjacent border or rail bar.
+/// Only the first `CURSOR_MARKER` is checked/clamped (matching `TuiRenderer::render_frame`,
+/// which renders only the first marker and strips any duplicates).
+pub fn clamp_eol_cursor_marker(line: &str, max_width: usize) -> Cow<'_, str> {
+    if max_width == 0 {
+        return Cow::Borrowed("");
+    }
+    let line_w = visible_width(line);
+    if line_w > max_width {
+        let has_cursor = line.contains(CURSOR_MARKER);
+        let mut truncated = crate::ansi::truncate_to_width(line, max_width, "", false);
+        let w = visible_width(&truncated);
+        if has_cursor {
+            if w >= max_width {
+                let needs_reposition = match truncated.find(CURSOR_MARKER) {
+                    None => true,
+                    Some(pos) => visible_width(&truncated[pos + CURSOR_MARKER.len()..]) == 0,
+                };
+                if needs_reposition {
+                    let stripped = truncated.replace(CURSOR_MARKER, "");
+                    truncated = insert_cursor_before_last_visible_grapheme(&stripped);
+                }
+            } else if !truncated.contains(CURSOR_MARKER) {
+                truncated.push_str(CURSOR_MARKER);
+            }
+        }
+        Cow::Owned(truncated)
+    } else if line_w == max_width {
+        if let Some(pos) = line.find(CURSOR_MARKER) {
+            if visible_width(&line[pos + CURSOR_MARKER.len()..]) == 0 {
+                let stripped = line.replace(CURSOR_MARKER, "");
+                return Cow::Owned(insert_cursor_before_last_visible_grapheme(&stripped));
+            }
+        }
+        Cow::Borrowed(line)
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
 /// Trait implemented by interactive visual elements.
 pub trait Component: Send + Sync {
     fn render(&self, width: usize) -> Vec<String>;
@@ -955,6 +1028,81 @@ mod tests {
             zw_ansi_out.contains("\u{200b}\x1b[31m\x1b[7mb\x1b[27m\x1b[0m"),
             "ANSI split after zero-width grapheme: {zw_ansi_out:?}"
         );
+    }
+
+    #[test]
+    fn clamp_eol_cursor_marker_handles_zero_empty_cjk_and_ansi() {
+        // max_width == 0 must return empty without CURSOR_MARKER
+        assert_eq!(clamp_eol_cursor_marker(&format!("abc{CURSOR_MARKER}"), 0), "");
+        assert_eq!(clamp_eol_cursor_marker(CURSOR_MARKER, 0), "");
+
+        // Empty input stays empty
+        assert_eq!(clamp_eol_cursor_marker("", 10), "");
+        assert_eq!(clamp_eol_cursor_marker("", 0), "");
+
+        // Exact max_width with CJK + trailing ANSI moves cursor strictly before last grapheme
+        let cjk_exact = format!("\x1b[32m你好\x1b[0m{CURSOR_MARKER}");
+        let clamped_cjk = clamp_eol_cursor_marker(&cjk_exact, 4);
+        assert_eq!(visible_width(&clamped_cjk), 4);
+        let pos = clamped_cjk.find(CURSOR_MARKER).expect("marker preserved");
+        assert!(
+            visible_width(&clamped_cjk[pos + CURSOR_MARKER.len()..]) > 0,
+            "marker must stay strictly inside [0, 4): {clamped_cjk:?}"
+        );
+        assert!(clamped_cjk.ends_with("\x1b[0m"), "trailing ANSI lost: {clamped_cjk:?}");
+
+        // Exact max_width with BMP VS16 emoji (width 2) and ANSI
+        let emoji_exact = format!("\x1b[33mab\u{2764}\u{FE0F}\x1b[0m{CURSOR_MARKER}");
+        let clamped_emoji = clamp_eol_cursor_marker(&emoji_exact, 4);
+        assert_eq!(visible_width(&clamped_emoji), 4);
+        let epos = clamped_emoji.find(CURSOR_MARKER).expect("marker preserved");
+        assert!(
+            visible_width(&clamped_emoji[epos + CURSOR_MARKER.len()..]) > 0,
+            "marker must stay strictly inside [0, 4): {clamped_emoji:?}"
+        );
+
+        // Overflowing line with CJK + marker clamps width and keeps marker strictly inside
+        let overflow = format!("你好世界{CURSOR_MARKER}");
+        let clamped_over = clamp_eol_cursor_marker(&overflow, 4);
+        assert!(visible_width(&clamped_over) <= 4);
+        let opos = clamped_over.find(CURSOR_MARKER).expect("marker preserved");
+        assert!(
+            visible_width(&clamped_over[opos + CURSOR_MARKER.len()..]) > 0,
+            "marker leaked to EOL on overflow: {clamped_over:?}"
+        );
+    }
+
+    #[test]
+    fn clamp_eol_cursor_marker_handles_multiple_markers_narrow_cjk_and_exact_borrowed() {
+        // Exact max_width with marker already strictly inside uses the Cow::Borrowed fast-path.
+        let inside_exact = format!("a{CURSOR_MARKER}b");
+        assert!(matches!(
+            clamp_eol_cursor_marker(&inside_exact, 2),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(clamp_eol_cursor_marker("ab", 2), Cow::Borrowed(_)));
+
+        // Multiple markers at exact width: only the first marker is checked/clamped.
+        let multi_inside = format!("a{CURSOR_MARKER}b{CURSOR_MARKER}");
+        let res_inside = clamp_eol_cursor_marker(&multi_inside, 2);
+        assert!(matches!(res_inside, Cow::Borrowed(_)));
+        assert_eq!(res_inside.as_ref(), multi_inside);
+
+        // Multiple markers at EOL (exact width) strips all duplicates and moves before last grapheme.
+        let multi_eol = format!("ab{CURSOR_MARKER}{CURSOR_MARKER}");
+        let res_eol = clamp_eol_cursor_marker(&multi_eol, 2);
+        assert_eq!(res_eol.as_ref(), format!("a{CURSOR_MARKER}b"));
+
+        // Multiple markers on overflow keeps only the repositioned marker strictly inside.
+        let multi_over = format!("ab{CURSOR_MARKER}c{CURSOR_MARKER}");
+        let res_over = clamp_eol_cursor_marker(&multi_over, 2);
+        assert_eq!(res_over.as_ref(), format!("a{CURSOR_MARKER}b"));
+
+        // max_width == 1 with width-2 CJK char drops the wide glyph and keeps width <= 1.
+        let cjk_narrow = format!("你{CURSOR_MARKER}");
+        let res_narrow = clamp_eol_cursor_marker(&cjk_narrow, 1);
+        assert!(visible_width(&res_narrow) <= 1);
+        assert_eq!(res_narrow.as_ref(), CURSOR_MARKER);
     }
 }
 

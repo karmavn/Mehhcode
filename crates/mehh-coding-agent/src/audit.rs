@@ -431,12 +431,34 @@ fn sanitize_session_filename(session_id: &str) -> String {
     }
 }
 
+fn take_chars_preserving_redaction(text: &str, max_chars: usize) -> String {
+    let mut prefix: String = text.chars().take(max_chars).collect();
+    if prefix.len() < text.len() {
+        if let Some(open) = prefix.rfind('[') {
+            let rest = &text[open..];
+            let tag_start = "[REDACTED:".len();
+            if !prefix[open..].contains(']')
+                && rest.starts_with("[REDACTED:")
+                && rest.find(']').is_some_and(|rel| {
+                    rel > tag_start
+                        && rest[tag_start..rel]
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            {
+                prefix.truncate(open);
+            }
+        }
+    }
+    prefix
+}
+
 pub(crate) fn sanitize_and_redact_summary_with_count(raw: &str) -> (String, usize) {
     let (redacted, summary) = redact_secrets(raw);
-    let single_line: String = redacted
+    let truncated = take_chars_preserving_redaction(&redacted, MAX_SUMMARY_CHARS);
+    let single_line: String = truncated
         .chars()
         .map(|c| if matches!(c, '\r' | '\n' | '\t') || c.is_control() { ' ' } else { c })
-        .take(MAX_SUMMARY_CHARS)
         .collect();
     (single_line.trim().to_string(), summary.count)
 }
@@ -624,12 +646,10 @@ pub fn summarize_tool_args_for_tool_with_count(
                 if !inner_summary.is_empty() {
                     let (target_clean, target_count) =
                         sanitize_and_redact_summary_with_count(target);
-                    let combined: String = format!("{target_clean} {inner_summary}")
-                        .chars()
-                        .take(MAX_SUMMARY_CHARS)
-                        .collect();
+                    let combined = format!("{target_clean} {inner_summary}");
+                    let truncated = take_chars_preserving_redaction(&combined, MAX_SUMMARY_CHARS);
                     return (
-                        combined.trim().to_string(),
+                        truncated.trim().to_string(),
                         target_count.saturating_add(inner_count),
                     );
                 }
@@ -1067,7 +1087,7 @@ fn record_executed_audit(log: &SecurityAuditLog, ctx: ExecutedAuditContext<'_>) 
         } else {
             let (sanitized, _) = sanitize_and_redact_summary_with_count(&target_summary);
             let max_prefix = MAX_SUMMARY_CHARS.saturating_sub(SUFFIX.len());
-            let mut prefix: String = sanitized.chars().take(max_prefix).collect();
+            let mut prefix = take_chars_preserving_redaction(&sanitized, max_prefix);
             let trimmed_len = prefix.trim_end().len();
             prefix.truncate(trimmed_len);
             target_summary = if prefix.is_empty() {
@@ -1542,6 +1562,38 @@ mod tests {
         assert_eq!(summarize_tool_args(&subagent_obj_batch), "2 tasks: Inspect A");
     }
 
+    #[test]
+    fn sanitize_and_deferred_summary_preserve_redaction_boundary() {
+        let prefix = "a".repeat(MAX_SUMMARY_CHARS - 5);
+        let secret = "sk-AbCdEf1234567890GhIjKlMnOp";
+        let (summary, count) = sanitize_and_redact_summary_with_count(&format!("{prefix} {secret}"));
+        assert_eq!(count, 1);
+        assert_eq!(summary, prefix);
+        assert!(!summary.contains("[RE"));
+
+        let deferred_args = serde_json::json!({
+            "name": prefix,
+            "arguments": { "path": secret }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (combined, combined_count) =
+            summarize_tool_args_for_tool_with_count(Some("call_deferred_tool"), &deferred_args, false);
+        assert_eq!(combined_count, 1);
+        assert_eq!(combined, prefix);
+        assert!(!combined.contains("[RE"));
+        assert_eq!(take_chars_preserving_redaction("abc [REDACTED:api_key]", 10), "abc ");
+        assert_eq!(
+            take_chars_preserving_redaction("abc [REDACTED:foo!bar]", 10),
+            "abc [REDAC"
+        );
+        assert_eq!(
+            take_chars_preserving_redaction("abc [REDACTED:]", 10),
+            "abc [REDAC"
+        );
+    }
+
     #[tokio::test]
     async fn wave4a_audit_record_in_tokio_preserves_fifo_order_and_flushes_on_stats() {
         let dir = crate::TempTestDir::new("wave4a_audit_async_fifo");
@@ -1813,5 +1865,41 @@ mod tests {
             "audit log must record prompt_injection_probe flag: {audit_raw}"
         );
         let _ = dir;
+    }
+
+    #[test]
+    fn record_executed_audit_does_not_bisect_redacted_marker_at_max_prefix() {
+        let dir = crate::TempTestDir::new("audit_redact_boundary");
+        let log =
+            SecurityAuditLog::new_with_dir(dir.path().to_path_buf(), "sess-redact".to_string(), true);
+        let pad = "a".repeat(210);
+        let args = serde_json::json!({
+            "command": format!("{pad} sk-proj-abcdefghijklmnopqrstuvwxyz123456")
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        record_executed_audit(
+            &log,
+            ExecutedAuditContext {
+                policy: SandboxPolicy::WorkspaceWrite,
+                tool_call_id: "tc-redact",
+                tool_name: "bash",
+                args: &args,
+                session_id: "sess-redact",
+                is_error: false,
+                status: None,
+                violation_kind: None,
+                blocked_hosts: Vec::new(),
+                secrets_redacted: 0,
+                duration_ms: Some(1),
+                injection_flagged: true,
+            },
+        );
+        log.flush_blocking();
+        let raw = std::fs::read_to_string(dir.path().join("sess-redact.jsonl")).unwrap();
+        let entry: AuditEntry = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(entry.target_summary, format!("{pad} [prompt_injection_probe]"));
+        assert!(!entry.target_summary.contains("[RED"));
     }
 }

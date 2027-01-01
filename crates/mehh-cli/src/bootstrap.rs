@@ -443,11 +443,17 @@ pub(crate) async fn bootstrap_session(
             settings.worker_model = None;
         }
         if matches!(workflow.base, Workflow::Adaptive | Workflow::Deep) {
+            if args.lead_turns.is_some() {
+                eprintln!(
+                    "Warning: --lead-turns is overridden by the '{name}' workflow (unlimited lead turns)"
+                );
+            }
             settings.lead_turns = Some(usize::MAX);
             cli_session_overrides.lead_turns = settings.lead_turns;
         }
     }
     let (model, provider) = resolve_startup_model_and_provider(args, &settings, model_registry)?;
+    let mut startup_pair_disallowed = false;
     if name != "default" {
         if let Some(worker) = settings.worker_model.as_deref() {
             let (provider, id) = worker.split_once('/').unwrap_or((&model.provider, worker));
@@ -458,6 +464,7 @@ pub(crate) async fn bootstrap_session(
                 &workflow.allowed_provider_pairs,
             ) {
                 settings.worker_model = None;
+                startup_pair_disallowed = true;
                 eprintln!("Worker disabled because this workflow does not allow that provider pair");
             } else {
                 settings.worker_model = Some(format!("{}/{}", target.provider, target.id));
@@ -501,6 +508,9 @@ pub(crate) async fn bootstrap_session(
     agent_session.set_cli_sandbox_overrides(cli_sandbox_overrides);
     if name != "default" {
         agent_session.configure_named_workflow(name, workflow);
+        if startup_pair_disallowed {
+            agent_session.mark_workflow_pair_disallowed();
+        }
         agent_session.survey = args.survey;
     }
     agent_session.set_cli_session_overrides(cli_session_overrides);
@@ -1729,5 +1739,32 @@ pub(crate) mod tests {
         check_case_2(&boot.session);
         boot.session.reload_async().await.unwrap();
         check_case_2(&boot.session);
+    }
+
+    #[tokio::test]
+    async fn startup_disallowed_worker_pair_reports_pair_disallowed_metric() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("startup_pair_disallowed", None);
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--trust",
+            "--harness-profile",
+            "guided",
+            "--provider",
+            "faux",
+            "--worker-model",
+            "anthropic/claude-sonnet-5-5",
+            "--workflow",
+            "adaptive",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let registry = ModelRegistry::builtin_only();
+        let boot =
+            bootstrap_session(&args, CliMode::Text, None, env.cwd.clone(), &registry, false)
+                .await
+                .unwrap();
+        assert_eq!(boot.session.workflow_metrics(), (0, Some("pair_disallowed")));
     }
 }

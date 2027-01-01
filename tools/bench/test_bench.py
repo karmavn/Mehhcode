@@ -137,6 +137,8 @@ class RunnerTests(unittest.TestCase):
             lock = dict(name=name, config_digest='sha256:' + ('a' if name == 'default' else 'b') * 64)
             return [dict(self._trial(task_id=str(i), rounds=1, cost_usd=0.3, solved=bool(reward),
                                      behavior_argv=['--workflow', name]),
+                         image_digest='sha256:' + '0' * 64, manifest_digest='sha256:' + '1' * 64,
+                         no_mcp=False,
                          workflow_lock=lock, workflow=dict(lock, unpriced_calls=0, extra_calls=0, skip_reason=None),
                          effective_harness_profile='guided', wall_ms=30, timed_out=False,
                          reward=reward, verifier_ok=True) for i, reward in enumerate(rewards)]
@@ -148,8 +150,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((result['wins'], result['ties'], result['solve_rate_delta']), (1, 1, .5))
         for change in (dict(solved=None), dict(reward=None), dict(verifier_ok=False), dict(model='other'),
                        dict(tier='compact'), dict(incomplete_calls=1), dict(rounds=3),
-                       dict(effective_harness_profile='minimal'), dict(timed_out=True)):
+                       dict(effective_harness_profile='minimal'), dict(timed_out=True),
+                       dict(image_digest=''), dict(image_digest=None),
+                       dict(manifest_digest=''), dict(manifest_digest=None),
+                       dict(no_mcp=None), dict(no_mcp=0), dict(no_mcp=True),
+                       dict(build_variant='verify'), dict(bundle_mechanisms='verify')):
             self.assertRaises(ValueError, compare, ref, [dict(cand[0], **change), cand[1]])
+        for drop_key in ('image_digest', 'manifest_digest', 'no_mcp'):
+            dropped = {k: v for k, v in cand[0].items() if k != drop_key}
+            self.assertRaises(ValueError, compare, ref, [dropped, cand[1]])
         self.assertRaises(ValueError, compare, ref, cand[:1])
         self.assertRaises(ValueError, compare, ref, cand + cand[:1])
         cand[0]['workflow']['unpriced_calls'] = 1
@@ -161,6 +170,172 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(compare(ref, cand)['pricing_asymmetry'])
         cand[0]['workflow']['unpriced_calls'] = 0
         self.assertTrue(compare(ref, cand)['pricing_asymmetry'])
+
+    def test_workflow_skip_reasons_allowlist_and_rust_drift(self):
+        import re
+        import harbor_agent
+
+        lock = dict(name='adaptive', config_digest='sha256:' + 'b' * 64)
+        expected_non_null = {
+            'profile_or_trust',
+            'no_worker',
+            'no_eligible_review',
+            'pair_disallowed',
+            'unsafe_content',
+            'incomplete_diff',
+            'unattributed_change',
+            'undo_invalidated',
+            'missing_edit_evidence',
+        }
+        self.assertEqual(set(harbor_agent.ALLOWED_WORKFLOW_SKIP_REASONS), {None} | expected_non_null)
+        for reason in harbor_agent.ALLOWED_WORKFLOW_SKIP_REASONS:
+            wf = dict(lock, extra_calls=0, unpriced_calls=0, skip_reason=reason)
+            sidecar = dict(
+                schema_version=1,
+                incomplete_calls=0,
+                usage={'main': dict(input=1, cached=0, cache_write=0, output=1, cost_usd=0.0)},
+                workflow=wf,
+            )
+            harbor_agent.validate_workflow(wf)
+            harbor_agent.validate_sidecar(sidecar)
+
+        with self.assertRaises(ValueError) as bad_skip:
+            harbor_agent.validate_workflow(dict(lock, extra_calls=0, unpriced_calls=0, skip_reason='bogus_skip_reason'))
+        self.assertIn('skip_reason', str(bad_skip.exception))
+        self.assertIn('bogus_skip_reason', str(bad_skip.exception))
+
+        with self.assertRaises(ValueError) as bad_extra:
+            harbor_agent.validate_workflow(dict(lock, extra_calls=-1, unpriced_calls=0, skip_reason=None))
+        self.assertIn('extra_calls', str(bad_extra.exception))
+        self.assertIn('-1', str(bad_extra.exception))
+
+        with self.assertRaises(ValueError) as bad_key:
+            harbor_agent.validate_workflow(dict(lock, extra_calls=0, unpriced_calls=0, skip_reason=None, unexpected_field=1))
+        self.assertIn('unexpected_field', str(bad_key.exception))
+
+        # Drift check against literals emitted by Rust workflow modules.
+        root = BENCH_DIR.parent.parent
+        wf_src = (root / 'crates/mehh-coding-agent/src/workflow.rs').read_text(encoding='utf-8')
+        rev_src = (root / 'crates/mehh-coding-agent/src/workflow/review.rs').read_text(encoding='utf-8')
+        prompt_src = (root / 'crates/mehh-coding-agent/src/agent_session/prompt.rs').read_text(encoding='utf-8')
+        found = set()
+        for src in (wf_src, rev_src, prompt_src):
+            found.update(re.findall(r'skip_reason\s*=\s*Some\("([^"]+)"\)', src))
+            found.update(re.findall(r'mark_incomplete\("([^"]+)"\)', src))
+        wf_metrics_match = re.search(r'pub fn workflow_metrics.*?\n    \}', wf_src, re.DOTALL)
+        self.assertIsNotNone(wf_metrics_match)
+        found.update(re.findall(r'Some\("([^"]+)"\)', wf_metrics_match.group(0)))
+        def strip_rust_tests(src: str) -> str:
+            out = []
+            i = 0
+            n = len(src)
+            attr_re = re.compile(r'#\[(?:(?:tokio::)?test(?:\([^)]*\))?|cfg\(test\))\]')
+            while i < n:
+                m = attr_re.search(src, i)
+                if not m:
+                    out.append(src[i:])
+                    break
+                out.append(src[i:m.start()])
+                j = m.end()
+                depth = 0
+                entered = False
+                while j < n:
+                    ch = src[j]
+                    if ch == '/' and j + 1 < n and src[j + 1] == '/':
+                        nl = src.find('\n', j)
+                        j = n if nl == -1 else nl + 1
+                        continue
+                    if ch == '/' and j + 1 < n and src[j + 1] == '*':
+                        end = src.find('*/', j + 2)
+                        j = n if end == -1 else end + 2
+                        continue
+                    if ch == '"':
+                        j += 1
+                        while j < n:
+                            if src[j] == '\\':
+                                j += 2
+                                continue
+                            if src[j] == '"':
+                                j += 1
+                                break
+                            j += 1
+                        continue
+                    if ch == '{':
+                        depth += 1
+                        entered = True
+                    elif ch == '}' and entered:
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+                i = j
+            return ''.join(out)
+
+        rev_non_test = strip_rust_tests(rev_src)
+        found.update(re.findall(r'(?:ok_or|Err|map_err\(\|_\|)\("([^"]+)"\)', rev_non_test))
+        self.assertEqual(found, expected_non_null)
+        all_skip_match = re.search(
+            r'pub const ALL_SKIP_REASONS:\s*&\[&str\]\s*=\s*&\[(.*?)\];',
+            wf_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(all_skip_match)
+        self.assertEqual(
+            set(re.findall(r'"([^"]+)"', all_skip_match.group(1))),
+            expected_non_null,
+        )
+
+    def test_workflow_pairs_partition_harbor_suites_and_rollups(self):
+        from run import summarize_workflow_pairs as compare
+
+        def make_row(suite, task_id, name, reward, extra_calls, skip_reason):
+            lock = dict(name=name, config_digest='sha256:' + ('a' if name == 'default' else 'b') * 64)
+            return dict(
+                self._trial(suite=suite, task_id=task_id, rounds=1, cost_usd=0.25, solved=bool(reward),
+                            behavior_argv=['--workflow', name]),
+                image_digest='sha256:' + '0' * 64,
+                manifest_digest='sha256:' + '1' * 64,
+                no_mcp=False,
+                workflow_lock=lock,
+                workflow=dict(lock, unpriced_calls=0, extra_calls=extra_calls, skip_reason=skip_reason),
+                effective_harness_profile='guided',
+                wall_ms=20,
+                timed_out=False,
+                reward=reward,
+                verifier_ok=True,
+            )
+
+        ref = [
+            make_row('terminal_bench', 'tb-1', 'default', 0, 0, None),
+            make_row('terminal_bench', 'tb-2', 'default', 1, 0, None),
+            make_row('swe_bench_verified', 'sw-1', 'default', 0, 0, None),
+        ]
+        cand = [
+            make_row('terminal_bench', 'tb-1', 'adaptive', 1, 1, None),
+            make_row('terminal_bench', 'tb-2', 'adaptive', 1, 0, 'no_worker'),
+            make_row('swe_bench_verified', 'sw-1', 'adaptive', 0, 2, 'incomplete_diff'),
+        ]
+        result = compare(ref, cand)
+        self.assertEqual(result['pairs'], 3)
+        self.assertEqual((result['wins'], result['losses'], result['ties']), (1, 0, 2))
+        self.assertEqual(result['candidate']['total_extra_calls'], 3)
+        self.assertEqual(result['candidate']['trials_with_extra_calls'], 2)
+        self.assertEqual(result['candidate']['skip_reasons'], {'incomplete_diff': 1, 'no_worker': 1})
+        self.assertEqual(result['reference']['total_extra_calls'], 0)
+        self.assertEqual(result['reference']['trials_with_extra_calls'], 0)
+        self.assertEqual(result['reference']['skip_reasons'], {})
+        self.assertEqual(set(result['suites'].keys()), {'swe_bench_verified', 'terminal_bench'})
+        tb = result['suites']['terminal_bench']
+        self.assertEqual((tb['pairs'], tb['wins'], tb['ties'], tb['solve_rate_delta']), (2, 1, 1, 0.5))
+        self.assertEqual(tb['candidate']['total_extra_calls'], 1)
+        self.assertEqual(tb['candidate']['trials_with_extra_calls'], 1)
+        self.assertEqual(tb['candidate']['skip_reasons'], {'no_worker': 1})
+        sw = result['suites']['swe_bench_verified']
+        self.assertEqual((sw['pairs'], sw['wins'], sw['ties'], sw['solve_rate_delta']), (1, 0, 1, 0.0))
+        self.assertEqual(sw['candidate']['total_extra_calls'], 2)
+        self.assertEqual(sw['candidate']['trials_with_extra_calls'], 1)
+        self.assertEqual(sw['candidate']['skip_reasons'], {'incomplete_diff': 1})
 
     def test_pairing_rejects_drift(self):
         from run import gate, pair_trials
@@ -1031,6 +1206,71 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(zero_benefit["cache_warmer"]["net_benefit"], 0.0)
         with self.assertRaises(ValueError):
             profile_decision(["corrupted_row"], good_trace)
+
+    def test_workflow_error_and_sanitize_stderr_redact_secret_patterns(self):
+        import harbor_agent
+        import run
+
+        secrets = [
+            "ghp_1234567890abcdef1234",
+            "github_pat_11ABCDEFG_0123456789",
+            "xai-abcdefghijklmnop1234",
+            "fw_abcdefghijkl",
+            "csk-abcdefghijkl",
+            "pplx-abcdefghijkl",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPLE_extra",
+            "Bearer top_secret_bearer_token_99",
+            'Bearer "opaque_token_1234"',
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ]
+        # Direct _sanitize_stderr redacts every pattern without mangling ordinary error tokens.
+        for tok in secrets:
+            cleaned = harbor_agent._sanitize_stderr(f"ERR_CODE_42 failed near {tok} sha256:" + "a" * 64)
+            # For AKIAIOSFODNN7EXAMPLE_extra, ensure the key prefix itself is gone.
+            core = tok.removesuffix("_extra")
+            self.assertNotIn(core, cleaned)
+            self.assertIn("[REDACTED]", cleaned)
+            self.assertIn("ERR_CODE_42", cleaned)
+            self.assertIn("sha256:" + "a" * 64, cleaned)
+
+        for benign in ("task-12345678", "disk-partition", "bearer validation"):
+            self.assertEqual(harbor_agent._sanitize_stderr(benign), benign)
+
+        lock = dict(name="adaptive", config_digest="sha256:" + "b" * 64)
+        base_wf = dict(lock, unpriced_calls=0, extra_calls=1, skip_reason=None)
+        for tok in secrets:
+            core = tok.removesuffix("_extra")
+            for field in ("skip_reason", "extra_calls", "unpriced_calls"):
+                ev = run._sanitize_raw_evidence(
+                    {"schema_version": 1, "workflow": dict(base_wf, **{field: tok})}
+                )
+                self.assertNotIn("workflow", ev)
+                self.assertNotIn(core, ev["workflow_error"])
+            # Also cover unexpected key names carrying secret tokens.
+            ev_key = run._sanitize_raw_evidence(
+                {"schema_version": 1, "workflow": dict(base_wf, **{tok: 1})}
+            )
+            self.assertNotIn("workflow", ev_key)
+            self.assertNotIn(core, ev_key["workflow_error"])
+
+        # _safe_workflow_key rejects long, space/opaque, control, and ANSI keys.
+        long_key = "k" * 41
+        self.assertEqual(harbor_agent._safe_workflow_key(long_key), "<invalid_key len=41>")
+        self.assertEqual(harbor_agent._safe_workflow_key("bad key"), "<invalid_key len=7>")
+        self.assertEqual(harbor_agent._safe_workflow_key("bad\x00key"), "<invalid_key len=7>")
+        ansi_key = "\x1b[31msecret\x1b[0m"
+        self.assertEqual(harbor_agent._safe_workflow_key(ansi_key), f"<invalid_key len={len(ansi_key)}>")
+        # _safe_workflow_value blocks non-prefix digit-bearing opaque strings under allow_enum=True.
+        self.assertEqual(
+            harbor_agent._safe_workflow_value("a1b2c3d4e5f6g7h8", allow_enum=True),
+            "type=str",
+        )
+        # _check_workflow must not interpolate raw argv in ValueError.
+        with self.assertRaises(ValueError) as bad_argv:
+            run._check_workflow({"argv": "sk-supersecret123456"})
+        self.assertNotIn("sk-supersecret123456", str(bad_argv.exception))
+        self.assertIn("expected sequence of str, got str", str(bad_argv.exception))
 
 
 if __name__ == "__main__":

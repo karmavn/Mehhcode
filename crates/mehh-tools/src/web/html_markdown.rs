@@ -139,6 +139,9 @@ pub fn strip_markdown_to_text(md: &str) -> String {
         let bytes = s.as_bytes();
         let mut i = start;
         let mut no_more_backtick = false;
+        let mut multi_backtick_last_pos: Option<std::collections::HashMap<usize, usize>> = None;
+        let mut no_more_double_star = false;
+        let mut no_more_double_tilde = false;
         let mut no_more_double_under = false;
         let mut no_more_single_star = false;
         let mut no_more_single_under = false;
@@ -146,7 +149,28 @@ pub fn strip_markdown_to_text(md: &str) -> String {
             // Inline code span: match exact backtick run length, emit unpaired ticks verbatim.
             if bytes[i] == b'`' {
                 let tick_len = bytes[i..end].iter().take_while(|&&b| b == b'`').count();
-                if !no_more_backtick {
+                let should_search = if tick_len == 1 {
+                    !no_more_backtick
+                } else {
+                    let map = multi_backtick_last_pos.get_or_insert_with(|| {
+                        let mut last_pos = std::collections::HashMap::new();
+                        let mut k = i;
+                        while k < end {
+                            if bytes[k] == b'`' {
+                                let run = bytes[k..end].iter().take_while(|&&b| b == b'`').count();
+                                if run >= 2 {
+                                    last_pos.insert(run, k);
+                                }
+                                k += run;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        last_pos
+                    });
+                    map.get(&tick_len).is_some_and(|&last| last > i)
+                };
+                if should_search {
                     let mut j = i + tick_len;
                     let mut found = None;
                     while j + tick_len <= end {
@@ -204,10 +228,22 @@ pub fn strip_markdown_to_text(md: &str) -> String {
                     || (bytes[i] == b'~' && bytes[i + 1] == b'~'))
             {
                 let marker = bytes[i];
-                if let Some(close) = find_matching_pair(bytes, i, end, marker, 2, false) {
-                    strip_inline_range(s, i + 2, close, link_spans, depth + 1, out);
-                    i = close + 2;
-                    continue;
+                let already_exhausted = if marker == b'*' {
+                    no_more_double_star
+                } else {
+                    no_more_double_tilde
+                };
+                if !already_exhausted {
+                    if let Some(close) = find_matching_pair(bytes, i, end, marker, 2, false) {
+                        strip_inline_range(s, i + 2, close, link_spans, depth + 1, out);
+                        i = close + 2;
+                        continue;
+                    }
+                    if marker == b'*' {
+                        no_more_double_star = true;
+                    } else {
+                        no_more_double_tilde = true;
+                    }
                 }
                 out.push(marker as char);
                 out.push(marker as char);
@@ -1873,14 +1909,33 @@ mod tests {
         assert_eq!(bracketed, "[NOTE] see docs and logo");
 
         // Adversarial unmatched delimiters must complete in linear time without stalling.
+        let mut distinct_ticks = String::new();
+        for len in 2..=200 {
+            distinct_ticks.push_str(&"`".repeat(len));
+            distinct_ticks.push(' ');
+        }
         let adversarial = format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}{}",
             "[".repeat(20_000),
             " _( ".repeat(10_000),
             "*a ".repeat(10_000),
+            "**a ~~a ".repeat(10_000),
+            distinct_ticks,
             "[ok](https://example.com)"
         );
         let stripped_adv = strip_markdown_to_text(&adversarial);
         assert!(stripped_adv.ends_with("ok"), "got len {}", stripped_adv.len());
+
+        // Exact outputs for overlapping/nested multi-backtick spans (wrapped to avoid line-fence and trim masking).
+        assert_eq!(strip_markdown_to_text("a `` `` `` b"), "a   `` b");
+        assert_eq!(strip_markdown_to_text("a `` ` `` b"), "a  `  b");
+        assert_eq!(strip_markdown_to_text("a `` ``` `` b"), "a  ```  b");
+        assert_eq!(strip_markdown_to_text("a ``` `` x ``` `` b"), "a  `` x  `` b");
+
+        // Whitespace-preceded closers must not close ** or ~~ spans prematurely.
+        assert_eq!(strip_markdown_to_text("**a ** b**"), "a ** b");
+        assert_eq!(strip_markdown_to_text("**a **"), "**a **");
+        assert_eq!(strip_markdown_to_text("~~a ~~ b~~"), "a ~~ b");
+        assert_eq!(strip_markdown_to_text("~~a ~~"), "~~a ~~");
     }
 }

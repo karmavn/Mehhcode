@@ -427,16 +427,17 @@ pub async fn atomic_case_rename_with_bytes(
 
     temp_guard.disarm();
     hop_guard.mark_committed();
-    let rm_res = remove_file_clearing_readonly_checked(&hop_path).await;
-    hop_guard.mark_inactive();
-    match rm_res {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "Case-only rename committed but failed to remove hop file {}: {e}",
-            hop_path.display()
-        )),
+    match remove_file_clearing_readonly_checked(&hop_path).await {
+        Ok(()) => hop_guard.mark_inactive(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => hop_guard.mark_inactive(),
+        Err(_) => {
+            // Post-commit hop cleanup is best-effort: keep `hop_guard` Committed so Drop
+            // attempts one final sync removal, and still return Ok(()) so callers record
+            // RollbackStep::CaseRenameBack instead of rolling back earlier steps while
+            // leaving this committed rename on disk.
+        }
     }
+    Ok(())
 }
 
 pub(crate) enum RollbackStep {

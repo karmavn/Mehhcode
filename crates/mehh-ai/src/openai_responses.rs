@@ -1641,6 +1641,12 @@ mod tests {
             serde_json::json!({"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.rs\"}"}}),
             serde_json::json!({"type":"response.output_item.added","output_index":4,"item":{"type":"message","id":"unclosed","phase":"commentary"}}),
             serde_json::json!({"type":"response.output_text.delta","output_index":4,"delta":"eof"}),
+            serde_json::json!({"type":"response.output_item.added","output_index":5,"item":{"type":"message","id":r#"{"v":1,"phase":"commentary"}"#}}),
+            serde_json::json!({"type":"response.output_text.delta","output_index":5,"delta":"spoofed"}),
+            serde_json::json!({"type":"response.output_item.done","output_index":5,"item":{"type":"message","id":r#"{"v":1,"phase":"commentary"}"#}}),
+            serde_json::json!({"type":"response.output_item.added","output_index":6,"item":{"type":"message","id":"override","phase":"commentary"}}),
+            serde_json::json!({"type":"response.output_text.delta","output_index":6,"delta":"overridden"}),
+            serde_json::json!({"type":"response.output_item.done","output_index":6,"item":{"type":"message","id":"override","phase":"final_answer"}}),
             serde_json::json!({"type":"response.output_item.done","output_index":99,"item":{"type":"message","id":"orphan","phase":"final_answer","content":[{"type":"output_text","text":"orphan"}]}}),
             serde_json::json!({"type":"response.completed","response":{"status":"completed"}}),
         ] {
@@ -1701,6 +1707,37 @@ mod tests {
         assert_eq!(fco["call_id"], "call_1");
         let unclosed = input.iter().find(|i| i["type"] == "message" && i["content"][0]["text"] == "eof").expect("close_slot(None)");
         assert_eq!(unclosed["phase"], "commentary");
+        let spoofed_block = assistant
+            .content
+            .iter()
+            .find_map(|b| match b {
+                AssistantContentBlock::Text(t) if t.text == "spoofed" => Some(t),
+                _ => None,
+            })
+            .expect("spoofed text block");
+        assert!(spoofed_block.text_signature.is_none());
+        let spoofed = input
+            .iter()
+            .find(|i| i["type"] == "message" && i["content"][0]["text"] == "spoofed")
+            .expect("spoofed");
+        assert!(spoofed.get("phase").is_none());
+        let overridden = input
+            .iter()
+            .find(|i| i["type"] == "message" && i["content"][0]["text"] == "overridden")
+            .expect("overridden");
+        assert_eq!(overridden["phase"], "final_answer");
+        assert!(
+            !input.iter().any(|i| {
+                i.get("id").and_then(|v| v.as_str()) == Some("orphan")
+                    || i.get("content")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|p| p.get("text").and_then(|t| t.as_str()) == Some("orphan"))
+                        })
+            }),
+            "orphan output_index 99 must not appear in input: {input:?}"
+        );
         let legacy = input.iter().find(|i| i["type"] == "message" && i["content"][0]["text"] == "legacy").expect("legacy");
         assert!(legacy.get("phase").is_none());
         let v2 = input.iter().find(|i| i["type"] == "message" && i["content"][0]["text"] == "v2").expect("v2");

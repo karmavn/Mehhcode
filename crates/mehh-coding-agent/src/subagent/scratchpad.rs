@@ -41,7 +41,7 @@ impl AgentTool for NoteWriteTool {
         json!({
             "type": "object",
             "properties": {
-                "key": { "type": "string", "description": "Note identifier." },
+                "key": { "type": "string", "maxLength": SCRATCHPAD_MAX_KEY_CHARS, "description": "Note identifier." },
                 "value": { "type": "string", "description": "Short finding to share (truncated to 4096 chars)." }
             },
             "required": ["key", "value"]
@@ -89,7 +89,7 @@ impl AgentTool for NoteReadTool {
         json!({
             "type": "object",
             "properties": {
-                "key": { "type": "string", "description": "Note identifier." }
+                "key": { "type": "string", "maxLength": SCRATCHPAD_MAX_KEY_CHARS, "description": "Note identifier." }
             },
             "required": ["key"]
         })

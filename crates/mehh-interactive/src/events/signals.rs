@@ -538,6 +538,7 @@ pub(crate) struct ReadyForTurnPayload {
 }
 
 pub(crate) struct OverflowCompactedPayload {
+    pub(crate) stamp: crate::jobs::TurnStamp,
     pub(crate) original_messages: Vec<Message>,
     pub(crate) prep: Option<(String, u64)>,
     pub(crate) result: Result<String, String>,
@@ -1086,6 +1087,7 @@ pub(crate) async fn handle_agent_signal_async(
         }
         AgentSignal::OverflowCompacted(payload) => {
             let OverflowCompactedPayload {
+                stamp,
                 original_messages,
                 prep,
                 result,
@@ -1094,6 +1096,9 @@ pub(crate) async fn handle_agent_signal_async(
                 refreshed_api_key,
                 revoked_providers,
             } = *payload;
+            if stamp != state.jobs.stamp {
+                return SignalOutcome::Continuing;
+            }
             for prov in revoked_providers {
                 apply_refreshed_session_key(session, Some((prov, None)));
             }

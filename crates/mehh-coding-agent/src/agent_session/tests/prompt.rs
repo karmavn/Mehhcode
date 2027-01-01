@@ -497,6 +497,134 @@ async fn workflow_code_reload_updates_lead_worker() {
     assert_eq!(mehh_ai::lock_recover(&session.lead_worker).lead_turns, 7);
 }
 
+#[tokio::test]
+async fn workflow_code_reload_updates_lead_turns_and_sticky_without_leaking_project_worker() {
+    let dir = crate::TempTestDir::new("workflow_code_reload_sticky");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().into(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            lead_turns: Some(3),
+            sticky_lead_worker: Some(true),
+            ..Default::default()
+        },
+        true,
+    );
+    session.configure_named_workflow(
+        "code",
+        crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Code,
+            ..Default::default()
+        },
+    );
+    let agent_dir = dir.path().join(".mehh");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"leadTurns":7,"stickyLeadWorker":false}"#,
+    )
+    .unwrap();
+    let persist_epoch = session.inspection_manager.persist_epoch();
+    let mut prepared = AgentSession::load_reload_inputs(&session.reload_inputs()).unwrap();
+    let mut project_worker = faux_model();
+    project_worker.id = "leaked-project-worker".into();
+    prepared.worker_target = Some((project_worker, Arc::new(FauxProvider::new()), None));
+    session.apply_prepared_reload(prepared, persist_epoch);
+    let lw = mehh_ai::lock_recover(&session.lead_worker);
+    assert_eq!(lw.lead_turns, 7);
+    assert!(!lw.sticky);
+    assert!(
+        lw.worker_model.is_none(),
+        "named code workflow reload must not leak project workerModel"
+    );
+}
+
+#[test]
+fn set_model_restores_configured_review_targets_on_round_trip() {
+    let dir = crate::TempTestDir::new("set_model_review_targets_round_trip");
+    let lead_a = faux_model();
+    let mut lead_b = faux_model();
+    lead_b.provider = "other-lead".into();
+    lead_b.id = "lead-b".into();
+    let mut worker = faux_model();
+    worker.provider = "faux".into();
+    worker.id = "worker-w".into();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().into(),
+        lead_a.clone(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            harness_profile: Some(crate::HarnessProfile::Guided),
+            ..Default::default()
+        },
+        true,
+    );
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker.clone());
+        lw.worker_provider = Some(Arc::new(FauxProvider::new()));
+    }
+    session.configure_named_workflow(
+        "adaptive",
+        crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Adaptive,
+            allowed_provider_pairs: vec!["faux>faux".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        session.review_targets,
+        Some((lead_a.clone(), worker.clone()))
+    );
+
+    session.set_model(lead_b.clone(), Arc::new(FauxProvider::new()));
+    assert!(session.review_targets.is_none());
+
+    session.set_model(lead_a.clone(), Arc::new(FauxProvider::new()));
+    assert_eq!(
+        session.review_targets,
+        Some((lead_a.clone(), worker.clone()))
+    );
+
+    // If narrow_workflow_on_reload disallows the pair, switching back must not resurrect it.
+    let mut cross_worker = worker.clone();
+    cross_worker.provider = "other-worker".into();
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(cross_worker.clone());
+        lw.worker_provider = Some(Arc::new(FauxProvider::new()));
+    }
+    session.configure_named_workflow(
+        "custom-narrow",
+        crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Adaptive,
+            allowed_provider_pairs: vec!["faux>other-worker".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        session.review_targets,
+        Some((lead_a.clone(), cross_worker))
+    );
+    session.settings.workflows = Some(std::collections::BTreeMap::from([(
+        "custom-narrow".to_string(),
+        crate::workflow::WorkflowConfig {
+            base: crate::workflow::Workflow::Adaptive,
+            allowed_provider_pairs: Vec::new(),
+            ..Default::default()
+        },
+    )]));
+    session.narrow_workflow_on_reload();
+    assert!(session.review_targets.is_none());
+    session.set_model(lead_b, Arc::new(FauxProvider::new()));
+    session.set_model(lead_a, Arc::new(FauxProvider::new()));
+    assert!(session.review_targets.is_none());
+}
+
 #[test]
 fn test_prepare_prompt_content_inherits_aborted_prep_cancellation() {
     let temp_dir =

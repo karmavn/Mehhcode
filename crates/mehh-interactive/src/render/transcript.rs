@@ -30,16 +30,94 @@ fn push_entry_segments(
     count
 }
 
-fn emphasize_change(line: &str, other: &str, theme: &Theme) -> String {
-    let (a, b) = (&line[1..], &other[1..]);
-    let start: usize = a.chars().zip(b.chars()).take_while(|(x,y)| x==y).map(|(c,_)| c.len_utf8()).sum();
-    let same: usize = a[start..].chars().rev().zip(b[start..].chars().rev())
-        .take_while(|(x,y)| x==y).map(|(c,_)| c.len_utf8()).sum();
-    let end = a.len() - same;
-    format!("{}{}{}{}{}", &line[..1+start], theme.bold_open(), &a[start..end], theme.bold_close(), &a[end..])
+fn grapheme_bounds(s: &str) -> Vec<usize> {
+    let mut tmp = s.to_string();
+    let mut bounds = Vec::with_capacity(s.len().min(256) + 1);
+    bounds.push(tmp.len());
+    while mehh_tui::pop_last_grapheme(&mut tmp) {
+        bounds.push(tmp.len());
+    }
+    bounds.reverse();
+    bounds
 }
 
-fn render_tool_call_diff_lines(
+pub(crate) fn emphasize_change(
+    line: &str,
+    other: &str,
+    theme: &Theme,
+    hi_bg: &str,
+    line_bg: &str,
+) -> String {
+    let (a, b) = (&line[1..], &other[1..]);
+    let (start, end) = if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let start = ab.iter().zip(bb.iter()).take_while(|(x, y)| x == y).count();
+        let same = ab[start..]
+            .iter()
+            .rev()
+            .zip(bb[start..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        (start, ab.len() - same)
+    } else if a.len() <= 8192 && b.len() <= 8192 {
+        let ab = grapheme_bounds(a);
+        let bb = grapheme_bounds(b);
+        let ag = ab.len() - 1;
+        let bg = bb.len() - 1;
+        let mut prefix = 0usize;
+        while prefix < ag
+            && prefix < bg
+            && a[ab[prefix]..ab[prefix + 1]] == b[bb[prefix]..bb[prefix + 1]]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < ag - prefix
+            && suffix < bg - prefix
+            && a[ab[ag - 1 - suffix]..ab[ag - suffix]]
+                == b[bb[bg - 1 - suffix]..bb[bg - suffix]]
+        {
+            suffix += 1;
+        }
+        (ab[prefix], ab[ag - suffix])
+    } else {
+        return line.to_string();
+    };
+    if start == end {
+        return line.to_string();
+    }
+    // Never emit `\x1b[0m` here: restore row `line_bg` (or `\x1b[49m` when the row has no tint)
+    // so the foreground survives and custom `hi_bg` never bleeds to the end of the line.
+    if hi_bg.is_empty() {
+        format!(
+            "{}{}{}{}{}",
+            &line[..1 + start],
+            theme.bold_open(),
+            &a[start..end],
+            theme.bold_close(),
+            &a[end..]
+        )
+    } else {
+        let restore_bg = if line_bg.is_empty() {
+            "\x1b[49m"
+        } else {
+            line_bg
+        };
+        format!(
+            "{}{}{}{}{}{}{}",
+            &line[..1 + start],
+            hi_bg,
+            theme.bold_open(),
+            &a[start..end],
+            theme.bold_close(),
+            restore_bg,
+            &a[end..]
+        )
+    }
+}
+
+pub(crate) fn render_tool_call_diff_lines(
     diff_str: &str,
     transcript_width: usize,
     theme: &Theme,
@@ -47,59 +125,169 @@ fn render_tool_call_diff_lines(
     expanded: bool,
 ) {
     let clean_diff = mehh_tui::sanitize_terminal_text_cow(diff_str, true);
-    let (visible, hidden) = if expanded { (clean_diff.lines().collect(), 0) } else { diff_visible_lines(&clean_diff) };
+    let (visible, hidden) = if expanded {
+        (clean_diff.lines().collect(), 0)
+    } else {
+        diff_visible_lines(&clean_diff)
+    };
     let (added, removed) = diff_counts(&clean_diff);
-    item_lines.extend(wrap_text_with_ansi(&format!("    {}  {}", theme.fg(&theme.tool_success, &format!("+{added}")),
-        theme.fg(&theme.tool_error, &format!("−{removed}"))), transcript_width));
-    let mut hunk = None;
+    item_lines.extend(wrap_text_with_ansi(
+        &format!(
+            "    {}  {}  {}",
+            theme.fg(&theme.dim, "⎿"),
+            theme.fg(&theme.tool_success, &format!("+{added}")),
+            theme.fg(&theme.tool_error, &format!("−{removed}"))
+        ),
+        transcript_width,
+    ));
+    let mut max_line_no = 0usize;
+    for &line in &visible {
+        if let Some((old_start, old_count, new_start, new_count)) = parse_diff_hunk_header(line) {
+            max_line_no = max_line_no
+                .max(old_start.saturating_add(old_count.saturating_sub(1)))
+                .max(new_start.saturating_add(new_count.saturating_sub(1)));
+        }
+    }
+    let num_w = if max_line_no == 0 {
+        3
+    } else {
+        (max_line_no.ilog10() as usize + 1).max(3)
+    };
+    let mut hunk: Option<(usize, usize, usize, usize)> = None;
+    let mut prev_hunk_del: Option<&str> = None;
     let diff_inner_w = transcript_width.saturating_sub(4).max(1);
     for (i, &line) in visible.iter().enumerate() {
-        if line.starts_with("@@") {
-            let mut parts = line.split_whitespace().skip(1);
-            let mut number = || parts.next()?.get(1..)?.split(',').next()?.parse::<usize>().ok();
-            hunk = number().zip(number());
+        if line.starts_with("diff --git ") {
+            hunk = None;
+        } else if line.starts_with("@@") {
+            hunk = parse_diff_hunk_header(line);
         }
+        let in_active_hunk =
+            matches!(hunk, Some((_, old_rem, _, new_rem)) if old_rem > 0 || new_rem > 0);
+        if !in_active_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+            hunk = None;
+        }
+        let is_add = if in_active_hunk {
+            line.starts_with('+')
+        } else {
+            line.starts_with('+') && !line.starts_with("+++ ")
+        };
+        let is_del = if in_active_hunk {
+            line.starts_with('-')
+        } else {
+            line.starts_with('-') && !line.starts_with("--- ")
+        };
+        let is_ctx = line.starts_with(' ');
         let mut gutter = String::new();
-        if let Some((old, new)) = &mut hunk {
-            let minus = line.starts_with('-');
-            if minus || line.starts_with(['+', ' ']) {
-                if transcript_width >= 45 {
-                    gutter = format!("{:>4}  ", if minus { *old } else { *new });
+        let mut next_can_be_hunk_add = false;
+        if let Some((old, old_rem, new, new_rem)) = &mut hunk {
+            if in_active_hunk && (is_add || is_del || is_ctx) {
+                if transcript_width >= 60 {
+                    gutter = if is_del {
+                        format!("{:>num_w$} {:num_w$} │ ", *old, "")
+                    } else if is_add {
+                        format!("{:num_w$} {:>num_w$} │ ", "", *new)
+                    } else {
+                        format!("{:>num_w$} {:>num_w$} │ ", *old, *new)
+                    };
+                } else if transcript_width >= 45 {
+                    gutter = format!(
+                        "{:>w$}  ",
+                        if is_del { *old } else { *new },
+                        w = num_w.max(4)
+                    );
                 }
-                if !minus { *new = new.saturating_add(1); }
-                if !line.starts_with('+') { *old = old.saturating_add(1); }
+                if !is_del {
+                    *new = new.saturating_add(1);
+                    *new_rem = new_rem.saturating_sub(1);
+                }
+                if !is_add {
+                    *old = old.saturating_add(1);
+                    *old_rem = old_rem.saturating_sub(1);
+                }
+                next_can_be_hunk_add = *new_rem > 0;
             }
         }
-        let pair = if line.starts_with('-') { visible.get(i+1).filter(|s| s.starts_with('+')) }
-            else if line.starts_with('+') { i.checked_sub(1).and_then(|n| visible.get(n)).filter(|s| s.starts_with('-')) }
-            else { None };
+        let (color, bg, hi_bg): (&str, &str, &str) = if is_add {
+            (
+                theme.tool_success.as_str(),
+                theme.diff_add_bg.as_str(),
+                theme.diff_add_hi_bg.as_str(),
+            )
+        } else if is_del {
+            (
+                theme.tool_error.as_str(),
+                theme.diff_del_bg.as_str(),
+                theme.diff_del_hi_bg.as_str(),
+            )
+        } else if line.starts_with("@@") {
+            (theme.accent.as_str(), "", "")
+        } else {
+            (theme.dim.as_str(), "", "")
+        };
+        let pair = if is_del && next_can_be_hunk_add {
+            visible.get(i + 1).copied().filter(|s| s.starts_with('+'))
+        } else if is_add && in_active_hunk {
+            prev_hunk_del
+        } else {
+            None
+        };
+        prev_hunk_del = if in_active_hunk && is_del {
+            Some(line)
+        } else {
+            None
+        };
         let body = match pair {
-            Some(other) if hunk.is_some() => emphasize_change(line, other, theme),
-            _ => line.to_owned(),
+            Some(other) => emphasize_change(line, other, theme, hi_bg, bg),
+            None => line.to_owned(),
         };
         let line_expanded = expand_tabs_cow(&body);
-        let (color, bg): (&str, &str) =
-            if line_expanded.starts_with('+') && !line_expanded.starts_with("+++") {
-                (theme.tool_success.as_str(), theme.diff_add_bg.as_str())
-            } else if line_expanded.starts_with('-') && !line_expanded.starts_with("---") {
-                (theme.tool_error.as_str(), theme.diff_del_bg.as_str())
-            } else if line_expanded.starts_with("@@") {
-                (theme.accent.as_str(), "")
+        let gutter_w = if gutter.is_empty() {
+            0
+        } else {
+            mehh_tui::visible_width(&gutter)
+        };
+        let indent_w = if gutter_w > 0 && diff_inner_w > gutter_w + 8 {
+            gutter_w
+        } else {
+            0
+        };
+        let wrapped_lines = if indent_w > 0 {
+            wrap_text_with_ansi(&format!("{color}{bg}{line_expanded}"), diff_inner_w - indent_w)
+        } else {
+            wrap_text_with_ansi(&format!("{color}{bg}{gutter}{line_expanded}"), diff_inner_w)
+        };
+        let cont_pad = if indent_w > 0 {
+            " ".repeat(indent_w)
+        } else {
+            String::new()
+        };
+        for (wi, wrapped) in wrapped_lines.into_iter().enumerate() {
+            let prefix = if indent_w == 0 {
+                ""
+            } else if wi == 0 {
+                gutter.as_str()
             } else {
-                (theme.dim.as_str(), "")
+                cont_pad.as_str()
             };
-        let colorized = format!("{color}{bg}{gutter}{line_expanded}");
-        for wrapped in wrap_text_with_ansi(&colorized, diff_inner_w) {
             if bg.is_empty() {
-                item_lines.push(format!("    {wrapped}{}", theme.reset()));
+                if prefix.is_empty() {
+                    item_lines.push(format!("    {wrapped}{}", theme.reset()));
+                } else {
+                    item_lines.push(format!("    {color}{prefix}{wrapped}{}", theme.reset()));
+                }
             } else {
-                let body_w = mehh_tui::visible_width(&wrapped);
+                let body_w = mehh_tui::visible_width(prefix) + mehh_tui::visible_width(&wrapped);
                 let pad = transcript_width.saturating_sub(4 + body_w);
                 let mut row = String::with_capacity(
-                    4 + bg.len() * 2 + wrapped.len() + pad + 8,
+                    4 + bg.len() * 2 + color.len() + prefix.len() + wrapped.len() + pad + 8,
                 );
                 row.push_str(bg);
                 row.push_str("    ");
+                if !prefix.is_empty() {
+                    row.push_str(color);
+                    row.push_str(prefix);
+                }
                 row.push_str(&wrapped);
                 if pad > 0 {
                     row.push_str(bg);
@@ -395,11 +583,12 @@ pub(super) fn render_transcript_segments(
                 let fold = !state.tools_expanded && !is_error && status == "completed" && output_preview.len() > 2;
                 if fold {
                     item_lines.extend(wrap_text_with_ansi(&theme.fg(&theme.dim,
-                        &format!("     ▸ {} lines · Alt+O to expand", output_preview.len())), transcript_width));
+                        &format!("    ⎿  ▸ {} lines · Alt+O to expand", output_preview.len())), transcript_width));
                 }
-                for line in output_preview.iter().filter(|_| !fold) {
+                for (pi, line) in output_preview.iter().filter(|_| !fold).enumerate() {
                     let clean_line = mehh_tui::sanitize_terminal_text_cow(line, false);
-                    let preview_line = format!("    {}", theme.fg(&theme.dim, &clean_line));
+                    let lead = if pi == 0 { "    ⎿  " } else { "       " };
+                    let preview_line = format!("{}{}", theme.fg(&theme.dim, lead), theme.fg(&theme.dim, &clean_line));
                     item_lines.extend(wrap_text_with_ansi(&preview_line, transcript_width));
                 }
 

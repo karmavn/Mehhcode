@@ -695,17 +695,25 @@ pub(crate) async fn observe_after_tool_call(
     trusted: bool,
     cancel: &CancellationToken,
 ) -> ObserveOutcome {
-    if incomplete_shell(ctx) {
+    let is_shell = is_shell_tool(&ctx.tool_call.name);
+    let is_background = is_shell
+        && ctx
+            .result
+            .details
+            .as_ref()
+            .is_some_and(|d| d["shellState"].as_str() == Some("background"));
+    if is_background {
         return ObserveOutcome::default();
     }
-    let is_shell = is_shell_tool(&ctx.tool_call.name);
+    let is_incomplete = incomplete_shell(ctx);
     let is_direct_edit = !ctx.is_error
         && ctx.result.is_error != Some(true)
         && matches!(
             ctx.tool_call.name.as_str(),
             "write" | "edit" | "apply_patch" | "undo_edit"
         );
-    let is_direct_ver = is_shell
+    let is_direct_ver = !is_incomplete
+        && is_shell
         && ctx
             .args
             .get("command")
@@ -1472,5 +1480,122 @@ mod tests {
             mehh_ai::lock_recover(&state).has_git_baseline(),
             "cancelled refresh_after_direct_edit must preserve existing git_baseline"
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_shell_checks_git_delta_without_marking_pass_or_fail() {
+        let dir = crate::TempTestDir::new("ver_state_interrupted_delta");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status();
+        if !init.is_ok_and(|s| s.success()) {
+            return;
+        }
+        std::fs::write(dir.path().join("tracked.rs"), "fn main() {}\n").unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["add", "tracked.rs"])
+            .current_dir(dir.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"])
+            .current_dir(dir.path())
+            .status();
+
+        let make_shell_ctx = |cmd: &str, details: serde_json::Value, is_error: bool| {
+            let args_map = serde_json::json!({ "command": cmd })
+                .as_object()
+                .unwrap()
+                .clone();
+            AfterToolCallContext {
+                assistant_message: mehh_ai::faux_assistant_message(""),
+                tool_call: mehh_ai::ToolCall {
+                    id: "sh".into(),
+                    name: "bash".into(),
+                    arguments: args_map.clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                },
+                args: args_map,
+                result: mehh_agent::types::AgentToolResult {
+                    content: vec![],
+                    details: Some(details),
+                    structured_content: None,
+                    is_error: Some(is_error),
+                    usage: None,
+                    terminate: None,
+                },
+                is_error,
+                duration_ms: Some(1),
+                context: mehh_agent::AgentContext {
+                    messages: Arc::new(vec![]),
+                    tools: None,
+                },
+            }
+        };
+
+        let cancel = CancellationToken::new();
+        let baseline = snapshot_dirty_code_files(dir.path(), true, &cancel)
+            .await
+            .expect("git repo snapshot");
+
+        // 1. Background shell still returns early even when a tracked file changed.
+        let mut bg_state = VerificationState::default();
+        bg_state.test_outcome = Some(TestRunOutcome::Passed);
+        bg_state.set_git_baseline(Some(baseline.clone()));
+        let bg_mutex = std::sync::Mutex::new(bg_state);
+        std::fs::write(dir.path().join("tracked.rs"), "fn main() { let x = 1; }\n").unwrap();
+        let bg_obs = observe_after_tool_call(
+            &bg_mutex,
+            &make_shell_ctx("cargo test", serde_json::json!({"shellState": "background"}), false),
+            dir.path(),
+            true,
+            &cancel,
+        )
+        .await;
+        assert!(!bg_obs.unattributed_change);
+        assert_eq!(mehh_ai::lock_recover(&bg_mutex).test_outcome, Some(TestRunOutcome::Passed));
+
+        // 2. Interrupted shell with no file change ignores Passed/Failed outcomes.
+        let snap_after_edit = snapshot_dirty_code_files(dir.path(), true, &cancel)
+            .await
+            .expect("git repo snapshot");
+        let mut no_delta = VerificationState::default();
+        no_delta.test_outcome = Some(TestRunOutcome::Passed);
+        no_delta.set_git_baseline(Some(snap_after_edit));
+        let no_delta_mutex = std::sync::Mutex::new(no_delta);
+        let no_delta_obs = observe_after_tool_call(
+            &no_delta_mutex,
+            &make_shell_ctx("cargo test", serde_json::json!({"shellState": "interrupted"}), true),
+            dir.path(),
+            true,
+            &cancel,
+        )
+        .await;
+        assert!(!no_delta_obs.unattributed_change);
+        assert_eq!(mehh_ai::lock_recover(&no_delta_mutex).test_outcome, Some(TestRunOutcome::Passed));
+
+        // 3. Interrupted and cancelled=true shells detect tracked file mutations after a prior pass.
+        for details in [
+            serde_json::json!({"shellState": "interrupted"}),
+            serde_json::json!({"cancelled": true}),
+        ] {
+            let mut st = VerificationState::default();
+            st.test_outcome = Some(TestRunOutcome::Passed);
+            st.set_git_baseline(Some(baseline.clone()));
+            let mutex = std::sync::Mutex::new(st);
+            let obs = observe_after_tool_call(
+                &mutex,
+                &make_shell_ctx("cargo test", details, false),
+                dir.path(),
+                true,
+                &cancel,
+            )
+            .await;
+            assert!(obs.unattributed_change);
+            let guard = mehh_ai::lock_recover(&mutex);
+            assert_eq!(guard.check_status(), CheckStatus::NeedsRetest);
+            assert!(guard.test_outcome.is_none());
+        }
     }
 }

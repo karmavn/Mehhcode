@@ -68,6 +68,45 @@ fn mehhcat_unicode_click_regions_and_narrow_footer() {
             assert_eq!(region.col_start, mehh_tui::visible_width(before));
             assert_eq!(region.col_end - region.col_start, needle.len());
         }
+        if width >= 52 {
+            let model_region = regions
+                .iter()
+                .find(|r| r.action == ClickAction::OpenModelPicker)
+                .unwrap_or_else(|| panic!("missing OpenModelPicker region at width {width}"));
+            let line = mehh_tui::strip_ansi(&frame[model_region.row]);
+            assert!(
+                model_region.col_start < model_region.col_end && model_region.col_end <= width,
+                "invalid model region {model_region:?} at width {width}: {line}"
+            );
+            let before = mehh_tui::slice_by_column(&line, 0, model_region.col_start);
+            assert!(before.ends_with("    "), "width={width} before={before:?} line={line:?}");
+            let clicked = mehh_tui::slice_by_column(&line, model_region.col_start, model_region.col_end);
+            assert!(clicked.starts_with("mèo"), "width={width} clicked={clicked:?} line={line:?}");
+            let after_end = mehh_tui::slice_by_column(
+                &line,
+                model_region.col_end,
+                mehh_tui::visible_width(&line),
+            );
+            assert!(after_end.starts_with("..."), "width={width} after_end={after_end:?} line={line:?}");
+        }
+    }
+}
+
+#[test]
+fn mehhcat_welcome_exact_52x17_breakpoint() {
+    let session = make_test_session();
+    let state = make_test_state();
+    let editor = Editor::new();
+    for ((width, height), expect_welcome) in [((52, 17), true), ((51, 17), false), ((52, 16), false)] {
+        let frame = render_interactive_frame(&state, &editor, &session, width, height);
+        assert_eq!(frame.len(), height);
+        assert!(frame.iter().all(|row| mehh_tui::visible_width(row) <= width));
+        let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+        assert_eq!(
+            plain.contains("▄▄         ▄▄"),
+            expect_welcome,
+            "size=({width}, {height}):\n{plain}"
+        );
     }
 }
 
@@ -197,7 +236,7 @@ fn mehhcat_compact_face_follows_agent_and_keeps_draft() {
             "{plain}"
         );
         assert!(!plain.contains("▄▄         ▄▄"));
-        assert!(plain.contains("╭") && plain.contains("╰"));
+        assert!(plain.contains("─"), "elevated composer hairline missing: {plain}");
     };
     check(&state, "=•.•=");
     state.is_busy = true;
@@ -286,4 +325,44 @@ fn mehhcat_welcome_is_responsive_and_uses_live_session() {
     let plain = mehh_tui::strip_ansi(&frame.join("\n"));
     assert!(plain.contains("No provider connected") && plain.contains("/connect"));
     assert!(!plain.contains("Test Model"));
+}
+
+#[test]
+fn mehhcat_wide_welcome_surface_elevated_is_symmetric_at_120_cols() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark());
+    let editor = Editor::new().with_placeholder("Ask Mehhcode…");
+    let frame = render_interactive_frame(&state, &editor, &session, 120, 24);
+    let bg = state.theme.surface_elevated.as_str();
+    assert!(!bg.is_empty());
+    let margin = 2 + (120usize - 96) / 2; // 14
+    let expected_lead = format!("{}{bg}", " ".repeat(margin));
+    let cat_rows: Vec<&String> = frame
+        .iter()
+        .filter(|row| {
+            let plain = mehh_tui::strip_ansi(row);
+            plain.contains("Quick start")
+                || plain.contains("/connect") && plain.contains("Add provider")
+                || plain.contains("/model") && plain.contains("Switch model")
+                || plain.contains("/sessions") && plain.contains("Resume work")
+                || plain.contains("/settings") && plain.contains("Preferences")
+                || plain.contains("/help") && plain.contains("All commands")
+        })
+        .collect();
+    assert_eq!(cat_rows.len(), 6, "expected 6 wide welcome card rows: {frame:#?}");
+    for row in cat_rows {
+        assert!(row.starts_with(&expected_lead), "leading margin must be unstyled: {row:?}");
+        assert_eq!(mehh_tui::visible_width(row), 120 - margin, "right margin must stay unpainted: {row:?}");
+        assert!(row.ends_with(state.theme.reset()), "row should close surface_elevated cleanly: {row:?}");
+    }
+    // Click regions stay aligned with their visible columns.
+    let regions = state.click_regions.lock().unwrap();
+    let model_region = regions
+        .iter()
+        .find(|r| r.action == ClickAction::OpenModelPicker)
+        .expect("missing OpenModelPicker region");
+    let line = mehh_tui::strip_ansi(&frame[model_region.row]);
+    let clicked = mehh_tui::slice_by_column(&line, model_region.col_start, model_region.col_end);
+    assert_eq!(clicked, "Test Model");
 }

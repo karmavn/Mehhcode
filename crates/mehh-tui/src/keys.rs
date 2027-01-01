@@ -233,9 +233,10 @@ pub enum TuiAction {
     CycleModel,
     OpenJobs,
     ToggleToolOutput,
+    ToggleSideRail,
 }
 
-const ALL_TUI_ACTIONS: [TuiAction; 32] = [
+const ALL_TUI_ACTIONS: [TuiAction; 33] = [
     TuiAction::CursorLeft,
     TuiAction::CursorRight,
     TuiAction::CursorUp,
@@ -268,9 +269,10 @@ const ALL_TUI_ACTIONS: [TuiAction; 32] = [
     TuiAction::CycleModel,
     TuiAction::OpenJobs,
     TuiAction::ToggleToolOutput,
+    TuiAction::ToggleSideRail,
 ];
 
-const _: () = assert!((TuiAction::ToggleToolOutput as u32) < 64);
+const _: () = assert!((TuiAction::ToggleSideRail as u32) < 64);
 
 impl TuiAction {
     #[inline]
@@ -395,6 +397,7 @@ impl KeybindingsInner {
         set(TuiAction::CycleModel, vec!["alt+m".into()]);
         set(TuiAction::OpenJobs, vec!["alt+j".into()]);
         set(TuiAction::ToggleToolOutput, vec!["alt+o".into()]);
+        set(TuiAction::ToggleSideRail, vec!["alt+l".into()]);
 
         let compiled = std::array::from_fn(|idx| {
             raw[idx].iter().map(|p| CompiledKey::from_raw(p)).collect()
@@ -813,6 +816,15 @@ mod tests {
         assert!(kb.matches("ctrl+p", TuiAction::HistoryPrev));
         assert!(!kb.matches("ctrl+p", TuiAction::CycleModel));
         assert!(ALL_TUI_ACTIONS.contains(&TuiAction::CycleModel));
+    }
+
+    #[test]
+    fn toggle_side_rail_action_binds_alt_l() {
+        let kb = Keybindings::default_bindings();
+        assert!(kb.matches("alt+l", TuiAction::ToggleSideRail));
+        assert_ne!(kb.action_mask("alt+l") & TuiAction::ToggleSideRail.bit(), 0);
+        assert!(!kb.matches("ctrl+l", TuiAction::ToggleSideRail));
+        assert!(ALL_TUI_ACTIONS.contains(&TuiAction::ToggleSideRail));
     }
 }
 

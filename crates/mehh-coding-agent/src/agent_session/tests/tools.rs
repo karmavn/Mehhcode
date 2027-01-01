@@ -13,7 +13,13 @@ fn workflow_map_schema_prompt_and_execution_agree() {
     );
     use crate::HarnessProfile::{Guided, Minimal};
     use crate::workflow::Workflow::{Code, Default};
-    for (workflow, profile, query) in [(Default, Guided, false), (Code, Guided, true), (Code, Minimal, false)] {
+    for (workflow, profile, query) in [
+        (Default, Guided, false),
+        (Code, Guided, true),
+        (Code, Minimal, false),
+        (Code, Guided, true),
+        (Default, Guided, false),
+    ] {
         session.workflow = workflow;
         session.set_harness_profile_explicit(profile);
         let tool = session.allowed_builtin_tools_pool().into_iter().find(|t| t.name()=="analyze").unwrap();

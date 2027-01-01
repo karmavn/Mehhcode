@@ -229,20 +229,23 @@ impl AgentSession {
     }
 
     pub(super) fn rebuild_tool_exposure_inner(&mut self, refresh_subagent: bool) {
-        if matches!(self.workflow, crate::workflow::Workflow::Code | crate::workflow::Workflow::Adaptive | crate::workflow::Workflow::Deep) {
-            let query = self.code_guidance();
-            let policy = self.path_policy();
-            for tool in self.eager_builtin_source.iter_mut()
-                .chain(&mut self.deferred_builtin_tools)
-                .chain(self.subagent_child_tools.iter_mut().flatten())
-                .filter(|tool| tool.name() == "analyze")
-            {
-                let mut analyze = mehh_tools::analyze::AnalyzeTool::new(self.cwd.clone())
-                    .with_path_policy(policy.clone())
-                    .with_sandbox_config(self.sandbox_config.clone());
-                analyze.repo_map_query = query;
-                *tool = Arc::new(analyze);
-            }
+        let query = self.code_guidance();
+        let policy = self.path_policy();
+        for tool in self
+            .eager_builtin_source
+            .iter_mut()
+            .chain(&mut self.deferred_builtin_tools)
+            .chain(self.subagent_child_tools.iter_mut().flatten())
+            .filter(|tool| {
+                tool.name() == "analyze"
+                    && tool.parameters()["properties"]["query"].is_object() != query
+            })
+        {
+            let mut analyze = mehh_tools::analyze::AnalyzeTool::new(self.cwd.clone())
+                .with_path_policy(policy.clone())
+                .with_sandbox_config(self.sandbox_config.clone());
+            analyze.repo_map_query = query;
+            *tool = Arc::new(analyze);
         }
         let allowed_builtins = self.allowed_builtin_tools_pool();
         let mut eager: Vec<Arc<dyn AgentTool>> = Vec::new();

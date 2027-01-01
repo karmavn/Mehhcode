@@ -125,6 +125,7 @@ impl ShellJobs {
                     return;
                 }
                 for entry in entries.values_mut() {
+                    entry.revoked = true;
                     entry.eligible = false;
                     entry.cancel.cancel();
                 }
@@ -177,6 +178,7 @@ impl ShellJobs {
         );
         Job {
             status: "failed",
+            cancelled: None,
             jobs: self,
             id,
             cancel,
@@ -188,6 +190,7 @@ impl ShellJobs {
 
 pub(crate) struct Job<'a> {
     pub(crate) status: &'static str,
+    pub(crate) cancelled: Option<bool>,
     jobs: &'a ShellJobs,
     id: u64,
     pub(crate) cancel: CancellationToken,
@@ -218,7 +221,7 @@ impl Drop for Job<'_> {
                 history.push_front(CompletedShell {
                     id: self.id,
                     elapsed_ms: entry.started.elapsed().as_millis() as u64,
-                    status: if self.cancel.is_cancelled() {
+                    status: if self.cancelled.unwrap_or_else(|| self.cancel.is_cancelled()) {
                         "cancelled"
                     } else {
                         self.status
@@ -251,6 +254,37 @@ enum Escape {
     StringEnd,
 }
 
+impl Stream {
+    fn finish_line(&mut self, publish_to: Option<&Mutex<VecDeque<u8>>>) {
+        if self.pending.windows(11).any(|w| w == b"-----BEGIN ") {
+            self.in_pem = true;
+        }
+        if let Some(tail) = publish_to {
+            if !self.hidden && !self.in_pem {
+                if let Ok(line) = std::str::from_utf8(&self.pending) {
+                    let line = line.trim_end_matches('\r');
+                    if !line.contains(|c: char| c.is_control() && c != '\t') {
+                        let (clean, _) = mehh_sandbox::redact_secrets(line);
+                        let mut buf = lock_recover(tail);
+                        buf.extend(clean.bytes());
+                        buf.push_back(b'\n');
+                        let excess = buf.len().saturating_sub(LIMIT);
+                        buf.drain(..excess);
+                        while buf.front().is_some_and(|b| b & 0xc0 == 0x80) {
+                            buf.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+        if self.in_pem && self.pending.windows(9).any(|w| w == b"-----END ") {
+            self.in_pem = false;
+        }
+        self.hidden = false;
+        self.pending.clear();
+    }
+}
+
 impl Job<'_> {
     // Only publish complete, bounded records. Suppress control strings even
     // across newlines, and never feed a truncated credential to the redactor.
@@ -267,6 +301,10 @@ impl Job<'_> {
                     stream.hidden = true;
                     String
                 }
+                (Start, b'\n') => {
+                    stream.finish_line(None);
+                    Plain
+                }
                 (Start, _) => {
                     stream.hidden = true;
                     Plain
@@ -275,30 +313,7 @@ impl Job<'_> {
                 (String | StringEnd, 0x1b) => StringEnd,
                 (String | StringEnd, _) => String,
                 (Plain, b'\n') => {
-                    if stream.pending.windows(11).any(|w| w == b"-----BEGIN ") {
-                        stream.in_pem = true;
-                    }
-                    if !stream.hidden && !stream.in_pem {
-                        if let Ok(line) = std::str::from_utf8(&stream.pending) {
-                            let line = line.trim_end_matches('\r');
-                            if !line.contains(|c: char| c.is_control() && c != '\t') {
-                                let (clean, _) = mehh_sandbox::redact_secrets(line);
-                                let mut buf = lock_recover(&self.tail);
-                                buf.extend(clean.bytes());
-                                buf.push_back(b'\n');
-                                let excess = buf.len().saturating_sub(LIMIT);
-                                buf.drain(..excess);
-                                while buf.front().is_some_and(|b| b & 0xc0 == 0x80) {
-                                    buf.pop_front();
-                                }
-                            }
-                        }
-                    }
-                    if stream.in_pem && stream.pending.windows(9).any(|w| w == b"-----END ") {
-                        stream.in_pem = false;
-                    }
-                    stream.hidden = false;
-                    stream.pending.clear();
+                    stream.finish_line(Some(&self.tail));
                     Plain
                 }
                 (Plain, _) => {
@@ -484,5 +499,67 @@ mod tests {
             });
             assert!(jobs.active().is_empty());
         }
+    }
+
+    #[test]
+    fn shell_job_tail_resets_after_esc_newline_and_preserves_pem_state() {
+        let jobs = ShellJobs::default();
+        let mut job = jobs.register("esc_nl", &CancellationToken::new());
+        job.push(false, b"dropme\x1b\nafter\n");
+        job.push(false, b"-----BEGIN PRIVATE KEY-----\x1b\nSECRET_LINE\n");
+        job.push(false, b"-----END PRIVATE KEY-----\x1b\nrecovered\n");
+        let tail = jobs.tail(job.id).unwrap();
+        assert_eq!(tail, "after\nrecovered\n");
+    }
+
+    #[tokio::test]
+    async fn shell_job_shutdown_sets_revoked_flag() {
+        use std::future::Future;
+        let jobs = ShellJobs::default();
+        let parent = CancellationToken::new();
+        let job = jobs.register("shutting_down", &parent);
+        job.set_owner(CancellationToken::new());
+        let mut shut = Box::pin(jobs.shutdown());
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(shut.as_mut().poll(&mut cx).is_pending());
+        assert!(job.cancel.is_cancelled());
+        assert!(lock_recover(&jobs.entries)[&job.id].revoked);
+        job.set_active(true);
+        assert!(!lock_recover(&jobs.entries)[&job.id].eligible);
+        assert!(jobs.promote(job.id).is_err());
+        drop(job);
+        assert!(shut.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn shell_job_finalized_cancellation_overrides_post_exit_cancel_token() {
+        let jobs = ShellJobs::default();
+        let parent = CancellationToken::new();
+
+        let mut exited = jobs.register("post_exit_stop", &parent);
+        let exited_id = exited.id;
+        exited.set_owner(CancellationToken::new());
+        exited.set_active(true);
+        jobs.promote(exited_id).unwrap();
+        exited.cancel.cancel();
+        exited.status = "exited";
+        exited.cancelled = Some(false);
+        drop(exited);
+
+        let early = jobs.register("early_drop", &parent);
+        let early_id = early.id;
+        early.set_owner(CancellationToken::new());
+        early.set_active(true);
+        jobs.promote(early_id).unwrap();
+        early.cancel.cancel();
+        assert_eq!(early.cancelled, None);
+        drop(early);
+
+        let completed = jobs.completed();
+        let exited_entry = completed.iter().find(|c| c.id == exited_id).unwrap();
+        assert_eq!(exited_entry.status, "exited");
+        let early_entry = completed.iter().find(|c| c.id == early_id).unwrap();
+        assert_eq!(early_entry.status, "cancelled");
     }
 }

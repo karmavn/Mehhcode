@@ -2778,22 +2778,50 @@ async fn openai_chunked_sse_tool_calls_cache_usage_429_and_eof() {
     assert_eq!(msg_no_cache.usage.input, 50);
     assert_eq!(msg_no_cache.usage.cache_read, 0);
 
-    // 3. HTTP 429 before stream open.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let _ = socket.read(&mut buf).await;
-        let body = r#"{"error":{"message":"rate limited"}}"#;
-        let resp = format!(
-            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = socket.write_all(resp.as_bytes()).await;
-        let _ = socket.shutdown().await;
-    });
-    model.base_url = format!("http://{addr}/v1");
+    // 3. HTTP 429 before stream open: max_retries=0 sends 1 request; max_retries=5 clamps to default 3 (4 requests).
+    async fn serve_429() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_srv = count.clone();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stop_srv = stop.clone();
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            for _ in 0..16 {
+                tokio::select! {
+                    _ = stop_srv.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { break; };
+                        let Ok(Ok(n)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            socket.read(&mut buf),
+                        ).await else { continue; };
+                        if n == 0 {
+                            continue;
+                        }
+                        count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let body = r#"{"error":{"message":"rate limited"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After-Ms: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), count, stop, handle)
+    }
+
+    let (url_429, count_429, stop_429, srv_429) = serve_429().await;
+    model.base_url = url_429;
     let err_429 = provider
         .stream(&model, &Context::default(), &opts, tokio_util::sync::CancellationToken::new())
         .collect_final_message()
@@ -2805,6 +2833,35 @@ async fn openai_chunked_sse_tool_calls_cache_usage_429_and_eof() {
         "{:?}",
         err_429.error_message
     );
+    assert_eq!(count_429.load(std::sync::atomic::Ordering::SeqCst), 1);
+    stop_429.cancel();
+    srv_429.await.unwrap();
+
+    let (url_429_cap, count_429_cap, stop_429_cap, srv_429_cap) = serve_429().await;
+    model.base_url = url_429_cap;
+    let opts_retry_5 = StreamOptions {
+        max_retries: Some(5),
+        ..opts.clone()
+    };
+    let err_429_cap = provider
+        .stream(
+            &model,
+            &Context::default(),
+            &opts_retry_5,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .collect_final_message()
+        .await
+        .unwrap();
+    assert_eq!(err_429_cap.stop_reason, StopReason::Error);
+    assert!(
+        err_429_cap.error_message.as_deref().unwrap_or("").contains("429"),
+        "{:?}",
+        err_429_cap.error_message
+    );
+    assert_eq!(count_429_cap.load(std::sync::atomic::Ordering::SeqCst), 4);
+    stop_429_cap.cancel();
+    srv_429_cap.await.unwrap();
 
     // 4. Mid-stream EOF drop after partial tool call.
     let url_eof = serve_chunks(

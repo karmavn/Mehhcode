@@ -367,6 +367,7 @@ pub(super) struct ChildRunParams<'a> {
     pub(super) steering_queue: Option<Arc<Mutex<mehh_agent::MessageQueue>>>,
     pub(super) parent_handoff: Option<&'a str>,
     pub(super) cache_session_id: Option<&'a str>,
+    pub(super) active_model_id: Option<Arc<Mutex<String>>>,
 }
 
 /// Builds a lifecycle update, prefixing batch task identity into the text tag
@@ -464,7 +465,7 @@ fn assistant_error_from_message(
 
 type ScopedWarning = (Option<String>, String);
 
-fn apply_l1_scope_report(
+pub(super) fn apply_l1_scope_report(
     warnings: &Mutex<Vec<ScopedWarning>>,
     scopes: crate::post_edit_check::L1ScopeReport,
     clear_only: bool,
@@ -484,6 +485,10 @@ fn apply_l1_scope_report(
         for (scope, note) in scopes.failed {
             if let Some(ref key) = scope {
                 w.retain(|(existing, _)| existing.as_deref() != Some(key.as_str()));
+            } else {
+                w.retain(|(existing, existing_note)| {
+                    !(existing.is_none() && existing_note == &note)
+                });
             }
             w.push((scope, note));
         }
@@ -799,7 +804,7 @@ impl SubagentTool {
                 self.cwd.display()
             ),
             "evaluator" => format!(
-                "You are an independent evaluator subagent working in {}. By convention, do not edit source files; run tests, linters, and verification commands via the shell and report concrete pass/fail evidence.",
+                "You are an independent evaluator subagent working in {}. Do not edit source files: your shell access is for tests, linters, and verification commands only, and mutating shell commands remain subject to the parent session's permission approval. Report concrete pass/fail evidence.",
                 self.cwd.display()
             ),
             _ => format!(
@@ -1948,7 +1953,10 @@ impl SubagentTool {
 
         let (mut base_config, lead_worker, child_turn_policy) =
             self.build_child_loop_config(&params, &child_agent_id, manifest);
-        let active_model_id = Arc::new(Mutex::new(manifest.model_id.clone()));
+        let active_model_id = params
+            .active_model_id
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(manifest.model_id.clone())));
 
         let started_event = SubagentEvent {
             kind: SubagentEventKind::Started,
@@ -1959,6 +1967,7 @@ impl SubagentTool {
         };
         if let Some(first) = manifest.events.first_mut() {
             if first.kind == SubagentEventKind::Started {
+                first.at_ms = started_event.at_ms;
                 first.detail = started_event.detail.clone();
             }
         }
@@ -1968,6 +1977,7 @@ impl SubagentTool {
             .first_mut()
         {
             if first.kind == SubagentEventKind::Started {
+                first.at_ms = started_event.at_ms;
                 first.detail = started_event.detail.clone();
             }
         }
