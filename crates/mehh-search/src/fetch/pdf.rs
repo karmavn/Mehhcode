@@ -204,7 +204,7 @@ mod tests {
 
     fn pdftotext_available() -> bool {
         std::process::Command::new("pdftotext")
-            .arg("--version")
+            .arg("-v")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

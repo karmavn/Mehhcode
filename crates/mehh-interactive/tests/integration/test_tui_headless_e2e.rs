@@ -362,7 +362,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
     assert!(matches!(clear_outcome, SlashCommandOutcome::Handled));
     assert!(state.items.is_empty(), "/clear must empty transcript items");
     let cleared = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
-    assert!(cleared.contains("mehh"));
+    assert!(cleared.contains("Mehhcode"));
 }
 
 #[tokio::test]
