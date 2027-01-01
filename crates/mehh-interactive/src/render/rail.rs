@@ -172,7 +172,14 @@ fn normalize_changed_file(
     Some((norm, display, extra_files))
 }
 
+pub(crate) fn is_undo_edit_tool(name: &str, args_summary: &str) -> bool {
+    name == "undo_edit"
+        || (name == "call_deferred_tool"
+            && (args_summary == "undo_edit" || args_summary.starts_with("undo_edit ")))
+}
+
 struct DiffFileSection {
+    old_path: Option<(String, String)>,
     path: Option<(String, String)>,
     add: usize,
     del: usize,
@@ -197,6 +204,7 @@ fn split_diff_file_sections(
             pending_old = None;
             pending_git = true;
             cur = Some(DiffFileSection {
+                old_path: None,
                 path: None,
                 add: 0,
                 del: 0,
@@ -211,6 +219,7 @@ fn split_diff_file_sections(
         if let Some((old_rem, new_rem)) = &mut hunk {
             if *old_rem > 0 || *new_rem > 0 {
                 let sec = cur.get_or_insert(DiffFileSection {
+                    old_path: None,
                     path: None,
                     add: 0,
                     del: 0,
@@ -241,6 +250,7 @@ fn split_diff_file_sections(
                 }
                 pending_git = false;
                 cur = Some(DiffFileSection {
+                    old_path: None,
                     path: None,
                     add: 0,
                     del: 0,
@@ -258,6 +268,7 @@ fn split_diff_file_sections(
                 None
             };
             if let Some(sec) = cur.as_mut() {
+                sec.old_path = path.clone();
                 sec.path = path;
             }
             pending_old = Some(raw.to_string());
@@ -268,6 +279,7 @@ fn split_diff_file_sections(
             let new_raw = rest.split('\t').next().unwrap_or(rest).trim();
             let old_raw = pending_old.take();
             let sec = cur.get_or_insert(DiffFileSection {
+                old_path: None,
                 path: None,
                 add: 0,
                 del: 0,
@@ -292,6 +304,7 @@ fn split_diff_file_sections(
         }
         if line.starts_with('+') && !line.starts_with("+++ ") {
             let sec = cur.get_or_insert(DiffFileSection {
+                old_path: None,
                 path: None,
                 add: 0,
                 del: 0,
@@ -300,6 +313,7 @@ fn split_diff_file_sections(
         }
         if line.starts_with('-') && !line.starts_with("--- ") {
             let sec = cur.get_or_insert(DiffFileSection {
+                old_path: None,
                 path: None,
                 add: 0,
                 del: 0,
@@ -313,89 +327,247 @@ fn split_diff_file_sections(
     sections
 }
 
-struct ChangedEntry {
+struct FileOp {
     item: usize,
-    key: String,
-    base: String,
-    extra_files: usize,
     add: usize,
     del: usize,
 }
 
-fn push_changed_entry(
-    entries: &mut Vec<ChangedEntry>,
-    idx_by_key: &mut std::collections::HashMap<String, usize>,
-    max_files: usize,
-    entry: ChangedEntry,
-) {
-    if let Some(&pos) = idx_by_key.get(&entry.key) {
-        entries[pos].add = entries[pos].add.saturating_add(entry.add);
-        entries[pos].del = entries[pos].del.saturating_add(entry.del);
-    } else if entries.len() < max_files {
-        let pos = entries.len();
-        idx_by_key.insert(entry.key.clone(), pos);
-        entries.push(entry);
-    }
+struct ChangedEntry {
+    key: String,
+    base: String,
+    extra_files: usize,
+    order_item: usize,
+    seq: usize,
+    ops: Vec<FileOp>,
+    reverted_item: Option<usize>,
 }
 
-fn collect_changed_files_in(
-    state: &InteractiveState,
+pub(super) struct ChangedFileRow {
+    pub(super) label: String,
+    pub(super) add: usize,
+    pub(super) del: usize,
+    pub(super) item: usize,
+    pub(super) reverted: bool,
+}
+
+pub(super) struct ChangeSummary {
+    pub(super) active_add: usize,
+    pub(super) active_del: usize,
+    pub(super) has_undo: bool,
+    pub(super) files: Vec<ChangedFileRow>,
+    pub(super) undone_items: std::collections::HashSet<usize>,
+}
+
+fn turn_scope_start(state: &InteractiveState) -> usize {
+    if let Some(start) = state.turn_start_idx {
+        return start.min(state.items.len());
+    }
+    state
+        .items
+        .iter()
+        .rposition(|item| matches!(item, TranscriptItem::User(_)))
+        .map_or(0, |idx| idx + 1)
+}
+
+pub(super) fn turn_has_undo(state: &InteractiveState) -> bool {
+    let start = turn_scope_start(state);
+    state.items.iter().skip(start).any(|item| {
+        matches!(
+            item,
+            TranscriptItem::ToolCall {
+                name,
+                args_summary,
+                status,
+                is_error: false,
+                ..
+            } if status == "completed" && is_undo_edit_tool(name, args_summary)
+        )
+    })
+}
+
+fn analyze_changes(
+    items: &[TranscriptItem],
+    start: usize,
     cwd: Option<&std::path::Path>,
     max_files: usize,
-) -> Vec<(String, usize, usize, usize)> {
+) -> ChangeSummary {
     let mut idx_by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut entries: Vec<ChangedEntry> = Vec::new();
-    let start = state.turn_start_idx.unwrap_or(0).min(state.items.len());
-    for (idx, item) in state.items.iter().enumerate().skip(start).rev() {
-        if state.turn_start_idx.is_none() && matches!(item, TranscriptItem::User(_)) {
-            break;
+    let mut active_ops_by_item: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut undone_items: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut has_undo = false;
+    let mut next_seq = 0usize;
+
+    let entry_slot = |entries: &mut Vec<ChangedEntry>,
+                      idx_by_key: &mut std::collections::HashMap<String, usize>,
+                      next_seq: &mut usize,
+                      key: String,
+                      base: String,
+                      order_item: usize|
+     -> usize {
+        if let Some(&pos) = idx_by_key.get(&key) {
+            pos
+        } else {
+            let pos = entries.len();
+            idx_by_key.insert(key.clone(), pos);
+            let seq = *next_seq;
+            *next_seq += 1;
+            entries.push(ChangedEntry {
+                key,
+                base,
+                extra_files: 0,
+                order_item,
+                seq,
+                ops: Vec::new(),
+                reverted_item: None,
+            });
+            pos
+        }
+    };
+
+    let record_undo_key = |entries: &mut Vec<ChangedEntry>,
+                           idx_by_key: &mut std::collections::HashMap<String, usize>,
+                           active_ops_by_item: &mut std::collections::HashMap<usize, usize>,
+                           undone_items: &mut std::collections::HashSet<usize>,
+                           next_seq: &mut usize,
+                           key: String,
+                           base: String,
+                           undo_idx: usize| {
+        let pos = entry_slot(entries, idx_by_key, next_seq, key, base, undo_idx);
+        let entry = &mut entries[pos];
+        entry.order_item = undo_idx;
+        if let Some(popped) = entry.ops.pop() {
+            if let Some(cnt) = active_ops_by_item.get_mut(&popped.item) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    undone_items.insert(popped.item);
+                }
+            }
+        }
+        if entry.ops.is_empty() {
+            entry.reverted_item = Some(undo_idx);
+            entry.extra_files = 0;
+        }
+    };
+
+    let record_forward_key = |entries: &mut Vec<ChangedEntry>,
+                              idx_by_key: &mut std::collections::HashMap<String, usize>,
+                              active_ops_by_item: &mut std::collections::HashMap<usize, usize>,
+                              next_seq: &mut usize,
+                              key: String,
+                              base: String,
+                              extra_files: usize,
+                              item_idx: usize,
+                              add: usize,
+                              del: usize| {
+        let pos = entry_slot(entries, idx_by_key, next_seq, key, base, item_idx);
+        let entry = &mut entries[pos];
+        entry.order_item = item_idx;
+        entry.extra_files = extra_files;
+        entry.reverted_item = None;
+        entry.ops.push(FileOp {
+            item: item_idx,
+            add,
+            del,
+        });
+        *active_ops_by_item.entry(item_idx).or_insert(0) += 1;
+    };
+
+    for (idx, item) in items.iter().enumerate().skip(start) {
+        if !inspector::changed(item) {
+            continue;
         }
         let TranscriptItem::ToolCall {
             name,
             args_summary,
-            is_error: false,
             diff,
             ..
         } = item
         else {
             continue;
         };
-        if !inspector::changed(item) {
+        let diff_str = diff.as_deref().unwrap_or_default();
+        let clean_diff = mehh_tui::sanitize_terminal_text_cow(diff_str, true);
+
+        if is_undo_edit_tool(name, args_summary) {
+            let mut summary = args_summary.trim();
+            if name == "call_deferred_tool" {
+                summary = summary
+                    .split_once(char::is_whitespace)
+                    .map_or("", |(_, rest)| rest.trim());
+            }
+            if summary == "<invalid undo_edit args>" {
+                continue;
+            }
+            has_undo = true;
+            if summary.is_empty() || summary == "last_tx" || summary.starts_with("last_tx ") {
+                let sections = split_diff_file_sections(&clean_diff, cwd);
+                for sec in sections {
+                    let chosen = match (&sec.path, &sec.old_path) {
+                        (Some(p), Some(o)) if p.0 != o.0 => {
+                            let o_has_ops = idx_by_key
+                                .get(&o.0)
+                                .is_some_and(|&pos| !entries[pos].ops.is_empty());
+                            if o_has_ops {
+                                Some(o.clone())
+                            } else {
+                                Some(p.clone())
+                            }
+                        }
+                        (Some(p), _) => Some(p.clone()),
+                        (None, Some(o)) => Some(o.clone()),
+                        (None, None) => None,
+                    };
+                    if let Some((key, base)) = chosen {
+                        record_undo_key(
+                            &mut entries,
+                            &mut idx_by_key,
+                            &mut active_ops_by_item,
+                            &mut undone_items,
+                            &mut next_seq,
+                            key,
+                            base,
+                            idx,
+                        );
+                    }
+                }
+            } else if let Some((key, base, _)) = normalize_changed_file(name, args_summary, cwd) {
+                record_undo_key(
+                    &mut entries,
+                    &mut idx_by_key,
+                    &mut active_ops_by_item,
+                    &mut undone_items,
+                    &mut next_seq,
+                    key,
+                    base,
+                    idx,
+                );
+            }
             continue;
         }
-        let diff_str = diff.as_deref().unwrap_or_default();
+
         let Some((key, base, extra_files)) = normalize_changed_file(name, args_summary, cwd) else {
             continue;
         };
-        if extra_files == 0 && !idx_by_key.contains_key(&key) && entries.len() >= max_files {
-            continue;
-        }
-        if extra_files > 0
-            && !diff_str.contains("--- ")
-            && !idx_by_key.contains_key(&key)
-            && entries.len() >= max_files
-        {
-            continue;
-        }
-        let clean_diff = mehh_tui::sanitize_terminal_text_cow(diff_str, true);
         if extra_files > 0 {
             let sections = split_diff_file_sections(&clean_diff, cwd);
             let headered = sections.iter().filter(|s| s.path.is_some()).count();
             if headered >= 2 {
                 for sec in sections {
                     if let Some((sec_key, sec_base)) = sec.path {
-                        push_changed_entry(
+                        record_forward_key(
                             &mut entries,
                             &mut idx_by_key,
-                            max_files,
-                            ChangedEntry {
-                                item: idx,
-                                key: sec_key,
-                                base: sec_base,
-                                extra_files: 0,
-                                add: sec.add,
-                                del: sec.del,
-                            },
+                            &mut active_ops_by_item,
+                            &mut next_seq,
+                            sec_key,
+                            sec_base,
+                            0,
+                            idx,
+                            sec.add,
+                            sec.del,
                         );
                     }
                 }
@@ -403,27 +575,38 @@ fn collect_changed_files_in(
             }
         }
         let (add, del) = diff_counts(&clean_diff);
-        push_changed_entry(
+        record_forward_key(
             &mut entries,
             &mut idx_by_key,
-            max_files,
-            ChangedEntry {
-                item: idx,
-                key,
-                base,
-                extra_files,
-                add,
-                del,
-            },
+            &mut active_ops_by_item,
+            &mut next_seq,
+            key,
+            base,
+            extra_files,
+            idx,
+            add,
+            del,
         );
     }
+
+    let mut active_add = 0usize;
+    let mut active_del = 0usize;
+    for entry in &entries {
+        for op in &entry.ops {
+            active_add = active_add.saturating_add(op.add);
+            active_del = active_del.saturating_add(op.del);
+        }
+    }
+
+    entries.sort_by(|a, b| b.order_item.cmp(&a.order_item).then_with(|| a.seq.cmp(&b.seq)));
+    entries.truncate(max_files);
 
     let mut base_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for entry in &entries {
         *base_counts.entry(entry.base.clone()).or_insert(0) += 1;
     }
-    entries
+    let files = entries
         .into_iter()
         .map(|entry| {
             let label = if base_counts.get(entry.base.as_str()).copied().unwrap_or(0) > 1 {
@@ -432,12 +615,53 @@ fn collect_changed_files_in(
                 entry.base.as_str()
             };
             let mut clean = mehh_tui::sanitize_terminal_text_cow(label, false).into_owned();
-            if entry.extra_files > 0 {
+            if entry.extra_files > 0 && !entry.ops.is_empty() {
                 clean.push_str(&format!(" (+{})", entry.extra_files));
             }
-            (clean, entry.add, entry.del, entry.item)
+            if let Some(last_active) = entry.ops.last() {
+                let add = entry.ops.iter().fold(0usize, |acc, op| acc.saturating_add(op.add));
+                let del = entry.ops.iter().fold(0usize, |acc, op| acc.saturating_add(op.del));
+                ChangedFileRow {
+                    label: clean,
+                    add,
+                    del,
+                    item: last_active.item,
+                    reverted: false,
+                }
+            } else {
+                ChangedFileRow {
+                    label: clean,
+                    add: 0,
+                    del: 0,
+                    item: entry.reverted_item.unwrap_or(entry.order_item),
+                    reverted: true,
+                }
+            }
         })
-        .collect()
+        .collect();
+
+    ChangeSummary {
+        active_add,
+        active_del,
+        has_undo,
+        files,
+        undone_items,
+    }
+}
+
+pub(super) fn analyze_chat_changes(
+    items: &[TranscriptItem],
+    cwd: Option<&std::path::Path>,
+) -> ChangeSummary {
+    analyze_changes(items, 0, cwd, 0)
+}
+
+pub(crate) fn compute_turn_edits(
+    state: &InteractiveState,
+    cwd: Option<&std::path::Path>,
+) -> (usize, usize) {
+    let summary = analyze_changes(&state.items, turn_scope_start(state), cwd, 0);
+    (summary.active_add, summary.active_del)
 }
 
 #[cfg(test)]
@@ -445,7 +669,11 @@ pub(crate) fn collect_changed_files(
     state: &InteractiveState,
     max_files: usize,
 ) -> Vec<(String, usize, usize)> {
-    collect_changed_files_in(state, None, max_files).into_iter().map(|(name, a, d, _)| (name, a, d)).collect()
+    analyze_changes(&state.items, turn_scope_start(state), None, max_files)
+        .files
+        .into_iter()
+        .map(|row| (row.label, row.add, row.del))
+        .collect()
 }
 
 pub(crate) fn render_side_rail(
@@ -629,37 +857,51 @@ pub(crate) fn render_side_rail(
         }
     }
 
-    // 4. CHANGED links to the most recent recorded operation on each path.
-    let files = collect_changed_files_in(state, Some(&session.cwd), 5);
-    let (add_total, del_total) = state.turn_edits;
+    // 4. CHANGED summarizes net active edits per path and marks reverted files clearly.
+    let summary = analyze_changes(&state.items, turn_scope_start(state), Some(&session.cwd), 5);
+    let (add_total, del_total) = if summary.has_undo {
+        (summary.active_add, summary.active_del)
+    } else {
+        state.turn_edits
+    };
     let mut changed_rows = Vec::new();
-    if !files.is_empty() || add_total + del_total > 0 {
+    if !summary.files.is_empty() || add_total + del_total > 0 {
         changed_rows.push(rail_divider(theme, bg));
-        let summary_title = if add_total + del_total > 0 {
+        let summary_title = if summary.has_undo {
+            if add_total + del_total > 0 {
+                format!("CHANGED  +{add_total} −{del_total} (net)")
+            } else if summary.files.iter().any(|f| !f.reverted) {
+                "CHANGED".to_string()
+            } else {
+                "REVERTED".to_string()
+            }
+        } else if add_total + del_total > 0 {
             format!("CHANGED  +{add_total} −{del_total}")
         } else {
             "CHANGED".to_string()
         };
         changed_rows.push(rail_section_title(&summary_title, Some(("Files", &theme.accent, ClickAction::Inspect(InspectorTab::Files, None))), theme, bg));
-        for (name, add, del, idx) in files {
+        for file in summary.files {
             let mut right = SpanLineBuilder::new();
-            if add + del == 0 {
+            if file.reverted {
+                right.push_styled(&theme.dim, "undone ");
+            } else if file.add + file.del == 0 {
                 right.push_styled(&theme.dim, "view › ");
             } else {
-                right.push_styled(&theme.tool_success, &format!("+{add}"));
+                right.push_styled(&theme.tool_success, &format!("+{}", file.add));
                 right.push_plain(" ");
-                right.push_styled(&theme.tool_error, &format!("−{del} "));
+                right.push_styled(&theme.tool_error, &format!("−{} ", file.del));
             }
             let name_budget = RAIL_WIDTH.saturating_sub(1 + right.col);
             let mut left = SpanLineBuilder::new();
             left.push_plain(" ");
             left.push_styled(
                 &theme.muted,
-                &truncate_to_width(&name, name_budget, "…", false),
+                &truncate_to_width(&file.label, name_budget, "…", false),
             );
             let built = left_right_rendered(left, right, RAIL_WIDTH);
             changed_rows.push(RenderedLine::plain(paint_rail_row(&built.text, RAIL_WIDTH, bg, reset))
-                .with_action(0, RAIL_WIDTH, ClickAction::Inspect(InspectorTab::Diff, Some(idx))));
+                .with_action(0, RAIL_WIDTH, ClickAction::Inspect(InspectorTab::Diff, Some(file.item))));
         }
     }
 

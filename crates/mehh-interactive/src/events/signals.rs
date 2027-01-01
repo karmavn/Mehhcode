@@ -51,8 +51,61 @@ fn trailing_active_assistant_idx(items: &[TranscriptItem]) -> Option<usize> {
     None
 }
 
+fn is_terminal_child_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "error" | "aborted" | "timed_out" | "cancelled" | "finished"
+    )
+}
+
+fn sanitize_subagent_text(raw: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let clean = mehh_tui::sanitize_terminal_text(raw, false);
+    let (redacted, _) = mehh_sandbox::redact_secrets(&clean);
+    let single: String = redacted
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = single.trim();
+    if trimmed.chars().count() > MAX_CHARS {
+        let mut out: String = trimmed.chars().take(MAX_CHARS).collect();
+        if let Some(open) = out.rfind('[') {
+            let rest = &trimmed[open..];
+            let tag_start = "[REDACTED:".len();
+            if !out[open..].contains(']')
+                && rest.starts_with("[REDACTED:")
+                && rest.find(']').is_some_and(|rel| {
+                    rel > tag_start
+                        && rest[tag_start..rel]
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            {
+                out.truncate(open);
+            }
+        }
+        out.trim_end().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Applies agent lifecycle and stream events to update interactive state and transcript.
 pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
+    apply_agent_event_in(state, event, None);
+}
+
+pub(crate) fn apply_agent_event_in(
+    state: &mut InteractiveState,
+    event: &AgentEvent,
+    cwd: Option<&std::path::Path>,
+) {
     match event {
         AgentEvent::AgentStart => {
             state.is_busy = true;
@@ -248,6 +301,10 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     sub.get("child_id").and_then(|v| v.as_str()),
                     sub.get("event_kind").and_then(|v| v.as_str()),
                 ) {
+                    let child_id = child_id.trim();
+                    if child_id.is_empty() {
+                        return;
+                    }
                     let detail = sub
                         .get("detail")
                         .and_then(|v| v.as_str())
@@ -256,6 +313,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     if let Some(idx) = state.items.iter().rposition(|item| {
                         matches!(item, TranscriptItem::Subagent { id, .. } if id == tool_call_id)
                     }) {
+                        let mut changed = false;
                         if let Some(TranscriptItem::Subagent { children, .. }) = state.item_mut(idx) {
                             let field = |key: &str| sub.get(key).and_then(|v| v.as_str()).unwrap_or("");
                             let row = match children.iter_mut().find(|r| r.child_id == child_id) {
@@ -276,39 +334,88 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                                 "started" if row.status.is_empty() => {
                                     row.label = "started".into();
                                     row.status = "running".into();
-                                    row.task = field("task_summary").into();
-                                    row.detail = detail;
+                                    row.task = sanitize_subagent_text(field("task_summary"));
+                                    let cleaned_detail = sanitize_subagent_text(&detail);
+                                    row.detail = if !row.task.is_empty()
+                                        && cleaned_detail.starts_with("Starting task #")
+                                    {
+                                        String::new()
+                                    } else {
+                                        cleaned_detail
+                                    };
+                                    changed = true;
                                 }
-                                "blocked" => {
+                                "blocked" if !is_terminal_child_status(&row.status) => {
                                     row.label = "blocked".into();
                                     row.status = "blocked".into();
-                                    row.detail = detail;
+                                    row.detail = sanitize_subagent_text(&detail);
+                                    changed = true;
                                 }
-                                "tool_started" => {
+                                "tool_started" if !is_terminal_child_status(&row.status) => {
                                     row.label = "tool".into();
                                     row.status = "running".into();
-                                    row.detail = detail;
-                                    let summary = format!("{} {}", row.detail, field("args_summary"));
+                                    let tool_name = sanitize_subagent_text(&detail);
+                                    let args_summary = sanitize_subagent_text(field("args_summary"));
+                                    row.detail = tool_name;
+                                    let summary = if args_summary.is_empty() {
+                                        row.detail.clone()
+                                    } else if row.detail.is_empty() {
+                                        args_summary
+                                    } else {
+                                        format!("{} {}", row.detail, args_summary)
+                                    };
                                     row.tools.push_front(SubagentToolRow {
-                                        call_id: field("tool_call_id").into(),
-                                        summary: summary.trim_end().into(),
+                                        call_id: field("tool_call_id").trim().into(),
+                                        summary: sanitize_subagent_text(&summary),
                                         status: "running".into(),
                                     });
-                                    row.tools.truncate(32);
-                                }
-                                "tool_finished" => {
-                                    let call = field("tool_call_id");
-                                    if let Some(tool) = row.tools.iter_mut().find(|t| {
-                                        t.status == "running" && (call.is_empty() || t.call_id == call)
-                                    }) {
-                                        tool.status = if detail.is_empty() { "completed".into() } else { detail };
-                                        let status = tool.status.clone();
-                                        if let Some(active) = row.tools.iter().find(|t| t.status == "running") {
-                                            row.detail = active.summary.clone();
+                                    while row.tools.len() > 32 {
+                                        if let Some(pos) =
+                                            row.tools.iter().rposition(|t| t.status != "running")
+                                        {
+                                            row.tools.remove(pos);
                                         } else {
-                                            row.status = status.clone();
-                                            row.detail = status;
+                                            row.tools.pop_back();
                                         }
+                                    }
+                                    changed = true;
+                                }
+                                "tool_finished" if !is_terminal_child_status(&row.status) => {
+                                    let call = field("tool_call_id").trim();
+                                    let target_idx = if call.is_empty() {
+                                        let mut running = row
+                                            .tools
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, t)| t.status == "running");
+                                        match (running.next(), running.next()) {
+                                            (Some((i, _)), None) => Some(i),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        row.tools
+                                            .iter()
+                                            .position(|t| t.status == "running" && t.call_id == call)
+                                    };
+                                    if let Some(tool_idx) = target_idx {
+                                        let next_status = sanitize_subagent_text(&detail);
+                                        let next_status = if next_status.is_empty() {
+                                            "completed".to_string()
+                                        } else {
+                                            next_status
+                                        };
+                                        row.tools[tool_idx].status = next_status.clone();
+                                        if row.status != "blocked" {
+                                            row.status = "running".into();
+                                            if let Some(active) =
+                                                row.tools.iter().find(|t| t.status == "running")
+                                            {
+                                                row.detail = active.summary.clone();
+                                            } else {
+                                                row.detail = next_status;
+                                            }
+                                        }
+                                        changed = true;
                                     }
                                 }
                                 "finished" | "aborted" | "timed_out" => {
@@ -320,15 +427,26 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                                             tool.status = "interrupted".into();
                                         }
                                     }
+                                    changed = true;
                                 }
                                 _ => {}
                             }
-                            // Same cap as the generic tool card's output preview.
+                            // Same cap as the generic tool card's output preview;
+                            // evict oldest terminal child before running children.
                             while children.len() > 8 {
-                                children.remove(0);
+                                if let Some(pos) = children
+                                    .iter()
+                                    .position(|r| is_terminal_child_status(&r.status))
+                                {
+                                    children.remove(pos);
+                                } else {
+                                    children.remove(0);
+                                }
                             }
                         }
-                        state.bump_item_revision(idx);
+                        if changed {
+                            state.bump_item_revision(idx);
+                        }
                     }
                 }
                 // Subagent updates never target a generic tool card; stop here
@@ -371,13 +489,11 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             ..
         } => {
             state.jobs.shells.remove(tool_call_id);
-            if !is_error {
-                if let Some(diff) = result.details.as_ref().and_then(|d| d.get("diff")).and_then(|d| d.as_str()) {
-                    let (add, del) = crate::render::diff_counts(diff);
-                    state.turn_edits.0 = state.turn_edits.0.saturating_add(add);
-                    state.turn_edits.1 = state.turn_edits.1.saturating_add(del);
-                }
-            }
+            let result_diff = result
+                .details
+                .as_ref()
+                .and_then(|d| d.get("diff"))
+                .and_then(|d| d.as_str());
             state.status = None;
             if tool_name == "subagent" {
                 if let Some(idx) = state.items.iter().rposition(|item| {
@@ -399,10 +515,13 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                 }
                 return;
             }
+            let mut updated_call_is_undo = false;
             if let Some(idx) = state.items.iter().rposition(|item| {
                 matches!(item, TranscriptItem::ToolCall { id, .. } if id == tool_call_id)
             }) {
                 if let Some(TranscriptItem::ToolCall {
+                    name,
+                    args_summary,
                     status,
                     is_error: err,
                     diff,
@@ -411,6 +530,8 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     ..
                 }) = state.item_mut(idx)
                 {
+                    updated_call_is_undo =
+                        crate::render::rail::is_undo_edit_tool(name, args_summary);
                     *stored_duration = *duration_ms;
                     *status = if *is_error {
                         "failed".to_string()
@@ -418,12 +539,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                         "completed".to_string()
                     };
                     *err = *is_error;
-                    if let Some(d) = result
-                        .details
-                        .as_ref()
-                        .and_then(|m| m.get("diff"))
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(d) = result_diff {
                         *diff = Some(d.to_string());
                     }
                     if *is_error && output_preview.is_empty() {
@@ -451,6 +567,19 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     }
                 }
                 state.bump_item_revision(idx);
+                if !*is_error && (result_diff.is_some() || updated_call_is_undo) {
+                    state.turn_edits = crate::render::rail::compute_turn_edits(state, cwd);
+                }
+            } else if !*is_error {
+                if let Some(diff_str) = result_diff {
+                    if !crate::render::rail::is_undo_edit_tool(tool_name, "")
+                        && tool_name != "call_deferred_tool"
+                    {
+                        let (add, del) = crate::render::diff_counts(diff_str);
+                        state.turn_edits.0 = state.turn_edits.0.saturating_add(add);
+                        state.turn_edits.1 = state.turn_edits.1.saturating_add(del);
+                    }
+                }
             }
         }
     }
@@ -736,7 +865,7 @@ pub(crate) fn apply_agent_signal(
             false
         }
         AgentSignal::Event(_, ev) => {
-            apply_agent_event(state, &ev);
+            apply_agent_event_in(state, &ev, Some(&session.cwd));
             if matches!(&*ev, AgentEvent::AgentEnd { .. }) {
                 // Stay busy until the finished turn has been persisted.
                 state.is_busy = true;

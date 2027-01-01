@@ -1,6 +1,6 @@
 # Kiểm thử Mehhcode với GPT 6.1 Sol
 
-**Bản kiểm thử** `51fa21d` · **Môi trường** Linux Cloud · **Giao diện** terminal tương tác · **Quyền** Smart
+**Bản kiểm thử** `51fa21d` (commit snapshot đã kiểm thử, không có trong lịch sử nhánh này) · **Môi trường** Linux Cloud · **Giao diện** terminal tương tác · **Quyền** Smart
 
 Subagent đơn và nhóm hai subagent đều trả đúng kết quả. Vấn đề cần xử lý trước tiên là **người dùng phải quyết định duyệt cả nhóm khi chỉ nhìn thấy nội dung nhiệm vụ đầu tiên**. Ngoài ra, việc khôi phục phiên làm mất mục subagent đơn trong bảng Agents, và một yêu cầu sửa một dòng phải thử ba lần mới thành công.
 
@@ -105,7 +105,7 @@ completed · read b.txt
 
 **Quan sát.** Chat còn dòng `✓ subagent research completed`, nhưng Agents hiện `No subagents in this chat.` và Enter không mở được chi tiết. Model vẫn nhớ chính xác `BANH-7492`.
 
-**Đối chiếu mã.** [Đường khôi phục](../../crates/mehh-interactive/src/commands/mod.rs#L290) lấy danh sách từ `children`. [Kết quả đơn](../../crates/mehh-coding-agent/src/subagent/mod.rs#L1533) lưu `child_id` trực tiếp. [README](../../README.md#L48) đã nêu giới hạn lưu lịch sử chi tiết trong phiên hiện tại. Vấn đề ở đây là thông báo phủ nhận cả sự tồn tại của agent.
+**Đối chiếu mã.** [Đường khôi phục](../../crates/mehh-interactive/src/commands/mod.rs#L290) lấy danh sách từ `children`. [Kết quả đơn](../../crates/mehh-coding-agent/src/subagent/mod.rs#L1531) lưu `child_id` trực tiếp. [README](../../README.md#L48) đã nêu giới hạn lưu lịch sử chi tiết trong phiên hiện tại. Vấn đề ở đây là thông báo phủ nhận cả sự tồn tại của agent.
 
 **Tiêu chí kiểm tra lại.** Khi chỉ có `child_id`, hiện tối thiểu ID, chế độ và trạng thái đã lưu. Nếu thiếu nhật ký, thông báo rõ. Kiểm tra thêm nhóm có `children` để tránh hiển thị trùng.
 

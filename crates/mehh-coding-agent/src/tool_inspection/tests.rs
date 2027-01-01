@@ -3454,3 +3454,125 @@ async fn smart_approve_allows_read_only_git_flags_and_blocks_dangerous_git_flags
         );
     }
 }
+
+#[tokio::test]
+async fn qa03_edit_args_validated_before_approval_prompt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingApprovalHandler {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl ApprovalHandler for CountingApprovalHandler {
+        async fn request_approval(
+            &self,
+            _ctx: &ToolInspectionContext,
+            _reason: &str,
+            _preview: Option<&str>,
+        ) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    let dir = crate::TempTestDir::new("qa03_edit_inspect");
+    let file = dir.path().join("check.py");
+    std::fs::write(&file, "if age > 18:\n    pass\n").unwrap();
+
+    let mgr = ToolInspectionManager::new_with_store(
+        PermissionMode::SmartApprove,
+        dir.path().to_path_buf(),
+        crate::permissions::PermissionStore::default(),
+    );
+
+    let make_edit_ctx = |args_val: serde_json::Value| ToolInspectionContext {
+        tool_call_id: "call_qa03".to_string(),
+        tool_name: "edit".to_string(),
+        args: args_val.as_object().unwrap().clone(),
+        is_read_only: Some(false),
+        cwd: dir.path().to_path_buf(),
+        origin: None,
+    };
+
+    // Invalid / conflicting edit payloads must be rejected BEFORE asking the user.
+    for invalid in [
+        serde_json::json!({
+            "path": "check.py",
+            "oldText": "conflict",
+            "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }]
+        }),
+        serde_json::json!({
+            "path": "check.py",
+            "newText": " ",
+            "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }]
+        }),
+        serde_json::json!({
+            "path": "check.py",
+            "startAnchor": "1#aa",
+            "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }]
+        }),
+        serde_json::json!({
+            "path": "check.py",
+            "edits": [{ "oldText": "age > 18" }]
+        }),
+        serde_json::json!({
+            "path": "check.py",
+            "oldText": "",
+            "newText": ""
+        }),
+        serde_json::json!({
+            "path": "check.py",
+            "edits": "not-json"
+        }),
+        serde_json::json!({
+            "oldText": "age > 18",
+            "newText": "age >= 18"
+        }),
+    ] {
+        let handler = CountingApprovalHandler {
+            calls: AtomicUsize::new(0),
+        };
+        let res = mgr
+            .inspect_and_authorize_cancellable(&make_edit_ctx(invalid.clone()), Some(&handler), &CancellationToken::new())
+            .await;
+        assert!(res.block, "invalid edit must be blocked before approval: {invalid}");
+        assert_eq!(
+            handler.calls.load(Ordering::SeqCst),
+            0,
+            "approval handler must not be invoked for invalid edit: {invalid}"
+        );
+    }
+
+    // Valid QA-03 repro (empty-string top-level placeholders alongside non-empty edits)
+    // and valid deletions must proceed to approval cleanly.
+    for valid in [
+        serde_json::json!({
+            "path": "check.py",
+            "oldText": "",
+            "newText": "",
+            "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }]
+        }),
+        serde_json::json!({
+            "path": "check.py",
+            "oldText": "    pass\n",
+            "newText": ""
+        }),
+        serde_json::json!({
+            "path": "check.py",
+            "edits": [{ "oldText": "    pass\n", "newText": "" }]
+        }),
+    ] {
+        let handler = CountingApprovalHandler {
+            calls: AtomicUsize::new(0),
+        };
+        let res = mgr
+            .inspect_and_authorize_cancellable(&make_edit_ctx(valid.clone()), Some(&handler), &CancellationToken::new())
+            .await;
+        assert!(!res.block, "valid edit must proceed to approval: {valid}, reason: {:?}", res.reason);
+        assert_eq!(
+            handler.calls.load(Ordering::SeqCst),
+            1,
+            "approval handler should be invoked once for valid edit: {valid}"
+        );
+    }
+}

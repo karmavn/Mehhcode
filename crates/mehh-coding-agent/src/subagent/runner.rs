@@ -897,10 +897,12 @@ impl SubagentTool {
             let prefix = listener_prefix.clone();
             match event {
                 AgentEvent::ToolExecutionStart { tool_name, tool_call_id, args } => {
+                    let (safe_tool_name, _) =
+                        crate::audit::sanitize_and_redact_summary_with_count(&tool_name);
                     let ev = SubagentEvent {
                         kind: SubagentEventKind::ToolStarted,
                         at_ms: now_ms(),
-                        detail: Some(tool_name),
+                        detail: Some(safe_tool_name),
                     };
                     events
                         .lock()
@@ -912,7 +914,7 @@ impl SubagentTool {
                         let mut update = prefixed_update(&agent_id, &mode_str, &ev, &prefix);
                         if let Some(meta) = update.details.as_mut() {
                             let (summary, _) = crate::audit::summarize_tool_args_for_tool_with_count(
-                                ev.detail.as_deref(), &args, true,
+                                Some(tool_name.as_str()), &args, true,
                             );
                             meta["subagent"]["args_summary"] = json!(summary);
                             meta["subagent"]["tool_call_id"] = json!(tool_call_id);
@@ -1972,12 +1974,14 @@ impl SubagentTool {
             .clone()
             .unwrap_or_else(|| Arc::new(Mutex::new(manifest.model_id.clone())));
 
+        let (task_summary, _) =
+            crate::audit::sanitize_and_redact_summary_with_count(params.prompt);
         let started_event = SubagentEvent {
             kind: SubagentEventKind::Started,
             at_ms: now_ms(),
             detail: params
                 .task_id
-                .map(|i| format!("Starting task #{}: {}", i + 1, params.prompt)),
+                .map(|i| format!("Starting task #{}: {}", i + 1, task_summary)),
         };
         if let Some(first) = manifest.events.first_mut() {
             if first.kind == SubagentEventKind::Started {
@@ -2003,8 +2007,7 @@ impl SubagentTool {
                 identity.task_prefix,
             );
             if let Some(meta) = update.details.as_mut() {
-                let (task, _) = crate::audit::sanitize_and_redact_summary_with_count(params.prompt);
-                meta["subagent"]["task_summary"] = json!(task);
+                meta["subagent"]["task_summary"] = json!(task_summary);
             }
             cb(update);
         }

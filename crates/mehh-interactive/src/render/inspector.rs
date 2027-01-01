@@ -17,10 +17,25 @@ const TABS: [(InspectorTab, &str); 4] = [
     (Info, "Info"),
 ];
 
+const MAX_INSPECTOR_DIFF_BYTES: usize = 32 * 1024;
+const MAX_INSPECTOR_DIFF_LINES: usize = 400;
+const MAX_INSPECTOR_WRITE_BYTES: usize = 16 * 1024;
+const MAX_INSPECTOR_WRITE_LINES: usize = 200;
+
+#[derive(Clone, PartialEq, Eq)]
+enum AgentEntry {
+    Subagent(String),
+    Shell(String),
+}
+
 struct CachedPatch {
+    item_idx: usize,
     revision: u64,
     theme_generation: u64,
     width: usize,
+    redact_secrets: bool,
+    has_diff: bool,
+    session_leaf: Option<String>,
     lines: Vec<String>,
 }
 
@@ -30,8 +45,8 @@ pub(crate) struct Inspector {
     pub(crate) tab: Option<InspectorTab>,
     selected: Option<usize>,
     // Resolve keyboard actions against the rows the user actually saw.
-    agent_ids: Mutex<Vec<String>>,
-    agent: Option<String>,
+    agent_ids: Mutex<Vec<AgentEntry>>,
+    agent: Option<AgentEntry>,
     pub(super) agent_detail: bool,
     offset: usize,
     max_offset: AtomicUsize,
@@ -41,6 +56,7 @@ pub(crate) struct Inspector {
 pub(super) fn changed(item: &TranscriptItem) -> bool {
     matches!(item, TranscriptItem::ToolCall { name, args_summary, status, is_error: false, diff, .. }
         if status == "completed" && (diff.is_some() || name == "write" ||
+            rail::is_undo_edit_tool(name, args_summary) ||
             (name == "call_deferred_tool" && args_summary.starts_with("write "))))
 }
 
@@ -55,6 +71,9 @@ fn changes(items: &[TranscriptItem]) -> impl DoubleEndedIterator<Item = usize> +
 impl Inspector {
     pub(crate) fn open(&mut self, tab: InspectorTab, item: Option<usize>) {
         self.agent_detail = false;
+        if tab != Agents {
+            mehh_ai::lock_recover(&self.agent_ids).clear();
+        }
         self.tab = Some(tab);
         self.selected = item;
         self.offset = 0;
@@ -72,7 +91,7 @@ impl Inspector {
 
     pub(crate) fn open_agent(&mut self, id: String) {
         self.open(Agents, self.selected);
-        self.agent = Some(id);
+        self.agent = Some(AgentEntry::Subagent(id));
         self.agent_detail = true;
     }
 
@@ -158,6 +177,39 @@ impl Inspector {
     }
 }
 
+fn bound_preview_slice(text: &str, max_bytes: usize, max_lines: usize) -> (&str, bool) {
+    let byte_end = text.floor_char_boundary(text.len().min(max_bytes));
+    let mut truncated = byte_end < text.len();
+    let slice = &text[..byte_end];
+    let mut lines = 0usize;
+    let mut end = slice.len();
+    for (idx, b) in slice.bytes().enumerate() {
+        if b == b'\n' {
+            lines += 1;
+            if lines == max_lines {
+                if idx + 1 < slice.len() {
+                    end = if idx > 0 && slice.as_bytes()[idx - 1] == b'\r' {
+                        idx - 1
+                    } else {
+                        idx
+                    };
+                    truncated = true;
+                }
+                break;
+            }
+        }
+    }
+    (&slice[..end], truncated)
+}
+
+fn redact_if_needed<'a>(text: &'a str, redact: bool) -> std::borrow::Cow<'a, str> {
+    if redact {
+        std::borrow::Cow::Owned(mehh_sandbox::redact_secrets(text).0)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 fn written_text<'a>(session: &'a AgentSession, id: &str) -> Option<&'a str> {
     session
         .session()
@@ -175,8 +227,24 @@ fn written_text<'a>(session: &'a AgentSession, id: &str) -> Option<&'a str> {
                 let AssistantContentBlock::ToolCall(call) = block else {
                     return None;
                 };
-                if call.id == id && call.name == "write" {
+                if call.id != id {
+                    return None;
+                }
+                if call.name == "write" {
                     call.arguments.get("content")?.as_str()
+                } else if call.name == "call_deferred_tool"
+                    && call
+                        .arguments
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        == Some("write")
+                {
+                    call.arguments
+                        .get("arguments")?
+                        .as_object()?
+                        .get("content")?
+                        .as_str()
                 } else {
                     None
                 }
@@ -205,63 +273,132 @@ fn body(
                     .find(|j| j.key.id.strip_prefix("agent/") == Some(id))
             };
             if panel.agent_detail {
-                let Some(id) = panel.agent.as_ref() else {
+                let Some(entry) = panel.agent.as_ref() else {
+                    panel.max_offset.store(0, Ordering::Relaxed);
                     return rows;
                 };
-                let job = live(id);
-                let child = crate::jobs::child_rows(&state.items).find(|(_, c)| &c.child_id == id);
-                let status = job
-                    .map(|j| j.status.as_str())
-                    .or_else(|| child.map(|(_, c)| c.status.as_str()))
-                    .unwrap_or("unavailable");
-                let mode = child.map_or("Agent", |(mode, _)| mode);
-                rows.push(label(&t.accent, &format!("{mode} · {status}")));
-                let mut wrap = |color: &str, text: &str| {
-                    rows.extend(
-                        wrap_text_with_ansi(&format!(" {}", clean(text)), width)
-                            .into_iter()
-                            .map(|s| RenderedLine::plain(t.fg(color, &s))),
-                    );
-                };
-                wrap(&t.dim, id);
-                if let Some(job) = job {
-                    wrap(
-                        &t.muted,
-                        &format!("{}s · {}", job.elapsed_ms / 1000, job.label),
-                    );
-                }
-                if let Some((_, c)) = child {
-                    if !c.task.is_empty() {
-                        wrap(&t.text, &c.task);
-                    }
-                    if c.status == "blocked" || c.status == "failed" {
-                        wrap(&t.warning, &c.detail);
-                    }
-                    if !c.tools.is_empty() {
-                        wrap(&t.accent, "Recent tools · newest first");
-                        for tool in &c.tools {
-                            let color = match tool.status.as_str() {
-                                "running" => &t.accent,
-                                "completed" => &t.tool_success,
-                                _ => &t.tool_error,
-                            };
-                            wrap(color, &format!("{} · {}", tool.status, tool.summary));
+                match entry {
+                    AgentEntry::Subagent(id) => {
+                        let job = live(id);
+                        let child =
+                            crate::jobs::child_rows(&state.items).find(|(_, c)| &c.child_id == id);
+                        let status = job
+                            .map(|j| j.status.as_str())
+                            .or_else(|| child.map(|(_, c)| c.status.as_str()))
+                            .unwrap_or("unavailable");
+                        let mode = child.map_or("Agent", |(mode, _)| mode);
+                        rows.push(label(&t.accent, &format!("{mode} · {status}")));
+                        let mut wrap = |color: &str, text: &str| {
+                            rows.extend(
+                                wrap_text_with_ansi(&format!(" {}", clean(text)), width)
+                                    .into_iter()
+                                    .map(|s| RenderedLine::plain(t.fg(color, &s))),
+                            );
+                        };
+                        wrap(&t.dim, id);
+                        if let Some(job) = job {
+                            wrap(
+                                &t.muted,
+                                &format!("{}s · {}", job.elapsed_ms / 1000, job.label),
+                            );
                         }
-                    } else if !c.detail.is_empty() && c.detail != c.status && c.status == "running"
-                    {
-                        wrap(&t.muted, &c.detail);
-                    } else if c.status != "blocked" {
-                        wrap(&t.dim, "No tool activity recorded.");
-                    }
-                } else {
-                    wrap(
-                        &t.dim,
-                        if job.is_some() {
-                            "Waiting for activity…"
+                        if let Some((_, c)) = child {
+                            if !c.task.is_empty() {
+                                wrap(&t.text, &c.task);
+                            }
+                            if (c.status == "blocked" || c.status == "failed")
+                                && !c.detail.is_empty()
+                            {
+                                wrap(&t.warning, &c.detail);
+                            }
+                            if !c.tools.is_empty() {
+                                wrap(&t.accent, "Recent tools · newest first");
+                                for tool in &c.tools {
+                                    let color = match tool.status.as_str() {
+                                        "running" => &t.accent,
+                                        "completed" => &t.tool_success,
+                                        _ => &t.tool_error,
+                                    };
+                                    wrap(color, &format!("{} · {}", tool.status, tool.summary));
+                                }
+                            } else if !c.detail.is_empty()
+                                && c.detail != c.status
+                                && c.status == "running"
+                            {
+                                wrap(&t.muted, &c.detail);
+                            } else if c.status != "blocked" || c.detail.is_empty() {
+                                let msg = if job.is_none()
+                                    && c.task.is_empty()
+                                    && c.detail.is_empty()
+                                {
+                                    "Detailed activity log is not restored after resuming this session."
+                                } else {
+                                    "No tool activity recorded."
+                                };
+                                wrap(&t.dim, msg);
+                            }
                         } else {
-                            "No activity recorded."
-                        },
-                    );
+                            wrap(
+                                &t.dim,
+                                if job.is_some() {
+                                    "Waiting for activity…"
+                                } else {
+                                    "No activity recorded."
+                                },
+                            );
+                        }
+                    }
+                    AgentEntry::Shell(id) => {
+                        let job = jobs.iter().find(|j| &j.key.id == id);
+                        let status = job.map(|j| j.status.as_str()).unwrap_or("unavailable");
+                        rows.push(label(&t.accent, &format!("Shell · {status}")));
+                        let mut wrap = |color: &str, text: &str| {
+                            rows.extend(
+                                wrap_text_with_ansi(&format!(" {}", clean(text)), width)
+                                    .into_iter()
+                                    .map(|s| RenderedLine::plain(t.fg(color, &s))),
+                            );
+                        };
+                        wrap(&t.dim, id);
+                        if let Some(job) = job {
+                            wrap(
+                                &t.muted,
+                                &format!("{}s · {}", job.elapsed_ms / 1000, job.label),
+                            );
+                        }
+                        if let Some(tail) = id
+                            .strip_prefix("shell/")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .and_then(|n| session.shell_jobs().tail(n))
+                        {
+                            let redact_secrets = session
+                                .try_sandbox_config()
+                                .is_none_or(|cfg| cfg.redact_secrets);
+                            let (bounded, truncated) = bound_preview_slice(
+                                &tail,
+                                MAX_INSPECTOR_WRITE_BYTES,
+                                MAX_INSPECTOR_WRITE_LINES,
+                            );
+                            let redacted = redact_if_needed(bounded, redact_secrets);
+                            let safe = mehh_tui::sanitize_terminal_text_cow(&redacted, true);
+                            let mut iter = safe.lines().peekable();
+                            for line in iter.by_ref().take(MAX_INSPECTOR_WRITE_LINES) {
+                                let expanded = expand_tabs_cow(line);
+                                rows.extend(
+                                    wrap_text_with_ansi(&format!(" │ {expanded}"), width)
+                                        .into_iter()
+                                        .map(RenderedLine::plain),
+                                );
+                            }
+                            if truncated || iter.peek().is_some() {
+                                rows.push(label(&t.dim, "… partial output"));
+                            }
+                        } else if job.is_some() {
+                            wrap(&t.dim, "Waiting for output…");
+                        } else {
+                            wrap(&t.dim, "Shell job is no longer available.");
+                        }
+                    }
                 }
             } else {
                 rows.push(
@@ -275,27 +412,38 @@ fn body(
                 let mut children = std::collections::HashMap::new();
                 let mut ids = mehh_ai::lock_recover(&panel.agent_ids);
                 ids.clear();
-                ids.extend(
-                    jobs.iter()
-                        .filter_map(|j| j.key.id.strip_prefix("agent/").map(str::to_owned)),
-                );
+                ids.extend(jobs.iter().filter_map(|j| {
+                    j.key
+                        .id
+                        .strip_prefix("agent/")
+                        .map(|id| AgentEntry::Subagent(id.to_owned()))
+                }));
                 for (mode, child) in crate::jobs::child_rows(&state.items) {
                     if let std::collections::hash_map::Entry::Vacant(slot) =
                         children.entry(&child.child_id)
                     {
                         slot.insert((mode, child));
                         if live(&child.child_id).is_none() {
-                            ids.push(child.child_id.clone());
+                            ids.push(AgentEntry::Subagent(child.child_id.clone()));
                         }
                     }
                 }
+                let has_subagents = !ids.is_empty();
+                ids.extend(
+                    jobs.iter()
+                        .filter(|j| j.key.id.starts_with("shell/"))
+                        .map(|j| AgentEntry::Shell(j.key.id.clone())),
+                );
                 let selected = panel
                     .agent
                     .as_ref()
-                    .filter(|id| ids.contains(id))
+                    .filter(|entry| ids.contains(entry))
                     .or_else(|| ids.first());
                 let mut selected_row = 0;
-                for id in ids.iter() {
+                for entry in ids.iter() {
+                    let AgentEntry::Subagent(id) = entry else {
+                        continue;
+                    };
                     let job = live(id);
                     let child = children.get(id);
                     let mode = child.map_or("Agent", |(mode, _)| *mode);
@@ -303,7 +451,7 @@ fn body(
                         .map(|j| format!("{} · {}s", j.status, j.elapsed_ms / 1000))
                         .or_else(|| child.map(|(_, c)| c.status.clone()))
                         .unwrap_or_default();
-                    let chosen = selected == Some(id);
+                    let chosen = selected == Some(entry);
                     let marker = if chosen { "›" } else { " " };
                     if chosen {
                         selected_row = rows.len();
@@ -319,7 +467,7 @@ fn body(
                     let summary = child
                         .map(|(_, c)| c)
                         .and_then(|c| {
-                            if c.status == "blocked" {
+                            if c.status == "blocked" && !c.detail.is_empty() {
                                 return Some(c.detail.as_str());
                             }
                             c.tools
@@ -328,7 +476,10 @@ fn body(
                                 .or_else(|| c.tools.front())
                                 .map(|t| t.summary.as_str())
                                 .or_else(|| (!c.task.is_empty()).then_some(c.task.as_str()))
-                                .or_else(|| (c.detail != c.status).then_some(c.detail.as_str()))
+                                .or_else(|| {
+                                    (!c.detail.is_empty() && c.detail != c.status)
+                                        .then_some(c.detail.as_str())
+                                })
                         })
                         .or_else(|| job.map(|j| j.label.as_str()));
                     if let Some(text) = summary {
@@ -337,29 +488,41 @@ fn body(
                         );
                     }
                 }
-                if ids.is_empty() {
+                if !has_subagents {
                     rows.push(label(&t.dim, "No subagents in this chat."));
                 }
-                for job in jobs.iter().filter(|j| j.key.id.starts_with("shell/")) {
+                for entry in ids.iter() {
+                    let AgentEntry::Shell(id) = entry else {
+                        continue;
+                    };
+                    let Some(job) = jobs.iter().find(|j| &j.key.id == id) else {
+                        continue;
+                    };
+                    let chosen = selected == Some(entry);
+                    let marker = if chosen { "›" } else { " " };
+                    if chosen {
+                        selected_row = rows.len();
+                    }
                     rows.push(
                         label(
-                            &t.text,
+                            if chosen { &t.accent } else { &t.text },
                             &format!(
-                                "{} · {}s · {}",
+                                "{marker} {} · {}s · {}",
                                 job.key.id,
                                 job.elapsed_ms / 1000,
                                 job.status
                             ),
                         )
-                        .with_action(
-                            0,
-                            width,
-                            ClickAction::JobDetail(job.key.id.clone()),
-                        ),
+                        .with_action(0, width, ClickAction::JobDetail(job.key.id.clone())),
                     );
                 }
                 if !ids.is_empty() {
-                    offset = (selected_row + 2).saturating_sub(height).min(selected_row);
+                    let span = if matches!(selected, Some(AgentEntry::Subagent(_))) {
+                        2
+                    } else {
+                        1
+                    };
+                    offset = (selected_row + span).saturating_sub(height).min(selected_row);
                 }
             }
         }
@@ -371,6 +534,7 @@ fn body(
             };
             let indices: Vec<_> = changes(&state.items).collect();
             let pos = indices.iter().position(|&i| i == idx).unwrap_or_default();
+            let ledger = rail::analyze_chat_changes(&state.items, Some(&session.cwd));
             if tab == Files {
                 let start = (pos + 1).saturating_sub(height);
                 for &i in indices.iter().skip(start).take(height) {
@@ -382,14 +546,26 @@ fn body(
                     } = &state.items[i]
                     {
                         let prefix = if i == idx { "›" } else { " " };
-                        let color = if i == idx { &t.accent } else { &t.text };
+                        let is_undo = rail::is_undo_edit_tool(name, args_summary);
+                        let is_undone = !is_undo && ledger.undone_items.contains(&i);
+                        let color = if i == idx {
+                            &t.accent
+                        } else if is_undo || is_undone {
+                            &t.dim
+                        } else {
+                            &t.text
+                        };
                         let mut left = SpanLineBuilder::new();
                         left.push_styled(
                             color,
                             &clean(&format!(" {prefix} {name}  {args_summary}")),
                         );
                         let mut right = SpanLineBuilder::new();
-                        if let Some(diff) = diff {
+                        if is_undo {
+                            right.push_styled(&t.dim, " reverted ");
+                        } else if is_undone {
+                            right.push_styled(&t.dim, " undone ");
+                        } else if let Some(diff) = diff {
                             let (add, del) = diff_counts(diff);
                             right.push_styled(&t.tool_success, &format!(" +{add}"));
                             right.push_styled(&t.tool_error, &format!(" −{del} "));
@@ -410,31 +586,105 @@ fn body(
                 ..
             } = &state.items[idx]
             {
+                let is_undo = rail::is_undo_edit_tool(name, args_summary);
+                let suffix = if is_undo {
+                    " (reverted)"
+                } else if ledger.undone_items.contains(&idx) {
+                    " (undone)"
+                } else {
+                    ""
+                };
                 rows.push(label(
                     &t.accent,
-                    &format!("{}/{} · {name}  {args_summary}", pos + 1, indices.len()),
+                    &format!("{}/{} · {name}  {args_summary}{suffix}", pos + 1, indices.len()),
                 ));
-                if let Some(diff) = diff {
-                    // A streaming turn may repaint this view many times per second.
-                    // Keep just one patch and clone only the lines in the viewport.
-                    let revision = state.items.revision_of(idx).unwrap_or_default();
+                // A streaming turn may repaint this view many times per second.
+                // Keep just one bounded preview and clone only the lines in the viewport.
+                let redact_secrets = session
+                    .try_sandbox_config()
+                    .is_none_or(|cfg| cfg.redact_secrets);
+                let has_diff = diff.is_some();
+                let session_leaf = if !has_diff && !is_undo {
+                    session.session().leaf_id()
+                } else {
+                    None
+                };
+                let build_lines = || {
+                    let mut lines = Vec::new();
+                    if let Some(diff) = diff {
+                        let (bounded, truncated) = bound_preview_slice(
+                            diff,
+                            MAX_INSPECTOR_DIFF_BYTES,
+                            MAX_INSPECTOR_DIFF_LINES,
+                        );
+                        let source = redact_if_needed(bounded, redact_secrets);
+                        transcript::render_tool_call_diff_lines(
+                            &source,
+                            width,
+                            t,
+                            &mut lines,
+                            true,
+                        );
+                        if truncated {
+                            lines.push(t.fg(&t.dim, " … diff truncated"));
+                        }
+                    } else {
+                        let msg = if is_undo {
+                            "File reverted · no patch recorded"
+                        } else {
+                            "File written · no patch recorded"
+                        };
+                        lines.push(t.fg(&t.muted, &format!(" {}", clean(msg))));
+                        // Read only already visible write arguments, never the file on disk.
+                        if let Some(text) = written_text(session, id) {
+                            let (bounded, truncated) = bound_preview_slice(
+                                text,
+                                MAX_INSPECTOR_WRITE_BYTES,
+                                MAX_INSPECTOR_WRITE_LINES,
+                            );
+                            let redacted = redact_if_needed(bounded, redact_secrets);
+                            let safe = mehh_tui::sanitize_terminal_text_cow(&redacted, true);
+                            let mut iter = safe.lines().peekable();
+                            for line in iter.by_ref().take(MAX_INSPECTOR_WRITE_LINES) {
+                                let expanded = expand_tabs_cow(line);
+                                lines.extend(wrap_text_with_ansi(
+                                    &format!(" │ {expanded}"),
+                                    width,
+                                ));
+                            }
+                            if truncated || iter.peek().is_some() {
+                                lines.push(t.fg(&t.dim, " … partial preview"));
+                            }
+                        }
+                    }
+                    lines
+                };
+                let capacity = height.saturating_sub(rows.len());
+                if let Some(revision) = state.items.revision_of(idx) {
                     let mut cache = mehh_ai::lock_recover(&panel.patch);
                     if cache.as_ref().is_none_or(|c| {
-                        c.revision != revision
+                        c.item_idx != idx
+                            || c.revision != revision
                             || c.theme_generation != state.theme_generation
                             || c.width != width
+                            || c.redact_secrets != redact_secrets
+                            || c.has_diff != has_diff
+                            || (!has_diff
+                                && !is_undo
+                                && c.session_leaf.as_deref() != session_leaf)
                     }) {
-                        let mut lines = Vec::new();
-                        transcript::render_tool_call_diff_lines(diff, width, t, &mut lines, true);
                         *cache = Some(CachedPatch {
+                            item_idx: idx,
                             revision,
                             theme_generation: state.theme_generation,
                             width,
-                            lines,
+                            redact_secrets,
+                            has_diff,
+                            session_leaf: session_leaf.map(str::to_owned),
+                            lines: build_lines(),
                         });
                     }
                     if let Some(c) = cache.as_ref() {
-                        let capacity = height.saturating_sub(rows.len());
                         let max = c.lines.len().saturating_sub(capacity);
                         panel.max_offset.store(max, Ordering::Relaxed);
                         rows.extend(
@@ -449,37 +699,40 @@ fn body(
                         return rows;
                     }
                 } else {
-                    rows.push(label(&t.muted, "File written · no patch recorded"));
-                    // Read only already visible write arguments, never the file on disk.
-                    if let Some(text) = written_text(session, id) {
-                        let end = text.floor_char_boundary(text.len().min(16384));
-                        let safe = mehh_tui::sanitize_terminal_text_cow(&text[..end], true);
-                        for line in safe.lines().take(200) {
-                            rows.extend(
-                                wrap_text_with_ansi(&format!(" │ {line}"), width)
-                                    .into_iter()
-                                    .map(RenderedLine::plain),
-                            );
-                        }
-                        if end < text.len() || safe.lines().nth(200).is_some() {
-                            rows.push(label(&t.dim, "… partial preview"));
-                        }
-                    }
+                    let lines = build_lines();
+                    let max = lines.len().saturating_sub(capacity);
+                    panel.max_offset.store(max, Ordering::Relaxed);
+                    rows.extend(
+                        lines
+                            .into_iter()
+                            .skip(offset.min(max))
+                            .take(capacity)
+                            .map(RenderedLine::plain),
+                    );
+                    rows.truncate(height);
+                    return rows;
                 }
             }
         }
         Info => {
             let m = compute_context_metrics(state, session);
             rows.push(label(&t.accent, "Session"));
-            rows.push(label(&t.text, &session.model.name));
-            rows.push(label(&t.dim, session.session().session_id()));
-            rows.push(label(
+            let mut wrap = |color: &str, text: &str| {
+                rows.extend(
+                    wrap_text_with_ansi(&format!(" {}", clean(text)), width)
+                        .into_iter()
+                        .map(|s| RenderedLine::plain(t.fg(color, &s))),
+                );
+            };
+            wrap(&t.text, &session.model.name);
+            wrap(&t.dim, session.session().session_id());
+            wrap(
                 &t.muted,
                 &format!("{} · {:?}", session.model.provider, session.workflow()),
-            ));
-            rows.push(label(&t.muted, &session.cwd.to_string_lossy()));
+            );
+            wrap(&t.muted, &session.cwd.to_string_lossy());
             if let Some(branch) = &state.branch_label {
-                rows.push(label(&t.text, &format!("git {branch}")));
+                wrap(&t.text, &format!("git {branch}"));
             }
             if let Some((badge, color)) = sandbox_badge(session, t) {
                 rows.push(label(color, badge));
@@ -607,7 +860,10 @@ pub(super) fn render(
             if x == 0 {
                 right
             } else {
-                let chat = left[row].replace(mehh_tui::CURSOR_MARKER, "");
+                let chat = left
+                    .get(row)
+                    .map_or("", String::as_str)
+                    .replace(mehh_tui::CURSOR_MARKER, "");
                 stitch_left_sep_and_rail(&chat, x - 1, Some(&sep), Some(&right), t.reset())
             }
         })

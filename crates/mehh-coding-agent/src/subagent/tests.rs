@@ -2410,6 +2410,63 @@ async fn review_regression_batch_emits_single_started_event_and_syncs_manifest_m
 }
 
 #[tokio::test]
+async fn started_event_detail_redacts_prompt_secrets() {
+    let dir = crate::TempTestDir::new("subagent_started_redact");
+    let faux = Arc::new(FauxProvider::new());
+    faux.add_response(faux_assistant_message("done"));
+
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux,
+        None,
+        Vec::new(),
+        0,
+    );
+    let started_meta = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+    let sink = Arc::clone(&started_meta);
+    let on_update: AgentToolUpdateCallback = Arc::new(move |res| {
+        if let Some(sub_meta) = res.details.as_ref().and_then(|d| d.get("subagent")) {
+            if sub_meta.get("event_kind").and_then(|v| v.as_str()) == Some("started") {
+                sink.lock().unwrap().push((
+                    sub_meta.get("detail").and_then(|v| v.as_str()).map(str::to_string),
+                    sub_meta.get("task_summary").and_then(|v| v.as_str()).map(str::to_string),
+                ));
+            }
+        }
+    });
+
+    let mut params = Map::new();
+    params.insert("mode".into(), json!("research"));
+    params.insert(
+        "tasks".into(),
+        json!(["inspect key sk-proj-1234567890abcdefghijklmnop\x1b[2J"]),
+    );
+    let res = sub
+        .execute("tc_redact_start", params, CancellationToken::new(), Some(on_update))
+        .await
+        .unwrap();
+
+    let recorded = started_meta.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let detail = recorded[0].0.as_deref().unwrap_or("");
+    let task_summary = recorded[0].1.as_deref().unwrap_or("");
+    assert!(detail.contains("Starting task #1:"), "detail must keep prefix: {detail}");
+    assert!(!detail.contains("sk-proj-"), "started detail leaked secret: {detail}");
+    assert!(!detail.contains("\x1b[2J"), "started detail leaked ANSI: {detail}");
+    assert!(!task_summary.contains("sk-proj-"), "task_summary leaked secret: {task_summary}");
+    assert!(!task_summary.contains("\x1b[2J"), "task_summary leaked ANSI: {task_summary}");
+
+    let manifest_path = res.details.as_ref().unwrap()["subagent"]["children"][0]["manifest"]
+        .as_str()
+        .unwrap();
+    let manifest: SubagentManifest =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    let m_detail = manifest.events[0].detail.as_deref().unwrap_or("");
+    assert!(!m_detail.contains("sk-proj-"), "manifest started detail leaked secret: {m_detail}");
+}
+
+#[tokio::test]
 async fn review_regression_validation_and_handoff_path_escape() {
     let dir = crate::TempTestDir::new("subagent_val_handoff");
     let sub = SubagentTool::new(

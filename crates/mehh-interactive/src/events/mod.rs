@@ -10,6 +10,8 @@ pub(super) use input::{
 };
 
 pub use signals::apply_agent_event;
+#[cfg(test)]
+pub(crate) use signals::apply_agent_event_in;
 pub(crate) use signals::AgentSignal;
 #[cfg(test)]
 pub(crate) use signals::{
@@ -200,8 +202,28 @@ pub(crate) async fn handle_busy_submit_or_notice(
     if !force_follow_up && (matches_slash_command(trimmed, "/diff")
         || matches_slash_command(trimmed, "/inspect"))
     {
-        if pasted || state.has_tool_approval() || state.selector.is_some() {
-            state.jobs.pasted = pasted;
+        let cmd = if matches_slash_command(trimmed, "/diff") {
+            "/diff"
+        } else {
+            "/inspect"
+        };
+        if pasted {
+            state.jobs.pasted = true;
+            state.push_item(TranscriptItem::System(format!(
+                "Pasted {cmd} is ignored; type {cmd} directly."
+            )));
+            return BusySubmitOutcome::Rejected;
+        }
+        if state.has_tool_approval() {
+            state.push_item(TranscriptItem::System(format!(
+                "Resolve the pending tool approval before running {cmd}."
+            )));
+            return BusySubmitOutcome::Rejected;
+        }
+        if state.selector.is_some() {
+            state.push_item(TranscriptItem::System(format!(
+                "Close the open panel before running {cmd}."
+            )));
             return BusySubmitOutcome::Rejected;
         }
         crate::commands::inspect_command(trimmed, state);

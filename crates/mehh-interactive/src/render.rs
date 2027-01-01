@@ -5,7 +5,7 @@ mod dock;
 pub(crate) mod inspector;
 mod markdown;
 pub(crate) mod mehhcat;
-mod rail;
+pub(crate) mod rail;
 mod transcript;
 
 use dock::render_bottom_modal_or_dock;
@@ -1088,7 +1088,11 @@ fn render_header(
                         &format!("git {}", truncate_to_width(branch, 24, "…", false)),
                     ));
                 }
-                let (add, del) = state.turn_edits;
+                let (add, del) = if rail::turn_has_undo(state) {
+                    rail::compute_turn_edits(state, Some(&session.cwd))
+                } else {
+                    state.turn_edits
+                };
                 if add + del > 0 {
                     info.push(format!(
                         "edits {} {}",
@@ -1299,7 +1303,14 @@ fn render_busy_and_queue_lines(
         let completed = *state.turn_completed_at.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed = elapsed_label(started.or(completed), completed.unwrap_or(now));
         let clean_label = mehh_tui::sanitize_terminal_text_cow(&state.loader.label, false);
-        let cancel = if state.inspector.tab.is_some() { "" } else { " · Esc to cancel" };
+        let cancel = if state.inspector.tab.is_some()
+            && state.selector.is_none()
+            && !state.has_tool_approval()
+        {
+            ""
+        } else {
+            " · Esc to cancel"
+        };
         let loader_line = format!(
             "{} {} {}{cancel}",
             theme.fg(if state.loader.frame % 8 < 4 { &theme.accent } else { &theme.success }, spinner),

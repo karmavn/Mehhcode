@@ -31,11 +31,11 @@ fn mehhcat_parallel_tool_has_priority_until_the_last_tool_finishes() {
     }
     let render =
         |s: &InteractiveState| render_interactive_frame(s, &Editor::new(), &session, 88, 24);
-    assert!(render(&state)[0].contains("=°ω°="));
+    assert!(render(&state)[0].contains("=o_o="));
     if let Some(TranscriptItem::ToolCall { status, .. }) = state.item_mut(0) {
         *status = "completed".into();
     }
-    assert!(render(&state)[0].contains("=˘ω˘="));
+    assert!(render(&state)[0].contains("=-w-="));
 }
 
 #[test]
@@ -238,9 +238,9 @@ fn mehhcat_compact_face_follows_agent_and_keeps_draft() {
         assert!(!plain.contains("▄▄         ▄▄"));
         assert!(plain.contains("─"), "elevated composer hairline missing: {plain}");
     };
-    check(&state, "=•ω•=");
+    check(&state, "=.w.=");
     state.is_busy = true;
-    check(&state, "=˘ω˘=");
+    check(&state, "=-w-=");
     state.push_item(TranscriptItem::ToolCall {
         id: "t".into(),
         name: "read".into(),
@@ -251,15 +251,15 @@ fn mehhcat_compact_face_follows_agent_and_keeps_draft() {
         diff: None,
         duration_ms: None,
     });
-    check(&state, "=°ω°=");
+    check(&state, "=o_o=");
     state.is_busy = false;
     state.push_item(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "Done".into(),
     });
-    check(&state, "=^ω^=");
+    check(&state, "=^w^=");
     state.last_turn_error = Some("failed".into());
-    check(&state, "=;ω;=");
+    check(&state, "=;w;=");
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn mehhcat_compact_header_preserves_mode_and_dark_palette_can_be_disabled() {
             "{plain}"
         );
         if w == 40 {
-            assert!(plain.contains("=•ω•="));
+            assert!(plain.contains("=.w.="));
         }
     }
 }
@@ -380,11 +380,11 @@ fn mehhcat_header_keeps_five_cells_across_activity_and_approval() {
         assert!(frame[0].starts_with(&format!("{expected} mehh ")), "{}", frame[0]);
     };
     for (name, expected) in [
-        ("grep", "=°ω°="),
-        ("edit", "=•ᴗ•="),
-        ("bash", "=•_•="),
-        ("call_deferred_tool", "=•ᴗ•="),
-        ("custom", "=•.•="),
+        ("grep", "=o_o="),
+        ("edit", "=^u^="),
+        ("bash", "=-_-="),
+        ("call_deferred_tool", "=^u^="),
+        ("custom", "=o.o="),
     ] {
         state.push_item(TranscriptItem::ToolCall {
             id: name.into(),
@@ -405,7 +405,7 @@ fn mehhcat_header_keeps_five_cells_across_activity_and_approval() {
         is_error: false,
         children: vec![],
     });
-    check(&state, "=✧ω✧=");
+    check(&state, "=*w*=");
     let (reply_tx, rx) = tokio::sync::oneshot::channel();
     state.pending_approval = Some(PendingApproval {
         tool_name: "edit".into(),
@@ -414,12 +414,106 @@ fn mehhcat_header_keeps_five_cells_across_activity_and_approval() {
         preview: None,
         reply_tx,
     });
-    check(&state, "=•o•=");
+    check(&state, "=O_O=");
     drop(rx);
-    check(&state, "=✧ω✧=");
+    check(&state, "=*w*=");
     state.push_item(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "Đang viết".into(),
     });
-    check(&state, "=°ᴗ°=");
+    check(&state, "=o.O=");
+}
+
+#[test]
+fn mehhcat_all_eleven_faces_are_ascii_five_cells_distinct_and_themed() {
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark());
+    let mut seen = std::collections::HashSet::new();
+    let check = |s: &InteractiveState, expected_face: &str, expected_color: &str| {
+        let (face, color) = crate::render::mehhcat::face(s);
+        assert!(face.is_ascii(), "non-ASCII face: {face:?}");
+        assert_eq!(face.len(), 5, "face byte len != 5: {face:?}");
+        assert_eq!(mehh_tui::visible_width(face), 5, "face width != 5: {face:?}");
+        assert_eq!(face, expected_face);
+        assert_eq!(color, expected_color, "wrong theme color for {face:?}");
+        face
+    };
+    let warning = state.theme.warning.clone();
+    let accent = state.theme.accent.clone();
+    let error = state.theme.error.clone();
+    let success = state.theme.success.clone();
+
+    // 1. Idle
+    seen.insert(check(&state, "=.w.=", &accent));
+    // 2. Success (completed non-empty assistant)
+    state.push_item(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "Done".into(),
+    });
+    seen.insert(check(&state, "=^w^=", &success));
+    // 3. Error beats completed assistant
+    state.last_turn_error = Some("boom".into());
+    seen.insert(check(&state, "=;w;=", &error));
+    // 4. Busy beats stale last_turn_error (after starting a new user turn)
+    state.push_item(TranscriptItem::User("retry".into()));
+    state.is_busy = true;
+    seen.insert(check(&state, "=-w-=", &accent));
+    // 5. Streaming/preparing assistant (non-empty text while busy)
+    state.push_item(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "Streaming".into(),
+    });
+    seen.insert(check(&state, "=o.O=", &accent));
+    // 6-10. Active tools (plus empty/unknown call_deferred_tool -> other)
+    for (name, args, expected) in [
+        ("read", "", "=o_o="),
+        ("edit", "", "=^u^="),
+        ("subagent", "", "=*w*="),
+        ("bash", "", "=-_-="),
+        ("call_deferred_tool", "", "=o.o="),
+        ("call_deferred_tool", "unknown_tool arg", "=o.o="),
+    ] {
+        state.push_item(TranscriptItem::ToolCall {
+            id: format!("{name}-{args}"),
+            name: name.into(),
+            status: "running".into(),
+            is_error: false,
+            args_summary: args.into(),
+            output_preview: vec![],
+            diff: None,
+            duration_ms: None,
+        });
+        seen.insert(check(&state, expected, &accent));
+    }
+    // Active subagent item matches subagent face
+    state.push_item(TranscriptItem::Subagent {
+        id: "sub".into(),
+        mode: "research".into(),
+        status: "running".into(),
+        is_error: false,
+        children: vec![],
+    });
+    check(&state, "=*w*=", &accent);
+    // 11. Approval has highest priority
+    let (reply_tx, _rx) = tokio::sync::oneshot::channel();
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".into(),
+        args: Default::default(),
+        reason: "Review".into(),
+        preview: None,
+        reply_tx,
+    });
+    seen.insert(check(&state, "=O_O=", &warning));
+
+    assert_eq!(seen.len(), 11, "expected 11 distinct faces, got: {seen:?}");
+
+    // Empty/whitespace branch_label does not render dangling "git ".
+    let session = make_test_session();
+    let mut welcome_state = make_test_state();
+    for branch in ["", "   "] {
+        welcome_state.branch_label = Some(branch.into());
+        let frame = render_interactive_frame(&welcome_state, &Editor::new(), &session, 88, 24);
+        let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+        assert!(!plain.contains("git "), "dangling git label for {branch:?}:\n{plain}");
+    }
 }

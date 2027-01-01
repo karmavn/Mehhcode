@@ -282,7 +282,7 @@ fn test_subagent_group_renders_nested_child_rows_keyed_by_tool_call_id() {
             assert_eq!(a.status, "running");
             assert_eq!(b.label, "tool");
             assert_eq!(b.detail, "completed");
-            assert_eq!(b.status, "completed");
+            assert_eq!(b.status, "running");
         }
         _ => panic!("expected subagent group"),
     }
@@ -431,7 +431,7 @@ fn test_subagent_child_lifecycle_events_populate_rows() {
             let c1 = children.iter().find(|r| r.child_id == "c1").unwrap();
             assert_eq!(c1.label, "tool");
             assert_eq!(c1.detail, "completed");
-            assert_eq!(c1.status, "completed");
+            assert_eq!(c1.status, "running");
             let c2 = children.iter().find(|r| r.child_id == "c2").unwrap();
             assert_eq!(c2.label, "blocked");
             assert_eq!(c2.status, "blocked");
@@ -7227,4 +7227,334 @@ fn cleanup_frame_cache_parity() {
     assert_cached_eq_fresh(&state, &editor, 60, 20, "approval_60x20");
     assert_cached_eq_fresh(&state, &editor, 60, 12, "approval_60x12");
 }
+
+#[test]
+fn subagent_child_status_redaction_bounds_and_eviction() {
+    let mut state = make_test_state();
+    let tool_id = "tc_track_a".to_string();
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: tool_id.clone(),
+            tool_name: "subagent".to_string(),
+            args: serde_json::json!({"mode": "coding"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    );
+
+    let send = |s: &mut InteractiveState, sub: serde_json::Value| {
+        apply_agent_event(
+            s,
+            &AgentEvent::ToolExecutionUpdate {
+                tool_call_id: tool_id.clone(),
+                tool_name: "subagent".to_string(),
+                args: serde_json::Map::new(),
+                partial_result: mehh_agent::AgentToolResult {
+                    details: Some(serde_json::json!({ "subagent": sub })),
+                    ..Default::default()
+                },
+            },
+        );
+    };
+
+    // Empty/whitespace child_id is ignored.
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "", "event_kind": "started", "detail": "x"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "   ", "event_kind": "tool_started", "detail": "read"}),
+    );
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => assert!(children.is_empty()),
+        _ => panic!("expected subagent group"),
+    }
+
+    // Redaction + ANSI stripping + redundant Starting task # suppression when task_summary set.
+    let secret = "sk-proj-1234567890abcdefghijklmnop";
+    send(
+        &mut state,
+        serde_json::json!({
+            "child_id": "c_redact",
+            "event_kind": "started",
+            "task_summary": format!("safe task {secret}\x1b[2J"),
+            "detail": format!("Starting task #1: {secret}\x1b[2J"),
+        }),
+    );
+    let long_args = format!("{secret}\x1b[31m {}", "a".repeat(400));
+    send(
+        &mut state,
+        serde_json::json!({
+            "child_id": "c_redact",
+            "event_kind": "tool_started",
+            "detail": format!("mcp {secret}\x1b[2J"),
+            "tool_call_id": "call-1",
+            "args_summary": long_args,
+        }),
+    );
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            let c = children.iter().find(|r| r.child_id == "c_redact").unwrap();
+            assert!(!c.task.contains("sk-proj-"), "task leaked secret: {}", c.task);
+            assert!(!c.task.contains("\x1b[2J"), "task leaked ANSI: {}", c.task);
+            assert!(c.detail.is_empty() || !c.detail.contains("sk-proj-"));
+            assert!(!c.detail.contains("\x1b[2J"), "detail leaked ANSI: {}", c.detail);
+            let t = c.tools.front().unwrap();
+            assert!(!t.summary.contains("sk-proj-"), "tool summary leaked secret: {}", t.summary);
+            assert!(!t.summary.contains("\x1b["), "tool summary leaked ANSI: {}", t.summary);
+            assert!(t.summary.chars().count() <= 240, "tool summary unbounded: {}", t.summary.chars().count());
+        }
+        _ => panic!("expected subagent group"),
+    }
+
+    // started without task_summary still redacts/bounds detail.
+    let long_detail = format!("Starting task #1: {secret} {}", "b".repeat(400));
+    send(
+        &mut state,
+        serde_json::json!({
+            "child_id": "c_notask",
+            "event_kind": "started",
+            "detail": long_detail,
+        }),
+    );
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            let c = children.iter().find(|r| r.child_id == "c_notask").unwrap();
+            assert!(!c.detail.contains("sk-proj-"), "detail leaked secret: {}", c.detail);
+            assert!(c.detail.chars().count() <= 240, "detail unbounded: {}", c.detail.chars().count());
+        }
+        _ => panic!("expected subagent group"),
+    }
+
+    // tool_finished keeps running status and preserves blocked status/detail.
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_stat", "event_kind": "tool_started", "detail": "bash", "tool_call_id": "b1"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_stat", "event_kind": "tool_finished", "detail": "failed", "tool_call_id": "b1"}),
+    );
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            let c = children.iter().find(|r| r.child_id == "c_stat").unwrap();
+            assert_eq!(c.status, "running", "tool_finished must not finalize child status");
+            assert_eq!(c.tools.front().unwrap().status, "failed");
+        }
+        _ => panic!("expected subagent group"),
+    }
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_stat", "event_kind": "tool_started", "detail": "read", "tool_call_id": "r1"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_stat", "event_kind": "blocked", "detail": "needs approval"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_stat", "event_kind": "tool_finished", "detail": "completed", "tool_call_id": "r1"}),
+    );
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            let c = children.iter().find(|r| r.child_id == "c_stat").unwrap();
+            assert_eq!(c.status, "blocked");
+            assert_eq!(c.detail, "needs approval");
+        }
+        _ => panic!("expected subagent group"),
+    }
+
+    // Empty tool_call_id matches single-flight only; ignored when 2+ tools running.
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_multi", "event_kind": "tool_started", "detail": "read", "tool_call_id": "m1"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_multi", "event_kind": "tool_started", "detail": "grep", "tool_call_id": "m2"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_multi", "event_kind": "tool_finished", "detail": "completed", "tool_call_id": ""}),
+    );
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            let c = children.iter().find(|r| r.child_id == "c_multi").unwrap();
+            assert!(
+                c.tools.iter().all(|t| t.status == "running"),
+                "ambiguous empty tool_call_id must not complete either running tool"
+            );
+        }
+        _ => panic!("expected subagent group"),
+    }
+
+    // Terminal child ignores late tool_started / blocked / tool_finished.
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_multi", "event_kind": "finished"}),
+    );
+    let tools_before = match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            children.iter().find(|r| r.child_id == "c_multi").unwrap().tools.len()
+        }
+        _ => panic!("expected subagent group"),
+    };
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_multi", "event_kind": "tool_started", "detail": "bash", "tool_call_id": "late"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_multi", "event_kind": "blocked", "detail": "late block"}),
+    );
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_multi", "event_kind": "tool_finished", "detail": "completed", "tool_call_id": "m1"}),
+    );
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            let c = children.iter().find(|r| r.child_id == "c_multi").unwrap();
+            assert_eq!(c.status, "completed");
+            assert_eq!(c.tools.len(), tools_before);
+        }
+        _ => panic!("expected subagent group"),
+    }
+
+    // row.tools cap (32) evicts oldest terminal entries before running entries.
+    send(
+        &mut state,
+        serde_json::json!({"child_id": "c_cap", "event_kind": "tool_started", "detail": "pin", "tool_call_id": "run_old"}),
+    );
+    for i in 0..33 {
+        let cid = format!("t_{i}");
+        send(
+            &mut state,
+            serde_json::json!({"child_id": "c_cap", "event_kind": "tool_started", "detail": "read", "tool_call_id": cid}),
+        );
+        send(
+            &mut state,
+            serde_json::json!({"child_id": "c_cap", "event_kind": "tool_finished", "detail": "completed", "tool_call_id": cid}),
+        );
+    }
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            let c = children.iter().find(|r| r.child_id == "c_cap").unwrap();
+            assert_eq!(c.tools.len(), 32);
+            assert!(
+                c.tools.iter().any(|t| t.call_id == "run_old" && t.status == "running"),
+                "running tool must survive terminal tool eviction"
+            );
+        }
+        _ => panic!("expected subagent group"),
+    }
+
+    // children cap (8) evicts oldest terminal child before running children.
+    let tool_id2 = "tc_cap_children".to_string();
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: tool_id2.clone(),
+            tool_name: "subagent".to_string(),
+            args: serde_json::Map::new(),
+        },
+    );
+    let send2 = |s: &mut InteractiveState, sub: serde_json::Value| {
+        apply_agent_event(
+            s,
+            &AgentEvent::ToolExecutionUpdate {
+                tool_call_id: tool_id2.clone(),
+                tool_name: "subagent".to_string(),
+                args: serde_json::Map::new(),
+                partial_result: mehh_agent::AgentToolResult {
+                    details: Some(serde_json::json!({ "subagent": sub })),
+                    ..Default::default()
+                },
+            },
+        );
+    };
+    send2(&mut state, serde_json::json!({"child_id": "r0", "event_kind": "started"}));
+    send2(&mut state, serde_json::json!({"child_id": "done_old", "event_kind": "started"}));
+    send2(&mut state, serde_json::json!({"child_id": "done_old", "event_kind": "finished"}));
+    for i in 1..=7 {
+        send2(&mut state, serde_json::json!({"child_id": format!("r{i}"), "event_kind": "started"}));
+    }
+    match state.items.last().unwrap() {
+        TranscriptItem::Subagent { children, .. } => {
+            assert_eq!(children.len(), 8);
+            assert!(
+                children.iter().all(|c| c.child_id != "done_old"),
+                "oldest terminal child must be evicted before running children"
+            );
+            assert!(children.iter().any(|c| c.child_id == "r0"));
+        }
+        _ => panic!("expected subagent group"),
+    }
+}
+
+#[test]
+fn clipboard_paste_respects_open_inspector_and_jobs_skips_empty_blocked_detail() {
+    use mehh_coding_agent::clipboard::ClipboardContent;
+    use std::path::PathBuf;
+
+    let dir = crate::TempTestDir::new("clipboard_inspector_jobs");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+
+    state.inspector.open(InspectorTab::Agents, None);
+    let valid_png = b"\x89PNG\r\n\x1a\nimg1".to_vec();
+    assert!(!crate::events::apply_clipboard_content_with_tx(
+        ClipboardContent::Text("hi".into()),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert!(!crate::events::apply_clipboard_content_with_tx(
+        ClipboardContent::ImagePng(valid_png),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert!(!crate::events::apply_clipboard_content_with_tx(
+        ClipboardContent::Files(vec![PathBuf::from("a.txt")]),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert!(editor.text().is_empty());
+    assert!(state.pending_images.is_empty());
+    state.inspector.close();
+
+    // Jobs detail skips blank row when blocked child has empty detail.
+    session
+        .subagent_control()
+        .register("blk_empty".into(), "coding".into(), tokio_util::sync::CancellationToken::new());
+    state.push_item(TranscriptItem::Subagent {
+        id: "g_jobs".into(),
+        mode: "coding".into(),
+        status: "running".into(),
+        is_error: false,
+        children: vec![SubagentChildRow {
+            child_id: "blk_empty".into(),
+            label: "blocked".into(),
+            status: "blocked".into(),
+            detail: String::new(),
+            ..Default::default()
+        }],
+    });
+    jobs::open(&mut state, &session);
+    jobs::handle_key("enter", &session, &mut state);
+    let items = &state.selector.as_ref().unwrap().list.items;
+    assert!(
+        items.iter().all(|it| !it.label.trim().is_empty()),
+        "Jobs detail must not emit blank row for empty blocked detail: {items:?}"
+    );
+}
+
 

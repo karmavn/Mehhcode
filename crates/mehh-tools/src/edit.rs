@@ -109,6 +109,43 @@ fn optional_string_alias<'a>(
     Ok(None)
 }
 
+const OLD_TEXT_ALIASES: &[&str] = &["oldText", "old_text", "old_string"];
+const NEW_TEXT_ALIASES: &[&str] = &["newText", "new_text", "new_string"];
+const START_ANCHOR_ALIASES: &[&str] = &["startAnchor", "start_anchor"];
+const END_ANCHOR_ALIASES: &[&str] = &["endAnchor", "end_anchor"];
+
+fn has_non_empty_top_level_field(
+    params: &serde_json::Map<String, serde_json::Value>,
+    aliases: &[&str],
+) -> bool {
+    aliases.iter().any(|key| {
+        params
+            .get(*key)
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| v.as_str().is_none_or(|s| !s.is_empty()))
+    })
+}
+
+/// Returns true if `params` includes any edit payload field (`edits`, `oldText`,
+/// `newText`, `startAnchor`, `endAnchor`, or their accepted aliases).
+pub fn has_edit_payload(params: &serde_json::Map<String, serde_json::Value>) -> bool {
+    params.contains_key("edits")
+        || OLD_TEXT_ALIASES.iter().any(|k| params.contains_key(*k))
+        || NEW_TEXT_ALIASES.iter().any(|k| params.contains_key(*k))
+        || START_ANCHOR_ALIASES.iter().any(|k| params.contains_key(*k))
+        || END_ANCHOR_ALIASES.iter().any(|k| params.contains_key(*k))
+}
+
+/// Validates `edit` tool parameters without touching the filesystem.
+pub fn validate_edit_params(
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if !params.get("path").is_some_and(|v| v.is_string()) {
+        return Err("Missing required parameter 'path'".to_string());
+    }
+    parse_edits(params).map(|_| ())
+}
+
 fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<SingleEdit>, String> {
     let mut edits = Vec::new();
 
@@ -130,25 +167,25 @@ fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Ve
             }
             let old_text = optional_item_string(
                 item,
-                &["oldText", "old_text", "old_string"],
+                OLD_TEXT_ALIASES,
                 &format!("edits[{i}].oldText"),
             )?
             .map(str::to_string);
             let new_text = required_string(
                 item,
-                &["newText", "new_text", "new_string"],
+                NEW_TEXT_ALIASES,
                 &format!("edits[{i}].newText"),
             )?
             .to_string();
             let start_anchor = optional_item_string(
                 item,
-                &["startAnchor", "start_anchor"],
+                START_ANCHOR_ALIASES,
                 &format!("edits[{i}].startAnchor"),
             )?
             .map(str::to_string);
             let end_anchor = optional_item_string(
                 item,
-                &["endAnchor", "end_anchor"],
+                END_ANCHOR_ALIASES,
                 &format!("edits[{i}].endAnchor"),
             )?
             .map(str::to_string);
@@ -161,14 +198,21 @@ fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Ve
         }
     }
 
-    let old = optional_string_alias(params, &["oldText", "old_text", "old_string"], "oldText")?;
-    let new = optional_string_alias(params, &["newText", "new_text", "new_string"], "newText")?;
-    let start_anchor =
-        optional_string_alias(params, &["startAnchor", "start_anchor"], "startAnchor")?;
-    let end_anchor = optional_string_alias(params, &["endAnchor", "end_anchor"], "endAnchor")?;
+    let old = optional_string_alias(params, OLD_TEXT_ALIASES, "oldText")?;
+    let new = optional_string_alias(params, NEW_TEXT_ALIASES, "newText")?;
+    let start_anchor = optional_string_alias(params, START_ANCHOR_ALIASES, "startAnchor")?;
+    let end_anchor = optional_string_alias(params, END_ANCHOR_ALIASES, "endAnchor")?;
 
     if !edits.is_empty() {
-        if old.is_some() || new.is_some() || start_anchor.is_some() || end_anchor.is_some() {
+        // Ignore exact empty-string placeholders emitted by structured-output
+        // models alongside `edits`, while still rejecting any non-empty
+        // (including whitespace-only) or non-string conflicting top-level field
+        // across all aliases.
+        if has_non_empty_top_level_field(params, OLD_TEXT_ALIASES)
+            || has_non_empty_top_level_field(params, NEW_TEXT_ALIASES)
+            || has_non_empty_top_level_field(params, START_ANCHOR_ALIASES)
+            || has_non_empty_top_level_field(params, END_ANCHOR_ALIASES)
+        {
             return Err(
                 "Cannot combine non-empty 'edits' array with top-level 'oldText'/'newText'/'startAnchor'/'endAnchor'"
                     .to_string(),
@@ -1558,5 +1602,125 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err_ambig.contains("uniform-indent matches"), "got: {err_ambig}");
+    }
+
+    #[tokio::test]
+    async fn qa03_parse_edits_ignores_empty_string_top_level_placeholders_and_preserves_conflicts_and_deletions() {
+        let dir = crate::TempTestDir::new("edit_qa03");
+        let file = dir.path().join("check.py");
+        std::fs::write(&file, "if age > 18:\n    print('ok')\n").unwrap();
+
+        let tool = EditTool::new(dir.path().to_path_buf());
+
+        // 1. QA-03 repro: non-empty `edits` + exact empty-string top-level placeholders succeeds.
+        let repro = json!({
+            "path": "check.py",
+            "oldText": "",
+            "newText": "",
+            "startAnchor": "",
+            "endAnchor": "",
+            "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_repro", repro, CancellationToken::new(), None)
+            .await
+            .expect("empty top-level placeholders alongside non-empty edits must succeed");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "if age >= 18:\n    print('ok')\n"
+        );
+
+        // Aliased empty-string top-level placeholders alongside non-empty edits also succeed.
+        let aliased_empty = json!({
+            "path": "check.py",
+            "old_text": "",
+            "new_string": "",
+            "start_anchor": "",
+            "end_anchor": "",
+            "edits": [{ "oldText": "age >= 18", "newText": "age > 18" }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        parse_edits(&aliased_empty).expect("empty aliased placeholders must be ignored");
+
+        // 2. Truly conflicting non-empty or whitespace-only top-level fields with non-empty edits
+        //    must still be rejected (including mixed empty + non-empty alias).
+        for conflict in [
+            json!({ "path": "check.py", "oldText": "bar", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "newText": "baz", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "oldText": "   ", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "newText": " ", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "newText": "\n", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "startAnchor": "1#aa", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "endAnchor": "2#bb", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "oldText": "", "old_text": "bar", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "newText": "", "new_string": " ", "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+            json!({ "path": "check.py", "oldText": "", "old_text": 123, "edits": [{ "oldText": "age > 18", "newText": "age >= 18" }] }),
+        ] {
+            let map = conflict.as_object().unwrap().clone();
+            let err = parse_edits(&map)
+                .expect_err(&format!("conflicting edit args must fail: {conflict}"));
+            assert!(
+                err.contains("Cannot combine"),
+                "expected conflict error for {conflict}, got: {err}"
+            );
+        }
+
+        // Empty single edit without `edits` must still fail.
+        let empty_single = json!({
+            "path": "check.py",
+            "oldText": "",
+            "newText": ""
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(parse_edits(&empty_single).is_err());
+
+        // 3. Valid deletions via empty `newText` (top-level, empty `edits`, and inside `edits`)
+        //    must continue to work.
+        let top_level_del = json!({
+            "path": "check.py",
+            "oldText": "    print('ok')\n",
+            "newText": ""
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_del_top", top_level_del, CancellationToken::new(), None)
+            .await
+            .expect("top-level deletion via empty newText must succeed");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "if age >= 18:\n");
+
+        let empty_edits_del = json!({
+            "path": "check.py",
+            "edits": [],
+            "oldText": " >= 18",
+            "newText": ""
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_del_empty_edits", empty_edits_del, CancellationToken::new(), None)
+            .await
+            .expect("top-level deletion alongside empty edits array must succeed");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "if age:\n");
+
+        let batch_del = json!({
+            "path": "check.py",
+            "oldText": "",
+            "newText": "",
+            "edits": [{ "oldText": "if ", "newText": "" }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_del_batch", batch_del, CancellationToken::new(), None)
+            .await
+            .expect("batch deletion via empty newText with empty top-level placeholders must succeed");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "age:\n");
     }
 }

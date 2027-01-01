@@ -453,14 +453,197 @@ fn take_chars_preserving_redaction(text: &str, max_chars: usize) -> String {
     prefix
 }
 
+fn flatten_single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') || c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub(crate) fn sanitize_and_redact_summary_with_count(raw: &str) -> (String, usize) {
     let (redacted, summary) = redact_secrets(raw);
     let truncated = take_chars_preserving_redaction(&redacted, MAX_SUMMARY_CHARS);
-    let single_line: String = truncated
-        .chars()
-        .map(|c| if matches!(c, '\r' | '\n' | '\t') || c.is_control() { ' ' } else { c })
-        .collect();
-    (single_line.trim().to_string(), summary.count)
+    (flatten_single_line(&truncated), summary.count)
+}
+
+/// Classified element from a batch `tasks` array for audit and approval display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchTaskEntry<'a> {
+    Text(&'a str),
+    Empty,
+    Invalid,
+}
+
+fn extract_batch_task_entry(v: &serde_json::Value) -> BatchTaskEntry<'_> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        return if trimmed.is_empty() {
+            BatchTaskEntry::Empty
+        } else {
+            BatchTaskEntry::Text(trimmed)
+        };
+    }
+    const TASK_KEYS: [&str; 4] = ["prompt", "task", "command", "path"];
+    if let Some(text) = TASK_KEYS
+        .iter()
+        .find_map(|key| v.get(*key).and_then(|s| s.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+    {
+        return BatchTaskEntry::Text(text);
+    }
+    if TASK_KEYS.iter().any(|key| v.get(*key).is_some_and(serde_json::Value::is_string)) {
+        BatchTaskEntry::Empty
+    } else {
+        BatchTaskEntry::Invalid
+    }
+}
+
+/// Returns all entries of a `tasks` array when at least one entry yields non-empty text.
+pub fn extract_batch_task_entries(
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<BatchTaskEntry<'_>>> {
+    let tasks = args.get("tasks").and_then(|v| v.as_array())?;
+    let entries: Vec<BatchTaskEntry<'_>> = tasks.iter().map(extract_batch_task_entry).collect();
+    entries
+        .iter()
+        .any(|e| matches!(e, BatchTaskEntry::Text(_)))
+        .then_some(entries)
+}
+
+fn format_batch_tasks_or_single(entries: &[BatchTaskEntry<'_>]) -> (String, usize) {
+    if entries.len() == 1 {
+        if let BatchTaskEntry::Text(only) = entries[0] {
+            return sanitize_and_redact_summary_with_count(only);
+        }
+    }
+    format_batch_tasks_summary(entries)
+}
+
+/// Distributes `avail` units fairly so short items stay intact and long items share the remainder.
+fn allocate_task_budgets(lens: &[usize], avail: usize) -> Vec<usize> {
+    let total: usize = lens.iter().sum();
+    if total <= avail {
+        return lens.to_vec();
+    }
+    let mut budgets = vec![0usize; lens.len()];
+    let mut order: Vec<usize> = (0..lens.len()).collect();
+    order.sort_by_key(|&i| lens[i]);
+    let mut remaining = avail;
+    for (pos, &idx) in order.iter().enumerate() {
+        let left = order.len() - pos;
+        let share = remaining / left;
+        let take = lens[idx].min(share);
+        budgets[idx] = take;
+        remaining -= take;
+    }
+    budgets
+}
+
+fn format_batch_tasks_summary(entries: &[BatchTaskEntry<'_>]) -> (String, usize) {
+    let mut sanitized = Vec::with_capacity(entries.len());
+    let mut total_redacted = 0usize;
+    for entry in entries {
+        match entry {
+            BatchTaskEntry::Text(raw) => {
+                let (redacted, summary) = redact_secrets(raw);
+                total_redacted = total_redacted.saturating_add(summary.count);
+                let single = flatten_single_line(&redacted);
+                sanitized.push(if single.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    single
+                });
+            }
+            BatchTaskEntry::Empty => sanitized.push("(empty)".to_string()),
+            BatchTaskEntry::Invalid => sanitized.push("(invalid)".to_string()),
+        }
+    }
+
+    let header = format!("{} tasks: ", entries.len());
+    let sep = " | ";
+    let sep_chars = sep.chars().count();
+    let prefixes: Vec<String> = (1..=entries.len()).map(|i| format!("{i}. ")).collect();
+    let lens: Vec<usize> = sanitized.iter().map(|s| s.chars().count()).collect();
+    let overhead = header.chars().count()
+        + prefixes.iter().map(|p| p.chars().count()).sum::<usize>()
+        + entries.len().saturating_sub(1) * sep_chars;
+
+    if overhead > MAX_SUMMARY_CHARS {
+        let mut out = header;
+        let mut shown = 0usize;
+        for (idx, (prefix, text)) in prefixes.iter().zip(sanitized.iter()).enumerate() {
+            let remaining_after = entries.len() - (idx + 1);
+            let more_suffix = if remaining_after > 0 {
+                format!("{sep}… (+{remaining_after} more)")
+            } else {
+                String::new()
+            };
+            let lead = if shown > 0 { sep } else { "" };
+            let used = out.chars().count()
+                + lead.chars().count()
+                + prefix.chars().count()
+                + more_suffix.chars().count();
+            if used >= MAX_SUMMARY_CHARS {
+                break;
+            }
+            let cap = if remaining_after > 0 {
+                16
+            } else {
+                MAX_SUMMARY_CHARS - used
+            };
+            let text_len = text.chars().count();
+            let room = (MAX_SUMMARY_CHARS - used).min(cap).min(text_len);
+            let snippet = if room < text_len {
+                if room >= 2 {
+                    let mut s = take_chars_preserving_redaction(text, room - 1);
+                    s.push('…');
+                    s
+                } else {
+                    "…".to_string()
+                }
+            } else {
+                text.clone()
+            };
+            out.push_str(lead);
+            out.push_str(prefix);
+            out.push_str(&snippet);
+            shown += 1;
+        }
+        if shown < entries.len() {
+            let hidden = entries.len() - shown;
+            let suffix = format!("{sep}… (+{hidden} more)");
+            if out.chars().count() + suffix.chars().count() <= MAX_SUMMARY_CHARS {
+                out.push_str(&suffix);
+            }
+        }
+        return (out, total_redacted);
+    }
+
+    let avail = MAX_SUMMARY_CHARS - overhead;
+    let budgets = allocate_task_budgets(&lens, avail);
+    let mut out = String::with_capacity(MAX_SUMMARY_CHARS);
+    out.push_str(&header);
+    for (idx, ((prefix, text), &budget)) in prefixes
+        .iter()
+        .zip(sanitized.iter())
+        .zip(budgets.iter())
+        .enumerate()
+    {
+        if idx > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(prefix);
+        if lens[idx] <= budget {
+            out.push_str(text);
+        } else if budget >= 2 {
+            let mut trimmed = take_chars_preserving_redaction(text, budget - 1);
+            trimmed.push('…');
+            out.push_str(&trimmed);
+        } else if budget == 1 {
+            out.push('…');
+        }
+    }
+    (out, total_redacted)
 }
 
 fn append_jsonl_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
@@ -755,6 +938,14 @@ pub fn summarize_tool_args_for_tool_with_count(
         return sanitize_and_redact_summary_with_count(&label);
     }
 
+    // Subagent executes `tasks` even when stray single-field keys (`path`, `prompt`, ...) are present.
+    let batch_entries = extract_batch_task_entries(args);
+    if let Some(ref entries) = batch_entries {
+        if tool_name == Some("subagent") || entries.len() > 1 {
+            return format_batch_tasks_or_single(entries);
+        }
+    }
+
     if compact_ui {
         if let Some(p) = args
             .get("path")
@@ -792,23 +983,8 @@ pub fn summarize_tool_args_for_tool_with_count(
         return sanitize_and_redact_summary_with_count(raw);
     }
 
-    if let Some(tasks) = args.get("tasks").and_then(|v| v.as_array()) {
-        if let Some(first) = tasks.iter().find_map(|v| {
-            v.as_str().or_else(|| {
-                v.get("prompt")
-                    .or_else(|| v.get("task"))
-                    .or_else(|| v.get("command"))
-                    .or_else(|| v.get("path"))
-                    .and_then(|s| s.as_str())
-            })
-        }) {
-            let label = if tasks.len() > 1 {
-                format!("{} tasks: {first}", tasks.len())
-            } else {
-                first.to_string()
-            };
-            return sanitize_and_redact_summary_with_count(&label);
-        }
+    if let Some(ref entries) = batch_entries {
+        return format_batch_tasks_or_single(entries);
     }
     if let Some(patch) = args.get("patch").and_then(|v| v.as_str()) {
         let headers: Vec<&str> = patch
@@ -1551,7 +1727,10 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        assert_eq!(summarize_tool_args(&subagent_batch), "2 tasks: Inspect A");
+        assert_eq!(
+            summarize_tool_args(&subagent_batch),
+            "2 tasks: 1. Inspect A | 2. Inspect B"
+        );
 
         let subagent_obj_batch = serde_json::json!({
             "tasks": [{"prompt": "Inspect A"}, {"prompt": "Inspect B"}]
@@ -1559,7 +1738,200 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        assert_eq!(summarize_tool_args(&subagent_obj_batch), "2 tasks: Inspect A");
+        assert_eq!(
+            summarize_tool_args(&subagent_obj_batch),
+            "2 tasks: 1. Inspect A | 2. Inspect B"
+        );
+    }
+
+    #[test]
+    fn qa01_summarize_batch_tasks_shows_all_tasks_redacts_each_and_stays_single_line() {
+        let task_a = "Đọc tệp a.txt và báo chính xác mã A tìm được. Không chỉnh sửa tệp.";
+        let task_b = "Đọc tệp b.txt và báo chính xác mã B tìm được. Không chỉnh sửa tệp.";
+        let qa_args = serde_json::json!({ "tasks": [task_a, task_b] })
+            .as_object()
+            .unwrap()
+            .clone();
+        let qa_summary = summarize_tool_args(&qa_args);
+        assert!(qa_summary.contains(task_a), "missing task A: {qa_summary}");
+        assert!(qa_summary.contains(task_b), "missing task B: {qa_summary}");
+        assert!(!qa_summary.contains('\n') && !qa_summary.contains('\r'));
+        assert!(qa_summary.chars().count() <= MAX_SUMMARY_CHARS);
+
+        // Long task 1 must not hide short task 2 in single-line summary.
+        let long_a = "a".repeat(220);
+        let unbalanced_args = serde_json::json!({ "tasks": [long_a, "Read b.txt only"] })
+            .as_object()
+            .unwrap()
+            .clone();
+        let unbalanced = summarize_tool_args(&unbalanced_args);
+        assert!(
+            unbalanced.contains("Read b.txt only"),
+            "task 2 truncated out by long task 1: {unbalanced}"
+        );
+        assert!(unbalanced.chars().count() <= MAX_SUMMARY_CHARS);
+
+        // Secrets in every task must be individually redacted and counted.
+        let secret_a = "sk-AbCdEf1234567890GhIjKlMnOp";
+        let secret_b = "sk-ZzYyXx9876543210WvUtSrQpOn";
+        let pad = "x".repeat(200);
+        let secret_args = serde_json::json!({
+            "tasks": [
+                format!("{pad} {secret_a}"),
+                format!("{secret_b} {pad}")
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (secret_summary, count) =
+            summarize_tool_args_for_tool_with_count(Some("subagent"), &secret_args, false);
+        assert_eq!(count, 2, "expected both task secrets counted: {secret_summary}");
+        assert!(!secret_summary.contains(secret_a));
+        assert!(!secret_summary.contains(secret_b));
+        assert!(
+            secret_summary.contains("[REDACTED:api_key]"),
+            "expected intact redaction marker for task 2 secret: {secret_summary}"
+        );
+        assert_eq!(
+            secret_summary.matches("[RE").count(),
+            secret_summary.matches("[REDACTED:api_key]").count(),
+            "redaction marker must not be bisected: {secret_summary}"
+        );
+        assert!(secret_summary.contains("1.") && secret_summary.contains("2."));
+        assert!(secret_summary.chars().count() <= MAX_SUMMARY_CHARS);
+
+        // Embedded newlines/tabs flatten to spaces for single-line audit safety.
+        let nl_args = serde_json::json!({
+            "tasks": ["Read a.txt\n2. fake task\r\tline", "Read b.txt"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let nl_summary = summarize_tool_args(&nl_args);
+        assert!(!nl_summary.contains('\n') && !nl_summary.contains('\r') && !nl_summary.contains('\t'));
+        assert!(nl_summary.contains("1. Read a.txt 2. fake task  line"));
+        assert!(nl_summary.contains("2. Read b.txt"));
+
+        // Mixed valid + empty + invalid entries distinguish empty strings from non-strings.
+        let empty_mix = serde_json::json!({ "tasks": ["Read a.txt", "   ", 123] })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            summarize_tool_args(&empty_mix),
+            "3 tasks: 1. Read a.txt | 2. (empty) | 3. (invalid)"
+        );
+
+        // Batch `tasks` must take precedence over single-field keys for subagent / multi-task calls.
+        let path_plus_tasks = serde_json::json!({
+            "path": "a.txt",
+            "tasks": ["read a.txt", "inspect secrets"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            summarize_tool_args_for_tool_with_count(Some("subagent"), &path_plus_tasks, false).0,
+            "2 tasks: 1. read a.txt | 2. inspect secrets"
+        );
+        let prompt_plus_tasks = serde_json::json!({
+            "prompt": "ignored",
+            "tasks": ["read a.txt", "inspect secrets"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            summarize_tool_args_for_tool_with_count(Some("subagent"), &prompt_plus_tasks, true).0,
+            "2 tasks: 1. read a.txt | 2. inspect secrets"
+        );
+        // Empty `tasks` array still falls back to `prompt`.
+        let empty_tasks_fallback = serde_json::json!({
+            "prompt": "fallback prompt",
+            "tasks": []
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            summarize_tool_args_for_tool_with_count(Some("subagent"), &empty_tasks_fallback, false).0,
+            "fallback prompt"
+        );
+
+        // Full 16-task batch stays single-line, bounded, and lists all 16 indices.
+        let sixteen: Vec<String> = (1..=16).map(|i| format!("Task{i} file{i}.rs")).collect();
+        let sixteen_args = serde_json::json!({ "tasks": sixteen })
+            .as_object()
+            .unwrap()
+            .clone();
+        let sixteen_summary = summarize_tool_args(&sixteen_args);
+        assert!(sixteen_summary.chars().count() <= MAX_SUMMARY_CHARS);
+        assert!(!sixteen_summary.contains('\n'));
+        for i in 1..=16 {
+            assert!(
+                sixteen_summary.contains(&format!("{i}.")),
+                "missing index {i} in 16-task summary: {sixteen_summary}"
+            );
+        }
+
+        // Oversized malformed batch (50 tasks) stays bounded and notes remaining tasks.
+        let fifty: Vec<String> = (1..=50).map(|i| format!("Work item {i}")).collect();
+        let fifty_args = serde_json::json!({ "tasks": fifty })
+            .as_object()
+            .unwrap()
+            .clone();
+        let fifty_summary = summarize_tool_args(&fifty_args);
+        assert!(fifty_summary.chars().count() <= MAX_SUMMARY_CHARS);
+        assert!(fifty_summary.contains("(+"), "missing overflow marker: {fifty_summary}");
+
+        // call_deferred_tool wrapping subagent propagates all tasks and redaction count.
+        let deferred = serde_json::json!({
+            "name": "subagent",
+            "arguments": {
+                "tasks": [
+                    format!("Read a.txt with {secret_a}"),
+                    "Read b.txt"
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (def_summary, def_count) =
+            summarize_tool_args_for_tool_with_count(Some("call_deferred_tool"), &deferred, false);
+        assert_eq!(def_count, 1);
+        assert!(def_summary.contains("Read a.txt") && def_summary.contains("Read b.txt"));
+        assert!(!def_summary.contains(secret_a));
+
+        // Audit JSONL output remains single-line and idempotent with injection flag.
+        let dir = crate::TempTestDir::new("qa01_audit_batch");
+        let log =
+            SecurityAuditLog::new_with_dir(dir.path().to_path_buf(), "sess-qa01".to_string(), true);
+        record_executed_audit(
+            &log,
+            ExecutedAuditContext {
+                policy: SandboxPolicy::WorkspaceWrite,
+                tool_call_id: "tc-qa01",
+                tool_name: "subagent",
+                args: &qa_args,
+                session_id: "sess-qa01",
+                is_error: false,
+                status: None,
+                violation_kind: None,
+                blocked_hosts: Vec::new(),
+                secrets_redacted: 0,
+                duration_ms: Some(12),
+                injection_flagged: true,
+            },
+        );
+        log.flush_blocking();
+        let raw = std::fs::read_to_string(dir.path().join("sess-qa01.jsonl")).unwrap();
+        assert_eq!(raw.lines().count(), 1);
+        let entry: AuditEntry = serde_json::from_str(raw.trim()).unwrap();
+        assert!(entry.target_summary.contains("a.txt") && entry.target_summary.contains("b.txt"));
+        assert!(entry.target_summary.contains("[prompt_injection_probe]"));
+        assert_eq!(entry.secrets_redacted, 0);
     }
 
     #[test]

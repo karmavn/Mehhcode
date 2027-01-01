@@ -1047,6 +1047,7 @@ impl InteractiveState {
         };
         self.side_rail_visible = !visible;
         self.rail_pinned = !visible;
+        self.last_render_layout.store(usize::MAX, Ordering::Relaxed);
     }
 
     pub fn close_modal(&mut self) {

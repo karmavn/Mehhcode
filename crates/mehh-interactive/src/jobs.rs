@@ -327,7 +327,10 @@ pub(crate) fn refresh(state: &mut InteractiveState, session: &AgentSession) {
                             items.push(SelectItem::new("", clean(&child.task)));
                         }
                         if child.status == "blocked" {
-                            items.push(SelectItem::new("", clean(&child.detail)));
+                            let detail = clean(&child.detail);
+                            if !detail.trim().is_empty() {
+                                items.push(SelectItem::new("", detail));
+                            }
                         }
                         for tool in child.tools.iter().take(10usize.saturating_sub(items.len())) {
                             let line = format!("{} · {}", tool.status, tool.summary);

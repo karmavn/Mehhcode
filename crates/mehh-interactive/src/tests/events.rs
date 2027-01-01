@@ -5803,3 +5803,153 @@ async fn toggle_side_rail_hotkey_and_open_jobs_click_dispatch() {
     );
 }
 
+#[tokio::test]
+async fn inspect_and_diff_rejections_emit_notices_and_consume_pasted() {
+    use crate::events::{handle_busy_submit_or_notice, BusySubmitOutcome};
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+
+    for cmd in ["/diff", "/inspect"] {
+        // Busy pasted keeps sticky pasted flag on Rejected and emits notice (mirrors /jobs).
+        state.clear_items();
+        state.jobs.pasted = true;
+        assert_eq!(
+            handle_busy_submit_or_notice(cmd, false, true, false, &session, &mut state).await,
+            BusySubmitOutcome::Rejected
+        );
+        assert!(state.jobs.pasted, "{cmd} busy rejection must keep pasted sticky");
+        assert!(
+            state.items.iter().any(|i| matches!(i, TranscriptItem::System(t) if t.contains(&format!("Pasted {cmd} is ignored")))),
+            "{cmd} missing paste notice: {:?}", state.items
+        );
+
+        // Busy pending approval rejects with notice and consumes stale pasted flag.
+        state.clear_items();
+        state.jobs.pasted = false;
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        state.pending_approval = Some(PendingApproval {
+            tool_name: "bash".into(),
+            args: serde_json::Map::new(),
+            reason: "test".into(),
+            preview: None,
+            reply_tx,
+        });
+        assert_eq!(
+            handle_busy_submit_or_notice(cmd, false, true, false, &session, &mut state).await,
+            BusySubmitOutcome::Rejected
+        );
+        assert!(
+            state.items.iter().any(|i| matches!(i, TranscriptItem::System(t) if t.contains("pending tool approval"))),
+            "{cmd} missing approval notice: {:?}", state.items
+        );
+        state.pending_approval = None;
+
+        // Busy open selector rejects with notice.
+        state.clear_items();
+        state.selector = Some(Selector {
+            kind: SelectorKind::Jobs,
+            list: SelectList::new(vec![], 5),
+            settings_list: None,
+        });
+        assert_eq!(
+            handle_busy_submit_or_notice(cmd, false, true, false, &session, &mut state).await,
+            BusySubmitOutcome::Rejected
+        );
+        assert!(
+            state.items.iter().any(|i| matches!(i, TranscriptItem::System(t) if t.contains("open panel"))),
+            "{cmd} missing selector notice: {:?}", state.items
+        );
+        state.selector = None;
+
+        // Idle handle_slash_command consumes pasted flag and emits notice.
+        state.clear_items();
+        state.jobs.pasted = true;
+        assert_eq!(
+            handle_slash_command(cmd, &mut session, &mut state, None).await,
+            SlashCommandOutcome::Handled
+        );
+        assert!(!state.jobs.pasted, "{cmd} idle slash command must consume pasted flag");
+        assert!(
+            state.items.iter().any(|i| matches!(i, TranscriptItem::System(t) if t.contains(&format!("Pasted {cmd} is ignored")))),
+            "{cmd} idle missing paste notice: {:?}", state.items
+        );
+
+        // Idle pending approval emits notice.
+        state.clear_items();
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        state.pending_approval = Some(PendingApproval {
+            tool_name: "bash".into(),
+            args: serde_json::Map::new(),
+            reason: "test".into(),
+            preview: None,
+            reply_tx,
+        });
+        assert_eq!(
+            handle_slash_command(cmd, &mut session, &mut state, None).await,
+            SlashCommandOutcome::Handled
+        );
+        assert!(
+            state.items.iter().any(|i| matches!(i, TranscriptItem::System(t) if t.contains("pending tool approval"))),
+            "{cmd} idle missing approval notice: {:?}", state.items
+        );
+        state.pending_approval = None;
+
+        // Idle open selector emits notice.
+        state.clear_items();
+        state.selector = Some(Selector {
+            kind: SelectorKind::Jobs,
+            list: SelectList::new(vec![], 5),
+            settings_list: None,
+        });
+        assert_eq!(
+            handle_slash_command(cmd, &mut session, &mut state, None).await,
+            SlashCommandOutcome::Handled
+        );
+        assert!(
+            state.items.iter().any(|i| matches!(i, TranscriptItem::System(t) if t.contains("open panel"))),
+            "{cmd} idle missing selector notice: {:?}", state.items
+        );
+        state.selector = None;
+    }
+}
+
+#[tokio::test]
+async fn rail_toggle_invalidates_layout_and_subcommands_are_case_insensitive() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    // Simulate a rendered frame with the rail visible.
+    state
+        .last_render_layout
+        .store(crate::state::RAIL_LAYOUT_BIT, std::sync::atomic::Ordering::Relaxed);
+
+    assert_eq!(
+        handle_slash_command("/rail OFF", &mut session, &mut state, None).await,
+        SlashCommandOutcome::Handled
+    );
+    assert!(!state.side_rail_visible);
+    assert!(!state.rail_pinned);
+
+    // Consecutive toggles before a frame render must actually toggle.
+    state.toggle_rail();
+    assert!(state.side_rail_visible);
+    assert!(state.rail_pinned);
+    state.toggle_rail();
+    assert!(!state.side_rail_visible);
+    assert!(!state.rail_pinned);
+
+    assert_eq!(
+        handle_slash_command("/rail ON", &mut session, &mut state, None).await,
+        SlashCommandOutcome::Handled
+    );
+    assert!(state.side_rail_visible);
+    assert!(state.rail_pinned);
+
+    assert_eq!(
+        handle_slash_command("/rail AUTO", &mut session, &mut state, None).await,
+        SlashCommandOutcome::Handled
+    );
+    assert!(state.side_rail_visible);
+    assert!(!state.rail_pinned);
+}
+
+

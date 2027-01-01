@@ -1773,6 +1773,15 @@ pub(crate) fn extract_multi_targets(
         };
     }
 
+    // Validate `edit` arguments before permission/approval prompts when edit
+    // payload fields are supplied (path-only contexts remain allowed so policy
+    // inspection and existing path-scoped tests stay unaffected).
+    if ctx.tool_name.eq_ignore_ascii_case("edit") && mehh_tools::edit::has_edit_payload(&ctx.args) {
+        if let Err(err) = mehh_tools::edit::validate_edit_params(&ctx.args) {
+            return ExtractedTargets::Deny(err);
+        }
+    }
+
     ExtractedTargets::SinglePath
 }
 

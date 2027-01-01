@@ -22,10 +22,10 @@ pub(crate) fn next_delay(state: &InteractiveState, editor: &Editor) -> Option<Du
 }
 
 /// Keep the face five terminal cells wide so model and mode targets stay put.
-pub(super) fn face(state: &InteractiveState) -> (&'static str, &str) {
+pub(crate) fn face(state: &InteractiveState) -> (&'static str, &str) {
     let theme = &state.theme;
     if state.has_tool_approval() {
-        return ("=•o•=", &theme.warning);
+        return ("=O_O=", &theme.warning);
     }
     if state.is_busy {
         // Parallel tools may finish out of order. Stop at the current batch boundary.
@@ -41,32 +41,32 @@ pub(super) fn face(state: &InteractiveState) -> (&'static str, &str) {
                     };
                     let face = match tool {
                         "read" | "ls" | "grep" | "find" | "analyze" | "web_search"
-                        | "web_fetch" | "web_research" | "session_search" => "=°ω°=",
-                        "edit" | "write" | "apply_patch" | "undo_edit" => "=•ᴗ•=",
-                        "subagent" => "=✧ω✧=",
-                        name if mehh_execpolicy::is_shell_tool(name) => "=•_•=",
-                        _ => "=•.•=",
+                        | "web_fetch" | "web_research" | "session_search" => "=o_o=",
+                        "edit" | "write" | "apply_patch" | "undo_edit" => "=^u^=",
+                        "subagent" => "=*w*=",
+                        name if mehh_execpolicy::is_shell_tool(name) => "=-_-=",
+                        _ => "=o.o=",
                     };
                     return (face, &theme.accent);
                 }
                 TranscriptItem::Subagent {
                     status, is_error: false, ..
-                } if !is_terminal_tool_status(status) => return ("=✧ω✧=", &theme.accent),
+                } if !is_terminal_tool_status(status) => return ("=*w*=", &theme.accent),
                 TranscriptItem::Assistant { text, .. } if !text.is_empty() => {
-                    return ("=°ᴗ°=", &theme.accent);
+                    return ("=o.O=", &theme.accent);
                 }
                 TranscriptItem::Assistant { .. } | TranscriptItem::User(_) => break,
                 _ => {}
             }
         }
-        ("=˘ω˘=", &theme.accent)
+        ("=-w-=", &theme.accent)
     } else if state.last_turn_error.is_some() {
-        ("=;ω;=", &theme.error)
+        ("=;w;=", &theme.error)
     } else if matches!(state.items.last(), Some(TranscriptItem::Assistant { text, .. }) if !text.is_empty())
     {
-        ("=^ω^=", &theme.success)
+        ("=^w^=", &theme.success)
     } else {
-        ("=•ω•=", &theme.accent)
+        ("=.w.=", &theme.accent)
     }
 }
 
@@ -164,7 +164,13 @@ pub(super) fn welcome(
             4 => {
                 if let Some(branch) = &state.branch_label {
                     let clean = mehh_tui::sanitize_terminal_text_cow(branch, false);
-                    left.push_styled(&theme.dim, &truncate_to_width(&format!("git {clean}"), details_width, "…", false));
+                    let trimmed = clean.trim();
+                    if !trimmed.is_empty() {
+                        left.push_styled(
+                            &theme.dim,
+                            &truncate_to_width(&format!("git {trimmed}"), details_width, "…", false),
+                        );
+                    }
                 }
             }
             5 => left.push_styled(&theme.muted, &path),

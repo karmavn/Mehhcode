@@ -280,6 +280,9 @@ pub(crate) fn apply_clipboard_content_with_tx(
         }
         return false;
     }
+    if state.inspector.tab.is_some() && state.selector.is_none() {
+        return false;
+    }
     if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
         return match content {
             mehh_coding_agent::clipboard::ClipboardContent::Text(text) => {

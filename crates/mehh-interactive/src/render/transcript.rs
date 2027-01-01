@@ -125,8 +125,25 @@ pub(crate) fn render_tool_call_diff_lines(
     expanded: bool,
 ) {
     let clean_diff = mehh_tui::sanitize_terminal_text_cow(diff_str, true);
+    // A single-file replacement already has a path in the tool row. Keep
+    // rename and multi-file headers; Alt+O and the reader retain raw headers.
+    let mut header_check = clean_diff.lines();
+    let compact_header = !expanded
+        && matches!(
+            (header_check.next(), header_check.next(), header_check.next()),
+            (Some(a), Some(b), Some(c))
+                if a.starts_with("--- ")
+                    && b.starts_with("+++ ")
+                    && a[4..] == b[4..]
+                    && c.starts_with("@@")
+        )
+        && !header_check.any(|l| l.starts_with("--- "));
     let (visible, hidden) = if expanded {
         (clean_diff.lines().collect(), 0)
+    } else if compact_header {
+        let mut iter = clean_diff.lines().skip(2);
+        let vis: Vec<&str> = iter.by_ref().take(24).collect();
+        (vis, iter.count())
     } else {
         diff_visible_lines(&clean_diff)
     };
@@ -140,12 +157,6 @@ pub(crate) fn render_tool_call_diff_lines(
         ),
         transcript_width,
     ));
-    // A single-file replacement already has a path in the tool row. Keep
-    // rename and multi-file headers; Alt+O and the reader retain raw headers.
-    let compact_header = !expanded && visible.len() >= 3
-        && visible[0].starts_with("--- ") && visible[1].starts_with("+++ ")
-        && visible[0][4..] == visible[1][4..]
-        && visible[2].starts_with("@@") && !clean_diff.lines().skip(2).any(|l| l.starts_with("--- "));
     let mut max_line_no = 0usize;
     for &line in &visible {
         if let Some((old_start, old_count, new_start, new_count)) = parse_diff_hunk_header(line) {
@@ -163,9 +174,6 @@ pub(crate) fn render_tool_call_diff_lines(
     let mut prev_hunk_del: Option<&str> = None;
     let diff_inner_w = transcript_width.saturating_sub(4).max(1);
     for (i, &line) in visible.iter().enumerate() {
-        if compact_header && i < 2 {
-            continue;
-        }
         if line.starts_with("diff --git ") {
             hunk = None;
         } else if line.starts_with("@@") {
@@ -733,4 +741,30 @@ pub(super) fn render_transcript_segments(
     }
 
     (segments, total_transcript_lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_header_does_not_steal_visible_diff_lines() {
+        let mut lines = vec![
+            "--- src/lib.rs".to_string(),
+            "+++ src/lib.rs".to_string(),
+            "@@ -1,24 +1,24 @@".to_string(),
+        ];
+        for i in 1..=25 {
+            lines.push(format!("+line {i}"));
+        }
+        let diff = lines.join("\n");
+        let theme = Theme::dark().with_color_profile(mehh_tui::ColorProfile::None);
+        let mut out = Vec::new();
+        render_tool_call_diff_lines(&diff, 80, &theme, &mut out, false);
+        let plain = out.join("\n");
+        // Header + 24 visible diff lines (hunk + 23 body lines) + 1 hidden-summary line = 26 rows.
+        assert!(plain.contains("line 23"), "expected 24th non-header line:\n{plain}");
+        assert!(plain.contains("(+2 more lines)"), "expected 2 hidden lines:\n{plain}");
+        assert!(!plain.contains("--- src/lib.rs"), "compact header should stay hidden:\n{plain}");
+    }
 }

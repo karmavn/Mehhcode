@@ -286,33 +286,53 @@ fn message_to_transcript_item(
                             "completed".to_string()
                         }
                     });
-                let children = sub_obj
+                let mut children: Vec<super::state::SubagentChildRow> = Vec::new();
+                if let Some(arr) = sub_obj
                     .and_then(|s| s.get("children"))
                     .and_then(|c| c.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .enumerate()
-                            .filter_map(|(idx, child)| {
-                                let child_id = child
-                                    .get("child_id")
-                                    .and_then(|v| v.as_str())?
-                                    .to_string();
-                                let c_status = child
-                                    .get("status")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("unknown")
-                                    .to_string();
-                                Some(super::state::SubagentChildRow {
-                                    child_id,
-                                    label: format!("#{}", idx + 1),
-                                    status: c_status,
-                                    detail: String::new(),
-                                    ..Default::default()
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                {
+                    for (idx, child) in arr.iter().enumerate() {
+                        let Some(child_id) = child
+                            .get("child_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        else {
+                            continue;
+                        };
+                        if children.iter().any(|r| r.child_id == child_id) {
+                            continue;
+                        }
+                        let c_status = child
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        children.push(super::state::SubagentChildRow {
+                            child_id: child_id.to_string(),
+                            label: format!("#{}", idx + 1),
+                            status: c_status,
+                            detail: String::new(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                if let Some(single_id) = sub_obj
+                    .and_then(|s| s.get("child_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    if !children.iter().any(|r| r.child_id == single_id) {
+                        children.push(super::state::SubagentChildRow {
+                            child_id: single_id.to_string(),
+                            label: format!("#{}", children.len() + 1),
+                            status: status.clone(),
+                            detail: String::new(),
+                            ..Default::default()
+                        });
+                    }
+                }
                 return TranscriptItem::Subagent {
                     id: tr.tool_call_id.clone(),
                     mode,
@@ -642,9 +662,24 @@ pub(crate) fn inspect_command(input: &str, state: &mut InteractiveState) {
             return;
         }
     };
-    if !state.has_tool_approval() && state.selector.is_none() {
-        state.inspector.open(tab, None);
+    let cmd = if tab == InspectorTab::Diff {
+        "/diff"
+    } else {
+        "/inspect"
+    };
+    if state.has_tool_approval() {
+        state.push_item(TranscriptItem::System(format!(
+            "Resolve the pending tool approval before running {cmd}."
+        )));
+        return;
     }
+    if state.selector.is_some() {
+        state.push_item(TranscriptItem::System(format!(
+            "Close the open panel before running {cmd}."
+        )));
+        return;
+    }
+    state.inspector.open(tab, None);
 }
 
 /// Formats active keyboard shortcuts from Keybindings for display.
@@ -2017,15 +2052,34 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/inspect" | "/diff" => {
-            inspect_command(trimmed, state);
+            let pasted = std::mem::take(&mut state.jobs.pasted);
+            let cmd_label = if cmd.eq_ignore_ascii_case("/diff") {
+                "/diff"
+            } else {
+                "/inspect"
+            };
+            if full_arg.is_some() {
+                state.push_item(TranscriptItem::System("Usage: /inspect or /diff".into()));
+            } else if pasted {
+                state.push_item(TranscriptItem::System(format!(
+                    "Pasted {cmd_label} is ignored; type {cmd_label} directly."
+                )));
+            } else {
+                inspect_command(trimmed, state);
+            }
             SlashCommandOutcome::Handled
         }
         "/rail" | "/sidebar" => {
-            match full_arg {
+            let normalized_arg = full_arg.map(str::to_ascii_lowercase);
+            match normalized_arg.as_deref() {
                 None => state.toggle_rail(),
                 Some("auto" | "on" | "off") => {
-                    state.rail_pinned = full_arg == Some("on");
-                    state.side_rail_visible = full_arg != Some("off");
+                    let mode = normalized_arg.as_deref();
+                    state.rail_pinned = mode == Some("on");
+                    state.side_rail_visible = mode != Some("off");
+                    state
+                        .last_render_layout
+                        .store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
                 }
                 _ => {
                     state.push_item(TranscriptItem::System("Usage: /rail [auto|on|off]".into()));

@@ -1030,7 +1030,7 @@ fn collect_changed_files_normalizes_summaries_and_accumulates_edits() {
 
     let files = crate::render::collect_changed_files(&state, 5);
     assert_eq!(files[0], ("new_name.rs".to_string(), 2, 0));
-    assert_eq!(files[1], ("a.rs".to_string(), 4, 3));
+    assert_eq!(files[1], ("a.rs".to_string(), 3, 2));
     assert!(!files.iter().any(|(n, _, _)| n.contains("last_tx") || n.contains("invalid") || n.contains("more)")), "{files:?}");
     assert_eq!(files.len(), 5);
 }
@@ -1655,4 +1655,906 @@ fn jobs_enter_shows_current_child_tool() {
     let rows = &state.selector.as_ref().unwrap().list.items;
     assert!(rows.iter().any(|r| r.label.contains("read src/parser.rs")));
     control.unregister("unit");
+}
+
+#[test]
+fn qa02_resumed_single_subagent_in_agents_panel_and_batch_no_duplicates() {
+    let mut session = make_test_session();
+    let push_subagent = |session: &mut AgentSession,
+                         id: &str,
+                         mode: &str,
+                         details: serde_json::Value,
+                         is_error: bool| {
+        let mut args = serde_json::Map::new();
+        args.insert("mode".into(), serde_json::Value::String(mode.into()));
+        session
+            .session_mut()
+            .append_message(Message::Assistant(mehh_ai::AssistantMessage {
+                content: vec![AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+                    id: id.into(),
+                    name: "subagent".into(),
+                    arguments: args,
+                    arguments_error: None,
+                    thought_signature: None,
+                })],
+                api: "faux".into(),
+                provider: "faux".into(),
+                model: "test-model".into(),
+                response_id: None,
+                usage: mehh_ai::Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: 1,
+            }))
+            .unwrap();
+        session
+            .session_mut()
+            .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "subagent".into(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(
+                    mehh_ai::TextContent {
+                        text: "ok".into(),
+                        text_signature: None,
+                    },
+                )],
+                details: Some(details),
+                is_error,
+                timestamp: 2,
+                duration_ms: None,
+                usage: None,
+            }))
+            .unwrap();
+    };
+
+    // 1. Single subagent with child_id directly inside details.subagent (no children array).
+    push_subagent(
+        &mut session,
+        "tc-single",
+        "research",
+        serde_json::json!({
+            "subagent": {
+                "child_id": "single-1",
+                "mode": "research",
+                "status": "completed",
+                "manifest": null
+            }
+        }),
+        false,
+    );
+    // 2. Single subagent with empty children array and failed status.
+    push_subagent(
+        &mut session,
+        "tc-empty-arr",
+        "review",
+        serde_json::json!({
+            "subagent": {
+                "child_id": "single-empty-1",
+                "mode": "review",
+                "status": "failed",
+                "manifest": null,
+                "children": []
+            }
+        }),
+        true,
+    );
+    // 3. Batch subagent with both children and compatibility child_id pointing at last child
+    // (including whitespace padding to verify trim-before-dedup).
+    push_subagent(
+        &mut session,
+        "tc-batch",
+        "coding",
+        serde_json::json!({
+            "subagent": {
+                "child_id": " b2 ",
+                "mode": "coding",
+                "status": "failed",
+                "manifest": null,
+                "children": [
+                    { "child_id": "b1", "status": "completed", "manifest": null },
+                    { "child_id": "b2", "status": "failed", "manifest": null }
+                ]
+            }
+        }),
+        true,
+    );
+    // 4. Resumed blocked subagent with empty detail must still show missing-log notice.
+    push_subagent(
+        &mut session,
+        "tc-blocked",
+        "research",
+        serde_json::json!({
+            "subagent": {
+                "child_id": "blocked-1",
+                "mode": "research",
+                "status": "blocked",
+                "manifest": null
+            }
+        }),
+        false,
+    );
+
+    let rebuilt = rebuild_transcript_items(&session);
+    let children_for = |call_id: &str| {
+        rebuilt
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItem::Subagent { id, children, .. } if id == call_id => Some(children),
+                _ => None,
+            })
+            .expect("missing rebuilt subagent item")
+    };
+    assert_eq!(children_for("tc-single").len(), 1);
+    assert_eq!(children_for("tc-single")[0].child_id, "single-1");
+    assert_eq!(children_for("tc-single")[0].status, "completed");
+
+    assert_eq!(children_for("tc-empty-arr").len(), 1);
+    assert_eq!(children_for("tc-empty-arr")[0].child_id, "single-empty-1");
+    assert_eq!(children_for("tc-empty-arr")[0].status, "failed");
+
+    let batch_ids: Vec<_> = children_for("tc-batch")
+        .iter()
+        .map(|c| (c.child_id.as_str(), c.status.as_str()))
+        .collect();
+    assert_eq!(batch_ids, vec![("b1", "completed"), ("b2", "failed")]);
+
+    let mut state = make_test_state();
+    state.replace_items(rebuilt);
+    state.inspector.open(InspectorTab::Agents, None);
+    let screen = |s: &InteractiveState| {
+        mehh_tui::strip_ansi(
+            &render_interactive_frame(s, &Editor::new(), &session, 80, 20).join("\n"),
+        )
+    };
+    let list = screen(&state);
+    assert!(!list.contains("No subagents in this chat."), "{list}");
+    assert_eq!(list.matches("single-1").count(), 1, "{list}");
+    assert_eq!(list.matches("single-empty-1").count(), 1, "{list}");
+    assert_eq!(list.matches("b1").count(), 1, "{list}");
+    assert_eq!(list.matches("b2").count(), 1, "{list}");
+    // No blank extra summary lines between resumed subagent rows.
+    let list_lines: Vec<&str> = list.lines().collect();
+    let b1_row = list_lines
+        .iter()
+        .position(|l| l.contains("b1"))
+        .expect("b1 row");
+    assert!(list_lines[b1_row + 1].contains("b2"), "{list}");
+    assert!(list_lines[b1_row + 2].contains("single-empty-1"), "{list}");
+    assert!(list_lines[b1_row + 3].contains("single-1"), "{list}");
+    assert_eq!(list.matches("blocked-1").count(), 1, "{list}");
+
+    state.inspector.open_agent("single-1".into());
+    let detail = screen(&state);
+    assert!(
+        detail.contains("research · completed")
+            && detail.contains("single-1")
+            && detail.contains("not restored after resuming"),
+        "{detail}"
+    );
+
+    // Failed resumed subagent with empty detail must not emit a blank warning line.
+    state.inspector.open_agent("single-empty-1".into());
+    let failed_detail = screen(&state);
+    let failed_lines: Vec<&str> = failed_detail.lines().collect();
+    let id_row = failed_lines
+        .iter()
+        .position(|l| l.contains("single-empty-1"))
+        .expect("single-empty-1 row");
+    assert!(
+        failed_lines[id_row + 1]
+            .to_ascii_lowercase()
+            .contains("not restored after resuming"),
+        "expected missing activity log directly below id without blank warning row:\n{failed_detail}"
+    );
+
+    // Blocked resumed subagent with empty detail must also show the missing-log notice.
+    state.inspector.open_agent("blocked-1".into());
+    let blocked_detail = screen(&state);
+    assert!(
+        blocked_detail.contains("not restored after resuming"),
+        "{blocked_detail}"
+    );
+}
+
+#[test]
+fn qa04_undo_edit_reconciles_rail_turn_edits_and_files_tab() {
+    let session = make_test_session();
+    let run_tool = |state: &mut InteractiveState,
+                    id: &str,
+                    name: &str,
+                    args: serde_json::Value,
+                    diff: Option<&str>| {
+        apply_agent_event(
+            state,
+            &AgentEvent::ToolExecutionStart {
+                tool_call_id: id.into(),
+                tool_name: name.into(),
+                args: args.as_object().unwrap().clone(),
+            },
+        );
+        let details = diff.map(|d| serde_json::json!({ "diff": d }));
+        apply_agent_event(
+            state,
+            &AgentEvent::ToolExecutionEnd {
+                tool_call_id: id.into(),
+                tool_name: name.into(),
+                is_error: false,
+                result: mehh_agent::AgentToolResult {
+                    content: vec![],
+                    details,
+                    ..Default::default()
+                },
+                duration_ms: Some(1),
+            },
+        );
+    };
+    let screen = |s: &InteractiveState, w, h| {
+        mehh_tui::strip_ansi(&render_interactive_frame(s, &Editor::new(), &session, w, h).join("\n"))
+    };
+
+    // 1. Same-turn edit + undo_edit on check.py.
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("edit and undo".into()));
+    state.turn_start_idx = Some(0);
+    run_tool(
+        &mut state,
+        "e1",
+        "edit",
+        serde_json::json!({ "path": "check.py", "oldText": "age > 18", "newText": "age >= 18" }),
+        Some("--- check.py\n+++ check.py\n@@ -1,1 +1,1 @@\n-    return age > 18\n+    return age >= 18\n"),
+    );
+    assert_eq!(state.turn_edits, (1, 1));
+    run_tool(
+        &mut state,
+        "u1",
+        "undo_edit",
+        serde_json::json!({ "path": "check.py" }),
+        Some("--- check.py\n+++ check.py\n@@ -1,1 +1,1 @@\n-    return age >= 18\n+    return age > 18\n"),
+    );
+    assert_eq!(state.turn_edits, (0, 0));
+    let rail_same = screen(&state, 120, 24);
+    assert!(
+        rail_same.contains("REVERTED")
+            && rail_same.contains("check.py")
+            && rail_same.contains("undone")
+            && !rail_same.contains("CHANGED"),
+        "{rail_same}"
+    );
+    let narrow_same = screen(&state, 80, 20);
+    assert!(!narrow_same.contains("edits +"), "{narrow_same}");
+    state.inspector.open(InspectorTab::Files, None);
+    let files_same = screen(&state, 80, 20);
+    assert!(
+        files_same.lines().any(|l| l.contains("undo_edit") && l.contains("reverted") && !l.contains("+1")),
+        "{files_same}"
+    );
+    assert!(
+        files_same.lines().any(|l| l.contains("edit  check.py") && l.contains("undone") && !l.contains("+1")),
+        "{files_same}"
+    );
+
+    // 2. Cross-turn undo: Turn 1 edits check.py, Turn 2 runs undo_edit check.py.
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("turn 1".into()));
+    state.turn_start_idx = Some(0);
+    run_tool(
+        &mut state,
+        "t1e",
+        "edit",
+        serde_json::json!({ "path": "check.py", "oldText": "a", "newText": "b" }),
+        Some("--- check.py\n+++ check.py\n@@ -1,1 +1,1 @@\n-a\n+b\n"),
+    );
+    state.turn_start_idx = Some(state.items.len());
+    state.turn_edits = (0, 0);
+    state.push_item(TranscriptItem::User("turn 2 undo".into()));
+    run_tool(
+        &mut state,
+        "t2u",
+        "undo_edit",
+        serde_json::json!({ "path": "check.py" }),
+        Some("--- check.py\n+++ check.py\n@@ -1,1 +1,1 @@\n-b\n+a\n"),
+    );
+    assert_eq!(state.turn_edits, (0, 0));
+    let rail_cross = screen(&state, 120, 24);
+    assert!(
+        rail_cross.contains("REVERTED")
+            && rail_cross.contains("check.py")
+            && rail_cross.contains("undone")
+            && !rail_cross.contains("CHANGED"),
+        "{rail_cross}"
+    );
+    state.inspector.open(InspectorTab::Files, None);
+    let files_cross = screen(&state, 80, 20);
+    assert!(
+        files_cross.lines().any(|l| l.contains("undo_edit") && l.contains("reverted")),
+        "{files_cross}"
+    );
+    assert!(
+        files_cross.lines().any(|l| l.contains("edit  check.py") && l.contains("undone")),
+        "{files_cross}"
+    );
+
+    // 3. Edit twice then undo once leaves only the first edit active.
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("edit twice undo once".into()));
+    state.turn_start_idx = Some(0);
+    run_tool(
+        &mut state,
+        "e1",
+        "edit",
+        serde_json::json!({ "path": "check.py", "oldText": "a", "newText": "b" }),
+        Some("--- check.py\n+++ check.py\n@@ -1,0 +1,2 @@\n+x\n+y\n"),
+    );
+    run_tool(
+        &mut state,
+        "e2",
+        "edit",
+        serde_json::json!({ "path": "check.py", "oldText": "z", "newText": "" }),
+        Some("--- check.py\n+++ check.py\n@@ -3,1 +3,0 @@\n-z\n"),
+    );
+    run_tool(
+        &mut state,
+        "u1",
+        "undo_edit",
+        serde_json::json!({ "path": "check.py" }),
+        Some("--- check.py\n+++ check.py\n@@ -3,0 +3,1 @@\n+z\n"),
+    );
+    assert_eq!(state.turn_edits, (2, 0));
+    let rail_twice = screen(&state, 120, 24);
+    assert!(
+        rail_twice.contains("CHANGED  +2 −0 (net)")
+            && rail_twice.contains("check.py")
+            && rail_twice.contains("+2")
+            && rail_twice.contains("−0"),
+        "{rail_twice}"
+    );
+    state.inspector.open(InspectorTab::Files, None);
+    let files_twice = screen(&state, 80, 20);
+    let twice_lines: Vec<&str> = files_twice.lines().collect();
+    assert!(twice_lines.iter().any(|l| l.contains("undo_edit") && l.contains("reverted")), "{files_twice}");
+    assert!(twice_lines.iter().any(|l| l.contains("edit  check.py") && l.contains("undone")), "{files_twice}");
+    assert!(twice_lines.iter().any(|l| l.contains("edit  check.py") && l.contains("+2") && l.contains("−0")), "{files_twice}");
+
+    // 4. last_tx multi-file undo (with absolute paths under session.cwd matching relative apply_patch).
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("patch and last_tx undo".into()));
+    state.turn_start_idx = Some(0);
+    let abs_a = session.cwd.join("a.rs").to_string_lossy().into_owned();
+    let abs_b = session.cwd.join("b.rs").to_string_lossy().into_owned();
+    run_tool(
+        &mut state,
+        "p1",
+        "apply_patch",
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: a.rs\n@@\n+a\n*** Update File: b.rs\n@@\n-o\n+n1\n+n2\n*** End Patch\n"
+        }),
+        Some("--- a.rs\n+++ a.rs\n@@ -1,0 +1,1 @@\n+a\n--- b.rs\n+++ b.rs\n@@ -1,1 +1,2 @@\n-o\n+n1\n+n2\n"),
+    );
+    let last_tx_diff = format!(
+        "--- {abs_a}\n+++ {abs_a}\n@@ -1,1 +1,0 @@\n-a\n--- {abs_b}\n+++ {abs_b}\n@@ -1,2 +1,1 @@\n-n1\n-n2\n+o\n"
+    );
+    crate::events::apply_agent_event_in(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "u_tx".into(),
+            tool_name: "undo_edit".into(),
+            args: serde_json::json!({ "scope": "last_tx" }).as_object().unwrap().clone(),
+        },
+        Some(&session.cwd),
+    );
+    crate::events::apply_agent_event_in(
+        &mut state,
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "u_tx".into(),
+            tool_name: "undo_edit".into(),
+            is_error: false,
+            result: mehh_agent::AgentToolResult {
+                content: vec![],
+                details: Some(serde_json::json!({ "diff": last_tx_diff })),
+                ..Default::default()
+            },
+            duration_ms: Some(1),
+        },
+        Some(&session.cwd),
+    );
+    assert_eq!(state.turn_edits, (0, 0));
+    let rail_tx = screen(&state, 120, 24);
+    assert!(
+        rail_tx.contains("REVERTED")
+            && rail_tx.contains("a.rs")
+            && rail_tx.contains("b.rs")
+            && rail_tx.contains("undone")
+            && !rail_tx.contains("CHANGED"),
+        "{rail_tx}"
+    );
+    let narrow_tx = screen(&state, 80, 20);
+    assert!(!narrow_tx.contains("edits +"), "{narrow_tx}");
+
+    // 4b. Unmatched call_deferred_tool ToolExecutionEnd must not pollute turn_edits.
+    crate::events::apply_agent_event_in(
+        &mut state,
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "orphan-deferred".into(),
+            tool_name: "call_deferred_tool".into(),
+            is_error: false,
+            result: mehh_agent::AgentToolResult {
+                content: vec![],
+                details: Some(serde_json::json!({ "diff": "--- a.rs\n+++ a.rs\n@@ -1,0 +1,1 @@\n+x\n" })),
+                ..Default::default()
+            },
+            duration_ms: Some(1),
+        },
+        Some(&session.cwd),
+    );
+    assert_eq!(state.turn_edits, (0, 0));
+
+    // 4c. RevertMove in last_tx (`--- to_path` / `+++ from_path`) pops destination `b.rs`,
+    // keeping an earlier edit on `a.rs` active even when both have active ops.
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("edit then move then undo move".into()));
+    state.turn_start_idx = Some(0);
+    run_tool(
+        &mut state,
+        "ea",
+        "edit",
+        serde_json::json!({ "path": "a.rs", "oldText": "x", "newText": "y" }),
+        Some("--- a.rs\n+++ a.rs\n@@ -1,1 +1,1 @@\n-x\n+y\n"),
+    );
+    run_tool(
+        &mut state,
+        "mv",
+        "apply_patch",
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n@@\n+m\n*** End Patch\n"
+        }),
+        Some("--- a.rs\n+++ b.rs\n@@ -1,0 +1,1 @@\n+m\n"),
+    );
+    let revert_move_diff = format!(
+        "--- {abs_b}\n+++ {abs_a}\n@@ -1,1 +1,0 @@\n-m\n"
+    );
+    crate::events::apply_agent_event_in(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "u_mv".into(),
+            tool_name: "undo_edit".into(),
+            args: serde_json::json!({ "scope": "last_tx" }).as_object().unwrap().clone(),
+        },
+        Some(&session.cwd),
+    );
+    crate::events::apply_agent_event_in(
+        &mut state,
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "u_mv".into(),
+            tool_name: "undo_edit".into(),
+            is_error: false,
+            result: mehh_agent::AgentToolResult {
+                content: vec![],
+                details: Some(serde_json::json!({ "diff": revert_move_diff })),
+                ..Default::default()
+            },
+            duration_ms: Some(1),
+        },
+        Some(&session.cwd),
+    );
+    assert_eq!(state.turn_edits, (1, 1));
+    let rail_mv = screen(&state, 120, 24);
+    assert!(rail_mv.contains("CHANGED  +1 −1 (net)"), "{rail_mv}");
+    assert!(rail_mv.lines().any(|l| l.contains("b.rs") && l.contains("undone")), "{rail_mv}");
+    assert!(rail_mv.lines().any(|l| l.contains("a.rs") && l.contains("+1") && l.contains("−1")), "{rail_mv}");
+
+    // 5. write (no diff) then undo_edit (no diff) marks created file undone and Diff tab says reverted.
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("write and undo".into()));
+    state.turn_start_idx = Some(0);
+    run_tool(
+        &mut state,
+        "w1",
+        "write",
+        serde_json::json!({ "path": "created.py", "content": "x = 1\n" }),
+        None,
+    );
+    run_tool(
+        &mut state,
+        "uw1",
+        "undo_edit",
+        serde_json::json!({ "path": "created.py" }),
+        None,
+    );
+    let rail_w = screen(&state, 120, 24);
+    assert!(
+        rail_w.contains("REVERTED") && rail_w.contains("created.py") && rail_w.contains("undone"),
+        "{rail_w}"
+    );
+    state.inspector.open(InspectorTab::Files, None);
+    let files_w = screen(&state, 80, 20);
+    assert!(files_w.lines().any(|l| l.contains("undo_edit") && l.contains("reverted")), "{files_w}");
+    assert!(files_w.lines().any(|l| l.contains("write  created.py") && l.contains("undone")), "{files_w}");
+    state.inspector.handle_key("enter", &state.items);
+    let diff_w = screen(&state, 80, 20);
+    assert!(diff_w.contains("File reverted"), "{diff_w}");
+}
+
+fn push_assistant_tool_call(
+    session: &mut AgentSession,
+    id: &str,
+    name: &str,
+    args: serde_json::Value,
+) {
+    let msg = mehh_ai::Message::Assistant(mehh_ai::AssistantMessage {
+        content: vec![mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.as_object().unwrap().clone(),
+            arguments_error: None,
+            thought_signature: None,
+        })],
+        api: "faux".into(),
+        provider: "faux".into(),
+        model: "test-model".into(),
+        response_id: None,
+        usage: mehh_ai::Usage::default(),
+        stop_reason: mehh_ai::StopReason::ToolUse,
+        error_message: None,
+        timestamp: mehh_ai::now_ms(),
+    });
+    session.session_mut().append_message(msg).unwrap();
+}
+
+#[test]
+fn inspector_diff_truncates_large_patches() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    let mut many_lines = String::from("--- big.rs\n+++ big.rs\n@@ -1,0 +1,500 @@\n");
+    for i in 1..=500 {
+        many_lines.push_str(&format!("+line_{i:04}\n"));
+    }
+    state.push_item(studio_call("edit", "big.rs", Some(&many_lines)));
+    state.inspector.open(InspectorTab::Diff, Some(0));
+    let _ = render_interactive_frame(&state, &Editor::new(), &session, 80, 20);
+    state.inspector.handle_key("end", &state.items);
+    let lines_screen = mehh_tui::strip_ansi(
+        &render_interactive_frame(&state, &Editor::new(), &session, 80, 20).join("\n"),
+    );
+    assert!(
+        lines_screen.contains("diff truncated"),
+        "expected diff truncation notice for >400 lines:\n{lines_screen}"
+    );
+    assert!(
+        !lines_screen.contains("line_0500"),
+        "expected tail beyond 400 lines to be capped:\n{lines_screen}"
+    );
+
+    let wide_patch = format!(
+        "--- wide.rs\n+++ wide.rs\n@@ -1,0 +1,2 @@\n+{}\n+BYTE_TAIL_MARKER\n",
+        "a".repeat(36 * 1024)
+    );
+    state.push_item(studio_call("edit", "wide.rs", Some(&wide_patch)));
+    state.inspector.open(InspectorTab::Diff, Some(1));
+    let _ = render_interactive_frame(&state, &Editor::new(), &session, 80, 20);
+    state.inspector.handle_key("end", &state.items);
+    let bytes_screen = mehh_tui::strip_ansi(
+        &render_interactive_frame(&state, &Editor::new(), &session, 80, 20).join("\n"),
+    );
+    assert!(
+        bytes_screen.contains("diff truncated"),
+        "expected diff truncation notice for >32 KiB:\n{bytes_screen}"
+    );
+    assert!(
+        !bytes_screen.contains("BYTE_TAIL_MARKER"),
+        "expected tail beyond 32 KiB to be capped:\n{bytes_screen}"
+    );
+}
+
+#[test]
+fn inspector_redacts_secrets_and_invalidates_cache_on_toggle() {
+    let secret = "xai-abcdefgh";
+    let session_redacted = make_test_session();
+    let cwd = temp_dir("inspector_redact_off");
+    let raw_settings = mehh_coding_agent::settings::Settings {
+        sandbox: Some(mehh_coding_agent::settings::SandboxSettings {
+            redact_secrets: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut session_raw = AgentSession::new(
+        cwd.clone(),
+        session_redacted.model.clone(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        mehh_coding_agent::session::SessionManager::in_memory(&cwd),
+        raw_settings,
+    );
+    let mut session_redacted = session_redacted;
+    state_redact_helper(&mut session_redacted, &mut session_raw, secret);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+fn state_redact_helper(
+    session_redacted: &mut AgentSession,
+    session_raw: &mut AgentSession,
+    secret: &str,
+) {
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    let diff = format!("--- cfg.env\n+++ cfg.env\n@@ -1,0 +1,1 @@\n+API_KEY={secret}\n");
+    state.push_item(studio_call("edit", "cfg.env", Some(&diff)));
+    state.inspector.open(InspectorTab::Diff, Some(0));
+
+    let screen = |s: &InteractiveState, sess: &AgentSession| {
+        mehh_tui::strip_ansi(&render_interactive_frame(s, &Editor::new(), sess, 80, 20).join("\n"))
+    };
+    let first = screen(&state, session_redacted);
+    assert!(
+        !first.contains(secret) && first.contains("[REDACTED:env_secret]"),
+        "expected diff preview redacted:\n{first}"
+    );
+    let second = screen(&state, session_raw);
+    assert!(
+        second.contains(secret),
+        "expected toggling redact_secrets off to invalidate diff cache:\n{second}"
+    );
+    let third = screen(&state, session_redacted);
+    assert!(
+        !third.contains(secret) && third.contains("[REDACTED:env_secret]"),
+        "expected toggling redact_secrets back on to invalidate diff cache:\n{third}"
+    );
+
+    let write_args = serde_json::json!({ "path": "secret.env", "content": format!("TOKEN={secret}\n") });
+    push_assistant_tool_call(session_redacted, "w-sec", "write", write_args.clone());
+    push_assistant_tool_call(session_raw, "w-sec", "write", write_args);
+    state.push_item(TranscriptItem::ToolCall {
+        id: "w-sec".into(),
+        name: "write".into(),
+        args_summary: "secret.env".into(),
+        status: "completed".into(),
+        is_error: false,
+        output_preview: vec![],
+        diff: None,
+        duration_ms: Some(1),
+    });
+    state.inspector.open(InspectorTab::Diff, Some(1));
+
+    let w_first = screen(&state, session_redacted);
+    assert!(
+        !w_first.contains(secret) && w_first.contains("[REDACTED:env_secret]"),
+        "expected write preview redacted:\n{w_first}"
+    );
+    let w_second = screen(&state, session_raw);
+    assert!(
+        w_second.contains(secret),
+        "expected toggling redact_secrets off to invalidate write cache:\n{w_second}"
+    );
+    let w_third = screen(&state, session_redacted);
+    assert!(
+        !w_third.contains(secret) && w_third.contains("[REDACTED:env_secret]"),
+        "expected toggling redact_secrets back on to invalidate write cache:\n{w_third}"
+    );
+}
+
+#[test]
+fn inspector_deferred_write_preview_pins_header_expands_tabs_and_refreshes_leaf() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    state.push_item(TranscriptItem::ToolCall {
+        id: "def-w".into(),
+        name: "call_deferred_tool".into(),
+        args_summary: "write deferred.rs".into(),
+        status: "completed".into(),
+        is_error: false,
+        output_preview: vec![],
+        diff: None,
+        duration_ms: Some(1),
+    });
+    state.inspector.open(InspectorTab::Diff, Some(0));
+
+    let screen = |s: &InteractiveState, sess: &AgentSession| {
+        mehh_tui::strip_ansi(&render_interactive_frame(s, &Editor::new(), sess, 80, 14).join("\n"))
+    };
+    let missing = screen(&state, &session);
+    assert!(missing.contains("File written · no patch recorded"), "{missing}");
+
+    let mut content = String::from("\tlet first = 1;\n");
+    for i in 2..=220 {
+        content.push_str(&format!("line_{i:03}\n"));
+    }
+    push_assistant_tool_call(
+        &mut session,
+        "def-w",
+        "call_deferred_tool",
+        serde_json::json!({
+            "name": "write",
+            "arguments": { "path": "deferred.rs", "content": content }
+        }),
+    );
+
+    let top = screen(&state, &session);
+    assert!(
+        top.contains("1/1 · call_deferred_tool  write deferred.rs"),
+        "missing header:\n{top}"
+    );
+    assert!(
+        top.contains("   let first = 1;") && !top.contains('\t'),
+        "expected deferred write tab expansion:\n{top}"
+    );
+
+    state.inspector.handle_key("end", &state.items);
+    let bottom = screen(&state, &session);
+    assert!(
+        bottom.contains("1/1 · call_deferred_tool  write deferred.rs"),
+        "expected pinned header row at bottom:\n{bottom}"
+    );
+    assert!(
+        bottom.contains("partial preview") && !bottom.contains("line_220"),
+        "expected >200 line truncation:\n{bottom}"
+    );
+}
+
+#[tokio::test]
+async fn inspector_agents_tab_reaches_shell_jobs_when_subagents_overflow() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let cwd = temp_dir("inspector_agents_shell");
+    let session = make_test_session_in(cwd.clone());
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    let control = session.subagent_control();
+    for i in 0..10 {
+        control.register(format!("sub-{i:02}"), "review".into(), CancellationToken::new());
+    }
+    let tools = mehh_tools::select_coding_tools_with_options(
+        cwd.clone(),
+        Some(&["bash".into()]),
+        &[],
+        session.tool_runtime_options(),
+    )
+    .unwrap();
+    let cmd = if cfg!(windows) {
+        "Write-Output 'ready xai-abcdefgh'; [Console]::Out.Flush(); Start-Sleep -Seconds 20"
+    } else {
+        "echo 'ready xai-abcdefgh'; sleep 20"
+    };
+    let parent = CancellationToken::new();
+    struct CleanupGuard {
+        dir: std::path::PathBuf,
+        cancel: CancellationToken,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let _cleanup = CleanupGuard {
+        dir: cwd.clone(),
+        cancel: parent.clone(),
+    };
+    let run = tools[0].execute(
+        "shell-call",
+        serde_json::json!({ "command": cmd }).as_object().unwrap().clone(),
+        parent.clone(),
+        None,
+    );
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("shell finished early: {result:?}"),
+        _ = async {
+            loop {
+                if session.shell_jobs().active().iter().any(|j| {
+                    session.shell_jobs().tail(j.id).is_some_and(|t| t.contains("ready"))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+    let shell_id = format!("shell/{}", session.shell_jobs().active()[0].id);
+    state.inspector.open(InspectorTab::Agents, None);
+    let screen = |s: &InteractiveState| {
+        mehh_tui::strip_ansi(&render_interactive_frame(s, &Editor::new(), &session, 80, 12).join("\n"))
+    };
+    let initial = screen(&state);
+    assert!(
+        !initial.contains(&shell_id),
+        "precondition: shell row should overflow below fold:\n{initial}"
+    );
+    state.inspector.handle_key("end", &state.items);
+    let scrolled = screen(&state);
+    assert!(
+        scrolled.contains(&format!("› {shell_id}")),
+        "expected shell row reachable and selected after End:\n{scrolled}"
+    );
+    assert!(
+        state
+            .click_regions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.action == ClickAction::JobDetail(shell_id.clone())),
+        "expected clickable JobDetail region for scrolled shell row"
+    );
+    state.inspector.handle_key("enter", &state.items);
+    let detail = screen(&state);
+    assert!(
+        detail.contains(&shell_id)
+            && detail.contains("ready")
+            && !detail.contains("xai-abcdefgh")
+            && detail.contains("[REDACTED:api_key]"),
+        "expected shell detail with redacted tail:\n{detail}"
+    );
+    state.inspector.handle_key("escape", &state.items);
+    assert!(screen(&state).contains(&format!("› {shell_id}")));
+    for i in 0..10 {
+        control.unregister(&format!("sub-{i:02}"));
+    }
+    session.shell_jobs().cancel_all();
+}
+
+#[test]
+fn inspector_open_clears_stale_agent_ids_and_info_wraps_long_values() {
+    let long_cwd = temp_dir("inspector_info_wrap_segment_with_a_very_long_directory_name_alpha_beta_gamma");
+    let session = make_test_session_in(long_cwd.clone());
+    let mut state = make_test_state();
+    state.set_theme(Theme::dark().with_color_profile(mehh_tui::ColorProfile::None));
+    state.branch_label = Some("feature/super-long-branch-name-that-must-wrap-completely-without-ellipsis".into());
+    let control = session.subagent_control();
+    control.register("stale-agent".into(), "review".into(), CancellationToken::new());
+
+    state.inspector.open(InspectorTab::Agents, None);
+    let _ = render_interactive_frame(&state, &Editor::new(), &session, 80, 20);
+    state.inspector.open(InspectorTab::Files, None);
+    state.inspector.open(InspectorTab::Agents, None);
+    state.inspector.handle_key("enter", &state.items);
+    let after_reopen = mehh_tui::strip_ansi(
+        &render_interactive_frame(&state, &Editor::new(), &session, 80, 20).join("\n"),
+    );
+    assert!(
+        !after_reopen.contains("Esc back"),
+        "open(Files) must clear stale agent_ids so enter before re-render cannot open detail:\n{after_reopen}"
+    );
+
+    state.inspector.open(InspectorTab::Info, None);
+    let info = mehh_tui::strip_ansi(
+        &render_interactive_frame(&state, &Editor::new(), &session, 45, 24).join("\n"),
+    );
+    assert!(
+        info.contains("ellipsis"),
+        "expected long branch_label to wrap instead of truncating:\n{info}"
+    );
+    assert!(
+        info.contains("gamma"),
+        "expected long cwd to wrap instead of truncating:\n{info}"
+    );
+    control.unregister("stale-agent");
+    let _ = std::fs::remove_dir_all(&long_cwd);
+}
+
+#[test]
+fn busy_cancel_hint_shown_when_modal_overlays_inspector() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.is_busy = true;
+    state.inspector.open(InspectorTab::Agents, None);
+    state.selector = Some(Selector {
+        kind: SelectorKind::Model,
+        list: SelectList::new(vec![SelectItem::new("m1", "Model 1")], 4),
+        settings_list: None,
+    });
+    let overlaid = mehh_tui::strip_ansi(
+        &render_interactive_frame(&state, &Editor::new(), &session, 100, 24).join("\n"),
+    );
+    assert!(
+        overlaid.contains("Esc to cancel"),
+        "expected busy cancel hint when modal overlays inspector:\n{overlaid}"
+    );
+
+    state.selector = None;
+    let inspector_active = mehh_tui::strip_ansi(
+        &render_interactive_frame(&state, &Editor::new(), &session, 100, 24).join("\n"),
+    );
+    assert!(
+        !inspector_active.contains("Esc to cancel"),
+        "expected busy cancel hint suppressed when inspector is active:\n{inspector_active}"
+    );
 }
