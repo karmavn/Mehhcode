@@ -307,6 +307,7 @@ fn message_to_transcript_item(
                                     label: format!("#{}", idx + 1),
                                     status: c_status,
                                     detail: String::new(),
+                                    ..Default::default()
                                 })
                             })
                             .collect()

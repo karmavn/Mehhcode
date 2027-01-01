@@ -1099,7 +1099,8 @@ fn render_header(
                 if state.is_busy {
                     let n = session.subagent_control().list().len();
                     if n > 0 {
-                        info.push(theme.fg(&theme.success, &format!("{n} agents")));
+                        let unit = if n == 1 { "agent" } else { "agents" };
+                        info.push(theme.fg(&theme.success, &format!("{n} {unit}")));
                     }
                 }
                 let tokens = state
@@ -1298,8 +1299,9 @@ fn render_busy_and_queue_lines(
         let completed = *state.turn_completed_at.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed = elapsed_label(started.or(completed), completed.unwrap_or(now));
         let clean_label = mehh_tui::sanitize_terminal_text_cow(&state.loader.label, false);
+        let cancel = if state.inspector.tab.is_some() { "" } else { " · Esc to cancel" };
         let loader_line = format!(
-            "{} {} {} · Esc to cancel",
+            "{} {} {}{cancel}",
             theme.fg(if state.loader.frame % 8 < 4 { &theme.accent } else { &theme.success }, spinner),
             theme.fg(&theme.text, &clean_label),
             theme.fg(&theme.dim, &elapsed)

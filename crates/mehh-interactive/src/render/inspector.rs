@@ -29,6 +29,10 @@ pub(crate) struct Inspector {
     patch: Mutex<Option<CachedPatch>>,
     pub(crate) tab: Option<InspectorTab>,
     selected: Option<usize>,
+    // Resolve keyboard actions against the rows the user actually saw.
+    agent_ids: Mutex<Vec<String>>,
+    agent: Option<String>,
+    pub(super) agent_detail: bool,
     offset: usize,
     max_offset: AtomicUsize,
     size: i8,
@@ -50,6 +54,7 @@ fn changes(items: &[TranscriptItem]) -> impl DoubleEndedIterator<Item = usize> +
 
 impl Inspector {
     pub(crate) fn open(&mut self, tab: InspectorTab, item: Option<usize>) {
+        self.agent_detail = false;
         self.tab = Some(tab);
         self.selected = item;
         self.offset = 0;
@@ -57,9 +62,18 @@ impl Inspector {
 
     pub(crate) fn close(&mut self) {
         *mehh_ai::lock_recover(&self.patch) = None;
+        mehh_ai::lock_recover(&self.agent_ids).clear();
+        self.agent = None;
+        self.agent_detail = false;
         self.tab = None;
         self.selected = None;
         self.offset = 0;
+    }
+
+    pub(crate) fn open_agent(&mut self, id: String) {
+        self.open(Agents, self.selected);
+        self.agent = Some(id);
+        self.agent_detail = true;
     }
 
     fn selected(&self, items: &[TranscriptItem]) -> Option<usize> {
@@ -72,7 +86,35 @@ impl Inspector {
         let Some(tab) = self.tab else { return };
         let max = self.max_offset.load(Ordering::Relaxed);
         self.offset = self.offset.min(max);
+        if tab == Agents && !self.agent_detail {
+            let ids = mehh_ai::lock_recover(&self.agent_ids);
+            if !ids.is_empty() {
+                let pos = ids
+                    .iter()
+                    .position(|id| Some(id) == self.agent.as_ref())
+                    .unwrap_or(0);
+                let next = match key {
+                    "down" | "j" => Some(pos + 1),
+                    "up" | "k" => Some(pos.saturating_sub(1)),
+                    "home" => Some(0),
+                    "end" => Some(ids.len() - 1),
+                    "pageup" => Some(pos.saturating_sub(4)),
+                    "pagedown" => Some(pos + 4),
+                    "enter" => {
+                        self.agent_detail = true;
+                        Some(pos)
+                    }
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    self.agent = Some(ids[next.min(ids.len() - 1)].clone());
+                    self.offset = 0;
+                    return;
+                }
+            }
+        }
         match key {
+            "escape" | "enter" if self.agent_detail => self.open(Agents, self.selected),
             "escape" | "ctrl+c" | "q" => self.close(),
             "tab" | "right" | "backtab" | "left" => {
                 let pos = TABS.iter().position(|&(t, _)| t == tab).unwrap_or_default();
@@ -157,68 +199,168 @@ fn body(
     let mut offset = panel.offset;
     match tab {
         Agents => {
-            let active = crate::jobs::active_job_rows(state, session);
-            rows.push(
-                label(&t.accent, &format!("Live jobs · {}", active.len())).with_action(
-                    0,
-                    width,
-                    ClickAction::OpenJobs,
-                ),
-            );
-            for job in active {
-                let action = ClickAction::JobDetail(job.key.id.clone());
-                rows.push(
-                    label(
-                        &t.text,
-                        &format!(
-                            "› {} · {}s · {}",
-                            job.key.id,
-                            job.elapsed_ms / 1000,
-                            job.status
-                        ),
-                    )
-                    .with_action(0, width, action.clone()),
-                );
-                rows.push(
-                    label(&t.muted, &format!("  {}", job.label)).with_action(0, width, action),
-                );
-            }
-            rows.push(label(&t.muted, "Subagent activity"));
-            for item in state.items.iter().rev() {
-                if let TranscriptItem::Subagent {
-                    mode,
-                    status,
-                    children,
-                    is_error,
-                    ..
-                } = item
-                {
-                    let icon = status_icon(status, *is_error, state.loader.frame, t);
-                    rows.push(RenderedLine::plain(format!(
-                        " {icon} {} · {}",
-                        clean(mode),
-                        clean(status)
-                    )));
-                    for child in children {
-                        let detail = if child.detail == child.status {
-                            ""
+            let jobs = crate::jobs::active_job_rows(state, session);
+            let live = |id: &str| {
+                jobs.iter()
+                    .find(|j| j.key.id.strip_prefix("agent/") == Some(id))
+            };
+            if panel.agent_detail {
+                let Some(id) = panel.agent.as_ref() else {
+                    return rows;
+                };
+                let job = live(id);
+                let child = crate::jobs::child_rows(&state.items).find(|(_, c)| &c.child_id == id);
+                let status = job
+                    .map(|j| j.status.as_str())
+                    .or_else(|| child.map(|(_, c)| c.status.as_str()))
+                    .unwrap_or("unavailable");
+                let mode = child.map_or("Agent", |(mode, _)| mode);
+                rows.push(label(&t.accent, &format!("{mode} · {status}")));
+                let mut wrap = |color: &str, text: &str| {
+                    rows.extend(
+                        wrap_text_with_ansi(&format!(" {}", clean(text)), width)
+                            .into_iter()
+                            .map(|s| RenderedLine::plain(t.fg(color, &s))),
+                    );
+                };
+                wrap(&t.dim, id);
+                if let Some(job) = job {
+                    wrap(
+                        &t.muted,
+                        &format!("{}s · {}", job.elapsed_ms / 1000, job.label),
+                    );
+                }
+                if let Some((_, c)) = child {
+                    if !c.task.is_empty() {
+                        wrap(&t.text, &c.task);
+                    }
+                    if c.status == "blocked" || c.status == "failed" {
+                        wrap(&t.warning, &c.detail);
+                    }
+                    if !c.tools.is_empty() {
+                        wrap(&t.accent, "Recent tools · newest first");
+                        for tool in &c.tools {
+                            let color = match tool.status.as_str() {
+                                "running" => &t.accent,
+                                "completed" => &t.tool_success,
+                                _ => &t.tool_error,
+                            };
+                            wrap(color, &format!("{} · {}", tool.status, tool.summary));
+                        }
+                    } else if !c.detail.is_empty() && c.detail != c.status && c.status == "running"
+                    {
+                        wrap(&t.muted, &c.detail);
+                    } else if c.status != "blocked" {
+                        wrap(&t.dim, "No tool activity recorded.");
+                    }
+                } else {
+                    wrap(
+                        &t.dim,
+                        if job.is_some() {
+                            "Waiting for activity…"
                         } else {
-                            &child.detail
-                        };
-                        let text = clean(&format!(
-                            "  {} · {} · {}  {}",
-                            child.child_id, child.label, child.status, detail
-                        ));
-                        rows.extend(
-                            wrap_text_with_ansi(&t.fg(&t.muted, &text), width)
-                                .into_iter()
-                                .map(RenderedLine::plain),
+                            "No activity recorded."
+                        },
+                    );
+                }
+            } else {
+                rows.push(
+                    label(&t.accent, &format!("Live jobs · {}", jobs.len())).with_action(
+                        0,
+                        width,
+                        ClickAction::OpenJobs,
+                    ),
+                );
+                // Keep the same selection when a live job finishes and leaves the registry.
+                let mut children = std::collections::HashMap::new();
+                let mut ids = mehh_ai::lock_recover(&panel.agent_ids);
+                ids.clear();
+                ids.extend(
+                    jobs.iter()
+                        .filter_map(|j| j.key.id.strip_prefix("agent/").map(str::to_owned)),
+                );
+                for (mode, child) in crate::jobs::child_rows(&state.items) {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        children.entry(&child.child_id)
+                    {
+                        slot.insert((mode, child));
+                        if live(&child.child_id).is_none() {
+                            ids.push(child.child_id.clone());
+                        }
+                    }
+                }
+                let selected = panel
+                    .agent
+                    .as_ref()
+                    .filter(|id| ids.contains(id))
+                    .or_else(|| ids.first());
+                let mut selected_row = 0;
+                for id in ids.iter() {
+                    let job = live(id);
+                    let child = children.get(id);
+                    let mode = child.map_or("Agent", |(mode, _)| *mode);
+                    let status = job
+                        .map(|j| format!("{} · {}s", j.status, j.elapsed_ms / 1000))
+                        .or_else(|| child.map(|(_, c)| c.status.clone()))
+                        .unwrap_or_default();
+                    let chosen = selected == Some(id);
+                    let marker = if chosen { "›" } else { " " };
+                    if chosen {
+                        selected_row = rows.len();
+                    }
+                    let action = ClickAction::AgentDetail(id.clone());
+                    rows.push(
+                        label(
+                            if chosen { &t.accent } else { &t.text },
+                            &format!("{marker} {mode} · {status} · {id}"),
+                        )
+                        .with_action(0, width, action.clone()),
+                    );
+                    let summary = child
+                        .map(|(_, c)| c)
+                        .and_then(|c| {
+                            if c.status == "blocked" {
+                                return Some(c.detail.as_str());
+                            }
+                            c.tools
+                                .iter()
+                                .find(|t| t.status == "running")
+                                .or_else(|| c.tools.front())
+                                .map(|t| t.summary.as_str())
+                                .or_else(|| (!c.task.is_empty()).then_some(c.task.as_str()))
+                                .or_else(|| (c.detail != c.status).then_some(c.detail.as_str()))
+                        })
+                        .or_else(|| job.map(|j| j.label.as_str()));
+                    if let Some(text) = summary {
+                        rows.push(
+                            label(&t.muted, &format!("  {text}")).with_action(0, width, action),
                         );
                     }
                 }
-            }
-            if rows.len() == 2 {
-                rows.push(label(&t.dim, "No subagents in this chat."));
+                if ids.is_empty() {
+                    rows.push(label(&t.dim, "No subagents in this chat."));
+                }
+                for job in jobs.iter().filter(|j| j.key.id.starts_with("shell/")) {
+                    rows.push(
+                        label(
+                            &t.text,
+                            &format!(
+                                "{} · {}s · {}",
+                                job.key.id,
+                                job.elapsed_ms / 1000,
+                                job.status
+                            ),
+                        )
+                        .with_action(
+                            0,
+                            width,
+                            ClickAction::JobDetail(job.key.id.clone()),
+                        ),
+                    );
+                }
+                if !ids.is_empty() {
+                    offset = (selected_row + 2).saturating_sub(height).min(selected_row);
+                }
             }
         }
         Files | Diff => {
@@ -421,7 +563,8 @@ pub(super) fn render(
         Files => "↑↓ select · Enter diff · newest first",
         Diff if w < 40 => "[ ] change · ↑↓ scroll",
         Diff => "[ ] change · ↑↓ scroll · Enter files",
-        Agents => "↑↓ scroll · Alt+J manage jobs",
+        Agents if panel.agent_detail => "↑↓ scroll · Enter back",
+        Agents => "↑↓ select · Enter details · Alt+J jobs",
         Info => "↑↓ scroll",
     };
     if height > 4 {
@@ -432,7 +575,9 @@ pub(super) fn render(
     rows.resize_with(height.saturating_sub(1).max(1), || {
         RenderedLine::plain(String::new())
     });
-    let footer = if x > 0 {
+    let footer = if panel.agent_detail {
+        " Esc back · Tab switch"
+    } else if x > 0 {
         " Esc close · Tab switch · +/- resize"
     } else {
         " Esc close · Tab switch"

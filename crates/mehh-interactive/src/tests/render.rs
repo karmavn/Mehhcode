@@ -1371,6 +1371,7 @@ fn studio_inspector_navigation_and_priority() {
             label: "tool".into(),
             status: "running".into(),
             detail: "read src/main.rs\x1b[2J".into(),
+            ..Default::default()
         }],
     });
     state.push_item(studio_call("write", "first.rs", None));
@@ -1517,4 +1518,141 @@ async fn studio_click_opens_the_requested_live_job_and_preserves_draft() {
     for id in ["first", "second"] {
         control.unregister(id);
     }
+}
+
+#[test]
+fn inspector_enter_tracks_one_child_through_parallel_tools_and_completion() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    state.is_busy = true;
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "group".into(),
+            tool_name: "subagent".into(),
+            args: Default::default(),
+        },
+    );
+    let update =
+        |s: &mut InteractiveState, id: &str, kind: &str, detail: &str, call: &str, arg: &str| {
+            apply_agent_event(
+                s,
+                &AgentEvent::ToolExecutionUpdate {
+                    tool_call_id: "group".into(),
+                    tool_name: "subagent".into(),
+                    args: Default::default(),
+                    partial_result: mehh_agent::AgentToolResult {
+                        details: Some(serde_json::json!({"subagent":{
+                            "child_id":id, "event_kind":kind, "detail":detail,
+                            "tool_call_id":call, "args_summary":arg, "task_summary":"Check parsing"
+                        }})),
+                        ..Default::default()
+                    },
+                },
+            );
+        };
+    update(&mut state, "alpha", "tool_started", "read", "1", "other.rs");
+    update(&mut state, "beta", "started", "", "", "");
+    update(&mut state, "beta", "tool_started", "read", "2", "parser.rs");
+    state.inspector.open(InspectorTab::Agents, None);
+    let screen = |s: &InteractiveState| {
+        mehh_tui::strip_ansi(
+            &render_interactive_frame(s, &Editor::new(), &session, 80, 20).join("\n"),
+        )
+    };
+    let control = session.subagent_control();
+    for id in ["alpha", "beta"] {
+        control.register(id.into(), "research".into(), CancellationToken::new());
+    }
+    let list = screen(&state);
+    assert!(list.contains("Enter"));
+    assert_eq!(list.matches("beta").count(), 1);
+    assert!(state
+        .click_regions
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.action == ClickAction::AgentDetail("beta".into())));
+    state.inspector.handle_key("down", &state.items);
+    state.inspector.handle_key("enter", &state.items);
+    let detail = screen(&state);
+    assert!(
+        detail.contains("Check parsing")
+            && detail.contains("read parser.rs")
+            && !detail.contains("other.rs"),
+        "{detail}"
+    );
+    update(
+        &mut state,
+        "beta",
+        "tool_started",
+        "grep",
+        "3",
+        "src/lib.rs\x1b[2J",
+    );
+    update(&mut state, "beta", "tool_finished", "completed", "2", "");
+    let detail = screen(&state);
+    assert!(
+        detail
+            .lines()
+            .any(|l| l.contains("completed") && l.contains("read parser.rs")),
+        "{detail}"
+    );
+    assert!(
+        detail
+            .lines()
+            .any(|l| l.contains("running") && l.contains("grep src/lib.rs")),
+        "{detail}"
+    );
+    assert!(!detail.contains("\x1b[2J"));
+    update(&mut state, "beta", "tool_finished", "failed", "3", "");
+    update(&mut state, "beta", "finished", "", "", "");
+    control.unregister("beta");
+    assert!(screen(&state).contains("grep src/lib.rs"));
+    let wide = render_interactive_frame(&state, &Editor::new(), &session, 132, 26).join("\n");
+    assert!(wide.contains("Esc back"));
+    assert!(wide.contains("1 agent") && !wide.contains("1 agents"));
+    assert!(!wide.contains("Esc to cancel") && !wide.contains("Esc return to draft"));
+    for width in [1, 32, 120, 150] {
+        let frame = render_interactive_frame(&state, &Editor::new(), &session, width, 16);
+        assert_eq!(frame.len(), 16);
+        assert!(frame
+            .iter()
+            .all(|line| mehh_tui::visible_width(line) <= width));
+    }
+    control.unregister("alpha");
+    state.inspector.handle_key("escape", &state.items);
+    assert!(screen(&state).contains("other.rs"));
+    state.inspector.handle_key("enter", &state.items);
+    assert!(screen(&state).contains("parser.rs"));
+}
+
+#[test]
+fn jobs_enter_shows_current_child_tool() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+    let control = session.subagent_control();
+    control.register("unit".into(), "coding".into(), CancellationToken::new());
+    state.push_item(TranscriptItem::Subagent {
+        id: "batch".into(),
+        mode: "coding".into(),
+        status: "running".into(),
+        is_error: false,
+        children: vec![SubagentChildRow {
+            child_id: "unit".into(),
+            task: "Review parsing".into(),
+            tools: [SubagentToolRow {
+                call_id: "read1".into(),
+                summary: "read src/parser.rs".into(),
+                status: "running".into(),
+            }]
+            .into(),
+            ..Default::default()
+        }],
+    });
+    crate::jobs::open(&mut state, &session);
+    crate::jobs::handle_key("enter", &session, &mut state);
+    let rows = &state.selector.as_ref().unwrap().list.items;
+    assert!(rows.iter().any(|r| r.label.contains("read src/parser.rs")));
+    control.unregister("unit");
 }

@@ -251,6 +251,13 @@ pub(crate) fn open(state: &mut InteractiveState, session: &AgentSession) {
     }
 }
 
+pub(crate) fn child_rows(items: &[TranscriptItem]) -> impl Iterator<Item = (&str, &SubagentChildRow)> {
+    items.iter().rev().filter_map(|item| match item {
+        TranscriptItem::Subagent { mode, children, .. } => Some((mode.as_str(), children)),
+        _ => None,
+    }).flat_map(|(mode, children)| children.iter().map(move |child| (mode, child)))
+}
+
 fn clean(text: &str) -> String {
     mehh_tui::sanitize_terminal_text(text, false)
 }
@@ -314,6 +321,20 @@ pub(crate) fn refresh(state: &mut InteractiveState, session: &AgentSession) {
             items.push(SelectItem::new(&key.id, action));
             items.push(SelectItem::new("", clean(&key.id)));
             if matches!(state.jobs.view, View::Detail(_)) {
+                if let Some(id) = key.id.strip_prefix("agent/") {
+                    if let Some((_, child)) = child_rows(&state.items).find(|(_, c)| c.child_id == id) {
+                        if !child.task.is_empty() {
+                            items.push(SelectItem::new("", clean(&child.task)));
+                        }
+                        if child.status == "blocked" {
+                            items.push(SelectItem::new("", clean(&child.detail)));
+                        }
+                        for tool in child.tools.iter().take(10usize.saturating_sub(items.len())) {
+                            let line = format!("{} · {}", tool.status, tool.summary);
+                            items.push(SelectItem::new("", clean(&line)));
+                        }
+                    }
+                }
                 if let Some(tail) = key.shell_id().and_then(|id| session.shell_jobs().tail(id)) {
                     let mut last_lines: Vec<&str> = tail.lines().rev().take(8).collect();
                     last_lines.reverse();

@@ -319,6 +319,7 @@ fn test_subagent_group_render_shows_child_rows() {
             label: "tool".into(),
             status: "running".into(),
             detail: "read".into(),
+            ..Default::default()
         }],
     });
     let editor = Editor::new().with_prefix("> ");
@@ -346,6 +347,7 @@ fn test_subagent_finished_tool_row_does_not_repeat_status() {
             label: "tool".into(),
             status: "completed".into(),
             detail: "completed".into(),
+            ..Default::default()
         }],
     });
     let editor = Editor::new().with_prefix("> ");
@@ -2693,6 +2695,7 @@ fn render_sanitizes_untrusted_csi_osc_and_bidi_from_transcript_and_modals() {
             label: "tool\x1b[2J".to_string(),
             status: "running".to_string(),
             detail: "read \x1b]0;title\x07\u{2066}x".to_string(),
+            ..Default::default()
         }],
     });
     state.push_item(TranscriptItem::System(
@@ -2750,6 +2753,7 @@ fn theme_generation_effective_elapsed_and_subagent_child_invalidate_transcript_c
             label: "tool".to_string(),
             status: "running".to_string(),
             detail: "read".to_string(),
+            ..Default::default()
         }],
     });
 
@@ -3263,6 +3267,7 @@ fn perf_baseline_and_fingerprints_tui_and_web() {
                         label: "tool".to_string(),
                         status: "completed".to_string(),
                         detail: "completed".to_string(),
+                        ..Default::default()
                     }],
                 }),
                 _ => state.push_item(TranscriptItem::System(format!("System notice #{i}"))),

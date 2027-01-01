@@ -672,7 +672,9 @@ fn render_prompt_dock(
         editor_rows.push(RenderedLine::plain(paint_surface_row("", width, bg, theme.reset())));
     }
 
-    let mut hint = if state.inspector.tab.is_some() {
+    let mut hint = if state.inspector.agent_detail {
+        "Esc back to Agents"
+    } else if state.inspector.tab.is_some() {
         "Esc return to draft"
     } else if editor.autocomplete.is_some() {
         "Esc dismiss"

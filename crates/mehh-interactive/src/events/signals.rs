@@ -238,8 +238,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             if let Some(shell) = state.jobs.shells.get_mut(tool_call_id) {
                 shell.updated = true;
             }
-            // Structured subagent updates: upsert a child row keyed by child_id,
-            // or move the group's status on terminal events.
+            // Child updates never finalize the group. Only ToolExecutionEnd does.
             if let Some(sub) = partial_result
                 .details
                 .as_ref()
@@ -258,91 +257,68 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                         matches!(item, TranscriptItem::Subagent { id, .. } if id == tool_call_id)
                     }) {
                         if let Some(TranscriptItem::Subagent { children, .. }) = state.item_mut(idx) {
+                            let field = |key: &str| sub.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                            let row = match children.iter_mut().find(|r| r.child_id == child_id) {
+                                Some(row) => row,
+                                None if matches!(event_kind, "started" | "blocked" | "tool_started"
+                                    | "finished" | "aborted" | "timed_out") => {
+                                    children.push(SubagentChildRow {
+                                        child_id: child_id.to_string(),
+                                        label: "child".into(),
+                                        ..Default::default()
+                                    });
+                                    let Some(row) = children.last_mut() else { return };
+                                    row
+                                }
+                                None => return,
+                            };
                             match event_kind {
-                                "started" => {
-                                    if !children.iter().any(|r| r.child_id == child_id) {
-                                        children.push(SubagentChildRow {
-                                            child_id: child_id.to_string(),
-                                            label: "started".to_string(),
-                                            status: "running".to_string(),
-                                            detail,
-                                        });
-                                    }
+                                "started" if row.status.is_empty() => {
+                                    row.label = "started".into();
+                                    row.status = "running".into();
+                                    row.task = field("task_summary").into();
+                                    row.detail = detail;
                                 }
                                 "blocked" => {
-                                    let blocker = detail;
-                                    match children.iter_mut().find(|r| r.child_id == child_id) {
-                                        Some(row) => {
-                                            row.label = "blocked".to_string();
-                                            row.status = "blocked".to_string();
-                                            row.detail = blocker;
-                                        }
-                                        None => children.push(SubagentChildRow {
-                                            child_id: child_id.to_string(),
-                                            label: "blocked".to_string(),
-                                            status: "blocked".to_string(),
-                                            detail: blocker,
-                                        }),
-                                    }
+                                    row.label = "blocked".into();
+                                    row.status = "blocked".into();
+                                    row.detail = detail;
                                 }
                                 "tool_started" => {
-                                    match children.iter_mut().find(|r| r.child_id == child_id) {
-                                        Some(row) => {
-                                            // Replace a placeholder (started) row in place
-                                            // rather than appending a duplicate.
-                                            row.label = "tool".to_string();
-                                            row.status = "running".to_string();
-                                            row.detail = detail;
-                                        }
-                                        None => children.push(SubagentChildRow {
-                                            child_id: child_id.to_string(),
-                                            label: "tool".to_string(),
-                                            status: "running".to_string(),
-                                            detail,
-                                        }),
-                                    }
+                                    row.label = "tool".into();
+                                    row.status = "running".into();
+                                    row.detail = detail;
+                                    let summary = format!("{} {}", row.detail, field("args_summary"));
+                                    row.tools.push_front(SubagentToolRow {
+                                        call_id: field("tool_call_id").into(),
+                                        summary: summary.trim_end().into(),
+                                        status: "running".into(),
+                                    });
+                                    row.tools.truncate(32);
                                 }
                                 "tool_finished" => {
-                                    // Never insert on tool_finished; update the most recent
-                                    // running row for this child_id, if any.
-                                    let status_value = if detail.is_empty() {
-                                        "completed".to_string()
-                                    } else {
-                                        detail
-                                    };
-                                    // Find the last running row for this child.
-                                    let mut target_idx: Option<usize> = None;
-                                    for (i, r) in children.iter().enumerate() {
-                                        if r.child_id == child_id && r.status == "running" {
-                                            target_idx = Some(i);
+                                    let call = field("tool_call_id");
+                                    if let Some(tool) = row.tools.iter_mut().find(|t| {
+                                        t.status == "running" && (call.is_empty() || t.call_id == call)
+                                    }) {
+                                        tool.status = if detail.is_empty() { "completed".into() } else { detail };
+                                        let status = tool.status.clone();
+                                        if let Some(active) = row.tools.iter().find(|t| t.status == "running") {
+                                            row.detail = active.summary.clone();
+                                        } else {
+                                            row.status = status.clone();
+                                            row.detail = status;
                                         }
-                                    }
-                                    if let Some(i) = target_idx {
-                                        children[i].status = status_value;
-                                        children[i].detail = children[i].status.clone();
                                     }
                                 }
                                 "finished" | "aborted" | "timed_out" => {
-                                    // A child reaching a terminal state changes only its own
-                                    // row. The card's aggregate status is finalized once, on
-                                    // ToolExecutionEnd, so an early failure is not cleared by
-                                    // a sibling finishing later.
-                                    let (row_status, row_detail) = match event_kind {
-                                        "finished" => ("completed", "completed"),
-                                        "aborted" => ("failed", "aborted"),
-                                        _ => ("failed", "timed_out"),
-                                    };
-                                    match children.iter_mut().find(|r| r.child_id == child_id) {
-                                        Some(row) => {
-                                            row.status = row_status.to_string();
-                                            row.detail = row_detail.to_string();
+                                    let completed = event_kind == "finished";
+                                    row.status = if completed { "completed" } else { "failed" }.into();
+                                    row.detail = if completed { "completed" } else { event_kind }.into();
+                                    for tool in &mut row.tools {
+                                        if tool.status == "running" {
+                                            tool.status = "interrupted".into();
                                         }
-                                        None => children.push(SubagentChildRow {
-                                            child_id: child_id.to_string(),
-                                            label: "child".to_string(),
-                                            status: row_status.to_string(),
-                                            detail: row_detail.to_string(),
-                                        }),
                                     }
                                 }
                                 _ => {}

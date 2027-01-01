@@ -1145,7 +1145,8 @@ pub(crate) async fn handle_mouse_event_with_mcp(
                     let _ = handle_slash_command("/help", session, state, None).await;
                 }
                 ClickAction::Inspect(tab, item) => state.inspector.open(tab, item),
-                ClickAction::CloseInspector => state.inspector.close(),
+                ClickAction::AgentDetail(id) => state.inspector.open_agent(id),
+                ClickAction::CloseInspector => state.inspector.handle_key("escape", &state.items),
                 ClickAction::JobDetail(id) => {
                     let jobs = crate::jobs::active_job_rows(state, session);
                     if let Some(job) = jobs.into_iter().find(|row| row.key.id == id) {

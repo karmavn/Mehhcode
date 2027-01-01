@@ -44,7 +44,7 @@ mod tests;
 pub use state::{
     BusyInput, ClickAction, ClickRegion, ConnectInputKind, ConnectInputState,
     InteractiveApprovalBroker, InteractiveState, PendingApproval, Selector, SelectorKind,
-    SlashCommandOutcome, SubagentChildRow, TranscriptItem, route_busy_input,
+    SlashCommandOutcome, SubagentChildRow, SubagentToolRow, TranscriptItem, route_busy_input,
 };
 use state::{anchored_scroll_offset, scroll_down_anchored, scroll_up_anchored, slice_transcript_segments};
 pub use commands::{builtin_slash_commands, copy_toggle, format_hotkeys, handle_slash_command, perform_login, perform_login_with_prompt, perform_logout, persist_settings, rebuild_transcript_items, refresh_session_api_key, thinking_level_label};

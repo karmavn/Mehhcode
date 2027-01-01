@@ -3,13 +3,23 @@ use super::*;
 pub(crate) const MAX_OVERFLOW_RETRIES: u8 = 3;
 pub(crate) const RAIL_LAYOUT_BIT: usize = 1 << 3;
 
-/// One child row inside a nested subagent group, keyed by `child_id`.
 #[derive(Debug, Clone, PartialEq)]
+pub struct SubagentToolRow {
+    pub call_id: String,
+    pub summary: String,
+    pub status: String,
+}
+
+/// One child row inside a nested subagent group, keyed by `child_id`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubagentChildRow {
     pub child_id: String,
     pub label: String,
     pub status: String,
     pub detail: String,
+    pub task: String,
+    /// Recent calls in this session, newest first. Never stores raw tool arguments.
+    pub tools: std::collections::VecDeque<SubagentToolRow>,
 }
 
 /// Transcript display entry in the interactive session.
@@ -98,6 +108,7 @@ pub enum ClickAction {
     OpenHelp,
     OpenJobs,
     JobDetail(String),
+    AgentDetail(String),
     Inspect(InspectorTab, Option<usize>),
     CloseInspector,
     ScrollToBottom,

@@ -896,7 +896,7 @@ impl SubagentTool {
             let on_update = listener_on_update.clone();
             let prefix = listener_prefix.clone();
             match event {
-                AgentEvent::ToolExecutionStart { tool_name, .. } => {
+                AgentEvent::ToolExecutionStart { tool_name, tool_call_id, args } => {
                     let ev = SubagentEvent {
                         kind: SubagentEventKind::ToolStarted,
                         at_ms: now_ms(),
@@ -907,10 +907,20 @@ impl SubagentTool {
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(ev.clone());
                     if let Some(ref cb) = on_update {
-                        cb(prefixed_update(&agent_id, &mode_str, &ev, &prefix));
+                        // Keep arguments out of the manifest. Live UI gets the same
+                        // bounded, redacted summary as a top-level tool card.
+                        let mut update = prefixed_update(&agent_id, &mode_str, &ev, &prefix);
+                        if let Some(meta) = update.details.as_mut() {
+                            let (summary, _) = crate::audit::summarize_tool_args_for_tool_with_count(
+                                ev.detail.as_deref(), &args, true,
+                            );
+                            meta["subagent"]["args_summary"] = json!(summary);
+                            meta["subagent"]["tool_call_id"] = json!(tool_call_id);
+                        }
+                        cb(update);
                     }
                 }
-                AgentEvent::ToolExecutionEnd { is_error, .. } => {
+                AgentEvent::ToolExecutionEnd { is_error, tool_call_id, .. } => {
                     let status = if is_error { "failed" } else { "completed" };
                     let ev = SubagentEvent {
                         kind: SubagentEventKind::ToolFinished,
@@ -922,7 +932,11 @@ impl SubagentTool {
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(ev.clone());
                     if let Some(ref cb) = on_update {
-                        cb(prefixed_update(&agent_id, &mode_str, &ev, &prefix));
+                        let mut update = prefixed_update(&agent_id, &mode_str, &ev, &prefix);
+                        if let Some(meta) = update.details.as_mut() {
+                            meta["subagent"]["tool_call_id"] = json!(tool_call_id);
+                        }
+                        cb(update);
                     }
                 }
                 _ => {}
@@ -1982,12 +1996,17 @@ impl SubagentTool {
             }
         }
         if let Some(ref cb) = on_update {
-            cb(prefixed_update(
+            let mut update = prefixed_update(
                 identity.agent_id,
                 identity.mode,
                 &started_event,
                 identity.task_prefix,
-            ));
+            );
+            if let Some(meta) = update.details.as_mut() {
+                let (task, _) = crate::audit::sanitize_and_redact_summary_with_count(params.prompt);
+                meta["subagent"]["task_summary"] = json!(task);
+            }
+            cb(update);
         }
 
         let deadline = tokio::time::Instant::now() + params.timeout;
@@ -2290,7 +2309,7 @@ mod tests {
         ));
         let child_semantic: ChildSemanticTracker =
             Arc::new(Mutex::new(crate::tool_inspection::SemanticAntiLoop::new(8, 3, 5)));
-        let _listener = sub.wire_child_hooks(
+        let listener = sub.wire_child_hooks(
             &mut base_config,
             &identity,
             None,
@@ -2302,6 +2321,18 @@ mod tests {
             &child_semantic,
             crate::verification_state::VerificationState::default(),
         );
+        listener(AgentEvent::ToolExecutionStart {
+            tool_name: "read".into(),
+            tool_call_id: "child-call".into(),
+            args: json!({"path":"src/lib.rs"}).as_object().unwrap().clone(),
+        });
+        {
+            let updates = updates.lock().unwrap();
+            let sub = &updates[0].details.as_ref().unwrap()["subagent"];
+            assert_eq!(sub["detail"], "read");
+            assert_eq!(sub["args_summary"], "src/lib.rs");
+            assert_eq!(sub["tool_call_id"], "child-call");
+        }
         let before_hook = base_config
             .before_tool_call
             .expect("before_tool_call hook must be wired");
