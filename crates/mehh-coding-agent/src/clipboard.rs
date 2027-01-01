@@ -312,7 +312,7 @@ fn parse_windows_clipboard_output(raw: &str) -> Result<ClipboardContent> {
     anyhow::bail!("Unexpected clipboard reader output")
 }
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+#[cfg(any(test, not(any(target_os = "windows", target_os = "macos"))))]
 fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
     fn percent_decode(s: &str) -> String {
         let bytes = s.as_bytes();
