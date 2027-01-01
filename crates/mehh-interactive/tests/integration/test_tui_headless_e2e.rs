@@ -250,7 +250,7 @@ async fn tui_renders_startup_and_conversation_turn_within_bounds() {
     let mut term = MockTerminal::new(90, 28);
 
     let welcome = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
-    assert!(welcome.contains("mehh"));
+    assert!(welcome.contains("Mehhcode"));
     assert!(welcome.contains("Faux Model"));
 
     let reply = faux_assistant_message("Đây là phản hồi tiếng Việt từ faux model.");
@@ -692,7 +692,7 @@ async fn cache_opt_tui_footer_counts_cached_tokens_and_renders_hit_rate() {
 
     let editor = Editor::new().with_prefix("> ");
     let mut renderer = TuiRenderer::new();
-    let mut term = MockTerminal::new(100, 24);
+    let mut term = MockTerminal::new(132, 24);
     let plain = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
     assert!(
         plain.contains("1.0k in (80% cache) / 50 out"),
