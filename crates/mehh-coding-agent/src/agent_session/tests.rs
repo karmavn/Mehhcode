@@ -984,7 +984,8 @@ async fn unit4_session_deny_default_off_undo_policy_config_paths_backend_ratchet
     assert_eq!(session.api_key.as_deref(), Some("sk-from-custom-models"));
 
     // 4. SubagentTool inherits settings.temperature and settings.max_tokens end-to-end
-    struct CaptureStreamOptsProvider(Arc<std::sync::Mutex<Option<(Option<f64>, Option<u64>)>>>);
+    type StreamOptions = (Option<f64>, Option<u64>);
+    struct CaptureStreamOptsProvider(Arc<std::sync::Mutex<Option<StreamOptions>>>);
     #[async_trait::async_trait]
     impl LlmProvider for CaptureStreamOptsProvider {
         fn stream(
@@ -2639,8 +2640,10 @@ async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
 
     let model = mehh_ai::faux_model();
     let faux = Arc::new(mehh_ai::FauxProvider::new());
-    let mut settings = Settings::default();
-    settings.auto_mode_classifier = Some(false);
+    let settings = Settings {
+        auto_mode_classifier: Some(false),
+        ..Default::default()
+    };
 
     // 1. bash-only (no read, no session_search) -> Disabled, no spill created, no footer
     let mut session = AgentSession::new_with_trust(
@@ -3793,7 +3796,7 @@ async fn dc_gate_persistence_and_text_notice() {
         let ctx = mehh_agent::types::AfterToolCallContext {
             assistant_message: mehh_ai::faux_assistant_message("call"),
             tool_call: mehh_ai::faux_tool_call(
-                &format!("tc_{idx}"),
+                format!("tc_{idx}"),
                 "bash",
                 serde_json::json!({ "command": "cargo test" }),
             ),

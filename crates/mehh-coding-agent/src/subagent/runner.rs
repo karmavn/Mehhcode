@@ -2249,6 +2249,59 @@ pub(super) fn append_web_tool_guidance(sys: &mut String, tools: &[Arc<dyn AgentT
 }
 
 #[cfg(test)]
+impl SubagentTool {
+    pub(super) fn wire_child_hooks_for_mode_test(
+        &self,
+        mode: &str,
+        base_config: &mut AgentLoopConfig,
+    ) {
+        let identity = ChildRunIdentity {
+            agent_id: "child_test",
+            mode,
+            task_prefix: "",
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let deadline_slot = Arc::new(Mutex::new(None));
+        let finish_warnings = Arc::new(Mutex::new(Vec::new()));
+        let child_is_worker = self
+            .lead_worker
+            .as_ref()
+            .is_some_and(|lw| lw.lock().unwrap_or_else(PoisonError::into_inner).should_use_worker());
+        let child_turn_policy = Arc::new(Mutex::new(
+            self.child_turn_policy_for_model(&base_config.model, child_is_worker),
+        ));
+        let child_semantic: ChildSemanticTracker =
+            Arc::new(Mutex::new(crate::tool_inspection::SemanticAntiLoop::new(8, 3, 5)));
+        let _ = self.wire_child_hooks(
+            base_config,
+            &identity,
+            None,
+            &events,
+            None,
+            &deadline_slot,
+            &finish_warnings,
+            &child_turn_policy,
+            &child_semantic,
+            crate::verification_state::VerificationState::default(),
+        );
+    }
+
+    pub(super) fn wire_child_hooks_for_test(&self, base_config: &mut AgentLoopConfig) {
+        self.wire_child_hooks_for_mode_test("coding", base_config);
+    }
+
+    pub(super) async fn run_before_hook_for_test(
+        &self,
+        base_config: &mut AgentLoopConfig,
+        before_ctx: mehh_agent::BeforeToolCallContext,
+    ) -> mehh_agent::BeforeToolCallResult {
+        self.wire_child_hooks_for_test(base_config);
+        let hook = base_config.before_tool_call.clone().expect("before hook");
+        hook(before_ctx, CancellationToken::new()).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tool_inspection::{PermissionMode, ToolInspectionManager};
@@ -2257,10 +2310,12 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_tool_emits_subagent_blocked_event_and_status_line_includes_cached_tokens() {
-        let mut usage = Usage::default();
-        usage.input = 100;
-        usage.cache_read = 40;
-        usage.cache_write = 10;
+        let usage = Usage {
+            input: 100,
+            cache_read: 40,
+            cache_write: 10,
+            ..Default::default()
+        };
         let outcome = ChildOutcome {
             summary: "ok".to_string(),
             status: "completed",
@@ -2378,58 +2433,5 @@ mod tests {
             }),
             "expected blocked update callback: {ups:?}"
         );
-    }
-}
-
-#[cfg(test)]
-impl SubagentTool {
-    pub(super) fn wire_child_hooks_for_mode_test(
-        &self,
-        mode: &str,
-        base_config: &mut AgentLoopConfig,
-    ) {
-        let identity = ChildRunIdentity {
-            agent_id: "child_test",
-            mode,
-            task_prefix: "",
-        };
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let deadline_slot = Arc::new(Mutex::new(None));
-        let finish_warnings = Arc::new(Mutex::new(Vec::new()));
-        let child_is_worker = self
-            .lead_worker
-            .as_ref()
-            .is_some_and(|lw| lw.lock().unwrap_or_else(PoisonError::into_inner).should_use_worker());
-        let child_turn_policy = Arc::new(Mutex::new(
-            self.child_turn_policy_for_model(&base_config.model, child_is_worker),
-        ));
-        let child_semantic: ChildSemanticTracker =
-            Arc::new(Mutex::new(crate::tool_inspection::SemanticAntiLoop::new(8, 3, 5)));
-        let _ = self.wire_child_hooks(
-            base_config,
-            &identity,
-            None,
-            &events,
-            None,
-            &deadline_slot,
-            &finish_warnings,
-            &child_turn_policy,
-            &child_semantic,
-            crate::verification_state::VerificationState::default(),
-        );
-    }
-
-    pub(super) fn wire_child_hooks_for_test(&self, base_config: &mut AgentLoopConfig) {
-        self.wire_child_hooks_for_mode_test("coding", base_config);
-    }
-
-    pub(super) async fn run_before_hook_for_test(
-        &self,
-        base_config: &mut AgentLoopConfig,
-        before_ctx: mehh_agent::BeforeToolCallContext,
-    ) -> mehh_agent::BeforeToolCallResult {
-        self.wire_child_hooks_for_test(base_config);
-        let hook = base_config.before_tool_call.clone().expect("before hook");
-        hook(before_ctx, CancellationToken::new()).await
     }
 }

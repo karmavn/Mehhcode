@@ -2017,7 +2017,7 @@ fn epoch_masking_invalidates_dot_slash_reads_and_undo_edit_last_tx() {
     };
 
     let big_read = "line\n".repeat(4000); // > 16KB -> >4k tokens alone
-    let entries = vec![
+    let entries = [
         SessionEntry {
             id: "u1".into(),
             parent_id: None,

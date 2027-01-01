@@ -917,8 +917,10 @@ mod tests {
             Some(cwd),
         ));
 
-        let mut st = VerificationState::default();
-        st.dirty = true;
+        let mut st = VerificationState {
+            dirty: true,
+            ..Default::default()
+        };
         let turn = AgentTurnContext {
             turn_index: 0,
             messages: Arc::new(vec![]),
@@ -1540,8 +1542,10 @@ mod tests {
             .expect("git repo snapshot");
 
         // 1. Background shell still returns early even when a tracked file changed.
-        let mut bg_state = VerificationState::default();
-        bg_state.test_outcome = Some(TestRunOutcome::Passed);
+        let mut bg_state = VerificationState {
+            test_outcome: Some(TestRunOutcome::Passed),
+            ..Default::default()
+        };
         bg_state.set_git_baseline(Some(baseline.clone()));
         let bg_mutex = std::sync::Mutex::new(bg_state);
         std::fs::write(dir.path().join("tracked.rs"), "fn main() { let x = 1; }\n").unwrap();
@@ -1560,8 +1564,10 @@ mod tests {
         let snap_after_edit = snapshot_dirty_code_files(dir.path(), true, &cancel)
             .await
             .expect("git repo snapshot");
-        let mut no_delta = VerificationState::default();
-        no_delta.test_outcome = Some(TestRunOutcome::Passed);
+        let mut no_delta = VerificationState {
+            test_outcome: Some(TestRunOutcome::Passed),
+            ..Default::default()
+        };
         no_delta.set_git_baseline(Some(snap_after_edit));
         let no_delta_mutex = std::sync::Mutex::new(no_delta);
         let no_delta_obs = observe_after_tool_call(
@@ -1580,8 +1586,10 @@ mod tests {
             serde_json::json!({"shellState": "interrupted"}),
             serde_json::json!({"cancelled": true}),
         ] {
-            let mut st = VerificationState::default();
-            st.test_outcome = Some(TestRunOutcome::Passed);
+            let mut st = VerificationState {
+                test_outcome: Some(TestRunOutcome::Passed),
+                ..Default::default()
+            };
             st.set_git_baseline(Some(baseline.clone()));
             let mutex = std::sync::Mutex::new(st);
             let obs = observe_after_tool_call(

@@ -1651,10 +1651,12 @@ mod tests {
             Some(SettingId::AutoVerify)
         );
 
-        let mut source = Settings::default();
-        source.default_provider = Some("anthropic".to_string());
-        source.default_model = Some("claude-sonnet".to_string());
-        source.auto_verify = Some(true);
+        let source = Settings {
+            default_provider: Some("anthropic".to_string()),
+            default_model: Some("claude-sonnet".to_string()),
+            auto_verify: Some(true),
+            ..Default::default()
+        };
         let mut target = Settings::default();
         copy_toggle(&mut target, &source, "default_provider");
         copy_toggle(&mut target, &source, "default_model");

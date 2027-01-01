@@ -240,8 +240,10 @@ pub(super) async fn run_sample(turns: usize) -> Sample {
     let mut model = mehh_ai::faux_model();
     model.context_window = 1_000_000;
     let provider = Arc::new(BenchProvider::new(turns));
-    let mut settings = Settings::default();
-    settings.auto_compact = Some(false);
+    let settings = Settings {
+        auto_compact: Some(false),
+        ..Default::default()
+    };
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
         model,

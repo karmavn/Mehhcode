@@ -1618,9 +1618,11 @@ mod mode_artifact_tests {
     async fn subagent_supports_planner_and_evaluator_modes_scope_paths_and_disk_artifact() {
         let dir = crate::TempTestDir::new("subagent_planner_eval");
         let faux = Arc::new(mehh_ai::FauxProvider::new());
-        let mut model = mehh_ai::Model::default();
-        model.api = "faux".to_string();
-        model.provider = "faux".to_string();
+        let model = mehh_ai::Model {
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            ..Default::default()
+        };
         let tools: Vec<Arc<dyn AgentTool>> = vec![
             Arc::new(DummyRoTool("read")),
             Arc::new(DummyRwTool("bash")),

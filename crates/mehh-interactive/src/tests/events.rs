@@ -4967,8 +4967,10 @@ async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual
     lead_model.base_url = "https://api.anthropic.com".to_string();
     lead_model.context_window = 200_000;
 
-    let mut settings = Settings::default();
-    settings.auxiliary_model = Some("openai/aux-oai".to_string());
+    let settings = Settings {
+        auxiliary_model: Some("openai/aux-oai".to_string()),
+        ..Default::default()
+    };
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -5609,7 +5611,7 @@ async fn dc_handoff_offline() {
         .session_mut()
         .append_entry(SessionEntryKind::Message {
             message: Message::Assistant(mehh_ai::faux_assistant_message(
-                &"assistant active work ".repeat(500),
+                "assistant active work ".repeat(500),
             )),
         })
         .unwrap();
@@ -5636,7 +5638,7 @@ async fn dc_handoff_offline() {
             .session_mut()
             .append_entry(SessionEntryKind::Message {
                 message: Message::Assistant(mehh_ai::faux_assistant_message(
-                    &format!("resp {t} {}", "a".repeat(6_000)),
+                    format!("resp {t} {}", "a".repeat(6_000)),
                 )),
             })
             .unwrap();
