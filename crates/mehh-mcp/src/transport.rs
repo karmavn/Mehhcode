@@ -443,9 +443,6 @@ impl Drop for TempDirCleanup {
 const MCP_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(600);
 
 fn is_link_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -453,7 +450,7 @@ fn is_link_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 fn owner_pid_is_live(dir: &Path) -> bool {
@@ -1157,14 +1154,13 @@ impl McpTransport for StdioTransport {
             }
         }
         .await;
-        if let Err(err) = write_res {
-            #[cfg(windows)]
+        #[cfg(windows)]
+        if write_res.is_err() {
             if let Some(crash_err) = self.windows_early_crash_error().await {
                 return Err(crash_err);
             }
-            return Err(err);
         }
-        Ok(())
+        write_res
     }
 
     async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
