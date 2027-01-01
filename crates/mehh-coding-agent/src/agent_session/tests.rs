@@ -2859,10 +2859,15 @@ async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
         .is_err());
 
     // Reject forged bare shell-*.log placed directly in flat spill_dir()
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _spill_root = mehh_test_support::EnvVarGuard::set(
+        if cfg!(windows) { "LOCALAPPDATA" } else { "XDG_RUNTIME_DIR" },
+        dir.path().to_str().unwrap(),
+    );
     let flat_dir = mehh_tools::web::output::spill_dir();
-    let _ = std::fs::create_dir_all(&flat_dir);
+    mehh_ai::oauth::create_private_dir_all(&flat_dir).unwrap();
     let forged_flat = flat_dir.join(format!("shell-1-{}.log", uuid::Uuid::new_v4()));
-    let _ = std::fs::write(&forged_flat, b"forged flat shell spill");
+    std::fs::write(&forged_flat, b"forged flat shell spill").unwrap();
     let flat_err = ss_tool
         .execute(
             "ss-4",

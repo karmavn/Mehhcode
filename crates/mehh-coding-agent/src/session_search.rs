@@ -1397,6 +1397,10 @@ mod tests {
         let outside_file = dir.path().join("outside.txt");
         std::fs::write(&outside_file, "secret outside spill dir").unwrap();
 
+        let _spill_root = mehh_test_support::EnvVarGuard::set(
+            if cfg!(windows) { "LOCALAPPDATA" } else { "XDG_RUNTIME_DIR" },
+            dir.path().to_str().unwrap(),
+        );
         let spill_dir = mehh_tools::web::output::spill_dir();
         mehh_ai::oauth::create_private_dir_all(&spill_dir).unwrap();
         let unique_name = format!("test_spill_{}.txt", std::process::id());
