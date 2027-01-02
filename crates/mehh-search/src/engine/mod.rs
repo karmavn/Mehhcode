@@ -312,7 +312,10 @@ impl EngineMeta {
             safesearch: config.safesearch.unwrap_or(defaults.safesearch),
             language_support: config.language_support.unwrap_or(defaults.language_support),
             weight: config.weight.unwrap_or(defaults.weight),
-            timeout: Duration::from_secs_f64(config.timeout.unwrap_or(defaults.timeout).max(0.1)),
+            // Direct callers can construct metadata without going through the registry.
+            timeout: crate::settings::positive_timeout(config.timeout.unwrap_or(defaults.timeout))
+                .unwrap_or_default()
+                .max(Duration::from_millis(100)),
             base_url: config
                 .base_url
                 .clone()
@@ -459,6 +462,7 @@ impl EngineRegistry {
     pub fn from_settings(settings: &Settings) -> Result<Self, String> {
         let mut registry = Self::default();
         for config in settings.enabled_engines() {
+            config.validate_timeout().map_err(|e| e.to_string())?;
             let handle = match crate::engines::build(config) {
                 Ok(handle) => handle,
                 Err(error) => {

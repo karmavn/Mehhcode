@@ -1214,3 +1214,57 @@ fn cleanup_extra_parity() {
     assert_eq!(cfg.opt_str_list("missing"), Vec::<String>::new());
     assert_eq!(meta.opt_str_list("missing"), Vec::<String>::new());
 }
+
+#[test]
+fn outgoing_and_engine_timeouts_require_positive_representable_durations() {
+    for (prefix, field) in [
+        ("[outgoing]\nrequest_timeout", "outgoing.request_timeout"),
+        (
+            "[outgoing]\nmax_request_timeout",
+            "outgoing.max_request_timeout",
+        ),
+        (
+            "[[engines]]\nname = \"mwmbl\"\nengine = \"mwmbl\"\ntimeout",
+            "mwmbl",
+        ),
+    ] {
+        for value in ["inf", "-inf", "nan", "1e100", "1e-20", "0.0", "-1.0"] {
+            let settings = merged_toml(&format!("{prefix} = {value}\n"));
+            let error = settings
+                .validate()
+                .expect_err("invalid timeout")
+                .to_string();
+            assert!(
+                error.contains(field) && error.contains("timeout"),
+                "{field} = {value}: {error}"
+            );
+        }
+        merged_toml(&format!("{prefix} = 4.0\n"))
+            .validate()
+            .expect("valid timeout");
+    }
+}
+
+#[test]
+fn searcher_rejects_invalid_timeouts_without_file_validation() {
+    for (text, field) in [
+        (
+            "[outgoing]\nrequest_timeout = nan",
+            "outgoing.request_timeout",
+        ),
+        (
+            "[outgoing]\nmax_request_timeout = inf",
+            "outgoing.max_request_timeout",
+        ),
+        (
+            "[[engines]]\nname = \"mwmbl\"\nengine = \"mwmbl\"\ntimeout = 1e100",
+            "mwmbl",
+        ),
+    ] {
+        let result = crate::Searcher::new(merged_toml(text));
+        assert!(
+            matches!(result, Err(ref error) if error.contains(field)),
+            "{field}"
+        );
+    }
+}

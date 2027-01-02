@@ -226,15 +226,14 @@ fn build_client(
     outgoing: &crate::settings::Outgoing,
     resolver: Option<Arc<dyn Resolve>>,
 ) -> Result<reqwest::Client, NetworkError> {
+    let (request, maximum) = outgoing
+        .checked_timeouts()
+        .map_err(|e| NetworkError::Build(e.to_string()))?;
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .timeout(Duration::from_secs_f64(
-            outgoing.max_request_timeout.max(1.0),
-        ))
-        .connect_timeout(Duration::from_secs_f64(
-            (outgoing.request_timeout / 2.0).clamp(1.0, 5.0),
-        ))
+        .timeout(maximum.max(Duration::from_secs(1)))
+        .connect_timeout((request / 2).clamp(Duration::from_secs(1), Duration::from_secs(5)))
         .pool_max_idle_per_host(outgoing.pool_maxsize)
         .danger_accept_invalid_certs(!outgoing.verify)
         .user_agent(default_user_agent());
@@ -438,7 +437,9 @@ impl Network {
         proxy: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<EngineResponse, NetworkError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(NetworkError::Timeout)?;
         // Direct-only transport: the per-request proxy argument is
         // ignored; the adapter clears proxy settings besides.
         let client = self.client.clone();
@@ -672,7 +673,9 @@ impl Network {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(NetworkError::Timeout)?;
         let mut current_url = reqwest::Url::parse(&request.url)
             .map_err(|error| NetworkError::Build(error.to_string()))?;
         let mut chain = vec![current_url.to_string()];
