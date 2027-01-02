@@ -1,6 +1,6 @@
 # Mehhcode
 
-Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, combining multi-provider LLM streaming, built-in codebase tools, MCP integration, and fail-closed execution governance.
+Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, combining multi-provider LLM streaming, built-in codebase tools, MCP integration, and sandboxed execution governance (`sandbox.strict: true` for fail-closed OS enforcement).
 
 ## Coding workflows
 
@@ -65,7 +65,7 @@ For GLM, configure a separate provider in global `models.json` with `api` set to
 - **Multiple execution modes:** Run the interactive terminal UI (`mehh`), one-shot print mode (`mehh -p "..."` or piped stdin), or structured JSON output (`--mode json`).
 - **Focused LLM provider support:** Stream via Anthropic (`anthropic-messages`), OpenAI / ChatGPT (`openai-responses`), OpenAI-compatible custom endpoints (`openai-completions` in `~/.mehh/agent/models.json`), and `faux` for offline testing, with OAuth login via `mehh --login <provider>`.
 - **Built-in coding and web tools with undo:** Inspect workspaces, search web sources, and edit files with `read`, `write`, `edit`, `apply_patch`, `undo_edit`, `bash`, `grep`, `find`, `ls`, `analyze`, `web_search`, `web_fetch`, `web_research`, `todo`, `session_search`, `context_prune`, `memory_skill`, `subagent`, and opt-in `powershell` (selectable via `--tools` / `--exclude-tools`, with `web_search`, `web_fetch`, and `web_research` backed by the embedded `mehh-search` engine and configured via `settings.json`).
-- **Fail-closed governance and sandboxing:** Enforce `smart_approve` (default), `approve`, `auto`, and `chat` permission modes, project trust gating for workspace-local configs, shell-aware prefix rules (`mehh-execpolicy`), secret environment variable scrubbing, and OS sandboxing (`bwrap` on Linux, Seatbelt `sandbox-exec` on macOS, restricted token + hardened Job Object on Windows).
+- **Governance and sandboxing:** Enforce `smart_approve` (default), `approve`, `auto`, and `chat` permission modes, project trust gating for workspace-local configs, shell-aware prefix rules (`mehh-execpolicy`), secret environment variable scrubbing, and OS sandboxing (`bwrap` on Linux, Seatbelt `sandbox-exec` on macOS, restricted token + hardened Job Object on Windows; defaults emit `[sandbox degraded: ...]` when unavailable — set `sandbox.strict: true` to fail closed).
 - **Local stdio MCP and subagents:** Connect local stdio MCP servers (`mcp.json`), delegate tasks to subagents (`research`/`coding`/`review`), or split lead/worker models (`--worker-model`, `--lead-turns`).
 - **Branching sessions and project context:** Persist JSONL v3 sessions with `-c`/`--continue`, `--resume`, `--fork`, `/tree`, `/compact`, and `--export`, while automatically discovering `AGENTS.md` / `CLAUDE.md`, `SKILL.md` skills, and prompt templates.
 
@@ -176,13 +176,13 @@ Global configuration files live under `~/.mehh/agent/`. Trusted workspaces may a
 
 ### PDF extraction
 
-On Linux, install Poppler and Bubblewrap at `/usr/bin/pdftotext` and `/usr/bin/bwrap`. The host must permit user namespaces. On macOS, install Homebrew Poppler and ensure `/usr/bin/sandbox-exec` is available. The built-in launchers restrict file access and network access. A failed launch stops extraction.
+On Linux, install Bubblewrap (`bwrap`) in `/usr/bin`, `/bin`, or `/usr/local/bin` and Poppler (`pdftotext`) under `/usr` (or `/usr/local/bin`). The host must permit unprivileged user namespaces. On macOS, install Homebrew Poppler and ensure `/usr/bin/sandbox-exec` is available. The built-in launchers restrict file access and network access. A failed launch stops extraction.
 
-On Windows or systems without these launchers, PDF extraction requires an operator-supplied sandbox wrapper. Set `MEHH_PDF_LAUNCHER` to its absolute path in the parent environment. The wrapper receives `-enc UTF-8 - -`, reads the PDF from stdin and writes UTF-8 to stdout. It replaces the built-in sandbox. Only use a trusted wrapper that isolates Poppler from credentials, project files and the network. Other web content works without PDF support.
+On Windows or systems without these launchers, PDF extraction requires an operator-supplied sandbox wrapper. Set `MEHH_PDF_LAUNCHER` to its absolute path in the parent environment. The wrapper receives `-enc UTF-8 - -`, reads the PDF from stdin and writes UTF-8 to stdout. It replaces the built-in sandbox. On Windows the launcher environment clears `TEMP`, `TMP`, and `PATH` (retaining `SystemRoot` and `LANG=C`), so custom wrappers must not depend on them. Only use a trusted wrapper that isolates Poppler from credentials, project files and the network. Other web content works without PDF support.
 
 ### Configuration updates
 
-Unknown fields in the root of `settings.json`, its `sandbox` object or the root of `models.json` now produce a configuration error. Correct the named field before saving from the TUI. For example, use `{"sandbox":{"strict":true}}` to request strict enforcement.
+Unknown fields in `settings.json` (including `web`, `verifyTimeouts`, and `sandbox`) or `models.json` (including provider and model entries) produce a configuration error. Correct the named field before saving from the TUI. For example, use `{"sandbox":{"strict":true}}` to fail closed when no full OS sandbox backend is available.
 
 ### Development
 
@@ -192,4 +192,4 @@ See [Contributing](CONTRIBUTING.md) for checks and release instructions, [Securi
 
 The **combined mehh executable is distributed under AGPL-3.0-or-later** because it embeds [mehh-search](crates/mehh-search/NOTICE). The original [MIT terms](LICENSE) continue to apply to the MIT source components. The CLI manifest records both sets of terms.
 
-When redistributing the combined executable, retain both licenses and notices and provide the corresponding source for the exact build, including build scripts. See [AGPL sections 6 and 13](crates/mehh-search/LICENSE) for object code distribution and remote user access to modified versions. Release bundles include source and build instructions. From the extracted source directory, run `cargo build --locked --release -p mehh-cli --bin mehh`.
+When redistributing the combined executable, retain both licenses and notices and provide the corresponding source for the exact build, including build scripts. See [AGPL sections 6 and 13](crates/mehh-search/LICENSE) for object code distribution and remote user access to modified versions. Release bundles include source and build instructions. From the extracted source directory (with crates.io access to fetch locked dependencies), run `cargo build --locked --release -p mehh-cli --bin mehh`.

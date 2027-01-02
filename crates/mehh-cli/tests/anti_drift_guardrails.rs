@@ -153,13 +153,18 @@ fn find_execpolicy_dialect_violations(rel: &str, raw_src: &str) -> Vec<String> {
     }
     for (idx, line) in views.code_only.lines().enumerate() {
         let lineno = idx + 1;
-        for pat in include_str!("../../../.agents/host_default_calls.txt").lines() {
+        for pat in include_str!("../../../.agents/host_default_calls.txt")
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.starts_with('#'))
+        {
             if line.contains(pat) {
                 out.push(format!("{rel}:{lineno}: disallowed host-default call `{pat}` (pass explicit ShellDialect::for_tool)"));
             }
         }
         if line.contains("detect_outbound_egress_command(")
-            && !(rel == "crates/mehh-coding-agent/src/tool_inspection.rs"
+            && !(rel == "crates/mehh-coding-agent/src/tool_inspection/shell.rs"
                 && line.contains("fn detect_outbound_egress_command("))
         {
             out.push(format!("{rel}:{lineno}: disallowed tool-agnostic `detect_outbound_egress_command(` (use `detect_outbound_egress_for_tool`)"));

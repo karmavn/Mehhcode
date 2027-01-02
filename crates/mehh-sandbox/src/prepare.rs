@@ -287,8 +287,9 @@ impl SandboxPlan {
         }
         let mut env_scan_truncated = false;
         if policy != SandboxPolicy::DangerFullAccess && !is_forbidden_writable_root(&cwd) {
-            let (env_files, truncated) = find_env_files_bounded(&cwd);
+            let (env_files, nested_protected, truncated) = find_env_and_protected_bounded(&cwd);
             deny_read_paths.extend(env_files);
+            protected_paths.extend(nested_protected);
             env_scan_truncated = truncated;
         }
 
@@ -331,7 +332,7 @@ impl SandboxPlan {
     pub fn prepare(&self) -> Result<PreparedSandbox, SandboxError> {
         if self.env_scan_truncated {
             return Err(SandboxError::new(
-                "refusing sandbox: workspace .env scan exceeded safety limit",
+                "refusing sandbox: workspace .env/protected scan exceeded safety limit",
             ));
         }
         let cwd = self
@@ -398,14 +399,16 @@ impl SandboxPlan {
                     for name in PROTECTED_NAMES {
                         protected_inputs.push(canon_root.join(name));
                     }
-                    let (env_files, truncated) = find_env_files_bounded(&canon_root);
+                    let (env_files, nested_protected, truncated) =
+                        find_env_and_protected_bounded(&canon_root);
                     if truncated {
                         return Err(SandboxError::new(format!(
-                            "refusing sandbox: .env scan in writable root '{}' exceeded safety limit",
+                            "refusing sandbox: .env/protected scan in writable root '{}' exceeded safety limit",
                             canon_root.display()
                         )));
                     }
                     deny_read_inputs.extend(env_files);
+                    protected_inputs.extend(nested_protected);
                     extra_writable_roots.push(canon_root);
                 }
             }
@@ -742,14 +745,18 @@ pub(crate) fn is_env_file_name(name_s: &str) -> bool {
             || ends_with_ignore_ascii_case(name_s, ".env"))
 }
 
-/// Walk a bounded tree for `.env` files. Bounded depth and match count keep
-/// startup predictable on large repositories.
-pub(crate) fn find_env_files_bounded(root: &Path) -> (Vec<PathBuf>, bool) {
+const MAX_PROTECTED_DIRS: usize = 256;
+
+/// Walk a bounded tree for `.env` files and nested protected directories/files
+/// (`.git`, `.mehh`, `.agents`, `.codex`). Single pass keeps startup predictable.
+pub(crate) fn find_env_and_protected_bounded(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     fn visit(
         dir: &Path,
         depth: usize,
+        inside_protected: bool,
         dirs_visited: &mut usize,
-        out: &mut Vec<PathBuf>,
+        env_out: &mut Vec<PathBuf>,
+        protected_out: &mut Vec<PathBuf>,
         truncated: &mut bool,
     ) {
         if depth > MAX_WALK_DEPTH {
@@ -758,7 +765,10 @@ pub(crate) fn find_env_files_bounded(root: &Path) -> (Vec<PathBuf>, bool) {
             }
             return;
         }
-        if *dirs_visited >= MAX_WALK_DIRS || out.len() >= MAX_ENV_FILES {
+        if *dirs_visited >= MAX_WALK_DIRS
+            || env_out.len() >= MAX_ENV_FILES
+            || protected_out.len() >= MAX_PROTECTED_DIRS
+        {
             *truncated = true;
             return;
         }
@@ -773,6 +783,36 @@ pub(crate) fn find_env_files_bounded(root: &Path) -> (Vec<PathBuf>, bool) {
             };
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
+            let is_protected = depth > 0
+                && !inside_protected
+                && PROTECTED_NAMES
+                    .iter()
+                    .any(|p| name_s.eq_ignore_ascii_case(p));
+            if is_protected {
+                if protected_out.len() >= MAX_PROTECTED_DIRS {
+                    *truncated = true;
+                    return;
+                }
+                let path = entry.path();
+                protected_out.push(path.clone());
+                // Recurse into non-.git protected dirs (.mehh, .agents, .codex) so nested .env*
+                // files remain read-denied on Linux bwrap, matching root-level behavior.
+                if ft.is_dir() && !ft.is_symlink() && !name_s.eq_ignore_ascii_case(".git") {
+                    visit(
+                        &path,
+                        depth + 1,
+                        true,
+                        dirs_visited,
+                        env_out,
+                        protected_out,
+                        truncated,
+                    );
+                    if *truncated {
+                        return;
+                    }
+                }
+                continue;
+            }
             let is_env = is_env_file_name(&name_s);
             let should_recurse = ft.is_dir()
                 && !ft.is_symlink()
@@ -785,30 +825,53 @@ pub(crate) fn find_env_files_bounded(root: &Path) -> (Vec<PathBuf>, bool) {
             let path = entry.path();
             if should_recurse {
                 if is_env {
-                    if out.len() >= MAX_ENV_FILES {
+                    if env_out.len() >= MAX_ENV_FILES {
                         *truncated = true;
                         return;
                     }
-                    out.push(path.clone());
+                    env_out.push(path.clone());
                 }
-                visit(&path, depth + 1, dirs_visited, out, truncated);
+                visit(
+                    &path,
+                    depth + 1,
+                    inside_protected,
+                    dirs_visited,
+                    env_out,
+                    protected_out,
+                    truncated,
+                );
                 if *truncated {
                     return;
                 }
             } else if is_env {
-                if out.len() >= MAX_ENV_FILES {
+                if env_out.len() >= MAX_ENV_FILES {
                     *truncated = true;
                     return;
                 }
-                out.push(path);
+                env_out.push(path);
             }
         }
     }
-    let mut out = Vec::new();
+    let mut env_out = Vec::new();
+    let mut protected_out = Vec::new();
     let mut dirs_visited = 0usize;
     let mut truncated = false;
-    visit(root, 0, &mut dirs_visited, &mut out, &mut truncated);
-    (out, truncated)
+    visit(
+        root,
+        0,
+        false,
+        &mut dirs_visited,
+        &mut env_out,
+        &mut protected_out,
+        &mut truncated,
+    );
+    (env_out, protected_out, truncated)
+}
+
+#[cfg(test)]
+pub(crate) fn find_env_files_bounded(root: &Path) -> (Vec<PathBuf>, bool) {
+    let (env_files, _protected, truncated) = find_env_and_protected_bounded(root);
+    (env_files, truncated)
 }
 
 #[cfg(test)]
@@ -1412,6 +1475,60 @@ mod tests {
         assert!(
             !found.iter().any(|p| p == &deep_env),
             "depth-13 .env should not be traversed: {found:?}"
+        );
+    }
+
+    #[test]
+    fn nested_protected_dirs_are_collected_in_cwd_and_extra_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "sandbox_nested_prot_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cwd = base.join("ws");
+        let extra = base.join("extra");
+        let sub_git = cwd.join("packages").join("subrepo").join(".git");
+        let sub_agents = cwd.join("packages").join("subrepo").join(".agents");
+        let sub_mehh_env = cwd.join("packages").join("subrepo").join(".mehh").join(".env");
+        let sub_gitfile_dir = cwd.join("packages").join("worktree");
+        let extra_git = extra.join("nested").join(".git");
+        std::fs::create_dir_all(&sub_git).unwrap();
+        std::fs::create_dir_all(&sub_agents).unwrap();
+        std::fs::create_dir_all(sub_mehh_env.parent().unwrap()).unwrap();
+        std::fs::write(&sub_mehh_env, b"SECRET=1").unwrap();
+        std::fs::create_dir_all(&sub_gitfile_dir).unwrap();
+        std::fs::write(sub_gitfile_dir.join(".git"), b"gitdir: /elsewhere").unwrap();
+        std::fs::create_dir_all(&extra_git).unwrap();
+
+        let mut plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, &cwd);
+        plan.extra_writable_roots.push(extra.clone());
+        let prepared = plan.prepare().unwrap();
+        let protected = prepared.protected_paths();
+        let deny_read = prepared.deny_read_paths();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            protected.iter().any(|p| p.ends_with(std::path::Path::new("packages/subrepo/.git"))),
+            "nested .git missing: {protected:?}"
+        );
+        assert!(
+            protected.iter().any(|p| p.ends_with(std::path::Path::new("packages/subrepo/.agents"))),
+            "nested .agents missing: {protected:?}"
+        );
+        assert!(
+            protected.iter().any(|p| p.ends_with(std::path::Path::new("packages/worktree/.git"))),
+            "nested .git gitfile missing: {protected:?}"
+        );
+        assert!(
+            deny_read.iter().any(|p| p.ends_with(std::path::Path::new("packages/subrepo/.mehh/.env"))),
+            "nested .mehh/.env missing from deny_read: {deny_read:?}"
+        );
+        assert!(
+            protected.iter().any(|p| p.ends_with(std::path::Path::new("nested/.git"))),
+            "nested extra .git missing: {protected:?}"
         );
     }
 

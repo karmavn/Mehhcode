@@ -1173,7 +1173,9 @@ async fn dc_policy_real_l1_subprocess_role_switch_and_reload() {
             "defaultProvider": "anthropic",
             "defaultModel": "claude-opus-5-5",
             "workerModel": "claude-sonnet-5-5",
-            "permissionMode": "auto"
+            "permissionMode": "auto",
+            // Headroom above the 4s default so loaded CI runners do not time out spawning Python.
+            "verifyTimeouts": { "python": 15000 }
         })
         .to_string(),
     )
@@ -1304,7 +1306,8 @@ async fn dc_policy_real_l1_subprocess_role_switch_and_reload() {
             "defaultProvider": "anthropic",
             "defaultModel": "claude-opus-5-5",
             "workerModel": "claude-sonnet-5-5",
-            "permissionMode": "auto"
+            "permissionMode": "auto",
+            "verifyTimeouts": { "python": 15000 }
         })
         .to_string(),
     )

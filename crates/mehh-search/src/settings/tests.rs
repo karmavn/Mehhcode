@@ -1123,14 +1123,17 @@ fn early_stop_grace_must_be_finite_nonnegative_and_representable() {
     valid.search.early_stop_grace = 0.0;
     valid.validate().expect("zero is a valid grace period");
 
-    for value in ["-1.0", "inf", "-inf", "nan", "1e300"] {
+    valid.search.early_stop_grace = 3600.0;
+    valid.validate().expect("3600s is the max valid grace period");
+
+    for value in ["-1.0", "inf", "-inf", "nan", "1e300", "3601.0"] {
         let settings = merged_toml(&format!("[search]\nearly_stop_grace = {value}\n"));
         let error = settings
             .validate()
             .expect_err("invalid early_stop_grace must be rejected");
         assert_eq!(
             error.to_string(),
-            "invalid settings: search.early_stop_grace must be a finite non-negative duration"
+            "invalid settings: search.early_stop_grace must be a finite non-negative duration (at most 3600 seconds)"
         );
     }
 }
@@ -1228,7 +1231,7 @@ fn outgoing_and_engine_timeouts_require_positive_representable_durations() {
             "mwmbl",
         ),
     ] {
-        for value in ["inf", "-inf", "nan", "1e100", "1e-20", "0.0", "-1.0"] {
+        for value in ["inf", "-inf", "nan", "1e100", "1e19", "1e-20", "0.0", "-1.0"] {
             let settings = merged_toml(&format!("{prefix} = {value}\n"));
             let error = settings
                 .validate()
@@ -1243,6 +1246,25 @@ fn outgoing_and_engine_timeouts_require_positive_representable_durations() {
             .validate()
             .expect("valid timeout");
     }
+    let mismatched = merged_toml("[outgoing]\nrequest_timeout = 10.0\nmax_request_timeout = 5.0\n");
+    assert!(mismatched.validate().is_err());
+
+    for (prefix, field) in [
+        ("[fetch]\ntimeout", "fetch.timeout"),
+        ("[search]\ntimeout_limit", "search.timeout_limit"),
+    ] {
+        for value in ["1e-20", "1e19", "0.0", "-1.0", "nan", "inf"] {
+            let error = merged_toml(&format!("{prefix} = {value}\n"))
+                .validate()
+                .expect_err("invalid timeout")
+                .to_string();
+            assert!(error.contains(field), "{field} = {value}: {error}");
+        }
+    }
+    let grace_overflow = merged_toml("[search]\nearly_stop_grace = 1e19\n");
+    assert!(grace_overflow.validate().is_err());
+    let too_large = merged_toml("[outgoing]\nrequest_timeout = 7200.0\nmax_request_timeout = 7200.0\n");
+    assert!(too_large.validate().is_err());
 }
 
 #[test]
@@ -1253,18 +1275,51 @@ fn searcher_rejects_invalid_timeouts_without_file_validation() {
             "outgoing.request_timeout",
         ),
         (
+            "[outgoing]\nrequest_timeout = 0.0",
+            "outgoing.request_timeout",
+        ),
+        (
+            "[outgoing]\nrequest_timeout = -1.0",
+            "outgoing.request_timeout",
+        ),
+        (
+            "[outgoing]\nrequest_timeout = 1e-20",
+            "outgoing.request_timeout",
+        ),
+        (
             "[outgoing]\nmax_request_timeout = inf",
             "outgoing.max_request_timeout",
+        ),
+        (
+            "[outgoing]\nrequest_timeout = 10.0\nmax_request_timeout = 5.0",
+            "outgoing.request_timeout",
         ),
         (
             "[[engines]]\nname = \"mwmbl\"\nengine = \"mwmbl\"\ntimeout = 1e100",
             "mwmbl",
         ),
+        ("[search]\ntimeout_limit = 1e19", "search.timeout_limit"),
+        ("[search]\ntimeout_limit = 1e-20", "search.timeout_limit"),
+        ("[search]\nearly_stop_grace = nan", "search.early_stop_grace"),
+        ("[search]\nearly_stop_grace = 1e19", "search.early_stop_grace"),
     ] {
         let result = crate::Searcher::new(merged_toml(text));
         assert!(
             matches!(result, Err(ref error) if error.contains(field)),
-            "{field}"
+            "{field}: {}",
+            result.err().unwrap_or_default()
         );
     }
+}
+
+#[test]
+fn engine_meta_invalid_timeout_falls_back_to_default_timeout() {
+    let settings = merged_toml("[[engines]]\nname = \"mwmbl\"\nengine = \"mwmbl\"\ntimeout = nan\n");
+    let cfg = settings.engine("mwmbl").unwrap();
+    let defaults = crate::engine::EngineDefaults {
+        timeout: 4.5,
+        ..Default::default()
+    };
+    let meta = crate::engine::EngineMeta::from_config(cfg, defaults);
+    assert_eq!(meta.timeout, std::time::Duration::from_secs_f64(4.5));
 }

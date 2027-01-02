@@ -37,13 +37,35 @@ pub use openai::*;
 pub use openai_responses::*;
 pub use sse::*;
 
-// Avoid logging protected data or panicking again if stderr is unavailable.
+const MAX_TRACKED_POISON_LOCATIONS: usize = 64;
+type PoisonLoc = (&'static str, u32, u32);
+
+fn record_poison_warning(seen: &mut std::collections::HashSet<PoisonLoc>, loc: PoisonLoc) -> bool {
+    if seen.len() >= MAX_TRACKED_POISON_LOCATIONS {
+        return false;
+    }
+    seen.insert(loc)
+}
+
+// Avoid logging protected data, spamming raw-mode TUI stderr, or panicking again.
 #[track_caller]
 fn recover_poison<T>(error: std::sync::PoisonError<T>) -> T {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(),
-        "mehh: recovering poisoned lock at {}. State may be inconsistent.",
-        std::panic::Location::caller());
+    use std::sync::{Mutex, OnceLock};
+
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<PoisonLoc>>> = OnceLock::new();
+    let caller = std::panic::Location::caller();
+    let key = (caller.file(), caller.line(), caller.column());
+    let should_warn = WARNED
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .is_ok_and(|mut seen| record_poison_warning(&mut seen, key));
+    if should_warn {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "mehh: recovering poisoned lock at {caller}. State may be inconsistent (further warnings here suppressed)."
+        );
+    }
     error.into_inner()
 }
 
@@ -95,4 +117,21 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod test_env {
     pub(crate) use mehh_test_support::{ENV_MUTEX, EnvVarGuard};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_poison_warning_deduplicates_and_caps_entries() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(record_poison_warning(&mut seen, ("a.rs", 1, 1)));
+        assert!(!record_poison_warning(&mut seen, ("a.rs", 1, 1)));
+        for i in 1..MAX_TRACKED_POISON_LOCATIONS as u32 {
+            assert!(record_poison_warning(&mut seen, ("a.rs", i + 1, 1)));
+        }
+        assert!(!record_poison_warning(&mut seen, ("overflow.rs", 1, 1)));
+        assert_eq!(seen.len(), MAX_TRACKED_POISON_LOCATIONS);
+    }
 }

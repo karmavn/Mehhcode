@@ -423,3 +423,52 @@ fn mcp_deferral_scopes_per_server_and_clamps_untrusted_or_weakening_overrides() 
     );
 }
 
+#[test]
+fn rotate_spill_registry_refreshes_subagent_shell_tools() {
+    let dir = crate::TempTestDir::new("rotate_spill_subagent");
+    let mut session = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+        SessionInitOptions {
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            ..SessionInitOptions::default()
+        },
+    );
+    let old_bash = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "bash")
+        .expect("bash tool present")
+        .clone();
+    let custom_sh: Arc<dyn AgentTool> = Arc::new(MockTool {
+        name: "sh".to_string(),
+    });
+    session.set_subagent_with_child_tools(vec![Arc::clone(&old_bash), Arc::clone(&custom_sh)]);
+    let builds_before = session.subagent_build_count_for_test();
+    session.rotate_spill_registry();
+    let children = session
+        .subagent_child_tools()
+        .expect("subagent_child_tools kept");
+    let new_child_bash = children
+        .iter()
+        .find(|t| t.name() == "bash")
+        .expect("bash still in subagent_child_tools");
+    assert!(
+        children.iter().any(|t| t.name() == "sh"),
+        "non-builtin shell tool name must not be wiped during rotate_spill_registry"
+    );
+    assert!(
+        !Arc::ptr_eq(&old_bash, new_child_bash),
+        "rotate_spill_registry must replace stale shell tool Arc inside subagent_child_tools"
+    );
+    assert!(
+        session.subagent_build_count_for_test() > builds_before,
+        "rotate_spill_registry must rebuild subagent tool"
+    );
+}

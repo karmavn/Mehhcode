@@ -189,11 +189,18 @@ pub(crate) fn redact_error_body(body: &str, secrets: &[&str]) -> String {
 }
 
 /// DANGER: `MEHH_OAUTH_ALLOW_INSECURE_REFRESH=1` (or `true`) permits plain http
-/// and loopback/private token URLs. This exists solely for local mock servers;
-/// it sends refresh tokens unencrypted and is unsafe in production.
+/// and loopback/private token URLs. This exists solely for local mock servers
+/// in test/debug builds; release binaries always return `false`.
 fn insecure_refresh_allowed() -> bool {
-    std::env::var("MEHH_OAUTH_ALLOW_INSECURE_REFRESH")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var("MEHH_OAUTH_ALLOW_INSECURE_REFRESH")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        false
+    }
 }
 
 /// A token URL plus the exact addresses validated for it. The addresses are

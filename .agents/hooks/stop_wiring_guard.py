@@ -9,9 +9,13 @@ import re
 import sys
 import tempfile
 
-HOST_DEFAULT_PATS = (
-    pathlib.Path(__file__).resolve().parents[1] / "host_default_calls.txt"
-).read_text(encoding="utf-8").splitlines()
+HOST_DEFAULT_PATS = [
+    line.strip()
+    for line in (
+        pathlib.Path(__file__).resolve().parents[1] / "host_default_calls.txt"
+    ).read_text(encoding="utf-8-sig").splitlines()
+    if line.strip() and not line.lstrip().startswith("#")
+]
 
 GENERIC_FILENAMES = {
     "mod.rs",

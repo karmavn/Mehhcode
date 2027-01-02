@@ -580,6 +580,9 @@ fn line_may_have_cost_key(trimmed: &str) -> bool {
 /// Extracts `(id, parentId)` from the bounded leading JSON prefix of large (>4 KiB)
 /// session lines when `"id"`, `"parentId"`, and `"type"` appear unescaped before byte 512,
 /// `"type" != "session_info"`, and `"type" == "message"` lines do not contain `"cost"`.
+/// Assumes app-written JSONL lines do not repeat top-level `"id"`, `"parentId"`, or `"type"`
+/// keys after byte 512 (duplicate keys follow first-key semantics here, whereas `FastSessionLine`
+/// rejects duplicate struct keys via `serde_derive`).
 /// Returns `None` to fall back to `FastSessionLine`.
 pub(super) fn parse_fast_session_prefix(trimmed: &str) -> Option<(&str, Option<&str>)> {
     if trimmed.len() <= 4096 || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
@@ -1163,27 +1166,28 @@ impl SessionManager {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600).custom_flags(mehh_sandbox::o_nofollow_flag());
+                opts.mode(0o600)
+                    .custom_flags(mehh_sandbox::o_nofollow_flag() | mehh_sandbox::o_nonblock_flag());
             }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 use windows_sys::Win32::Storage::FileSystem::{
-                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_WRITE_DATA, WRITE_DAC,
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+                    FILE_WRITE_DATA, WRITE_DAC,
                 };
-                // Preserve append-only semantics when overriding the access mask.
-                opts.access_mode((FILE_GENERIC_WRITE & !FILE_WRITE_DATA) | WRITE_DAC)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                // Preserve append-only semantics and request FILE_READ_ATTRIBUTES for GetFileInformationByHandle.
+                opts.access_mode(
+                    (FILE_GENERIC_WRITE & !FILE_WRITE_DATA) | FILE_READ_ATTRIBUTES | WRITE_DAC,
+                )
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let file = opts.open(path).with_context(|| err_context.clone())?;
             #[cfg(windows)]
             {
-                use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
-                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                let meta = file.metadata()?;
-                if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    anyhow::bail!("Refusing non-regular session file");
-                }
+                use std::os::windows::io::AsRawHandle;
+                mehh_sandbox::verify_file_owner_and_single_link(&file)
+                    .map_err(|e| anyhow::anyhow!("Refusing non-private session file: {e}"))?;
                 crate::settings::restrict_to_current_user_windows_handle(file.as_raw_handle())?;
             }
             #[cfg(unix)]
@@ -1725,6 +1729,39 @@ mod tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(SessionManager::with_append_writer_locked(&link, "append".into(), |_| Ok(())).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"first\nsecond\n");
+
+        // Pre-existing FIFO must fail immediately via O_NONBLOCK instead of hanging on open().
+        let fifo = dir.path().join("pipe.jsonl");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(SessionManager::with_append_writer_locked(&fifo, "append".into(), |_| Ok(())).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn append_restricts_existing_session_and_rejects_hardlink_on_windows() {
+        let dir = crate::TempTestDir::new("append_private_win");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, b"first\n").unwrap();
+        SessionManager::with_append_writer_locked(&path, "append".into(), |w| {
+            w.write_all(b"second\n")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+        let file = std::fs::File::open(&path).unwrap();
+        mehh_sandbox::verify_private_file_handle(&file).unwrap();
+
+        let hardlink = dir.path().join("hardlink.jsonl");
+        std::fs::hard_link(&path, &hardlink).unwrap();
+        assert!(
+            SessionManager::with_append_writer_locked(&hardlink, "append".into(), |_| Ok(()))
+                .is_err()
+        );
     }
 
     #[test]

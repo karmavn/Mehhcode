@@ -12,7 +12,7 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(8);
 
 // The host can provide a sandbox launcher implementing the pdftotext CLI.
 // This setting is deliberately process-only, never read from project settings.
-fn extractor_command() -> Result<Command, String> {
+async fn extractor_command() -> Result<Command, String> {
     let mut cmd = match std::env::var_os("MEHH_PDF_LAUNCHER") {
         Some(path) => {
             let path = std::path::PathBuf::from(path);
@@ -21,7 +21,7 @@ fn extractor_command() -> Result<Command, String> {
             }
             Command::new(path)
         }
-        None => system_extractor()?,
+        None => system_extractor().await?,
     };
     // No ambient credentials, project CWD or user-controlled loader paths.
     cmd.env_clear().env("LANG", "C");
@@ -29,44 +29,178 @@ fn extractor_command() -> Result<Command, String> {
     cmd.current_dir("/").env("PATH", "/usr/bin:/bin");
     #[cfg(windows)]
     {
+        // Note: TEMP, TMP, and PATH are cleared; custom MEHH_PDF_LAUNCHER binaries
+        // on Windows must not rely on ambient temp/path environment variables.
         let root = std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?;
         cmd.current_dir(&root).env("SystemRoot", &root);
     }
     Ok(cmd)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_bwrap_common_args() -> &'static [&'static str] {
+    &[
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--unshare-net",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind-try",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/etc/fonts",
+        "/etc/fonts",
+        "--ro-bind-try",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.cache",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_bwrap_args(pdftotext: &std::path::Path) -> Vec<String> {
+    linux_bwrap_common_args()
+        .iter()
+        .copied()
+        .map(str::to_string)
+        .chain(std::iter::once(pdftotext.to_string_lossy().into_owned()))
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
-fn system_extractor() -> Result<Command, String> {
-    if !std::path::Path::new("/usr/bin/bwrap").is_file()
-        || !std::path::Path::new("/usr/bin/pdftotext").is_file()
-    {
-        return Err("PDF extraction requires bubblewrap and Poppler or MEHH_PDF_LAUNCHER".into());
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(target_os = "linux")]
+fn find_trusted_linux_bwrap() -> Option<std::path::PathBuf> {
+    // Never resolve bwrap from ambient PATH; operators can use MEHH_PDF_LAUNCHER for custom paths.
+    ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .find(|p| is_executable_file(p))
+}
+
+#[cfg(target_os = "linux")]
+fn find_mounted_linux_pdftotext() -> Option<std::path::PathBuf> {
+    for candidate in ["/usr/bin/pdftotext", "/usr/local/bin/pdftotext"] {
+        let p = std::path::PathBuf::from(candidate);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
     }
-    let mut cmd = Command::new("/usr/bin/bwrap");
-    cmd.args([
-        "--die-with-parent", "--unshare-all", "--new-session",
-        "--ro-bind", "/usr", "/usr",
-        "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
-        "--ro-bind-try", "/etc/fonts", "/etc/fonts",
-        "--dev", "/dev", "--tmpfs", "/tmp", "--", "/usr/bin/pdftotext",
-    ]);
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("pdftotext");
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        let Ok(canon) = candidate.canonicalize() else {
+            continue;
+        };
+        if canon.starts_with("/usr/") {
+            return Some(canon);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+async fn bwrap_is_usable(bwrap: &std::path::Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static PROBE_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, bool>>> = OnceLock::new();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(bwrap)
+    {
+        return cached;
+    }
+    let true_bin = "/usr/bin/true";
+    let mut cmd = Command::new(bwrap);
+    cmd.args(linux_bwrap_args(std::path::Path::new(true_bin)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let usable = tokio::time::timeout(Duration::from_secs(3), cmd.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.success());
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(bwrap.to_path_buf(), usable);
+    usable
+}
+
+#[cfg(target_os = "linux")]
+async fn system_extractor() -> Result<Command, String> {
+    let Some(bwrap) = find_trusted_linux_bwrap() else {
+        return Err("PDF extraction requires bubblewrap and Poppler or MEHH_PDF_LAUNCHER".into());
+    };
+    let Some(pdftotext) = find_mounted_linux_pdftotext() else {
+        return Err("PDF extraction requires bubblewrap and Poppler or MEHH_PDF_LAUNCHER".into());
+    };
+    if !bwrap_is_usable(&bwrap).await {
+        return Err(
+            "PDF extraction requires usable bubblewrap (unprivileged user namespaces blocked) or MEHH_PDF_LAUNCHER"
+                .into(),
+        );
+    }
+    let mut cmd = Command::new(bwrap);
+    cmd.args(linux_bwrap_args(&pdftotext));
     Ok(cmd)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_seatbelt_profile() -> &'static str {
+    // Keep in sync with minimal runtime permissions in mehh-sandbox seatbelt.rs.
+    r#"(version 1)
+(deny default)
+(allow process-exec sysctl-read)
+(allow file-read-metadata)
+(allow file-read* (literal "/") (literal "/etc") (subpath "/usr") (subpath "/System") (subpath "/opt/homebrew") (subpath "/Library/Fonts") (subpath "/private/etc") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/urandom"))
+(allow file-map-executable (subpath "/System") (subpath "/usr") (subpath "/opt/homebrew"))
+(allow file-write* (literal "/dev/null"))"#
+}
+
 #[cfg(target_os = "macos")]
-fn system_extractor() -> Result<Command, String> {
+async fn system_extractor() -> Result<Command, String> {
     let binary = ["/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext"]
         .into_iter().find(|path| std::path::Path::new(path).is_file())
         .ok_or("PDF extraction requires Poppler or MEHH_PDF_LAUNCHER")?;
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.args(["-p", r#"(version 1)(deny default)(allow process-exec sysctl-read)
-        (allow file-read* (subpath "/usr") (subpath "/System") (subpath "/opt/homebrew")
-        (subpath "/Library/Fonts") (literal "/dev/null"))"#, binary]);
+    cmd.args(["-p", macos_seatbelt_profile(), binary]);
     Ok(cmd)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn system_extractor() -> Result<Command, String> {
+async fn system_extractor() -> Result<Command, String> {
     Err("PDF extraction needs a sandboxed MEHH_PDF_LAUNCHER on this platform".into())
 }
 
@@ -80,7 +214,7 @@ pub struct PdfDocument {
 
 pub async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
     let document =
-        extract_document_with_command(bytes, usize::MAX, extractor_command()?).await?;
+        extract_document_with_command(bytes, usize::MAX, extractor_command().await?).await?;
     // The legacy reader API is a flat text stream; paragraph structure remains
     // available through extract_document for structured callers.
     let text = crate::content::normalise(&document.text);
@@ -91,7 +225,7 @@ pub async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String>
 }
 
 pub async fn extract_document(bytes: Vec<u8>, max_chars: usize) -> Result<PdfDocument, String> {
-    extract_document_with_command(bytes, max_chars, extractor_command()?).await
+    extract_document_with_command(bytes, max_chars, extractor_command().await?).await
 }
 
 #[cfg(test)]
@@ -126,7 +260,7 @@ async fn extract_document_with_command(
         .args(["-enc", "UTF-8", "-", "-"])
         .stdin(Stdio::from(input))
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| {
@@ -201,30 +335,108 @@ fn clean_pdf_page(page: &str) -> String {
     paragraphs.join("\n\n")
 }
 
+const MAX_STDERR_BYTES: usize = 4096;
+const MAX_STDERR_SNIPPET_CHARS: usize = 256;
+
+fn sanitize_stderr_snippet(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut cleaned = String::new();
+    for line in text.lines() {
+        let trimmed = line
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect::<String>();
+        let trimmed = trimmed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.push_str(trimmed);
+        if cleaned.chars().count() >= MAX_STDERR_SNIPPET_CHARS {
+            break;
+        }
+    }
+    cleaned
+        .chars()
+        .take(MAX_STDERR_SNIPPET_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+async fn drain_stderr_bounded(stderr: Option<tokio::process::ChildStderr>) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let Some(mut err) = stderr else {
+        return kept;
+    };
+    let mut buf = [0u8; 1024];
+    loop {
+        match err.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                // Keep draining past the cap until EOF so verbose warnings never trigger SIGPIPE.
+                if kept.len() < MAX_STDERR_BYTES {
+                    let take = (MAX_STDERR_BYTES - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    kept
+}
+
 async fn collect_output(
     child: &mut Child,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let stdout = child.stdout.take().ok_or("PDF extractor output pipe is missing")?;
+    let stderr = child.stderr.take();
     let result = tokio::time::timeout(timeout, async {
-        let mut bytes = Vec::new();
-        stdout
-            .take(max_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| format!("PDF text could not be read: {error}"))?;
-        if bytes.len() > max_bytes {
-            return Err(format!(
-                "PDF text exceeds the {max_bytes} byte extraction limit"
-            ));
-        }
+        let mut stdout_done = std::pin::pin!(async {
+            let mut bytes = Vec::new();
+            stdout
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|error| format!("PDF text could not be read: {error}"))?;
+            Ok::<_, String>(bytes)
+        });
+        let mut stderr_done = std::pin::pin!(drain_stderr_bounded(stderr));
+        let mut err_bytes = None;
+        let bytes = loop {
+            tokio::select! {
+                res = &mut stdout_done => {
+                    let bytes = res?;
+                    // Abort immediately on oversized stdout instead of waiting for stderr EOF.
+                    if bytes.len() > max_bytes {
+                        return Err(format!(
+                            "PDF text exceeds the {max_bytes} byte extraction limit"
+                        ));
+                    }
+                    break bytes;
+                }
+                captured = &mut stderr_done, if err_bytes.is_none() => {
+                    err_bytes = Some(captured);
+                }
+            }
+        };
+        let err_bytes = match err_bytes {
+            Some(captured) => captured,
+            None => stderr_done.await,
+        };
         let status = child
             .wait()
             .await
             .map_err(|error| format!("PDF extractor could not be awaited: {error}"))?;
         if !status.success() {
-            return Err(format!("PDF text extraction failed ({status})"));
+            let snippet = sanitize_stderr_snippet(&err_bytes);
+            if snippet.is_empty() {
+                return Err(format!("PDF text extraction failed ({status})"));
+            }
+            return Err(format!("PDF text extraction failed ({status}): {snippet}"));
         }
         Ok(bytes)
     })
@@ -262,9 +474,9 @@ mod tests {
         assert!(error.contains("sandbox launcher is missing"));
     }
 
-    #[test]
-    fn default_pdf_command_never_runs_a_bare_program() {
-        if let Ok(cmd) = system_extractor() {
+    #[tokio::test]
+    async fn default_pdf_command_never_runs_a_bare_program() {
+        if let Ok(cmd) = system_extractor().await {
             let program = std::path::Path::new(cmd.as_std().get_program());
             assert!(program.is_absolute());
             assert!(matches!(program.file_name().and_then(|v| v.to_str()), Some("bwrap" | "sandbox-exec")));
@@ -292,31 +504,66 @@ mod tests {
         false
     }
 
+    #[test]
+    fn macos_seatbelt_profile_allows_dynamic_linking_and_dev_null() {
+        let profile = macos_seatbelt_profile();
+        for rule in [
+            "(allow file-read-metadata)",
+            "(allow file-map-executable",
+            "(literal \"/\")",
+            "(literal \"/etc\")",
+            "(subpath \"/private/etc\")",
+            "(literal \"/dev/zero\")",
+            "(literal \"/dev/urandom\")",
+            "(allow file-write* (literal \"/dev/null\"))",
+        ] {
+            assert!(profile.contains(rule), "missing SBPL rule {rule} in:\n{profile}");
+        }
+    }
+
+    #[test]
+    fn linux_bwrap_args_drop_caps_and_mount_ld_cache() {
+        let args = linux_bwrap_args(std::path::Path::new("/usr/bin/pdftotext"));
+        assert!(args.windows(2).any(|w| w == ["--cap-drop", "ALL"]), "{args:?}");
+        assert!(args.contains(&"--unshare-cgroup-try".to_string()), "{args:?}");
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"]),
+            "{args:?}"
+        );
+        assert_eq!(args.last().map(String::as_str), Some("/usr/bin/pdftotext"));
+    }
+
     #[tokio::test]
     async fn pdf_without_text_requires_ocr() {
-        // gated on the extractor being installed; the missing-extractor
-        // error case stays deterministic (see the test above).
-        if !require_pdftotext("pdf_without_text_requires_ocr") {
-            return;
-        }
-        let error = extract_with_command(
-            include_bytes!("../../tests/fixtures/empty.pdf").to_vec(),
-            100,
-            Command::new("pdftotext"),
-        )
-        .await
-        .unwrap_err();
+        // Exercise the production sandboxed extractor whenever available (Linux/macOS CI).
+        let bytes = include_bytes!("../../tests/fixtures/empty.pdf").to_vec();
+        let error = if system_extractor().await.is_ok() {
+            extract(bytes, 100).await.unwrap_err()
+        } else {
+            if !require_pdftotext("pdf_without_text_requires_ocr") {
+                return;
+            }
+            extract_with_command(bytes, 100, Command::new("pdftotext"))
+                .await
+                .unwrap_err()
+        };
         assert!(error.contains("no extractable text"), "{error}");
     }
 
     #[tokio::test]
     async fn malformed_pdf_is_an_error() {
-        if !require_pdftotext("malformed_pdf_is_an_error") {
-            return;
-        }
-        let error = extract_with_command(b"%PDF-1.4\ninvalid\n".to_vec(), 100, Command::new("pdftotext"))
-            .await
-            .unwrap_err();
+        let bytes = b"%PDF-1.4\ninvalid\n".to_vec();
+        let error = if system_extractor().await.is_ok() {
+            extract(bytes, 100).await.unwrap_err()
+        } else {
+            if !require_pdftotext("malformed_pdf_is_an_error") {
+                return;
+            }
+            extract_with_command(bytes, 100, Command::new("pdftotext"))
+                .await
+                .unwrap_err()
+        };
         assert!(error.contains("PDF text extraction failed"), "{error}");
     }
 
@@ -325,7 +572,7 @@ mod tests {
             .args(["--exact", "fetch::pdf::tests::child_output", "--nocapture"])
             .env("MEHHSEARCH_PDF_TEST_CHILD", mode)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap()
@@ -344,6 +591,18 @@ mod tests {
         if mode == "excess" {
             std::io::stdout().write_all(&[b'x'; 4096]).unwrap();
             std::io::stdout().flush().unwrap();
+        }
+        if mode == "fail_stderr" {
+            std::io::stderr().write_all(b"bwrap: loopback setup failed").unwrap();
+            std::io::stderr().flush().unwrap();
+            std::process::exit(1);
+        }
+        if mode == "verbose_stderr_ok" {
+            std::io::stderr().write_all(&vec![b'w'; 128 * 1024]).unwrap();
+            std::io::stderr().flush().unwrap();
+            std::io::stdout().write_all(b"ok").unwrap();
+            std::io::stdout().flush().unwrap();
+            std::process::exit(0);
         }
         std::thread::sleep(Duration::from_secs(30));
     }
@@ -384,5 +643,28 @@ mod tests {
             .unwrap_err()
             .contains("extraction limit")
         );
+    }
+
+    #[tokio::test]
+    async fn failed_extractor_surfaces_bounded_stderr_snippet() {
+        let mut child = output_child("fail_stderr");
+        let err = collect_output(&mut child, EXTRACT_TIMEOUT, 64).await.unwrap_err();
+        assert!(err.contains("loopback setup failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn verbose_stderr_does_not_sigpipe_valid_extraction() {
+        let mut child = output_child("verbose_stderr_ok");
+        let out = collect_output(&mut child, EXTRACT_TIMEOUT, 64).await.unwrap();
+        assert!(out.ends_with(b"ok"), "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn sanitize_stderr_snippet_strips_controls_and_caps_length() {
+        let mut raw = b"\x1b[31merr\x07\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 600));
+        let cleaned = sanitize_stderr_snippet(&raw);
+        assert!(!cleaned.chars().any(char::is_control), "{cleaned:?}");
+        assert!(cleaned.chars().count() <= MAX_STDERR_SNIPPET_CHARS);
     }
 }

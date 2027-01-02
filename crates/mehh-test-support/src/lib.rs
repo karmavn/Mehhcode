@@ -155,13 +155,21 @@ pub fn mutated_inputs(seed: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
-        let pos = state as usize % seed.len();
         let mut data = seed.to_vec();
         match i % 4 {
-            0 => data.truncate(pos),
-            1 => data[pos] ^= 1 << (i / 4 % 8),
-            2 => data.insert(pos, [0, b'\r', b'\n', b'"', b'\\', 255][i / 4 % 6]),
-            _ => data[pos] = (state >> 24) as u8,
+            0 => data.truncate(state as usize % (seed.len() + 1)),
+            1 => {
+                let pos = state as usize % seed.len();
+                data[pos] ^= 1 << (i / 4 % 8);
+            }
+            2 => {
+                let pos = state as usize % (seed.len() + 1);
+                data.insert(pos, [0, b'\r', b'\n', b'"', b'\\', 255][i / 4 % 6]);
+            }
+            _ => {
+                let pos = state as usize % seed.len();
+                data[pos] = (state >> 24) as u8;
+            }
         }
         data
     })

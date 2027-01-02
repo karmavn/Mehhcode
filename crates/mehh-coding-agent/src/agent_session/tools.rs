@@ -568,15 +568,15 @@ impl AgentSession {
             self.eager_builtin_source.push(Arc::clone(&updated));
         }
         let mut rebuilt_exposure = false;
-        if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == "subagent") {
-            *slot = updated;
-        } else if self.session_policy.tool_exposure
-            != crate::harness_policy::ToolExposure::Core4WithDeferred
-        {
-            self.tools.push(updated);
-        } else {
-            self.rebuild_tool_exposure();
-            rebuilt_exposure = true;
+        if !self.tools.iter().any(|t| t.name() == "subagent") {
+            if self.session_policy.tool_exposure
+                != crate::harness_policy::ToolExposure::Core4WithDeferred
+            {
+                self.tools.push(updated);
+            } else {
+                self.rebuild_tool_exposure();
+                rebuilt_exposure = true;
+            }
         }
         // rebuild_tool_exposure already ends with rebuild_system_prompt_if_ready.
         if !rebuilt_exposure {

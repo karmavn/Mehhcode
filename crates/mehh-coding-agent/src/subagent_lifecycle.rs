@@ -602,7 +602,13 @@ mod tests {
             let mut m = new_manifest(format!("sub-{i}"), "research".into(), "m".into(), 1000 + i as i64);
             m.completed_at_ms = Some(2000 + i as i64);
             write_manifest(&dir, &m).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(format!("sub-{i}.json")))
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
         }
 
         let removed = prune_old_manifests_preserving(&dir, 2, None);
@@ -624,7 +630,13 @@ mod tests {
         for i in 0..4u64 {
             let m = new_manifest(format!("sub-{i}"), "research".into(), "m".into(), 1000 + i as i64);
             write_manifest(&dir, &m).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(format!("sub-{i}.json")))
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
         }
 
         let removed = prune_old_manifests_preserving(&dir, 2, None);

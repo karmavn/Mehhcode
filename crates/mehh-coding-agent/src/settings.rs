@@ -250,17 +250,43 @@ impl From<WebProviderSetting> for mehh_tools::web::WebProviderChoice {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WebSettingsDe {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    provider: Option<WebProviderSetting>,
+    #[serde(default, alias = "allow_private_urls")]
+    allow_private_urls: Option<bool>,
+    #[serde(default, alias = "timeout_seconds")]
+    timeout_seconds: Option<u64>,
+    #[serde(default, rename = "fetchFallback", alias = "fetch_fallback")]
+    _retired_fetch_fallback: Option<serde::de::IgnoredAny>,
+}
+
+impl From<WebSettingsDe> for WebSettings {
+    fn from(raw: WebSettingsDe) -> Self {
+        Self {
+            enabled: raw.enabled,
+            provider: raw.provider,
+            allow_private_urls: raw.allow_private_urls,
+            timeout_seconds: raw.timeout_seconds,
+        }
+    }
+}
+
 /// Web search, fetch, and research configuration under `"web"` in `settings.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "WebSettingsDe", rename_all = "camelCase")]
 pub struct WebSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<WebProviderSetting>,
-    #[serde(default, alias = "allow_private_urls", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_private_urls: Option<bool>,
-    #[serde(default, alias = "timeout_seconds", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
 }
 
@@ -328,7 +354,7 @@ pub const VERIFY_TIMEOUT_MAX_MS: u64 = 60_000;
 
 /// Per-language Level 1 verification timeouts (milliseconds).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VerifyTimeouts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<u64>,
@@ -1983,8 +2009,24 @@ mod tests {
 
 #[test]
 fn reject_config_typos_before_resaving() {
-    for raw in [r#"{"sandobx":{}}"#, r#"{"sandbox":{"strcit":true}}"#] {
-        assert!(serde_json::from_str::<Settings>(raw).is_err());
+    for raw in [
+        r#"{"sandobx":{}}"#,
+        r#"{"sandbox":{"strcit":true}}"#,
+        r#"{"web":{"enabeld":true}}"#,
+        r#"{"web":{"fetchFallback":false,"bogus":1}}"#,
+        r#"{"verifyTimeouts":{"ruts":5000}}"#,
+    ] {
+        assert!(serde_json::from_str::<Settings>(raw).is_err(), "expected error for {raw}");
     }
-    assert!(serde_json::from_str::<crate::models_config::ModelsFile>(r#"{"providres":{}}"#).is_err());
+    assert!(serde_json::from_str::<Settings>(r#"{"web":{"fetchFallback":null}}"#).is_ok());
+    for raw in [
+        r#"{"providres":{}}"#,
+        r#"{"providers":{"p":{"baseUrlTypo":"https://example.com"}}}"#,
+        r#"{"providers":{"p":{"models":[{"id":"m","badField":1}]}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<crate::models_config::ModelsFile>(raw).is_err(),
+            "expected error for {raw}"
+        );
+    }
 }

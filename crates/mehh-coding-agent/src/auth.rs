@@ -1065,6 +1065,8 @@ mod tests {
         );
     }
 
+    // mehh-ai disables MEHH_OAUTH_ALLOW_INSECURE_REFRESH in release builds.
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn file_credential_store_serializes_concurrent_refresh() {
         use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,5 +1,6 @@
 """Verify that the permission tests catch regressions in each verdict gate."""
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ def main():
         src = shutil.copytree(ROOT / "crates/mehh-execpolicy/src", pathlib.Path(tmp) / "src")
         lib = src / "lib.rs"
         original = lib.read_text(encoding="utf-8")
-        binary = src / "policy-tests.exe"
+        binary = src / ("policy-tests.exe" if os.name == "nt" else "policy-tests")
 
         def run_suite(source):
             lib.write_text(source, encoding="utf-8")

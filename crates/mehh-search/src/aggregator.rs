@@ -29,7 +29,7 @@ mod selection;
 /// bypasses the HTTP validation — falls back to the configured limit.
 fn resolve_timeout_limit(requested: Option<f64>, configured: f64) -> f64 {
     requested
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| crate::settings::positive_timeout(*value).is_some())
         .unwrap_or(configured)
 }
 
@@ -262,6 +262,18 @@ fn research_slots(settings: &Settings) -> Arc<tokio::sync::Semaphore> {
 
 impl Searcher {
     pub fn new(settings: Settings) -> Result<Self, String> {
+        if crate::settings::positive_timeout(settings.search.timeout_limit).is_none() {
+            return Err(format!(
+                "search.timeout_limit must be a finite positive duration (at most {} seconds)",
+                crate::settings::MAX_RESEARCH_DEADLINE
+            ));
+        }
+        if crate::settings::non_negative_timeout(settings.search.early_stop_grace).is_none() {
+            return Err(format!(
+                "search.early_stop_grace must be a finite non-negative duration (at most {} seconds)",
+                crate::settings::MAX_RESEARCH_DEADLINE
+            ));
+        }
         let registry = EngineRegistry::from_settings(&settings)?;
         let network = Network::from_settings(&settings).map_err(|error| error.to_string())?;
         let cache = Cache::memory(
@@ -445,7 +457,10 @@ impl Searcher {
         )
         .unwrap_or(Duration::from_millis(100));
         let now = Instant::now();
-        let deadline = now + budget;
+        let deadline = now
+            .checked_add(budget)
+            .or_else(|| now.checked_add(Duration::from_millis(100)))
+            .unwrap_or(now);
         let single_source = request.is_single_source();
         // Relevance re-ranking only applies when the response merges several
         // engines (the general search). A single pinned engine keeps the
@@ -1073,7 +1088,7 @@ mod tests {
     fn invalid_timeout_limit_overrides_fall_back_to_the_configured_value() {
         assert_eq!(resolve_timeout_limit(Some(2.5), 3.0), 2.5);
         assert_eq!(resolve_timeout_limit(None, 3.0), 3.0);
-        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0, 1e-20, 3601.0] {
             assert_eq!(
                 resolve_timeout_limit(Some(value), 3.0),
                 3.0,
