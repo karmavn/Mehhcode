@@ -918,6 +918,40 @@ impl std::fmt::Debug for Outgoing {
     }
 }
 
+pub(crate) fn positive_timeout(seconds: f64) -> Option<std::time::Duration> {
+    // Reject non-finite values, overflow and durations rounded down to zero.
+    let duration = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+    if duration.is_zero() {
+        return None;
+    }
+    // Network requests also need a representable deadline.
+    std::time::Instant::now().checked_add(duration)?;
+    Some(duration)
+}
+
+impl Outgoing {
+    pub(crate) fn checked_timeouts(
+        &self,
+    ) -> Result<(std::time::Duration, std::time::Duration), SettingsError> {
+        let request = positive_timeout(self.request_timeout).ok_or_else(|| {
+            SettingsError::Validation(
+                "outgoing.request_timeout must be a finite positive duration".into(),
+            )
+        })?;
+        let maximum = positive_timeout(self.max_request_timeout).ok_or_else(|| {
+            SettingsError::Validation(
+                "outgoing.max_request_timeout must be a finite positive duration".into(),
+            )
+        })?;
+        if self.max_request_timeout < self.request_timeout {
+            return Err(SettingsError::Validation(
+                "outgoing.max_request_timeout must be >= outgoing.request_timeout".into(),
+            ));
+        }
+        Ok((request, maximum))
+    }
+}
+
 impl Default for Outgoing {
     fn default() -> Self {
         Self {
@@ -1024,6 +1058,19 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    pub(crate) fn validate_timeout(&self) -> Result<(), SettingsError> {
+        if self
+            .timeout
+            .is_some_and(|seconds| positive_timeout(seconds).is_none())
+        {
+            return Err(SettingsError::Validation(format!(
+                "engine {:?}.timeout must be a finite positive duration",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Build an engine config programmatically (used by the built-in defaults
     /// and by tests).
     pub fn new(name: &str, engine: &str, shortcut: &str, categories: &[&str]) -> Self {
@@ -1360,16 +1407,7 @@ impl Settings {
                 "search.early_stop_grace must be a finite non-negative duration".into(),
             ));
         }
-        if self.outgoing.request_timeout <= 0.0 || self.outgoing.max_request_timeout <= 0.0 {
-            return Err(SettingsError::Validation(
-                "outgoing timeouts must be positive".into(),
-            ));
-        }
-        if self.outgoing.max_request_timeout < self.outgoing.request_timeout {
-            return Err(SettingsError::Validation(
-                "outgoing.max_request_timeout must be >= outgoing.request_timeout".into(),
-            ));
-        }
+        self.outgoing.checked_timeouts()?;
         for format in &self.search.formats {
             if !OUTPUT_FORMATS.contains(&format.as_str()) {
                 return Err(SettingsError::Validation(format!(
@@ -1398,6 +1436,7 @@ impl Settings {
                     engine.name
                 )));
             }
+            engine.validate_timeout()?;
             // The historical one-character split turned "general" into 7
             // categories. A real category is never a single character, so a
             // list that consists only of them is a string split by mistake.
