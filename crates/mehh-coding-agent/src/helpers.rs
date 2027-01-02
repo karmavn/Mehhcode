@@ -59,9 +59,9 @@ fn ignores_relative_and_project_git_paths() {
     assert!(resolve_git(&sub, [bin.clone()].into_iter()).is_none());
 
     // Symlink outside repo pointing into repo must also be rejected.
-    let ext = crate::TempTestDir::new("git_lookup_ext");
     #[cfg(unix)]
     {
+        let ext = crate::TempTestDir::new("git_lookup_ext");
         use std::os::unix::fs::PermissionsExt;
         let ext_link = ext.path().join("git");
         if std::os::unix::fs::symlink(&repo_git, &ext_link).is_ok() {
