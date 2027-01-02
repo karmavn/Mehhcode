@@ -1415,15 +1415,20 @@ mod tests {
 
     #[tokio::test]
     async fn search_spill_finds_passages_in_spill_dir_and_rejects_outside() {
+        let env_lock = crate::ENV_MUTEX.lock().await;
         let dir = crate::TempTestDir::new("session_search_spill");
+        let _home_guard = crate::HomeGuard::enter(dir.path(), &env_lock);
         let outside_file = dir.path().join("outside.txt");
         std::fs::write(&outside_file, "secret outside spill dir").unwrap();
 
+        let _spill_root = mehh_test_support::EnvVarGuard::set(
+            if cfg!(windows) { "LOCALAPPDATA" } else { "XDG_RUNTIME_DIR" },
+            dir.path().to_str().unwrap(),
+        );
         let spill_dir = mehh_tools::web::output::spill_dir();
         mehh_ai::oauth::create_private_dir_all(&spill_dir).unwrap();
         let unique_name = format!("test_spill_{}.txt", std::process::id());
         let spill_path = spill_dir.join(&unique_name);
-        let _cleanup = TempFileCleanup(spill_path.clone());
 
         let mut body = String::new();
         for i in 0..40 {
@@ -1433,7 +1438,10 @@ mod tests {
         for i in 41..80 {
             body.push_str(&format!("line {i}: trailing notes\n"));
         }
-        std::fs::write(&spill_path, body).unwrap();
+        let mut file = mehh_sandbox::create_restricted_file(&spill_path).unwrap();
+        let _cleanup = TempFileCleanup(spill_path);
+        std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
+        drop(file);
 
         let tool = SessionSearchTool::new(dir.path().to_path_buf());
         let mut args = Map::new();

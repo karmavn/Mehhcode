@@ -1863,9 +1863,10 @@ mod tests {
             !actual_disk_cwd.to_string_lossy().starts_with(r"\\?\"),
             "resolved project mcp cwd should strip verbatim prefix"
         );
+        // Windows can shorten temp paths to 8.3 names, and macOS aliases /var.
         assert_eq!(
-            mehh_tools::core::context::normalize_path_for_comparison(actual_disk_cwd),
-            mehh_tools::core::context::normalize_path_for_comparison(&rel_sub)
+            actual_disk_cwd.canonicalize().unwrap(),
+            rel_sub.canonicalize().unwrap()
         );
 
         // Relative cfg.cwd on an unvalidated config (e.g. global) is anchored onto McpManager.cwd before spawn.
