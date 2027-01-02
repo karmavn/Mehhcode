@@ -85,7 +85,7 @@ impl AgentTool for WriteTool {
     async fn execute(
         &self,
         _tool_call_id: &str,
-        params: serde_json::Map<String, serde_json::Value>,
+        mut params: serde_json::Map<String, serde_json::Value>,
         cancel: CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
@@ -96,27 +96,31 @@ impl AgentTool for WriteTool {
         let path_str = params
             .get("path")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing required parameter 'path'".to_string())?;
+            .ok_or_else(|| "Missing required parameter 'path'".to_string())?
+            .to_string();
 
-        let content = params
+        let content_len = params
             .get("content")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing required parameter 'content'".to_string())?;
-        if content.len() > MAX_WRITE_FILE_BYTES {
+            .ok_or_else(|| "Missing required parameter 'content'".to_string())?
+            .len();
+        if content_len > MAX_WRITE_FILE_BYTES {
             return Err(format!(
                 "Content for {} is too large to write ({} bytes exceeds {} byte limit)",
-                path_str,
-                content.len(),
-                MAX_WRITE_FILE_BYTES
+                path_str, content_len, MAX_WRITE_FILE_BYTES
             ));
         }
+        let content = match params.remove("content") {
+            Some(serde_json::Value::String(s)) => s,
+            _ => return Err("Missing required parameter 'content'".to_string()),
+        };
 
         let effective_policy = context::effective_write_path_policy(
             &self.cwd,
             &self.path_policy,
             self.sandbox_config.as_ref(),
         )?;
-        let full_path = context::resolve_path(&self.cwd, &effective_policy, path_str)?;
+        let full_path = context::resolve_path(&self.cwd, &effective_policy, &path_str)?;
         // Bound to the path the security inspector approved, not to whatever
         // the path happens to resolve to now.
         let inspected_target = crate::core::fs::inspected_target(&params, &full_path).await;
@@ -198,26 +202,26 @@ impl AgentTool for WriteTool {
                 None
             };
 
-            let pre_bytes_for_check = pre_bytes.as_ref().and_then(|opt| opt.clone());
-            let content_for_cpu = content.to_string();
-            let path_for_err = path_str.to_string();
-            let (post_hash, byte_count, line_count) = tokio::task::spawn_blocking(move || {
-                let orig_text = pre_bytes_for_check
-                    .as_deref()
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .unwrap_or("");
-                if crate::core::text::looks_like_echoed_anchors(&content_for_cpu, orig_text) {
-                    return Err(format!(
-                        "Refusing to write {path_for_err}: content appears to contain echoed ReadTool line-number anchors (N#xx|). Strip those prefixes before writing."
-                    ));
-                }
-                let hash = mehh_ai::sha256_bytes(content_for_cpu.as_bytes());
-                let bytes = content_for_cpu.len();
-                let lines = content_for_cpu.lines().count();
-                Ok((hash, bytes, lines))
-            })
-            .await
-            .map_err(|e| format!("Write validation task failed: {e}"))??;
+            let path_for_err = path_str.clone();
+            let (content, pre_bytes, post_hash, byte_count, line_count) =
+                tokio::task::spawn_blocking(move || {
+                    let orig_text = pre_bytes
+                        .as_ref()
+                        .and_then(|opt| opt.as_deref())
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .unwrap_or("");
+                    if crate::core::text::looks_like_echoed_anchors(&content, orig_text) {
+                        return Err(format!(
+                            "Refusing to write {path_for_err}: content appears to contain echoed ReadTool line-number anchors (N#xx|). Strip those prefixes before writing."
+                        ));
+                    }
+                    let hash = mehh_ai::sha256_bytes(content.as_bytes());
+                    let bytes = content.len();
+                    let lines = content.lines().count();
+                    Ok((content, pre_bytes, hash, bytes, lines))
+                })
+                .await
+                .map_err(|e| format!("Write validation task failed: {e}"))??;
 
             if let Err(err) =
                 atomic_write_checked(&full_path, &inspected_target, content.as_bytes()).await
@@ -447,5 +451,51 @@ mod tests {
         assert!(run_rollback(rollback_log).await.is_none());
         assert!(!dir.path().join("a").exists());
         assert!(dir.path().is_dir());
+    }
+
+    #[tokio::test]
+    async fn write_owned_buffer_preserves_undo_and_rejects_echoed_anchors() {
+        let dir = crate::TempTestDir::new("write_owned_undo");
+        let file = dir.path().join("sample.txt");
+        let orig = "alpha\nbeta\ngamma\n";
+        std::fs::write(&file, orig).unwrap();
+
+        let store = Arc::new(EditUndoStore::new());
+        let write_tool = WriteTool::new(dir.path().to_path_buf()).with_undo_store(store.clone());
+
+        let anchored = "1#aa|alpha\n2#bb|beta\n3#cc|gamma\n4#dd|delta\n";
+        let bad = json!({ "path": "sample.txt", "content": anchored })
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = write_tool
+            .execute("tc_bad", bad, CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("echoed ReadTool line-number anchors"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+
+        let updated = "one\ntwo\n";
+        let good = json!({ "path": "sample.txt", "content": updated })
+            .as_object()
+            .unwrap()
+            .clone();
+        let res = write_tool
+            .execute("tc_good", good, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(txt.contains("8 bytes (2 lines)"), "got: {txt}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), updated);
+
+        let undo = crate::UndoEditTool::new(dir.path().to_path_buf(), store);
+        let up = json!({ "path": "sample.txt" }).as_object().unwrap().clone();
+        undo.execute("tc_undo", up, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
     }
 }

@@ -12,14 +12,15 @@ pub(super) use input::{
 pub use signals::apply_agent_event;
 #[cfg(test)]
 pub(crate) use signals::apply_agent_event_in;
-pub(crate) use signals::AgentSignal;
+pub(crate) use signals::{AgentSignal, AutocompleteWarmResult};
 #[cfg(test)]
 pub(crate) use signals::{
     ManualCompactedPayload, ModelsDiscoveredPayload, OverflowCompactedPayload, ReadyForTurnPayload,
 };
 pub(super) use signals::{
-    apply_signal_outcome, drain_agent_signals_report_async, extract_tool_error_preview_and_hint,
-    format_tool_args_summary, handle_agent_signal_async, preprocess_prep_signal, SignalOutcome,
+    apply_autocomplete_warm_result, apply_signal_outcome, drain_agent_signals_report_async,
+    extract_tool_error_preview_and_hint, format_tool_args_summary, handle_agent_signal_async,
+    preprocess_prep_signal, SignalOutcome,
 };
 #[cfg(test)]
 pub(super) use signals::{
@@ -59,7 +60,7 @@ pub(super) use input::{
 pub(crate) use input::append_prompt_history;
 pub(crate) use input::{
     append_prompt_history_background, apply_modal_text_key, format_modal_input_tail,
-    format_modal_text_display, is_sensitive_prompt_entry, load_prompt_history,
+    format_modal_text_display, format_queue_label, is_sensitive_prompt_entry, load_prompt_history,
     MODAL_TEXT_MAX_BYTES,
 };
 #[cfg(test)]
@@ -124,14 +125,14 @@ fn render_and_mark_approval(
     session: &AgentSession,
     terminal: &mut dyn Terminal,
     renderer: &mut TuiRenderer,
-) {
+) -> std::io::Result<()> {
     crate::jobs::refresh(state, session);
     let _ = restore_pending_editor_text(state, editor);
     sync_jobs_pasted(state, editor);
     sync_editor_theme(editor, state, last_editor_theme_gen);
     state.prune_stale_tool_approval();
     let _ = flush_pending_terminal_sequences(state, terminal);
-    render_now(state, editor, session, terminal, renderer);
+    render_now(state, editor, session, terminal, renderer)?;
     if state.selector.is_none()
         && state.scroll_offset > 0
         && state.last_max_scroll.load(Ordering::Relaxed) == 0
@@ -141,6 +142,7 @@ fn render_and_mark_approval(
     if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
         state.approval_first_rendered_at = Some(std::time::Instant::now());
     }
+    Ok(())
 }
 
 fn sync_editor_theme(editor: &mut Editor, state: &InteractiveState, last_gen: &mut u64) {
@@ -598,7 +600,7 @@ async fn dispatch_foreground_prompt(
     turn_running: &mut bool,
     terminal: &mut dyn Terminal,
     renderer: &mut TuiRenderer,
-) -> bool {
+) -> std::io::Result<bool> {
     if !mehh_coding_agent::provider_allows_missing_api_key(&session.model)
         && session.api_key.is_none()
         && state.connected_provider_count == 0
@@ -608,8 +610,8 @@ async fn dispatch_foreground_prompt(
             "No provider connected yet. Connect a provider first:".to_string(),
         ));
         open_connect_provider_selector(session, state);
-        render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer);
-        return false;
+        render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer)?;
+        return Ok(false);
     }
     if state.mcp_connecting
         || state.pending_mcp_reconnect.is_some()
@@ -621,8 +623,8 @@ async fn dispatch_foreground_prompt(
         } else {
             "Reconnecting MCP servers..."
         });
-        render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer);
-        return false;
+        render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer)?;
+        return Ok(false);
     }
     let mcp_refresh_targets = mcp_manager
         .filter(|mgr| mgr.take_tools_dirty())
@@ -638,7 +640,7 @@ async fn dispatch_foreground_prompt(
         turn_running,
     )
     .await;
-    true
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -699,6 +701,18 @@ pub(crate) async fn launch_foreground_turn_with_expand(
     *turn_running = true;
 }
 
+/// Restores stashed `/retry` draft images ahead of any newly pasted images under the 32 MiB cap.
+pub(crate) fn restore_deferred_retry_draft_images(state: &mut InteractiveState) {
+    if let Some(draft) = state.deferred_retry_draft_images.take() {
+        let dropped = state.restore_pending_images(draft);
+        if dropped > 0 {
+            state.push_item(TranscriptItem::System(format!(
+                "Warning: {dropped} restored clipboard image(s) exceeded the 32 MiB limit."
+            )));
+        }
+    }
+}
+
 /// Launches a deferred `pending_startup_prompt` only after initial startup MCP and any follow-up
 /// MCP reconnect finish cleanly and no foreground turn is already active.
 pub(crate) async fn maybe_launch_pending_startup_prompt(
@@ -728,9 +742,7 @@ pub(crate) async fn maybe_launch_pending_startup_prompt(
         turn_running,
     )
     .await;
-    if let Some(draft) = state.deferred_retry_draft_images.take() {
-        state.pending_images = draft;
-    }
+    restore_deferred_retry_draft_images(state);
     true
 }
 
@@ -1233,6 +1245,7 @@ async fn run_interactive_mode_inner(
     }
 
     // Render initial screen BEFORE connecting MCP servers so frame 0 appears immediately.
+    let mut render_error: Option<std::io::Error> = None;
     render_and_mark_approval(
         &mut state,
         &mut editor,
@@ -1240,7 +1253,7 @@ async fn run_interactive_mode_inner(
         session,
         &mut terminal,
         &mut renderer,
-    );
+    )?;
 
     if connect_mcp_on_startup && mcp_manager.as_deref().is_none() {
         state.mcp_connecting = true;
@@ -1329,14 +1342,17 @@ async fn run_interactive_mode_inner(
                             }
                         }
                         renderer.reset();
-                        render_and_mark_approval(
+                        if let Err(err) = render_and_mark_approval(
                             &mut state,
                             &mut editor,
                             &mut last_editor_theme_gen,
                             session,
                             &mut terminal,
                             &mut renderer,
-                        );
+                        ) {
+                            render_error = Some(err);
+                            break 'outer;
+                        }
                     }
                     Event::Mouse(mouse) => {
                         let (drained_any, reconnected) = drain_signals_before_input(
@@ -1353,14 +1369,17 @@ async fn run_interactive_mode_inner(
                         let (restored_draft, warmed_ac) =
                             prepare_editor_input(&mut state, &mut editor, session, &agent_tx);
                         if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
-                            render_and_mark_approval(
+                            if let Err(err) = render_and_mark_approval(
                                 &mut state,
                                 &mut editor,
                                 &mut last_editor_theme_gen,
                                 session,
                                 &mut terminal,
                                 &mut renderer,
-                            );
+                            ) {
+                                render_error = Some(err);
+                                break 'outer;
+                            }
                             continue 'outer;
                         }
                         let had_modal = state.selector.is_some();
@@ -1433,14 +1452,17 @@ async fn run_interactive_mode_inner(
                             }
                         }
                         if dirty {
-                            render_and_mark_approval(
+                            if let Err(err) = render_and_mark_approval(
                                 &mut state,
                                 &mut editor,
                                 &mut last_editor_theme_gen,
                                 session,
                                 &mut terminal,
                                 &mut renderer,
-                            );
+                            ) {
+                                render_error = Some(err);
+                                break 'outer;
+                            }
                         }
                     }
                     Event::Paste(pasted) => {
@@ -1464,25 +1486,31 @@ async fn run_interactive_mode_inner(
                             drained_any || reconnected,
                         ) {
                             PasteDispatch::RenderApprovalGuard => {
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
                             PasteDispatch::Redraw => {
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                             }
                             PasteDispatch::Noop => {}
                         }
@@ -1506,26 +1534,32 @@ async fn run_interactive_mode_inner(
                         // Zero-frame approval guard: if a new approval request arrived during signal
                         // drain (including back-to-back approvals), render it first and drop this keypress.
                         if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
-                            render_and_mark_approval(
+                            if let Err(err) = render_and_mark_approval(
                                 &mut state,
                                 &mut editor,
                                 &mut last_editor_theme_gen,
                                 session,
                                 &mut terminal,
                                 &mut renderer,
-                            );
+                            ) {
+                                render_error = Some(err);
+                                break 'outer;
+                            }
                             continue 'outer;
                         }
                         let Some(key_str) = normalize_crossterm_key(key_event) else {
                             if drained_any || restored_draft || reconnected || warmed_ac {
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                             }
                             continue 'outer;
                         };
@@ -1542,14 +1576,17 @@ async fn run_interactive_mode_inner(
                                         &mut state,
                                     )
                                     .await;
-                                    render_and_mark_approval(
+                                    if let Err(err) = render_and_mark_approval(
                                         &mut state,
                                         &mut editor,
                                         &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
-                                    );
+                                    ) {
+                                        render_error = Some(err);
+                                        break 'outer;
+                                    }
                                     continue 'outer;
                                 }
 
@@ -1585,14 +1622,17 @@ async fn run_interactive_mode_inner(
                                             }
                                         }
                                     }
-                                    render_and_mark_approval(
+                                    if let Err(err) = render_and_mark_approval(
                                         &mut state,
                                         &mut editor,
                                         &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
-                                    );
+                                    ) {
+                                        render_error = Some(err);
+                                        break 'outer;
+                                    }
                                     continue 'outer;
                                 }
 
@@ -1617,14 +1657,17 @@ async fn run_interactive_mode_inner(
                                     &mut background_tasks,
                                 )
                                 .await;
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
 
@@ -1637,10 +1680,13 @@ async fn run_interactive_mode_inner(
                                 } else {
                                     state.inspector.handle_key(&key_str, &state.items);
                                 }
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state, &mut editor, &mut last_editor_theme_gen,
                                     session, &mut terminal, &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
                             if matches!(key_str.as_str(), "ctrl+v" | "alt+v") {
@@ -1660,53 +1706,65 @@ async fn run_interactive_mode_inner(
                                         )));
                                     }
                                 }
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
 
                             if editor.is_empty() && !state.pending_images.is_empty() {
                                 if key_str == "backspace" {
                                     let _ = state.pending_images.pop();
-                                    render_and_mark_approval(
+                                    if let Err(err) = render_and_mark_approval(
                                         &mut state,
                                         &mut editor,
                                         &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
-                                    );
+                                    ) {
+                                        render_error = Some(err);
+                                        break 'outer;
+                                    }
                                     continue 'outer;
                                 }
                                 if key_str == "ctrl+u" {
                                     state.pending_images.clear();
-                                    render_and_mark_approval(
+                                    if let Err(err) = render_and_mark_approval(
                                         &mut state,
                                         &mut editor,
                                         &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
-                                    );
+                                    ) {
+                                        render_error = Some(err);
+                                        break 'outer;
+                                    }
                                     continue 'outer;
                                 }
                             }
 
                             if dispatch_ui_toggle_hotkey(&key_str, &keybindings, &mut state, session) {
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
                             if keybindings.matches(&key_str, TuiAction::CycleModel) {
@@ -1716,14 +1774,17 @@ async fn run_interactive_mode_inner(
                                     turn_running || background_busy,
                                 )
                                 .await;
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
 
@@ -1771,14 +1832,17 @@ async fn run_interactive_mode_inner(
                                             "No running turn to cancel.".to_string()
                                         },
                                     ));
-                                    render_and_mark_approval(
+                                    if let Err(err) = render_and_mark_approval(
                                         &mut state,
                                         &mut editor,
                                         &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
-                                    );
+                                    ) {
+                                        render_error = Some(err);
+                                        break 'outer;
+                                    }
                                     continue 'outer;
                                 }
 
@@ -1819,14 +1883,17 @@ async fn run_interactive_mode_inner(
                                             .await;
                                         }
                                     }
-                                    render_and_mark_approval(
+                                    if let Err(err) = render_and_mark_approval(
                                         &mut state,
                                         &mut editor,
                                         &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
-                                    );
+                                    ) {
+                                        render_error = Some(err);
+                                        break 'outer;
+                                    }
                                     continue 'outer;
                                 }
                             } else if (keybindings.matches(&key_str, TuiAction::Interrupt)
@@ -1872,9 +1939,7 @@ async fn run_interactive_mode_inner(
                                 state.startup_mcp_sandbox_snapshot = None;
                                 state.startup_mcp_reload_requested = false;
                                 state.pending_startup_prompt = None;
-                                if let Some(draft) = state.deferred_retry_draft_images.take() {
-                                    state.pending_images = draft;
-                                }
+                                restore_deferred_retry_draft_images(&mut state);
                                 background_busy = false;
                                 state.is_busy = false;
                                 state.status = None;
@@ -1882,14 +1947,17 @@ async fn run_interactive_mode_inner(
                                 state.push_item(TranscriptItem::System(
                                     "Cancelled background operation.".to_string(),
                                 ));
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             } else if keybindings.matches(&key_str, TuiAction::ClearOrExit)
                                 && editor.is_empty()
@@ -1904,14 +1972,17 @@ async fn run_interactive_mode_inner(
                             {
                                 let max_scroll = state.last_max_scroll.load(Ordering::Relaxed);
                                 scroll_up_anchored(&mut state, 5, max_scroll);
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
                             if should_handle_transcript_scroll(&editor, &key_str)
@@ -1919,26 +1990,32 @@ async fn run_interactive_mode_inner(
                             {
                                 let max_scroll = state.last_max_scroll.load(Ordering::Relaxed);
                                 scroll_down_anchored(&mut state, 5, max_scroll);
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
                             if keybindings.matches(&key_str, TuiAction::ScrollBottom) {
                                 reset_scroll_to_bottom(&mut state);
-                                render_and_mark_approval(
+                                if let Err(err) = render_and_mark_approval(
                                     &mut state,
                                     &mut editor,
                                     &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
-                                );
+                                ) {
+                                    render_error = Some(err);
+                                    break 'outer;
+                                }
                                 continue 'outer;
                             }
 
@@ -1959,14 +2036,17 @@ async fn run_interactive_mode_inner(
                                     let trimmed = submitted.trim();
                                     if trimmed.is_empty() && state.pending_images.is_empty() {
                                         sync_jobs_pasted(&mut state, &editor);
-                                        render_and_mark_approval(
+                                        if let Err(err) = render_and_mark_approval(
                                             &mut state,
                                             &mut editor,
                                             &mut last_editor_theme_gen,
                                             session,
                                             &mut terminal,
                                             &mut renderer,
-                                        );
+                                        ) {
+                                            render_error = Some(err);
+                                            break 'outer;
+                                        }
                                         continue 'outer;
                                     }
 
@@ -1981,26 +2061,32 @@ async fn run_interactive_mode_inner(
                                     .await
                                     {
                                         BusySubmitOutcome::Queued | BusySubmitOutcome::Local => {
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                             continue 'outer;
                                         }
                                         BusySubmitOutcome::Rejected => {
                                             editor.set_text(&submitted);
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                             continue 'outer;
                                         }
                                         BusySubmitOutcome::NotBusy => {}
@@ -2047,14 +2133,17 @@ async fn run_interactive_mode_inner(
                                                 &mut background_tasks,
                                             )
                                             .await;
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                         SlashCommandOutcome::StartOAuthLogin(provider) => {
                                             let auth_file = state.auth_file.clone();
@@ -2064,14 +2153,17 @@ async fn run_interactive_mode_inner(
                                                 &mut state,
                                                 &agent_tx,
                                             ));
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                         SlashCommandOutcome::StartMcpReconnect(target) => {
                                             if state.mcp_reconnect_fail_closed
@@ -2096,14 +2188,17 @@ async fn run_interactive_mode_inner(
                                             ) {
                                                 background_tasks.push(handle);
                                             }
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                         SlashCommandOutcome::StartMcpResources => {
                                             if let Some(handle) = spawn_mcp_resources(
@@ -2113,14 +2208,17 @@ async fn run_interactive_mode_inner(
                                             ) {
                                                 background_tasks.push(handle);
                                             }
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                         SlashCommandOutcome::Compact(custom_instructions) => {
                                             let keep = mehh_coding_agent::compaction::CompactionSettings::for_context_window(
@@ -2159,14 +2257,17 @@ async fn run_interactive_mode_inner(
                                                     "History below compaction threshold; no compaction performed.".to_string(),
                                                 ));
                                             }
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                         SlashCommandOutcome::StartTreeNavigate { entry_id } => {
                                             match session.prepare_tree_navigation_summary(&entry_id) {
@@ -2208,14 +2309,17 @@ async fn run_interactive_mode_inner(
                                                     background_busy = true;
                                                 }
                                             }
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                         SlashCommandOutcome::RetryLastPrompt => {
                                             match prepare_retry_submission(&state) {
@@ -2225,7 +2329,7 @@ async fn run_interactive_mode_inner(
                                                         &mut state.pending_images,
                                                         replay_images,
                                                     );
-                                                    let launched = dispatch_foreground_prompt(
+                                                    let launched = match dispatch_foreground_prompt(
                                                         retry_trimmed,
                                                         retry_submitted,
                                                         retry_expand,
@@ -2239,7 +2343,14 @@ async fn run_interactive_mode_inner(
                                                         &mut terminal,
                                                         &mut renderer,
                                                     )
-                                                    .await;
+                                                    .await
+                                                    {
+                                                        Ok(v) => v,
+                                                        Err(err) => {
+                                                            render_error = Some(err);
+                                                            break 'outer;
+                                                        }
+                                                    };
                                                     if launched
                                                         || state.pending_startup_prompt.is_none()
                                                     {
@@ -2256,14 +2367,17 @@ async fn run_interactive_mode_inner(
                                                     ));
                                                 }
                                             }
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                         SlashCommandOutcome::NotACommand => {
                                             let history_entry = trimmed.to_string();
@@ -2290,21 +2404,24 @@ async fn run_interactive_mode_inner(
                                                                 "Unknown command '{cmd}'.{hint} (Prefix with // to send literally)"
                                                             ),
                                                         ));
-                                                        render_and_mark_approval(
+                                                        if let Err(err) = render_and_mark_approval(
                                                             &mut state,
                                                             &mut editor,
                                                             &mut last_editor_theme_gen,
                                                             session,
                                                             &mut terminal,
                                                             &mut renderer,
-                                                        );
+                                                        ) {
+                                                            render_error = Some(err);
+                                                            break 'outer;
+                                                        }
                                                         continue 'outer;
                                                     }
                                                 };
                                             if !session.no_session() {
                                                 append_prompt_history_background(history_entry);
                                             }
-                                            if !dispatch_foreground_prompt(
+                                            let launched = match dispatch_foreground_prompt(
                                                 effective_trimmed,
                                                 effective_submitted,
                                                 expand_input,
@@ -2320,16 +2437,26 @@ async fn run_interactive_mode_inner(
                                             )
                                             .await
                                             {
+                                                Ok(v) => v,
+                                                Err(err) => {
+                                                    render_error = Some(err);
+                                                    break 'outer;
+                                                }
+                                            };
+                                            if !launched {
                                                 continue 'outer;
                                             }
-                                            render_and_mark_approval(
+                                            if let Err(err) = render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
                                                 &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            );
+                                            ) {
+                                                render_error = Some(err);
+                                                break 'outer;
+                                            }
                                         }
                                     }
                                 }
@@ -2341,14 +2468,17 @@ async fn run_interactive_mode_inner(
                                         &mut state,
                                         Some(&agent_tx),
                                     );
-                                    render_and_mark_approval(
+                                    if let Err(err) = render_and_mark_approval(
                                         &mut state,
                                         &mut editor,
                                         &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
-                                    );
+                                    ) {
+                                        render_error = Some(err);
+                                        break 'outer;
+                                    }
                                 }
                                 EditorKeyAction::Unhandled | EditorKeyAction::Handled => {
                                     sync_autocomplete_on_editor_none_with_tx(
@@ -2373,14 +2503,17 @@ async fn run_interactive_mode_inner(
                                         || after_cursor != before_cursor
                                         || state.has_tool_approval() != had_approval
                                     {
-                                        render_and_mark_approval(
+                                        if let Err(err) = render_and_mark_approval(
                                             &mut state,
                                             &mut editor,
                                             &mut last_editor_theme_gen,
                                             session,
                                             &mut terminal,
                                             &mut renderer,
-                                        );
+                                        ) {
+                                            render_error = Some(err);
+                                            break 'outer;
+                                        }
                                     }
                                 }
                             }
@@ -2432,6 +2565,19 @@ async fn run_interactive_mode_inner(
                         should_render = true;
                     } else if matches!(sig, AgentSignal::FileCompletionWarmed) {
                         if state.selector.is_none() && !state.has_tool_approval() {
+                            update_autocomplete_for_state(
+                                &mut editor,
+                                session,
+                                &mut state,
+                                Some(&agent_tx),
+                            );
+                            should_render = true;
+                        }
+                    } else if let AgentSignal::AutocompleteCacheWarmed(res) = sig {
+                        if apply_autocomplete_warm_result(*res, session, &mut state)
+                            && state.selector.is_none()
+                            && !state.has_tool_approval()
+                        {
                             update_autocomplete_for_state(
                                 &mut editor,
                                 session,
@@ -2497,14 +2643,17 @@ async fn run_interactive_mode_inner(
                 )
                 .await;
                 if should_render {
-                    render_and_mark_approval(
+                    if let Err(err) = render_and_mark_approval(
                         &mut state,
                         &mut editor,
                         &mut last_editor_theme_gen,
                         session,
                         &mut terminal,
                         &mut renderer,
-                    );
+                    ) {
+                        render_error = Some(err);
+                        break 'outer;
+                    }
                 }
                 // Streaming updates are painted by the 80 ms tick, so a burst of
                 // token deltas does not rebuild the frame for every delta.
@@ -2516,14 +2665,17 @@ async fn run_interactive_mode_inner(
                 } else {
                     state.loader.tick();
                 }
-                render_and_mark_approval(
+                if let Err(err) = render_and_mark_approval(
                     &mut state,
                     &mut editor,
                     &mut last_editor_theme_gen,
                     session,
                     &mut terminal,
                     &mut renderer,
-                );
+                ) {
+                    render_error = Some(err);
+                    break 'outer;
+                }
             }
         }
     }
@@ -2563,6 +2715,9 @@ async fn run_interactive_mode_inner(
     }
     state.approval_first_rendered_at = None;
     drop(reader_guard);
+    if let Some(err) = render_error {
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -2637,7 +2792,8 @@ mod tests {
             &mut term,
             &mut renderer,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             !launched && !turn_running,
@@ -2689,7 +2845,8 @@ mod tests {
             &mut term,
             &mut renderer,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             !launched && !turn_running,
@@ -2705,6 +2862,49 @@ mod tests {
             "deferral must preserve expand_input=false so replay stays literal"
         );
         state.cancel_active_mcp_reconnect();
+    }
+
+    #[test]
+    fn restore_deferred_retry_draft_images_prepends_ahead_of_new_paste_and_caps() {
+        let mut state = InteractiveState::new(Vec::new(), &mehh_coding_agent::Settings::default());
+        let draft_png = b"\x89PNG\r\n\x1a\ndraft".to_vec();
+        let pasted_png = b"\x89PNG\r\n\x1a\npasted".to_vec();
+        state.deferred_retry_draft_images = Some(vec![mehh_ai::ImageContent {
+            data: mehh_coding_agent::clipboard::base64_encode(&draft_png),
+            mime_type: "image/png".to_string(),
+        }]);
+        state.push_pasted_png(pasted_png.clone()).unwrap();
+
+        restore_deferred_retry_draft_images(&mut state);
+        assert!(state.deferred_retry_draft_images.is_none());
+        assert_eq!(
+            state.pending_images.len(),
+            2,
+            "pasting a new image while /retry is deferred must not be overwritten"
+        );
+        assert_eq!(
+            mehh_coding_agent::clipboard::base64_decode(&state.pending_images[0].data).unwrap(),
+            draft_png
+        );
+        assert_eq!(
+            mehh_coding_agent::clipboard::base64_decode(&state.pending_images[1].data).unwrap(),
+            pasted_png
+        );
+
+        // Restoring past the 32 MiB cap drops overflow and records a warning.
+        state.pending_images.clear();
+        let huge_len = ((32 * 1024 * 1024usize) / 3) * 4 + 16;
+        state.deferred_retry_draft_images = Some(vec![mehh_ai::ImageContent {
+            data: "A".repeat(huge_len),
+            mime_type: "image/png".to_string(),
+        }]);
+        state.push_pasted_png(pasted_png).unwrap();
+        restore_deferred_retry_draft_images(&mut state);
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(state.items.iter().any(|it| matches!(
+            it,
+            TranscriptItem::System(s) if s.contains("32 MiB limit")
+        )));
     }
 
     #[tokio::test]

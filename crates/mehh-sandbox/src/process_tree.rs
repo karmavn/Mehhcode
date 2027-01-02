@@ -335,12 +335,18 @@ impl ProcessTreeGuard {
     }
 
     /// Immediately triggers process-tree termination (detaching fallback `taskkill.exe` off the current thread).
+    ///
+    /// On Windows without an attached Job Object (`job: None`), skips dead or self PIDs;
+    /// callers must still call [`Self::disarm`] after orderly exit/reap because a bare PID
+    /// cannot detect OS PID reuse.
     pub fn kill_now(&mut self) {
         if let Some(pid) = self.try_kill_kernel() {
             #[cfg(windows)]
             {
-                // Dispatch to bounded background worker so Drop never blocks or spawns unbounded threads.
-                enqueue_taskkill(pid);
+                if pid != std::process::id() && is_pid_alive(pid) {
+                    // Dispatch to bounded background worker so Drop never blocks or spawns unbounded threads.
+                    enqueue_taskkill(pid);
+                }
             }
             #[cfg(not(windows))]
             let _ = pid;

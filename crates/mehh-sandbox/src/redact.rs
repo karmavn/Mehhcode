@@ -176,32 +176,58 @@ fn strip_varying_log_prefix<'a>(line: &'a str, expected_prefix: &str) -> Option<
     if expected_prefix.is_empty() {
         return None;
     }
-    for (idx, _) in line.match_indices(": ") {
-        let cand = line[idx + 2..].trim_start();
-        if !cand.is_empty() {
-            return Some(cand);
+    for meta in ["Proc-Type:", "DEK-Info:"] {
+        if let Some(idx) = line.find(meta) {
+            return Some(&line[idx..]);
         }
     }
-    for (idx, _) in line.match_indices("| ") {
-        let cand = line[idx + 2..].trim_start();
-        if !cand.is_empty() {
-            return Some(cand);
+    for sep in [": ", "| "] {
+        for (idx, _) in line.rmatch_indices(sep) {
+            let cand = line[idx + sep.len()..].trim();
+            if is_pem_base64_line(cand) || is_pem_meta_line(cand) {
+                return Some(cand);
+            }
         }
     }
     let trimmed = line.trim_start();
     if let Some((_, tail)) = trimmed.rsplit_once(' ') {
-        if !tail.is_empty() {
-            return Some(tail);
+        let cand = tail.trim();
+        if is_pem_base64_line(cand) || is_pem_meta_line(cand) {
+            return Some(cand);
         }
     }
     None
 }
 
-fn try_match_json_escaped_pem(slice: &str, pos: usize, end_marker: &str) -> Option<usize> {
+fn next_non_blank_line_has_end_marker(input: &str, mut cursor: usize, end_marker: &str) -> bool {
+    while cursor < input.len() {
+        let nl = input[cursor..].find('\n').map_or(input.len(), |r| cursor + r);
+        let line = input[cursor..nl].trim_end_matches('\r');
+        if !line.trim().is_empty() {
+            return line.contains(end_marker);
+        }
+        if nl >= input.len() {
+            break;
+        }
+        cursor = nl + 1;
+    }
+    false
+}
+
+fn try_match_json_escaped_pem(
+    slice: &str,
+    pos: usize,
+    end_marker: &str,
+    last_escaped_nl_rel: Option<usize>,
+) -> Option<usize> {
+    let last_esc = last_escaped_nl_rel?;
     let header_end = slice.find("-----").and_then(|i| {
         let after = &slice[i + 5..];
         after.find("-----").map(|j| i + 5 + j + 5)
     })?;
+    if last_esc < header_end {
+        return None;
+    }
     let line_end = slice.find(['\n', '\r']).unwrap_or(slice.len());
     let same_line = &slice[..line_end];
     if !same_line[header_end..].contains("\\n") && !same_line[header_end..].contains("\\r") {
@@ -227,7 +253,12 @@ fn try_match_json_escaped_pem(slice: &str, pos: usize, end_marker: &str) -> Opti
     Some(pos + i)
 }
 
-fn try_match_pem_block(input: &str, pos: usize, line_prefix: &str) -> Option<usize> {
+fn try_match_pem_block(
+    input: &str,
+    pos: usize,
+    line_prefix: &str,
+    last_escaped_nl_rel: Option<usize>,
+) -> Option<usize> {
     let slice = &input[pos..];
     let after_begin = slice.strip_prefix("-----BEGIN ")?;
     let header_line_end = slice.find('\n').unwrap_or(slice.len());
@@ -243,7 +274,9 @@ fn try_match_pem_block(input: &str, pos: usize, line_prefix: &str) -> Option<usi
         let end_offset = pos + header_after_len + inline_rel + end_marker.len();
         return input.is_char_boundary(end_offset).then_some(end_offset);
     }
-    if let Some(escaped_end) = try_match_json_escaped_pem(slice, pos, &end_marker) {
+    if let Some(escaped_end) =
+        try_match_json_escaped_pem(slice, pos, &end_marker, last_escaped_nl_rel)
+    {
         return input.is_char_boundary(escaped_end).then_some(escaped_end);
     }
     if !rest_on_line.trim().is_empty() {
@@ -304,10 +337,19 @@ fn try_match_pem_block(input: &str, pos: usize, line_prefix: &str) -> Option<usi
             // Encrypted PEM headers allow one blank separator line before base64 body,
             // committed only if base64 lines actually follow.
             saw_header_blank = true;
+        } else if in_body
+            && trimmed.is_empty()
+            && next_nl < input.len()
+            && next_non_blank_line_has_end_marker(input, next_nl + 1, &end_marker)
+        {
+            // Keep scanning so a short-line lookahead past blank lines also swallows END.
         } else if is_pem_base64_line(trimmed)
             && (allow_short_b64
                 || ((trimmed.len() >= 16 || trimmed.ends_with('='))
-                    && has_mixed_secret_entropy(trimmed)))
+                    && has_mixed_secret_entropy(trimmed))
+                || (in_body
+                    && next_nl < input.len()
+                    && next_non_blank_line_has_end_marker(input, next_nl + 1, &end_marker)))
         {
             in_body = true;
             scan_end = next_nl;
@@ -908,9 +950,15 @@ pub fn redact_secrets(input: &str) -> (String, RedactionSummary) {
 
         let mut pem_search = 0usize;
         let mut matched_pem = false;
+        let mut last_escaped_nl: Option<Option<usize>> = None;
         while let Some(rel) = line[pem_search..].find("-----BEGIN ") {
             let pem_rel = pem_search + rel;
-            if let Some(end) = try_match_pem_block(input, pos + pem_rel, &line[..pem_rel]) {
+            let esc_nl = *last_escaped_nl
+                .get_or_insert_with(|| line.rfind("\\n").into_iter().chain(line.rfind("\\r")).max());
+            let esc_nl_rel = esc_nl.and_then(|idx| idx.checked_sub(pem_rel));
+            if let Some(end) =
+                try_match_pem_block(input, pos + pem_rel, &line[..pem_rel], esc_nl_rel)
+            {
                 if pem_rel > 0 {
                     writer.scan_line_inline(pos, &line[..pem_rel]);
                 }
@@ -1017,5 +1065,75 @@ mod tests {
         );
         assert_eq!(summary.count, 8);
         assert_eq!(summary.categories, vec!["api_key", "bearer_token", "env_secret", "private_key"]);
+    }
+
+    #[test]
+    fn redact_pem_handles_varying_log_prefixes_and_short_final_line() {
+        // 1. Colon-separated timestamp/tag prefix with nested `: ` and short final base64 line.
+        let colon_log = concat!(
+            "2027-01-01T12:00:00Z INFO svc: key: -----BEGIN RSA PRIVATE KEY-----\n",
+            "2027-01-01T12:00:01Z INFO svc: key: MIIEowIBAAKCAQEAn9XyZ123\n",
+            "2027-01-01T12:00:02Z INFO svc: key: abcd\n",
+            "2027-01-01T12:00:03Z INFO svc: key: -----END RSA PRIVATE KEY-----\n",
+            "2027-01-01T12:00:04Z INFO svc: done\n",
+        );
+        let (out, summary) = redact_secrets(colon_log);
+        assert!(!out.contains("MIIEowIBAAKCAQEAn9XyZ123"), "{out}");
+        assert!(!out.contains("abcd"), "{out}");
+        assert!(!out.contains("END RSA PRIVATE KEY"), "{out}");
+        assert!(out.contains("[REDACTED:private_key]"), "{out}");
+        assert!(out.contains("done"), "{out}");
+        assert_eq!(summary.count, 1);
+
+        // 2. Pipe-delimited prefix with multiple `| ` fields and short final line before blank + END.
+        let pipe_log = concat!(
+            "2027-01-01 | req-1 | key | -----BEGIN PRIVATE KEY-----\n",
+            "2027-01-01 | req-2 | key | MIIEvQIBADANBgkqhkiG9w0B\n",
+            "2027-01-01 | req-3 | key | xyzw\n",
+            "\n",
+            "2027-01-01 | req-4 | key | -----END PRIVATE KEY-----\n",
+            "2027-01-01 | req-5 | ok\n",
+        );
+        let (out, summary) = redact_secrets(pipe_log);
+        assert!(!out.contains("MIIEvQIBADANBgkqhkiG9w0B"), "{out}");
+        assert!(!out.contains("xyzw"), "{out}");
+        assert!(!out.contains("END PRIVATE KEY"), "{out}");
+        assert!(out.contains("[REDACTED:private_key]"), "{out}");
+        assert!(out.contains("req-5 | ok"), "{out}");
+        assert_eq!(summary.count, 1);
+
+        // 3. Encrypted PEM with varying space/colon log prefixes on Proc-Type / DEK-Info lines.
+        let encrypted_log = concat!(
+            "2027-01-01 12:00:00 -----BEGIN RSA PRIVATE KEY-----\n",
+            "2027-01-01 12:00:01 Proc-Type: 4,ENCRYPTED\n",
+            "2027-01-01 12:00:02 INFO: DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n",
+            "2027-01-01 12:00:03 MIIEowIBAAKCAQEAn9XyZ123\n",
+            "2027-01-01 12:00:04 abcd\n",
+            "2027-01-01 12:00:05 -----END RSA PRIVATE KEY-----\n",
+            "2027-01-01 12:00:06 after\n",
+        );
+        let (out, summary) = redact_secrets(encrypted_log);
+        assert!(!out.contains("Proc-Type"), "{out}");
+        assert!(!out.contains("DEK-Info"), "{out}");
+        assert!(!out.contains("MIIEowIBAAKCAQEAn9XyZ123"), "{out}");
+        assert!(!out.contains("abcd"), "{out}");
+        assert!(!out.contains("END RSA PRIVATE KEY"), "{out}");
+        assert!(out.contains("[REDACTED:private_key]"), "{out}");
+        assert!(out.contains("after"), "{out}");
+        assert_eq!(summary.count, 1);
+    }
+
+    #[test]
+    fn redact_json_escaped_pem_skips_when_escaped_nl_only_precedes_header() {
+        let no_after_esc = "prefix\\n-----BEGIN PRIVATE KEY----- trailing text";
+        let (out, summary) = redact_secrets(no_after_esc);
+        assert_eq!(out, no_after_esc);
+        assert_eq!(summary.count, 0);
+
+        let with_after_esc =
+            r#"{"k":"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----","ok":1}"#;
+        let (out, summary) = redact_secrets(with_after_esc);
+        assert_eq!(out, r#"{"k":"[REDACTED:private_key]","ok":1}"#);
+        assert_eq!(summary.count, 1);
     }
 }

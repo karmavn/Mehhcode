@@ -456,6 +456,11 @@ pub async fn exchange_code_for_tokens_with_state(
         policy,
     )?;
     let deadline = tokio::time::Instant::now() + OAUTH_HTTP_TIMEOUT;
+    let trimmed_state = crate::http_safety::non_empty_trimmed(state);
+    let mut oauth_secrets: Vec<&str> = vec![verifier, code];
+    if let Some(ref st) = trimmed_state {
+        oauth_secrets.push(st.as_str());
+    }
     let req = if is_json {
         let mut payload = serde_json::json!({
             "grant_type": "authorization_code",
@@ -464,7 +469,7 @@ pub async fn exchange_code_for_tokens_with_state(
             "code_verifier": verifier,
             "redirect_uri": redirect_uri,
         });
-        if let Some(st) = crate::http_safety::non_empty_trimmed(state) {
+        if let Some(ref st) = trimmed_state {
             if let Some(map) = payload.as_object_mut() {
                 map.insert("state".to_string(), serde_json::json!(st));
             }
@@ -479,9 +484,9 @@ pub async fn exchange_code_for_tokens_with_state(
         params.insert("redirect_uri", redirect_uri);
         client.post(url).form(&params)
     };
-    let res = send_oauth_request(req, &[verifier, code], deadline).await?;
+    let res = send_oauth_request(req, &oauth_secrets, deadline).await?;
 
-    let json: serde_json::Value = read_bounded_oauth_json(res, &[verifier, code], deadline).await?;
+    let json: serde_json::Value = read_bounded_oauth_json(res, &oauth_secrets, deadline).await?;
     let access = require_non_empty_json_str(&json, "access_token", "token response")?;
     let refresh = require_non_empty_json_str(&json, "refresh_token", "token response")?;
     let expires_in = parse_expires_in_secs(&json["expires_in"]);
@@ -694,6 +699,7 @@ pub async fn wait_for_loopback_callback(
 
                         let mut code_opt = None;
                         let mut state_opt = None;
+                        let mut duplicate_state = false;
                         let mut error_opt = None;
                         let mut error_desc = None;
                         for pair in query.split('&') {
@@ -701,7 +707,13 @@ pub async fn wait_for_loopback_callback(
                                 let decoded = percent_decode(v);
                                 match k {
                                     "code" => code_opt = Some(decoded),
-                                    "state" => state_opt = Some(decoded),
+                                    "state" => {
+                                        if state_opt.is_some() {
+                                            duplicate_state = true;
+                                        } else {
+                                            state_opt = Some(decoded);
+                                        }
+                                    }
                                     "error" => {
                                         if !decoded.trim().is_empty() {
                                             error_opt = Some(decoded);
@@ -718,7 +730,7 @@ pub async fn wait_for_loopback_callback(
                             return None;
                         }
 
-                        if state_opt.as_deref() != Some(expected_state.as_str()) {
+                        if duplicate_state || state_opt.as_deref() != Some(expected_state.as_str()) {
                             send_loopback_response(&mut socket, "400 Bad Request", None).await;
                             return None;
                         }
@@ -1512,6 +1524,39 @@ mod tests {
             err.to_string().contains("access_denied"),
             "empty trailing error= must not erase earlier error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_rejects_duplicate_state_params() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiter = tokio::spawn(async move {
+            wait_for_loopback_callback(listener, "expected-state", Duration::from_secs(5)).await
+        });
+
+        for query in [
+            "code=bad1&state=wrong&state=expected-state",
+            "code=bad2&state=expected-state&state=wrong",
+            "code=bad3&state=expected-state&state=expected-state",
+        ] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET /callback?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = client.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "query={query} resp={resp}");
+        }
+
+        let mut valid_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        valid_client
+            .write_all(
+                b"GET /callback?code=good-code&state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let code = waiter.await.unwrap().expect("valid single state should succeed");
+        assert_eq!(code, "good-code");
     }
 
     #[tokio::test]

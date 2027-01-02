@@ -150,17 +150,8 @@ fn searcher(engines: Vec<EngineHandle>) -> Searcher {
         registry.push(handle);
     }
     let network = Network::from_settings(&settings).unwrap();
-    let (local_index, wiki_index) = IndexSnapshot::default().handles();
     Searcher {
-        embed_client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap(),
         page_reader: crate::fetch::PageReader::new(&settings.outgoing, &[]).unwrap(),
-        local_index,
-        wiki_index,
-        index_reload: std::sync::Mutex::new(()),
         research_slots: research_slots(&settings),
         plugins: Arc::new(PluginManager::new()),
         settings: Arc::new(settings),
@@ -375,34 +366,27 @@ async fn explanations_are_opt_in_and_add_up_to_the_score() {
     }
 }
 
-#[tokio::test]
-async fn embedding_and_site_lifts_are_part_of_the_explanation() {
-    let (address, _calls, server) = marker_embeddings("result 1").await;
-    let mut searcher = searcher(vec![FakeEngine::build("a", &["general"], 3, false)]);
-    let settings = &mut Arc::make_mut(&mut searcher.settings).search;
-    settings.embedding_url = format!("http://{address}");
-    settings.embedding_weight = 100.0;
-    let mut request = SearchRequest::new(query("needle", &searcher.registry));
-    let order = |response: &SearchResponse| -> Vec<String> {
-        response.results.iter().map(|r| r.url.clone()).collect()
-    };
-    let plain = searcher.search(request.clone()).await;
-    request.explain = true;
-    let explained = searcher.search(request).await;
-    server.abort();
-    assert_eq!(order(&plain), order(&explained));
-    let top = &explained.results[0];
-    let mut breakdown = top.score_breakdown.unwrap();
-    assert_eq!(breakdown.embedding, 100.0);
-    assert_eq!(breakdown.total(), top.score);
-    assert_eq!(explained.results[1].score_breakdown.unwrap().embedding, 0.0);
-
-    let mut promoted = top.clone();
+#[test]
+fn promote_updates_score_and_breakdown_without_overflow() {
+    let mut promoted = crate::results::SearchResult::new("https://example.com/1", "One");
+    promoted.score = 1.0;
+    promoted.score_breakdown = Some(crate::results::ScoreBreakdown {
+        position: 1.0,
+        relevance: 0.0,
+        agreement: 0.0,
+        text_match: 0.0,
+        freshness: 0.0,
+        spam_penalty: 0.0,
+        page_factor: 1.0,
+        authority: 0.0,
+        language: 0.0,
+        embedding: 0.0,
+        site_promotion: 0.0,
+    });
     assert!(promote(&mut promoted, 7.5));
-    breakdown = promoted.score_breakdown.unwrap();
+    let mut breakdown = promoted.score_breakdown.unwrap();
     assert_eq!(promoted.score, 7.5);
     assert!((breakdown.total() - 7.5).abs() < 1e-9);
-    assert_eq!(breakdown.embedding, 100.0);
 
     breakdown.position = 1e18;
     breakdown.site_promotion = 0.0;
@@ -411,124 +395,6 @@ async fn embedding_and_site_lifts_are_part_of_the_explanation() {
     assert!(!promote(&mut promoted, -0.05));
     assert_eq!(promoted.score, breakdown.total());
     assert_eq!(promoted.score_breakdown, Some(breakdown));
-}
-
-#[tokio::test]
-async fn overflowing_embedding_vectors_keep_numeric_scores() {
-    let app = axum::Router::new().route(
-        "/v1/embeddings",
-        axum::routing::post(|| async {
-            axum::Json(serde_json::json!({
-                "data": [
-                    {"index": 0, "embedding": [1.0, 0.0]},
-                    {"index": 1, "embedding": [1e100, 0.0]},
-                    {"index": 2, "embedding": [1.0, 0.0]}
-                ]
-            }))
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut searcher = searcher(vec![FakeEngine::build("fixture", &["general"], 2, false)]);
-    Arc::make_mut(&mut searcher.settings).search.embedding_url = format!("http://{address}");
-    let mut request = SearchRequest::new(query("result", &searcher.registry));
-    request.explain = true;
-    let response = searcher.search(request).await;
-    server.abort();
-
-    assert_eq!(response.results.len(), 2);
-    assert_eq!(response.results[0].score_breakdown.unwrap().embedding, 2.5);
-    assert_eq!(response.results[1].score_breakdown.unwrap().embedding, 0.0);
-    for result in serde_json::to_value(response).unwrap()["results"]
-        .as_array()
-        .unwrap()
-    {
-        let score = result["score"].as_f64().unwrap();
-        let breakdown: crate::results::ScoreBreakdown =
-            serde_json::from_value(result["score_breakdown"].clone()).unwrap();
-        assert!((breakdown.total() - score).abs() < 1e-9);
-    }
-}
-
-
-
-
-/// An embeddings endpoint that gives the query and pages containing
-/// `marker` the same vector and every other page an orthogonal one.
-async fn marker_embeddings(
-    marker: &'static str,
-) -> (
-    std::net::SocketAddr,
-    Arc<std::sync::atomic::AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let observed = Arc::clone(&calls);
-    let app = axum::Router::new().route(
-        "/v1/embeddings",
-        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-            let observed = Arc::clone(&observed);
-            async move {
-                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let inputs = body
-                    .get("input")
-                    .and_then(|value| value.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let data: Vec<serde_json::Value> = inputs
-                    .iter()
-                    .enumerate()
-                    .map(|(index, input)| {
-                        let text = input.as_str().unwrap_or_default();
-                        let vector = if index == 0 || text.contains(marker) {
-                            vec![1.0, 0.0]
-                        } else {
-                            vec![0.0, 1.0]
-                        };
-                        serde_json::json!({ "index": index, "embedding": vector })
-                    })
-                    .collect();
-                axum::Json(serde_json::json!({ "data": data }))
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (address, calls, server)
-}
-
-
-
-
-
-#[test]
-fn semantic_weights_lift_the_number_without_reordering_the_source() {
-    let hit = |score: f32, semantic: Option<f32>| Hit {
-        url: String::new(),
-        title: String::new(),
-        snippet: String::new(),
-        score,
-        semantic,
-    };
-    // Without an embeddings endpoint the weights are the old uniform 1.0,
-    // so BM25 order and the merged numbers do not move.
-    let plain = [hit(7.0, None), hit(5.0, None)];
-    assert_eq!(semantic_weights(&plain), vec![1.0, 1.0]);
-
-    // A positive cosine lifts the merged number.
-    let lifted = semantic_weights(&[hit(7.0, Some(1.0)), hit(5.0, Some(-1.0))]);
-    assert_eq!(lifted[0], 1.5);
-    assert_eq!(lifted[1], 1.0);
-
-    // A later hit with a higher cosine still never outweighs an earlier
-    // one: the blended order survives the position fusion.
-    let inverted = semantic_weights(&[hit(7.0, Some(-1.0)), hit(5.0, Some(1.0))]);
-    assert!(inverted[0] >= inverted[1]);
-    assert!(inverted[0] / 1.0 > inverted[1] / 2.0);
 }
 
 
@@ -630,26 +496,6 @@ fn a_named_specialised_source_is_asked_without_its_name() {
     assert!(searcher.site_routes(&request, &selected).is_none());
     let request = SearchRequest::new(query("arxiv", &searcher.registry));
     assert!(searcher.site_routes(&request, &selected).is_none());
-}
-
-#[test]
-fn local_index_diversity_keeps_order_and_exempts_single_host_indexes() {
-    let hit = |host: &str, number| Hit {
-        url: format!("https://{host}/{number}"),
-        title: String::new(),
-        snippet: String::new(),
-        score: 1.0,
-        semantic: None,
-    };
-    let same = (0..5).map(|i| hit("docs.example", i)).collect();
-    assert_eq!(cap_per_host(same, 3).len(), 5);
-    let mut mixed: Vec<_> = (0..5).map(|i| hit("docs.example", i)).collect();
-    mixed.push(hit("reference.example", 0));
-    let kept = cap_per_host(mixed, 3);
-    assert_eq!(kept.len(), 4);
-    assert_eq!(kept[0].url, "https://docs.example/0");
-    assert_eq!(kept[2].url, "https://docs.example/2");
-    assert_eq!(kept[3].url, "https://reference.example/0");
 }
 
 #[tokio::test]
@@ -1501,17 +1347,6 @@ async fn no_engine_selected_is_an_error() {
 }
 
 #[tokio::test]
-async fn external_bangs_redirect() {
-    let searcher = searcher(vec![FakeEngine::build("web engine", &["general"], 1, true)]);
-    let request = SearchRequest::new(query("!!w cats", &searcher.registry));
-    let response = searcher.search(request).await;
-    assert_eq!(
-        response.redirect_url.as_deref(),
-        Some("https://en.wikipedia.org/wiki/Special:Search?search=cats")
-    );
-}
-
-#[tokio::test]
 async fn suspended_engines_are_skipped() {
     let searcher = searcher(vec![FakeEngine::build("broken", &["general"], 0, true)]);
     searcher.states.record_failure(
@@ -1702,8 +1537,4 @@ async fn cleanup_index_modes() {
         Some("no engine selected for this request")
     );
     assert_eq!(fake.queries.lock().unwrap().len(), 1);
-
-    // 10. reload_local_indexes leaves both handles closed in embedded build.
-    s.reload_local_indexes();
-    assert!(!s.has_open_index());
 }

@@ -443,6 +443,23 @@ pub(super) fn available_themes_cached(state: &mut InteractiveState, current: &st
     available_themes_from_base(base, current)
 }
 
+pub(crate) async fn available_themes_cached_async(
+    state: &mut InteractiveState,
+    current: &str,
+) -> Vec<String> {
+    let base = match state.cached_available_themes.clone() {
+        Some(cached) => cached,
+        None => {
+            let discovered = tokio::task::spawn_blocking(discover_available_themes)
+                .await
+                .unwrap_or_else(|_| Theme::PRESETS.iter().map(|s| s.to_string()).collect());
+            state.cached_available_themes = Some(discovered.clone());
+            discovered
+        }
+    };
+    available_themes_from_base(base, current)
+}
+
 pub(crate) fn set_session_thinking_level(session: &mut AgentSession, level: ThinkingLevel) {
     let prev = session.effective_thinking_level();
     session.set_thinking_level_explicit(level);
@@ -1355,6 +1372,64 @@ pub(crate) fn apply_setting_cycle(
     apply_setting_cycle_dir(key, true, session, state)
 }
 
+pub(crate) async fn apply_theme_cycle_async(
+    forward: bool,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+) -> anyhow::Result<String> {
+    let current = session
+        .settings
+        .theme
+        .clone()
+        .unwrap_or_else(|| "dark".to_string());
+    let themes = available_themes_cached_async(state, &current).await;
+    let curr_idx = themes
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case(&current))
+        .unwrap_or(0);
+    let builtin_only = state.builtin_themes_only;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut last_err: Option<String> = None;
+    let mut scan_idx = curr_idx;
+    for _ in 0..themes.len() {
+        scan_idx = cycle_index(themes.len(), scan_idx, forward);
+        let candidate = themes[scan_idx].clone();
+        let candidate_bg = candidate.clone();
+        let loaded = if builtin_only {
+            if !Theme::PRESETS.contains(&candidate.to_ascii_lowercase().as_str()) {
+                Err("Custom themes are disabled by --no-themes".to_string())
+            } else {
+                Ok(InteractiveState::load_theme(Some(&candidate), true))
+            }
+        } else {
+            tokio::task::spawn_blocking(move || Theme::try_load_for_terminal(&candidate_bg))
+                .await
+                .unwrap_or_else(|e| Err(format!("Theme loader failed: {e}")))
+        };
+        match loaded {
+            Ok(theme) => {
+                state.set_theme(theme);
+                session.set_theme_setting(candidate.clone());
+                if skipped.is_empty() {
+                    return Ok(format!("Color theme → {candidate}"));
+                }
+                return Ok(format!(
+                    "Color theme → {candidate} (skipped broken: {})",
+                    skipped.join(", ")
+                ));
+            }
+            Err(e) => {
+                skipped.push(candidate.clone());
+                last_err = Some(format!("Failed to load theme '{candidate}': {e}"));
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "{}",
+        last_err.unwrap_or_else(|| "No valid themes available".to_string())
+    ))
+}
+
 pub(super) fn canonical_setting_key(raw: &str) -> Option<&'static str> {
     find_setting_spec(raw).map(|spec| spec.key)
 }
@@ -1458,7 +1533,16 @@ pub(crate) async fn apply_setting_value(
             }
         }
         SettingId::Theme => {
-            let theme = state.try_load_theme(val).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let builtin_only = state.builtin_themes_only;
+            let loaded = if builtin_only {
+                state.try_load_theme(val)
+            } else {
+                let candidate = val.to_string();
+                tokio::task::spawn_blocking(move || Theme::try_load_for_terminal(&candidate))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Theme loader failed: {e}")))
+            };
+            let theme = loaded.map_err(|e| anyhow::anyhow!("{e}"))?;
             state.set_theme(theme);
             session.set_theme_setting(val.to_string());
             format!("Color theme → {val}")
@@ -1531,7 +1615,21 @@ pub(crate) async fn apply_setting_value(
                 session.set_auxiliary_model_setting(None);
                 "Auxiliary model → none".to_string()
             } else {
-                let (reg, _warn) = super::load_interactive_registry(state);
+                let models_file = state.models_file.clone();
+                let discovered_models_file = state.discovered_models_file.clone();
+                let (reg, _warn) = tokio::task::spawn_blocking(move || {
+                    super::load_interactive_registry_from_paths(
+                        models_file.as_deref(),
+                        discovered_models_file.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        mehh_coding_agent::models_config::ModelRegistry::builtin_only(),
+                        None,
+                    )
+                });
                 if reg.resolve_or_infer_known_family(val, None).is_none() {
                     anyhow::bail!(
                         "Unknown auxiliary model '{val}'. Use /model to list available models or 'none' to clear."

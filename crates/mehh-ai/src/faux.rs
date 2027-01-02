@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use crate::stream::{create_event_stream, AssistantEventStream, LlmProvider};
+use crate::stream::{create_event_stream, AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::types::{
     now_ms, AssistantContentBlock, AssistantMessage, AssistantMessageEvent, Context, Model,
     ModelCost, ModelTier, StopReason, StreamOptions, TextContent, ToolCall, Usage,
@@ -255,25 +255,24 @@ impl LlmProvider for FauxProvider {
                 if !saw_terminal {
                     // Retry while Full instead of dropping Error(Aborted):
                     // the consumer draining the channel will make room.
-                    let mut aborted_ev = AssistantMessageEvent::Error {
+                    let aborted_ev = AssistantMessageEvent::Error {
                         reason: StopReason::Aborted,
                         error: make_aborted(),
                     };
-                    let mut attempts = 0u32;
-                    loop {
-                        match sender.try_push(aborted_ev) {
-                            Ok(()) => break,
-                            Err(err) => match *err {
-                                tokio::sync::mpsc::error::TrySendError::Full(ev) => {
-                                    aborted_ev = ev;
-                                    attempts += 1;
-                                    if attempts > 250 {
-                                        break;
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_millis(2));
-                                }
-                                tokio::sync::mpsc::error::TrySendError::Closed(_) => break,
-                            },
+                    if let Err(err) = sender.try_push(aborted_ev) {
+                        if let tokio::sync::mpsc::error::TrySendError::Full(ev) = *err {
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                let sender = sender.clone();
+                                handle.spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_millis(500),
+                                        sender.send(ev),
+                                    )
+                                    .await;
+                                });
+                            } else {
+                                retry_push_aborted_sync(&sender, ev);
+                            }
                         }
                     }
                 }
@@ -343,30 +342,13 @@ impl LlmProvider for FauxProvider {
                                             // Retry until delivered/closed:
                                             // a single try_push on the full
                                             // channel would drop Error(Aborted).
-                                            let mut aborted_ev =
+                                            retry_push_aborted_sync(
+                                                &sender,
                                                 AssistantMessageEvent::Error {
                                                     reason: StopReason::Aborted,
                                                     error: aborted_template,
-                                                };
-                                            let mut attempts = 0u32;
-                                            loop {
-                                                match sender.try_push(aborted_ev) {
-                                                    Ok(()) => break,
-                                                    Err(err) => match *err {
-                                                        tokio::sync::mpsc::error::TrySendError::Full(ev) => {
-                                                            aborted_ev = ev;
-                                                            attempts += 1;
-                                                            if attempts > 250 {
-                                                                break;
-                                                            }
-                                                            std::thread::sleep(
-                                                                std::time::Duration::from_millis(2),
-                                                            );
-                                                        }
-                                                        tokio::sync::mpsc::error::TrySendError::Closed(_) => break,
-                                                    },
-                                                }
-                                            }
+                                                },
+                                            );
                                         }
                                         return;
                                     }
@@ -400,6 +382,26 @@ impl LlmProvider for FauxProvider {
         }
 
         stream
+    }
+}
+
+fn retry_push_aborted_sync(sender: &AssistantEventSender, mut aborted_ev: AssistantMessageEvent) {
+    let mut attempts = 0u32;
+    loop {
+        match sender.try_push(aborted_ev) {
+            Ok(()) => break,
+            Err(err) => match *err {
+                tokio::sync::mpsc::error::TrySendError::Full(ev) => {
+                    aborted_ev = ev;
+                    attempts += 1;
+                    if attempts > 250 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => break,
+            },
+        }
     }
 }
 

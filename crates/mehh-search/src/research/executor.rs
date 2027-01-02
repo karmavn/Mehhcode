@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -14,7 +15,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 use super::budget::{WireJson, report_json};
-use super::planner::{self, LLMClient};
+use super::planner;
 use super::{
     CancelToken, EventSink, ResearchBudget, ResearchEvent, ResearchOptions, ResearchReport,
     ResearchSource, StageState,
@@ -73,18 +74,6 @@ pub(crate) async fn execute_with_progress(
 ) -> (ResearchReport, bool) {
     let budget = Arc::new(ResearchBudget::new(options, cancel).with_wire(wire));
     let local_only = searcher.is_local_only();
-    let settings = &searcher.settings.research;
-    let llm = (!local_only && settings.enabled && !settings.api_key.is_empty())
-        .then(|| {
-            LLMClient::new(
-                &settings.base_url,
-                &settings.api_key,
-                &settings.model,
-                Duration::from_secs(settings.timeout),
-            )
-            .ok()
-        })
-        .flatten();
 
     let mut run = Run {
         searcher,
@@ -100,10 +89,9 @@ pub(crate) async fn execute_with_progress(
         denied: HashSet::new(),
         warnings: std::sync::Mutex::new(Vec::new()),
     };
-    let (queries, planned_with_llm) = run.plan(llm.as_ref()).await;
+    let queries = run.plan();
     let stages_completed = run.stages(queries).await;
-    run.finish(llm.as_ref(), planned_with_llm, stages_completed)
-        .await
+    run.finish(stages_completed).await
 }
 
 /// One page found during the run.
@@ -186,26 +174,12 @@ impl<'a> Run<'a> {
         self.emit(ResearchEvent::Stage { stage, name, state }).await;
     }
 
-    /// First-stage queries, and whether an LLM planned them.
-    async fn plan(&self, llm: Option<&LLMClient>) -> (Vec<String>, bool) {
+    /// First-stage queries (deterministic planner).
+    fn plan(&self) -> Vec<String> {
         if let Some(queries) = &self.options.queries {
-            return (queries.clone(), false);
+            return queries.clone();
         }
-        let (question, max) = (&self.options.question, self.options.max_queries);
-        if let Some(llm) = llm.filter(|_| self.budget.try_consume_request()) {
-            match self
-                .budget
-                .run(planner::plan_with_llm(llm, question, max))
-                .await
-            {
-                Some(Ok(queries)) if !queries.is_empty() => {
-                    return (planner::distinct_queries(queries, max), true);
-                }
-                Some(Err(error)) => self.warn(format!("query planning: {error}")).await,
-                _ => {}
-            }
-        }
-        (planner::fallback_queries(question, max), false)
+        planner::fallback_queries(&self.options.question, self.options.max_queries)
     }
 
     /// Runs the stages up to the requested depth; returns how many finished.
@@ -617,12 +591,7 @@ impl<'a> Run<'a> {
             .collect()
     }
 
-    async fn finish(
-        mut self,
-        llm: Option<&LLMClient>,
-        planned_with_llm: bool,
-        stages_completed: u8,
-    ) -> (ResearchReport, bool) {
+    async fn finish(mut self, stages_completed: u8) -> (ResearchReport, bool) {
         // A crawled page without its text was never evidence of anything,
         // and neither is a policy-denied candidate, however it was admitted.
         let policy = self.searcher.settings.outgoing.destination_policy.clone();
@@ -720,25 +689,13 @@ impl<'a> Run<'a> {
         }
         records.truncate(MAX_REPORT_RECORDS);
         let question = self.options.question.clone();
-        let mut report = None;
-        if let Some(llm) = llm.filter(|_| self.budget.try_consume_request()) {
-            match self
-                .budget
-                .run(planner::synthesise(llm, &question, &sources))
-                .await
-            {
-                Some(Ok(text)) => report = Some(text),
-                Some(Err(error)) => self.warn(format!("report synthesis: {error}")).await,
-                None => {}
-            }
-        }
 
         let full = ResearchReport {
-            llm_used: planned_with_llm || report.is_some(),
+            llm_used: false,
             question,
             queries: self.queries,
             sources,
-            report,
+            report: None,
             depth: self.options.depth,
             stages_completed,
             extracted_records: records,
@@ -1171,7 +1128,7 @@ mod tests {
         };
         run.by_key.insert(source_key("https://bad.test/secret"), 0);
         run.by_key.insert(source_key("https://good.test/docs"), 1);
-        let (report, _) = run.finish(None, false, 1).await;
+        let (report, _) = run.finish(1).await;
         assert_eq!(report.sources.len(), 1);
         assert_eq!(report.sources[0].url, "https://good.test/docs");
 
@@ -1214,7 +1171,7 @@ mod tests {
             .insert(source_key("https://bad.test/unchecked"), 0);
         run2.by_key
             .insert(source_key("https://good.test/checked"), 1);
-        let (report2, _) = run2.finish(None, false, 1).await;
+        let (report2, _) = run2.finish(1).await;
         assert_eq!(report2.sources.len(), 1);
         assert_eq!(report2.sources[0].url, "https://good.test/checked");
     }

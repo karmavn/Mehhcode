@@ -26,22 +26,30 @@ const MAX_READ_ENTRY_CHARS: usize = 2000;
 const MAX_READ_TOTAL_CHARS: usize = 16000;
 
 const MAX_CACHED_SESSION_FILES: usize = 128;
+const MAX_CACHED_SESSION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_CORPUS_INDICES: usize = 8;
 
 type FileCacheKey = (PathBuf, SystemTime, u64);
 type CorpusSignature = Vec<FileCacheKey>;
-type CachedParsedEntry = (SessionOverview, Arc<Vec<ParsedSessionRecord>>, usize);
+type CachedRecords = Arc<Vec<Arc<ParsedSessionRecord>>>;
+type CachedParsedEntry = (SessionOverview, CachedRecords, usize);
 
 #[derive(Default)]
 struct SessionSearchCache {
     files: std::collections::HashMap<FileCacheKey, CachedParsedEntry>,
     file_order: std::collections::VecDeque<FileCacheKey>,
-    corpora: std::collections::VecDeque<(CorpusSignature, Arc<Vec<ParsedSessionRecord>>, Arc<Bm25Index>)>,
+    total_file_bytes: usize,
+    corpora: std::collections::VecDeque<(CorpusSignature, CachedRecords, Arc<Bm25Index>)>,
 }
 
 impl SessionSearchCache {
-    fn get_file(&self, key: &FileCacheKey) -> Option<CachedParsedEntry> {
-        self.files.get(key).cloned()
+    fn get_file(&mut self, key: &FileCacheKey) -> Option<CachedParsedEntry> {
+        let val = self.files.get(key).cloned()?;
+        if let Some(pos) = self.file_order.iter().position(|k| k == key) {
+            self.file_order.remove(pos);
+            self.file_order.push_back(key.clone());
+        }
+        Some(val)
     }
 
     fn get_header_hint(&self, key: &FileCacheKey) -> Option<(String, String)> {
@@ -51,23 +59,35 @@ impl SessionSearchCache {
     }
 
     fn insert_file(&mut self, key: FileCacheKey, val: CachedParsedEntry) {
-        if !self.files.contains_key(&key) {
-            while self.files.len() >= MAX_CACHED_SESSION_FILES {
-                let Some(old) = self.file_order.pop_front() else {
-                    self.files.clear();
-                    break;
-                };
-                self.files.remove(&old);
+        let new_bytes = val.2;
+        if let Some(prev) = self.files.remove(&key) {
+            self.total_file_bytes = self.total_file_bytes.saturating_sub(prev.2);
+            if let Some(pos) = self.file_order.iter().position(|k| k == &key) {
+                self.file_order.remove(pos);
             }
-            self.file_order.push_back(key.clone());
         }
+        while !self.files.is_empty()
+            && (self.files.len() >= MAX_CACHED_SESSION_FILES
+                || self.total_file_bytes.saturating_add(new_bytes) > MAX_CACHED_SESSION_BYTES)
+        {
+            let Some(old) = self.file_order.pop_front() else {
+                self.files.clear();
+                self.total_file_bytes = 0;
+                break;
+            };
+            if let Some(removed) = self.files.remove(&old) {
+                self.total_file_bytes = self.total_file_bytes.saturating_sub(removed.2);
+            }
+        }
+        self.file_order.push_back(key.clone());
+        self.total_file_bytes = self.total_file_bytes.saturating_add(new_bytes);
         self.files.insert(key, val);
     }
 
     fn get_corpus(
         &self,
         sig: &CorpusSignature,
-    ) -> Option<(Arc<Vec<ParsedSessionRecord>>, Arc<Bm25Index>)> {
+    ) -> Option<(CachedRecords, Arc<Bm25Index>)> {
         self.corpora
             .iter()
             .find(|(s, _, _)| s == sig)
@@ -77,7 +97,7 @@ impl SessionSearchCache {
     fn insert_corpus(
         &mut self,
         sig: CorpusSignature,
-        recs: Arc<Vec<ParsedSessionRecord>>,
+        recs: CachedRecords,
         idx: Arc<Bm25Index>,
     ) {
         if let Some(pos) = self.corpora.iter().position(|(s, _, _)| s == &sig) {
@@ -525,7 +545,11 @@ fn load_session_cached(
             0,
         );
     };
-    let entry: CachedParsedEntry = (overview, Arc::new(records), parsed_bytes);
+    let entry: CachedParsedEntry = (
+        overview,
+        Arc::new(records.into_iter().map(Arc::new).collect()),
+        parsed_bytes,
+    );
     mehh_ai::lock_recover(cache).insert_file(key, entry.clone());
     entry
 }
@@ -1786,5 +1810,66 @@ mod tests {
             "continuation chunk must inherit heading context, got:\n{}",
             chunks[1].text
         );
+    }
+
+    #[test]
+    fn session_search_cache_evicts_lru_on_byte_cap_and_shares_record_arcs() {
+        let mk_entry = |id: &str, parsed_bytes: usize| -> CachedParsedEntry {
+            let ov = SessionOverview {
+                session_id: id.to_string(),
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                title: None,
+                first_prompt: None,
+                entry_count: 1,
+            };
+            let rec = Arc::new(ParsedSessionRecord {
+                session_id: id.to_string(),
+                entry_id: "e1".to_string(),
+                role: "user".to_string(),
+                timestamp: "2026-01-01T00:00:01Z".to_string(),
+                text: format!("body for {id}"),
+                index_text: format!("[user | 2026-01-01T00:00:01Z] body for {id}"),
+            });
+            (ov, Arc::new(vec![rec]), parsed_bytes)
+        };
+        let key = |name: &str| (PathBuf::from(name), SystemTime::UNIX_EPOCH, 1u64);
+        let mib = 1024 * 1024;
+
+        let mut cache = SessionSearchCache::default();
+        let ka = key("a.jsonl");
+        let kb = key("b.jsonl");
+        let kc = key("c.jsonl");
+        let kd = key("d.jsonl");
+
+        cache.insert_file(ka.clone(), mk_entry("a", 30 * mib));
+        cache.insert_file(kb.clone(), mk_entry("b", 30 * mib));
+        assert_eq!(cache.total_file_bytes, 60 * mib);
+
+        // Touch `a` so `b` becomes LRU; inserting 10 MiB exceeds 64 MiB and evicts `b`.
+        let (_, recs_a, _) = cache.get_file(&ka).expect("a cached");
+        cache.insert_file(kc.clone(), mk_entry("c", 10 * mib));
+        assert!(cache.files.contains_key(&ka), "MRU entry a must remain");
+        assert!(!cache.files.contains_key(&kb), "LRU entry b must be evicted");
+        assert!(cache.files.contains_key(&kc), "new entry c must be cached");
+        assert_eq!(cache.total_file_bytes, 40 * mib);
+
+        // A single entry exceeding the cap is still allowed after evicting existing entries.
+        cache.insert_file(kd.clone(), mk_entry("d", 80 * mib));
+        assert_eq!(cache.files.len(), 1);
+        assert!(cache.files.contains_key(&kd));
+        assert_eq!(cache.total_file_bytes, 80 * mib);
+
+        // Replacing an existing key updates total_file_bytes without double-counting.
+        cache.insert_file(kd.clone(), mk_entry("d", 5 * mib));
+        assert_eq!(cache.files.len(), 1);
+        assert_eq!(cache.total_file_bytes, 5 * mib);
+
+        // Corpus cache shares Arc<ParsedSessionRecord> pointers rather than deep-cloning.
+        let corpus_recs: CachedRecords = Arc::new(recs_a.iter().cloned().collect());
+        let idx = Arc::new(Bm25Index::from_texts(&[recs_a[0].index_text.as_str()]));
+        let sig = vec![ka];
+        cache.insert_corpus(sig.clone(), Arc::clone(&corpus_recs), idx);
+        let (got_recs, _) = cache.get_corpus(&sig).expect("corpus cached");
+        assert!(Arc::ptr_eq(&recs_a[0], &got_recs[0]));
     }
 }

@@ -217,9 +217,3 @@ pub fn classify_violation(
 
     None
 }
-
-/// Best-effort signal that a non-zero exit was caused by the sandbox rather
-/// than by the command itself.
-pub fn detect_violation(output: &str, exit_code: Option<i32>) -> bool {
-    classify_violation(output, exit_code, &[]).is_some()
-}

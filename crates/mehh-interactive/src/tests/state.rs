@@ -1098,9 +1098,9 @@ fn render_now_keeps_renderer_state_and_does_not_home() {
     let mut term = mehh_tui::MockTerminal::new(80, 24);
     let mut renderer = TuiRenderer::new();
 
-    render_now(&state, &editor, &session, &mut term, &mut renderer);
+    render_now(&state, &editor, &session, &mut term, &mut renderer).unwrap();
     term.clear_output();
-    render_now(&state, &editor, &session, &mut term, &mut renderer);
+    render_now(&state, &editor, &session, &mut term, &mut renderer).unwrap();
     let out = term.full_output();
     assert!(!out.contains("\x1b[H"), "no home: {out:?}");
     assert!(!out.contains("\x1b[J"), "no clear-below: {out:?}");
@@ -1122,7 +1122,7 @@ fn test_frame_updates_stay_aligned_on_screen() {
         (0..24).find(|&i| screen.line(i).contains(needle))
     }
 
-    render_now(&state, &editor, &session, &mut term, &mut renderer);
+    render_now(&state, &editor, &session, &mut term, &mut renderer).unwrap();
     screen.feed(&term.full_output());
     assert_eq!(row_of(&screen, "mehh"), Some(0));
     assert_eq!(row_of(&screen, "hello"), Some(2));
@@ -1135,7 +1135,7 @@ fn test_frame_updates_stay_aligned_on_screen() {
     // Typing must rewrite the input line in place without moving the footer.
     term.clear_output();
     editor.set_text("/pro");
-    render_now(&state, &editor, &session, &mut term, &mut renderer);
+    render_now(&state, &editor, &session, &mut term, &mut renderer).unwrap();
     screen.feed(&term.full_output());
     assert_eq!(row_of(&screen, "mehh"), Some(0));
     assert_eq!(row_of(&screen, "hello"), Some(2));

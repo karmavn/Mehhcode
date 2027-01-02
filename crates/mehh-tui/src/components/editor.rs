@@ -7,6 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_UNDO_SNAPSHOTS: usize = 100;
 const MAX_HISTORY_ENTRIES: usize = 500;
+const HISTORY_SEARCH_MAX_BYTES: usize = 1024;
 const TYPING_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
 type VisualWrapChunk = (usize, usize, usize);
@@ -1371,8 +1372,10 @@ impl Editor {
                 return Some((EditorKeyResult::HandledNoChange, None));
             }
             if is_insertable_key_text(key) {
-                hs.query.push_str(key);
-                hs.match_offset = 0;
+                if hs.query.len().saturating_add(key.len()) <= HISTORY_SEARCH_MAX_BYTES {
+                    hs.query.push_str(key);
+                    hs.match_offset = 0;
+                }
                 self.history_search = Some(hs);
                 return Some((EditorKeyResult::HandledNoChange, None));
             }

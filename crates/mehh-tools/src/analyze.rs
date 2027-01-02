@@ -961,13 +961,18 @@ pub fn analyze_repo_map(
     let mut mapped_files = 0usize;
 
     let read_syms = |abs: &Path| -> Option<(std::time::SystemTime, Vec<SymbolSpan>)> {
-        let meta = std::fs::metadata(abs).ok()?;
-        if meta.len() > MAX_ANALYZE_FILE_BYTES {
+        use std::io::Read;
+        let meta = std::fs::symlink_metadata(abs).ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_ANALYZE_FILE_BYTES {
             return None;
         }
         let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let bytes = std::fs::read(abs).ok()?;
-        if bytes.contains(&0) {
+        let file = std::fs::File::open(abs).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_ANALYZE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_ANALYZE_FILE_BYTES || bytes.contains(&0) {
             return None;
         }
         let content = std::str::from_utf8(&bytes).ok()?;
@@ -1995,5 +2000,29 @@ mod tests {
             };
             assert_eq!(txt(ignored_q_res), txt(no_q_res));
         }
+    }
+
+    #[test]
+    fn analyze_repo_map_skips_symlinks_and_oversized_files() {
+        let dir = crate::TempTestDir::new("analyze_repo_map_bounds");
+        let outside = crate::TempTestDir::new("analyze_repo_map_outside");
+        let good = dir.path().join("good.rs");
+        std::fs::write(&good, "pub fn visible_fn() {}\n").unwrap();
+
+        let big = dir.path().join("oversized.rs");
+        let mut big_src = String::from("pub fn oversized_fn() {}\n");
+        big_src.push_str(&"a".repeat(MAX_ANALYZE_FILE_BYTES as usize + 16));
+        std::fs::write(&big, big_src).unwrap();
+
+        let ext_file = outside.path().join("ext.rs");
+        std::fs::write(&ext_file, "pub fn symlink_fn() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ext_file, dir.path().join("linked.rs")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let out = analyze_repo_map(dir.path(), dir.path(), None, &cancel).unwrap();
+        assert!(out.contains("visible_fn"), "got: {out}");
+        assert!(!out.contains("oversized_fn"), "oversized file must be skipped: {out}");
+        assert!(!out.contains("symlink_fn"), "symlink must be skipped: {out}");
     }
 }

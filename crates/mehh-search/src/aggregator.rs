@@ -11,9 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::cache::Cache;
 use crate::engine::state::EngineStates;
 use crate::engine::{EngineHandle, EngineItem, EngineRegistry, FailureKind};
-use crate::localindex::LocalIndex;
-#[cfg(test)]
-use crate::localindex::Hit;
 use crate::metrics::Metrics;
 use crate::network::Network;
 use crate::plugins::{PluginContext, PluginManager, UserInfo};
@@ -235,72 +232,17 @@ struct EngineOutcome {
     reason: Option<&'static str>,
 }
 
-#[derive(Clone, Default)]
-struct IndexSnapshot {
-    local: Option<Arc<LocalIndex>>,
-    wiki: Option<Arc<LocalIndex>>,
-}
-
-impl IndexSnapshot {
-    fn handles(self) -> (IndexHandle, IndexHandle) {
-        let snapshot = Arc::new(std::sync::RwLock::new(self));
-        (
-            IndexHandle {
-                snapshot: Arc::clone(&snapshot),
-                select: |indexes| &indexes.local,
-            },
-            IndexHandle {
-                snapshot,
-                select: |indexes| &indexes.wiki,
-            },
-        )
-    }
-}
-
-/// Provides access to one index in the current snapshot.
-pub struct IndexHandle {
-    snapshot: Arc<std::sync::RwLock<IndexSnapshot>>,
-    select: fn(&IndexSnapshot) -> &Option<Arc<LocalIndex>>,
-}
-
-impl IndexHandle {
-    fn snapshot(&self) -> IndexSnapshot {
-        self.snapshot
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub fn get(&self) -> Option<Arc<LocalIndex>> {
-        let indexes = self
-            .snapshot
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (self.select)(&indexes).clone()
-    }
-
-    pub fn is_some(&self) -> bool {
-        self.get().is_some()
-    }
-}
-
 /// Runs searches against the configured engines.
 pub struct Searcher {
     pub settings: Arc<Settings>,
     pub registry: Arc<EngineRegistry>,
     pub network: Arc<Network>,
-    embed_client: reqwest::Client,
     /// Checked, bounded page fetcher shared by optional raw-content requests.
     pub page_reader: crate::fetch::PageReader,
     pub cache: Arc<Cache>,
     pub states: Arc<EngineStates>,
     pub metrics: Arc<Metrics>,
     pub plugins: Arc<PluginManager>,
-    /// Our own BM25 index, when one is configured and opened.
-    pub local_index: IndexHandle,
-    /// The Wikipedia index built from the dump, when configured.
-    pub wiki_index: IndexHandle,
-    index_reload: std::sync::Mutex<()>,
     /// Permits of `research.max_concurrency`, shared by HTTP and every MCP session.
     pub research_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -308,86 +250,10 @@ pub struct Searcher {
 /// Extra weight for a source the query names ("... arxiv", "... npm").
 const ROUTED_WEIGHT: f64 = 2.0;
 
-/// Largest lift a local-index hit's semantic score may add to its merge
-/// weight. Kept below 1.0: the merge is a position fusion, and the semantic
-/// score refines it instead of replacing it.
-#[cfg(test)]
-const SEMANTIC_MERGE_LIFT: f64 = 0.5;
-
-/// Per-item merge weights for local-index hits.
-///
-/// The merge scores a source by position, so a semantic score that only
-/// reordered the hits would disappear from the number the caller sees. Each
-/// hit's weight is lifted by its cosine similarity instead, and never above
-/// the previous hit's weight. Non-increasing weights keep the blended order
-/// intact, because weight / position stays descending.
-#[cfg(test)]
-fn semantic_weights(hits: &[Hit]) -> Vec<f64> {
-    let mut weights = Vec::with_capacity(hits.len());
-    let mut previous = f64::INFINITY;
-    for hit in hits {
-        let weight = match hit.semantic {
-            Some(cosine) => {
-                // Only a positive similarity argues for the page; a cosine at
-                // or below zero is no evidence and takes no lift.
-                let similarity = if cosine.is_finite() {
-                    f64::from(cosine).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                (1.0 + SEMANTIC_MERGE_LIFT * similarity).min(previous)
-            }
-            None => 1.0,
-        };
-        previous = weight;
-        weights.push(weight);
-    }
-    weights
-}
-
 /// Upper bound of the page bodies fetched for one search response.
 ///
 /// Each body is buffered in memory; the shipped default is 5.
 const MAX_RAW_CONTENT_LIMIT: usize = 10;
-
-/// Keep at most MAX hits per host, best first.
-#[cfg(test)]
-fn cap_per_host(hits: Vec<Hit>, max: usize) -> Vec<Hit> {
-    let hosts: std::collections::HashSet<_> = hits
-        .iter()
-        .filter_map(|hit| {
-            url::Url::parse(&hit.url)
-                .ok()?
-                .host_str()
-                .map(str::to_owned)
-        })
-        .collect();
-    if hosts.len() <= 1 {
-        return hits;
-    }
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    hits.into_iter()
-        .filter(|hit| {
-            let host = url::Url::parse(&hit.url)
-                .ok()
-                .and_then(|parsed| parsed.host_str().map(str::to_string))
-                .unwrap_or_default();
-            let count = counts.entry(host).or_insert(0);
-            if *count >= max {
-                return false;
-            }
-            *count += 1;
-            true
-        })
-        .collect()
-}
-
-/// The embedded fork ships without a real local index, so no index ever
-/// opens: both handles stay `None` and index searches never run.
-// trimmed for Mehhcode embedded use
-fn open_index_at(_path: &str) -> Result<Option<Arc<LocalIndex>>, String> {
-    Ok(None)
-}
 
 fn research_slots(settings: &Settings) -> Arc<tokio::sync::Semaphore> {
     let permits = settings.research.max_concurrency.max(1);
@@ -395,20 +261,13 @@ fn research_slots(settings: &Settings) -> Arc<tokio::sync::Semaphore> {
 }
 
 impl Searcher {
-    pub fn new(mut settings: Settings) -> Result<Self, String> {
-        settings.ensure_secret_key()?;
+    pub fn new(settings: Settings) -> Result<Self, String> {
         let registry = EngineRegistry::from_settings(&settings)?;
         let network = Network::from_settings(&settings).map_err(|error| error.to_string())?;
-        let cache = match settings.cache.backend.as_str() {
-            "valkey" | "redis" => Cache::valkey(
-                &settings.cache.url,
-                Duration::from_secs(settings.cache.ttl.max(1)),
-            ),
-            _ => Cache::memory(
-                Duration::from_secs(settings.cache.ttl.max(1)),
-                settings.cache.max_bytes.max(1024),
-            ),
-        };
+        let cache = Cache::memory(
+            Duration::from_secs(settings.cache.ttl.max(1)),
+            settings.cache.max_bytes.max(1024),
+        );
         let page_reader =
             crate::fetch::PageReader::from_settings(&settings.outgoing, &settings.fetch, &[])?
                 .with_max_body_bytes(settings.search.raw_content_max_bytes)
@@ -417,22 +276,8 @@ impl Searcher {
                     settings.search.page_renderer_fallback,
                 )
                 .with_cache_ttl(Duration::from_secs(settings.cache.ttl.max(1)));
-        let (local_index, wiki_index) = IndexSnapshot {
-            local: open_index_at(&settings.search.local_index_path).unwrap_or_default(),
-            wiki: open_index_at(&settings.search.wikipedia_index_path).unwrap_or_default(),
-        }
-        .handles();
-        let embed_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|error| error.to_string())?;
         Ok(Self {
-            embed_client,
             page_reader,
-            local_index,
-            wiki_index,
-            index_reload: std::sync::Mutex::new(()),
             research_slots: research_slots(&settings),
             plugins: Arc::new(PluginManager::from_settings(&settings)),
             settings: Arc::new(settings),
@@ -442,39 +287,6 @@ impl Searcher {
             states: Arc::new(EngineStates::new()),
             metrics: Arc::new(Metrics::new()),
         })
-    }
-
-    /// Open the configured local indexes again, without a restart.
-    ///
-    /// Commits to an open index are already picked up; this is for an index
-    /// that was built, replaced or removed. It reads from disk, so async
-    /// callers should use a blocking task.
-    pub fn reload_local_indexes(&self) {
-        self.reload_indexes_with(open_index_at);
-    }
-
-    fn reload_indexes_with(&self, open: impl Fn(&str) -> Result<Option<Arc<LocalIndex>>, String>) {
-        let _reload = self
-            .index_reload
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = self.local_index.snapshot();
-        let search = &self.settings.search;
-        let next = IndexSnapshot {
-            local: open(&search.local_index_path).unwrap_or(previous.local),
-            wiki: open(&search.wikipedia_index_path).unwrap_or(previous.wiki),
-        };
-        *self
-            .local_index
-            .snapshot
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
-    }
-
-    /// Returns whether either index is open in the current snapshot.
-    pub fn has_open_index(&self) -> bool {
-        let indexes = self.local_index.snapshot();
-        indexes.local.is_some() || indexes.wiki.is_some()
     }
 
     /// Whether this instance must stay off the network: by setting, or because
@@ -570,17 +382,6 @@ impl Searcher {
         let mut response = SearchResponse::new(&request.query);
         response.pageno = request.pageno;
 
-        // External bang: hand the query over to another service.
-        if let Some(bang) = request.query.external_bang.clone() {
-            if let Some(definition) = crate::external_bangs::lookup(&bang) {
-                response.redirect_url = Some(crate::external_bangs::expand_url(
-                    definition.url,
-                    &request.query.query_text(),
-                ));
-                response.engines = Vec::new();
-                return response;
-            }
-        }
         let understanding = request.query.understanding();
         response.query_understanding = request.explain.then(|| understanding.clone());
         // Inferred recency influences ranking. Only explicit ranges restrict providers.
@@ -614,14 +415,7 @@ impl Searcher {
         } else {
             self.select_engines(&request)
         };
-        let indexes = self.local_index.snapshot();
-        let local_index = indexes
-            .local
-            .filter(|_| self.index_is_selected(&request, "local_index", mode));
-        let wiki_index = indexes
-            .wiki
-            .filter(|_| self.index_is_selected(&request, "wikipedia_index", mode));
-        if engines.is_empty() && local_index.is_none() && wiki_index.is_none() {
+        if engines.is_empty() {
             response.error = Some("no engine selected for this request".to_string());
             return response;
         }
@@ -861,11 +655,6 @@ impl Searcher {
             );
         }
 
-        // Local-only searches never contact an embeddings service.
-        if !engines.is_empty() && !single_source && !self.settings.search.embedding_url.is_empty() {
-            results = self.rerank_by_embedding(&request.query, results).await;
-        }
-
         // Site-scoped second pass: when the query names a known site but that
         // site barely shows up, search within it explicitly. Metasearch engines
         // answer "python dict get method" with a tutorial page; asking for a
@@ -931,12 +720,28 @@ impl Searcher {
             base_url: context.base_url.clone(),
             network: (!engines.is_empty()).then(|| Arc::clone(&self.network)),
         };
-        let answers = crate::answerers::ask(
-            &crate::answerers::all(),
-            &response.search_query,
-            &answer_context,
-        )
-        .await;
+        let all_answerers = crate::answerers::all();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let answers = if remaining.is_zero() {
+            crate::answerers::ask_sync(&all_answerers, &response.search_query, &answer_context)
+        } else {
+            match tokio::time::timeout(
+                remaining,
+                crate::answerers::ask(&all_answerers, &response.search_query, &answer_context),
+            )
+            .await
+            {
+                Ok(answers) => answers,
+                Err(_) => {
+                    tracing::debug!("answerers timed out at search deadline");
+                    crate::answerers::ask_sync(
+                        &all_answerers,
+                        &response.search_query,
+                        &answer_context,
+                    )
+                }
+            }
+        };
         response.answers.extend(answers);
         Metrics::incr(&self.metrics.results, response.results.len() as u64);
         response
@@ -1061,109 +866,6 @@ impl Searcher {
             });
         }
         results
-    }
-
-    /// Re-rank the top results by cosine similarity between the query and each
-    /// result's title + snippet, using an OpenAI-compatible embeddings endpoint.
-    ///
-    /// Returns the input unchanged when the endpoint fails (degrades to the
-    /// position + relevance ranking).
-    async fn rerank_by_embedding(
-        &self,
-        query: &Query,
-        mut results: Vec<SearchResult>,
-    ) -> Vec<SearchResult> {
-        let settings = &self.settings.search;
-        let topk = results.len().min(settings.embedding_topk);
-        if topk < 2 {
-            return results;
-        }
-        let mut texts = vec![query.query_text()];
-        for result in &results[..topk] {
-            let snippet: String = result.content.chars().take(240).collect();
-            texts.push(format!("{} {snippet}", result.title));
-        }
-        let vectors = match self.embed(&texts).await {
-            Ok(vectors) if vectors.len() == texts.len() => vectors,
-            Ok(_) | Err(_) => {
-                tracing::warn!("embedding re-ranking skipped (bad response)");
-                return results;
-            }
-        };
-        let query_vec = &vectors[0];
-        for (index, result) in results.iter_mut().take(topk).enumerate() {
-            let cosine = dot(query_vec, &vectors[index + 1]);
-            let lift = settings.embedding_weight * cosine;
-            let score = result.score + lift;
-            if !score.is_finite() {
-                continue;
-            }
-            result.score = score;
-            if let Some(breakdown) = &mut result.score_breakdown {
-                breakdown.embedding += lift;
-            }
-        }
-        results[..topk].sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results
-    }
-
-    /// Ask the embeddings endpoint for one vector per input text.
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        let base = self.settings.search.embedding_url.trim_end_matches('/');
-        let url = if base.ends_with("/embeddings") {
-            base.to_string()
-        } else if base.ends_with("/v1") {
-            format!("{base}/embeddings")
-        } else {
-            format!("{base}/v1/embeddings")
-        };
-        let body = serde_json::json!({
-            "model": self.settings.search.embedding_model,
-            "input": texts,
-        });
-        let mut response = self
-            .embed_client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("embeddings http {}", status.as_u16()));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-            if chunk.len() > 16 * 1024 * 1024 - bytes.len() {
-                return Err("embeddings response too large".to_string());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let payload: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        let mut data = payload
-            .get("data")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .ok_or_else(|| "embeddings: missing data".to_string())?;
-        data.sort_by_key(|item| item.get("index").and_then(|v| v.as_u64()).unwrap_or(0));
-        data.iter()
-            .map(|item| {
-                item.get("embedding")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_f64())
-                            .map(|v| v as f32)
-                            .collect()
-                    })
-                    .ok_or_else(|| "embeddings: missing vector".to_string())
-            })
-            .collect()
     }
 
     async fn attach_raw_content(
@@ -1331,33 +1033,6 @@ where
     pairs.serialize(serializer)
 }
 
-/// Cosine similarity of two equally sized vectors.
-fn dot(a: &[f32], b: &[f32]) -> f64 {
-    if a.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    let mut dot = 0.0f64;
-    let mut norm_a = 0.0f64;
-    let mut norm_b = 0.0f64;
-    for (x, y) in a.iter().zip(b) {
-        let x = *x as f64;
-        let y = *y as f64;
-        dot += x * y;
-        norm_a += x * x;
-        norm_b += y * y;
-    }
-    if norm_a == 0.0 || norm_b == 0.0 {
-        0.0
-    } else {
-        let cosine = dot / (norm_a.sqrt() * norm_b.sqrt());
-        if cosine.is_finite() {
-            cosine.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-}
-
 #[cfg(test)]
 mod orchestration_tests;
 #[cfg(test)]
@@ -1405,13 +1080,5 @@ mod tests {
                 "timeout_limit {value} must fall back"
             );
         }
-    }
-
-    #[test]
-    fn cosine_similarity_behaves_as_expected() {
-        assert!((dot(&[1.0f32, 0.0], &[1.0f32, 0.0]) - 1.0).abs() < 1e-6);
-        assert!((dot(&[1.0f32, 0.0], &[0.0f32, 1.0])).abs() < 1e-6);
-        assert_eq!(dot(&[], &[1.0]), 0.0);
-        assert_eq!(dot(&[1.0f32], &[1.0, 0.0]), 0.0);
     }
 }

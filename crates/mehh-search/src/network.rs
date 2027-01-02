@@ -790,8 +790,12 @@ impl Network {
                         _ => {}
                     }
                     if !is_same_origin(Some(&current_url), &target) {
-                        headers.remove(reqwest::header::AUTHORIZATION);
-                        headers.remove(reqwest::header::COOKIE);
+                        headers = self.default_headers();
+                        if is_documented_api_host(target.as_str()) {
+                            if let Ok(value) = HeaderValue::from_str(&self.api_agent) {
+                                headers.insert(reqwest::header::USER_AGENT, value);
+                            }
+                        }
                     }
                     current_url = target;
                     chain.push(current_url.to_string());
@@ -1907,6 +1911,93 @@ mod tests {
             !redirect_allowed(Some(&engine), &trusted, &hosts),
             "another configured engine is not a redirect target"
         );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_rebuilds_headers_dropping_custom_and_revalidation_headers() {
+        use axum::Router;
+        use axum::http::HeaderMap;
+        use axum::response::Redirect;
+        use axum::routing::get;
+        use std::sync::{Arc, Mutex};
+
+        let first_headers = Arc::new(Mutex::new(HeaderMap::new()));
+        let second_headers = Arc::new(Mutex::new(HeaderMap::new()));
+        let seen_first = Arc::clone(&first_headers);
+        let seen_second = Arc::clone(&second_headers);
+
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let target_url = format!("http://origin-b.test:{}/target", addr_b.port());
+        let app_b = Router::new().route(
+            "/target",
+            get(move |headers: HeaderMap| {
+                let seen_second = Arc::clone(&seen_second);
+                async move {
+                    *seen_second.lock().unwrap() = headers;
+                    "ok"
+                }
+            }),
+        );
+        let server_b = tokio::spawn(async move {
+            axum::serve(listener_b, app_b).await.unwrap();
+        });
+
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let app_a = Router::new().route(
+            "/start",
+            get(move |headers: HeaderMap| {
+                let seen_first = Arc::clone(&seen_first);
+                let target_url = target_url.clone();
+                async move {
+                    *seen_first.lock().unwrap() = headers;
+                    Redirect::temporary(&target_url)
+                }
+            }),
+        );
+        let server_a = tokio::spawn(async move {
+            axum::serve(listener_a, app_a).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("origin-a.test", addr_a)
+            .resolve("origin-b.test", addr_b)
+            .build()
+            .unwrap();
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let request = EngineRequest::get(format!("http://origin-a.test:{}/start", addr_a.port()))
+            .header("X-API-Key", "secret-key")
+            .header("Authorization", "Bearer token")
+            .cookie("sid", "abc");
+        let revalidation = Revalidation {
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".into()),
+        };
+
+        let (response, chain) = network
+            .send(client, &request, Duration::from_secs(5), None, Some(&revalidation))
+            .await
+            .unwrap();
+        server_a.abort();
+        server_b.abort();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(chain.len(), 2);
+
+        let h1 = first_headers.lock().unwrap();
+        assert_eq!(h1.get("x-api-key").and_then(|v| v.to_str().ok()), Some("secret-key"));
+        assert_eq!(h1.get(reqwest::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()), Some("\"v1\""));
+
+        let h2 = second_headers.lock().unwrap();
+        assert!(!h2.contains_key("x-api-key"), "X-API-Key leaked across origins: {h2:?}");
+        assert!(!h2.contains_key(reqwest::header::AUTHORIZATION));
+        assert!(!h2.contains_key(reqwest::header::COOKIE));
+        assert!(!h2.contains_key(reqwest::header::IF_NONE_MATCH));
+        assert!(!h2.contains_key(reqwest::header::IF_MODIFIED_SINCE));
+        assert!(h2.contains_key(reqwest::header::USER_AGENT));
     }
 
     /// The redirect rule with no configured engine hosts.

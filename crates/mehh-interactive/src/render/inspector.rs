@@ -534,7 +534,7 @@ fn body(
             };
             let indices: Vec<_> = changes(&state.items).collect();
             let pos = indices.iter().position(|&i| i == idx).unwrap_or_default();
-            let ledger = rail::analyze_chat_changes(&state.items, Some(&session.cwd));
+            let ledger = rail::analyze_chat_changes_cached(state, Some(&session.cwd));
             if tab == Files {
                 let start = (pos + 1).saturating_sub(height);
                 for &i in indices.iter().skip(start).take(height) {

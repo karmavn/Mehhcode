@@ -864,12 +864,42 @@ async fn fetch_robots_checks_destination_policy_on_initial_robots_url() {
     let reader = PageReader::new(&outgoing, &[("robots.test".into(), addr)]).unwrap();
     let url = reqwest::Url::parse(&format!("http://robots.test:{}/private", addr.port()))
         .unwrap();
-    let robots = reader.fetch_robots(&url).await;
+    let (robots, ttl) = reader.fetch_robots(&url).await;
     assert!(robots.allowed("/private"));
+    assert_eq!(ttl, None, "policy-denied robots policy must not be cached");
+    assert!(reader.robots_allow(&url).await);
+    assert!(
+        reader.robots.lock().unwrap().is_empty(),
+        "policy-denied robots response must not populate the cache"
+    );
     assert_eq!(
         robots_hits.load(Ordering::SeqCst),
         0,
         "initial /robots.txt hop must not be contacted when denied by policy"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn transient_robots_503_uses_short_ttl() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+
+    let app = Router::new().route("/robots.txt", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let reader = PageReader::new(&crate::settings::Outgoing::default(), &[("flaky.test".into(), addr)]).unwrap();
+    let url = reqwest::Url::parse(&format!("http://flaky.test:{}/page", addr.port())).unwrap();
+    assert!(!reader.robots_allow(&url).await);
+    let site = url.origin().ascii_serialization();
+    let expires_at = reader.robots.lock().unwrap().get(&site).unwrap().0;
+    let remaining = expires_at.saturating_duration_since(Instant::now());
+    assert!(
+        remaining <= ROBOTS_TRANSIENT_TTL,
+        "503 robots.txt must not be cached for 1 hour (remaining: {remaining:?})"
     );
     server.abort();
 }

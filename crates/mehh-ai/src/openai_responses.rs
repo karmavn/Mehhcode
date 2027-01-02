@@ -6,8 +6,8 @@ use crate::http_safety::non_empty_trimmed;
 use crate::retry::default_http_client;
 use crate::sse::SseEvent;
 use crate::sse_driver::{
-    extract_json_arguments, flush_events, parse_sse_index, spawn_sse_provider_stream,
-    SseStreamStateDriver,
+    check_add_stream_bytes, check_new_stream_block, extract_json_arguments, flush_events,
+    parse_sse_index, spawn_sse_provider_stream, SseStreamStateDriver,
 };
 use crate::stream::{AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::streaming_json::ToolCallArgumentsStream;
@@ -592,6 +592,7 @@ pub struct OpenAiResponsesStreamState {
     slots: HashMap<usize, OutputSlot>,
     secrets: Vec<String>,
     refusal_buffer: String,
+    accumulated_content_bytes: usize,
     saw_input_usage: bool,
     saw_output_usage: bool,
     raw_input_tokens: Option<u64>,
@@ -613,6 +614,7 @@ impl OpenAiResponsesStreamState {
             slots: HashMap::new(),
             secrets: Vec::new(),
             refusal_buffer: String::new(),
+            accumulated_content_bytes: 0,
             saw_input_usage: false,
             saw_output_usage: false,
             raw_input_tokens: None,
@@ -823,6 +825,18 @@ impl OpenAiResponsesStreamState {
                     if matches!(item_type, "reasoning" | "message" | "function_call") {
                         if let Some(prev) = self.slots.remove(&output_index) {
                             self.close_slot(prev, None, events);
+                            if self.output.stop_reason == StopReason::Error && !self.done {
+                                self.finish_into_inner(events);
+                                return;
+                            }
+                        }
+                        if let Err(msg) =
+                            check_new_stream_block(self.output.content.len(), self.slots.len())
+                        {
+                            self.received_terminal = true;
+                            self.mark_error(msg);
+                            self.finish_into_inner(events);
+                            return;
                         }
                     }
 
@@ -921,27 +935,47 @@ impl OpenAiResponsesStreamState {
                     .flatten();
                 let delta = json.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                 if !delta.is_empty() {
-                    if let Some(OutputSlot::Thinking {
-                        content_index,
-                        last_summary_index,
-                        ..
-                    }) = self.slots.get_mut(&output_index)
-                    {
-                        let ci = *content_index;
-                        let need_sep = matches!(
-                            (summary_index, *last_summary_index),
-                            (Some(curr), Some(prev)) if curr != prev
-                        );
-                        if let Some(curr) = summary_index {
+                    let slot_info = self.slots.get(&output_index).and_then(|slot| match slot {
+                        OutputSlot::Thinking {
+                            content_index,
+                            last_summary_index,
+                        } => {
+                            let need_sep = matches!(
+                                (summary_index, *last_summary_index),
+                                (Some(curr), Some(prev)) if curr != prev
+                            );
+                            let has_existing = self
+                                .output
+                                .content
+                                .get(*content_index)
+                                .is_some_and(|b| match b {
+                                    AssistantContentBlock::Thinking(tc) => !tc.thinking.is_empty(),
+                                    _ => false,
+                                });
+                            Some((*content_index, need_sep && has_existing))
+                        }
+                        _ => None,
+                    });
+                    if let Some((ci, emitted_sep)) = slot_info {
+                        let add_bytes = delta.len().saturating_add(if emitted_sep { 2 } else { 0 });
+                        if let Err(msg) =
+                            check_add_stream_bytes(&mut self.accumulated_content_bytes, add_bytes)
+                        {
+                            self.received_terminal = true;
+                            self.mark_error(msg);
+                            self.finish_into_inner(events);
+                            return;
+                        }
+                        if let (Some(curr), Some(OutputSlot::Thinking { last_summary_index, .. })) =
+                            (summary_index, self.slots.get_mut(&output_index))
+                        {
                             *last_summary_index = Some(curr);
                         }
-                        let mut emitted_sep = false;
                         if let Some(AssistantContentBlock::Thinking(tc)) =
                             self.output.content.get_mut(ci)
                         {
-                            if need_sep && !tc.thinking.is_empty() {
+                            if emitted_sep {
                                 tc.thinking.push_str("\n\n");
-                                emitted_sep = true;
                             }
                             tc.thinking.push_str(delta);
                         }
@@ -985,11 +1019,18 @@ impl OpenAiResponsesStreamState {
                                 self.refusal_buffer.push_str(&delta[..end]);
                             }
                         }
-                    }
-                    if let Some(OutputSlot::Text { content_index, .. }) =
+                    } else if let Some(OutputSlot::Text { content_index, .. }) =
                         self.slots.get(&output_index)
                     {
                         let ci = *content_index;
+                        if let Err(msg) =
+                            check_add_stream_bytes(&mut self.accumulated_content_bytes, delta.len())
+                        {
+                            self.received_terminal = true;
+                            self.mark_error(msg);
+                            self.finish_into_inner(events);
+                            return;
+                        }
                         if let Some(AssistantContentBlock::Text(tc)) =
                             self.output.content.get_mut(ci)
                         {
@@ -1016,13 +1057,17 @@ impl OpenAiResponsesStreamState {
                         ..
                     }) = self.slots.get_mut(&output_index)
                     {
-                        let ci = *content_index;
-                        stream.push(delta);
-                        events.push(AssistantMessageEvent::ToolCallDelta {
-                            content_index: ci,
-                            delta: delta.to_string(),
-                            partial: self.output.metadata_clone(),
-                        });
+                        if !stream.has_overflowed() {
+                            let ci = *content_index;
+                            stream.push(delta);
+                            if !stream.has_overflowed() {
+                                events.push(AssistantMessageEvent::ToolCallDelta {
+                                    content_index: ci,
+                                    delta: delta.to_string(),
+                                    partial: self.output.metadata_clone(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1062,6 +1107,10 @@ impl OpenAiResponsesStreamState {
                 let item = json.get("item");
                 if let Some(slot) = self.slots.remove(&output_index) {
                     self.close_slot(slot, item, events);
+                    if self.output.stop_reason == StopReason::Error && !self.done {
+                        self.finish_into_inner(events);
+                        return;
+                    }
                 }
             }
             "response.in_progress" => {
@@ -1187,6 +1236,7 @@ impl OpenAiResponsesStreamState {
                 ..
             } => {
                 if let Some(item_obj) = item {
+                    let mut limit_err: Option<&'static str> = None;
                     if let Some(AssistantContentBlock::Thinking(tc)) =
                         self.output.content.get_mut(content_index)
                     {
@@ -1200,19 +1250,37 @@ impl OpenAiResponsesStreamState {
                                     .collect::<Vec<_>>()
                                     .join("\n\n");
                                 if !s_text.is_empty() {
-                                    tc.thinking = s_text;
+                                    match check_add_stream_bytes(
+                                        &mut self.accumulated_content_bytes,
+                                        s_text.len(),
+                                    ) {
+                                        Ok(()) => tc.thinking = s_text,
+                                        Err(msg) => limit_err = Some(msg),
+                                    }
                                 }
                             }
                         }
-                        let has_encrypted = item_obj
-                            .get("encrypted_content")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty());
-                        if has_encrypted {
-                            if let Ok(serialized) = serde_json::to_string(item_obj) {
-                                tc.thinking_signature = Some(serialized);
+                        if limit_err.is_none() {
+                            let has_encrypted = item_obj
+                                .get("encrypted_content")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            if has_encrypted {
+                                if let Ok(serialized) = serde_json::to_string(item_obj) {
+                                    match check_add_stream_bytes(
+                                        &mut self.accumulated_content_bytes,
+                                        serialized.len(),
+                                    ) {
+                                        Ok(()) => tc.thinking_signature = Some(serialized),
+                                        Err(msg) => limit_err = Some(msg),
+                                    }
+                                }
                             }
                         }
+                    }
+                    if let Some(msg) = limit_err {
+                        self.received_terminal = true;
+                        self.mark_error(msg);
                     }
                 }
                 let content = if let Some(AssistantContentBlock::Thinking(tc)) =
@@ -1230,6 +1298,7 @@ impl OpenAiResponsesStreamState {
             }
             OutputSlot::Text { content_index, id, phase } => {
                 let mut refusal_to_mark: Option<String> = None;
+                let mut limit_err: Option<&'static str> = None;
                 if let Some(item_obj) = item {
                     if let Some(AssistantContentBlock::Text(tc)) =
                         self.output.content.get_mut(content_index)
@@ -1252,17 +1321,27 @@ impl OpenAiResponsesStreamState {
                                     .filter(|s| !s.is_empty())
                                 {
                                     refusal_parts.push(r);
-                                    text_parts.push(r);
                                 }
                             }
                             if tc.text.is_empty() && !text_parts.is_empty() {
-                                tc.text = text_parts.join("");
+                                let joined = text_parts.join("");
+                                match check_add_stream_bytes(
+                                    &mut self.accumulated_content_bytes,
+                                    joined.len(),
+                                ) {
+                                    Ok(()) => tc.text = joined,
+                                    Err(msg) => limit_err = Some(msg),
+                                }
                             }
                             if !refusal_parts.is_empty() {
                                 refusal_to_mark = Some(refusal_parts.join(""));
                             }
                         }
                     }
+                }
+                if let Some(msg) = limit_err {
+                    self.received_terminal = true;
+                    self.mark_error(msg);
                 }
                 if let Some(AssistantContentBlock::Text(tc)) = self.output.content.get_mut(content_index) {
                     let id = if id.is_empty() {
@@ -3074,7 +3153,10 @@ mod tests {
             }).to_string(),
             &mut events,
         );
-        assert_eq!(st.output.text_content(), "Policy violation");
+        let finished = st.finish_into(&mut events);
+        assert_eq!(finished.stop_reason, StopReason::Refusal);
+        assert_eq!(finished.error_message.as_deref(), Some("Policy violation"));
+        assert_eq!(finished.text_content(), "");
 
         // ThinkingLevel::Off mapped to non-"none" effort emits summary + encrypted_content include
         let mut mapped_off_model = model.clone();
@@ -3346,8 +3428,13 @@ mod tests {
         st_ref.process_chunk_into(r#"{"type":"response.completed"}"#, &mut ev_ref);
         let msg_ref = st_ref.finish_into(&mut ev_ref);
         assert_eq!(msg_ref.stop_reason, StopReason::Refusal);
-        let err_txt = msg_ref.error_message.unwrap_or_default();
+        let err_txt = msg_ref.error_message.clone().unwrap_or_default();
         assert!(!err_txt.contains("SECRET_KEY_123"), "{err_txt}");
+        assert!(!msg_ref.text_content().contains("SECRET_KEY_123"), "{:?}", msg_ref.content);
+        assert!(
+            !ev_ref.iter().any(|e| matches!(e, AssistantMessageEvent::TextDelta { .. })),
+            "refusal delta must not emit TextDelta: {ev_ref:?}"
+        );
 
         // 7. output_item.done refusal content sets StopReason::Refusal even without refusal delta.
         let mut st_ref2 = OpenAiResponsesStreamState::new(&model);
@@ -3364,6 +3451,7 @@ mod tests {
         let msg_ref2 = st_ref2.finish_into(&mut ev_ref2);
         assert_eq!(msg_ref2.stop_reason, StopReason::Refusal);
         assert_eq!(msg_ref2.error_message.as_deref(), Some("No thanks"));
+        assert!(!msg_ref2.text_content().contains("No thanks"), "{:?}", msg_ref2.content);
 
         // 8. Fatal non-Refusal error keeps error_message; empty event: error uses default;
         //    usize::MAX output_index followed by omitted index does not panic or collide.
@@ -3435,6 +3523,103 @@ mod tests {
             );
             assert!(req.get("reasoning").is_none(), "level={level:?} req={req}");
             assert!(req.get("include").is_none(), "level={level:?} req={req}");
+        }
+    }
+
+    #[test]
+    fn responses_stream_enforces_byte_block_caps_and_suppresses_overflow_deltas() {
+        let model = test_responses_model();
+
+        // 1. Cumulative byte cap fails closed.
+        let mut st_bytes = OpenAiResponsesStreamState::new(&model);
+        let mut ev_bytes = Vec::new();
+        st_bytes.process_chunk_into(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m0"}}"#,
+            &mut ev_bytes,
+        );
+        let half = "a".repeat(crate::sse_driver::MAX_STREAM_CONTENT_BYTES / 2);
+        st_bytes.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": half
+            })
+            .to_string(),
+            &mut ev_bytes,
+        );
+        st_bytes.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": format!("{half}z")
+            })
+            .to_string(),
+            &mut ev_bytes,
+        );
+        let msg_bytes = st_bytes.finish_into(&mut ev_bytes);
+        assert_eq!(msg_bytes.stop_reason, StopReason::Error);
+        assert!(
+            msg_bytes.error_message.as_deref().unwrap_or("").contains("16 MiB"),
+            "{:?}",
+            msg_bytes.error_message
+        );
+
+        // 2. Block/open-slot cap fails closed at 4,097th item.
+        let mut st_blocks = OpenAiResponsesStreamState::new(&model);
+        let mut ev_blocks = Vec::new();
+        for i in 0..=crate::sse_driver::MAX_STREAM_CONTENT_BLOCKS {
+            st_blocks.process_chunk_into(
+                &serde_json::json!({
+                    "type": "response.output_item.added",
+                    "output_index": i,
+                    "item": { "type": "message", "id": format!("m_{i}") }
+                })
+                .to_string(),
+                &mut ev_blocks,
+            );
+        }
+        let msg_blocks = st_blocks.finish_into(&mut ev_blocks);
+        assert_eq!(msg_blocks.stop_reason, StopReason::Error);
+        assert!(
+            msg_blocks.error_message.as_deref().unwrap_or("").contains("4096"),
+            "{:?}",
+            msg_blocks.error_message
+        );
+
+        // 3. ToolCallDelta suppressed once ToolCallArgumentsStream overflows.
+        let mut st_ov = OpenAiResponsesStreamState::new(&model);
+        let mut ev_ov = Vec::new();
+        st_ov.process_chunk_into(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc1","call_id":"c1","name":"f"}}"#,
+            &mut ev_ov,
+        );
+        let big_arg = "x".repeat(crate::sse_driver::MAX_STREAM_CONTENT_BYTES + 16);
+        st_ov.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": big_arg
+            })
+            .to_string(),
+            &mut ev_ov,
+        );
+        st_ov.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": "trailing_after_overflow"
+            })
+            .to_string(),
+            &mut ev_ov,
+        );
+        assert!(
+            !ev_ov.iter().any(|e| matches!(e, AssistantMessageEvent::ToolCallDelta { .. })),
+            "ToolCallDelta must be suppressed after overflow"
+        );
+        let msg_ov = st_ov.finish_into(&mut ev_ov);
+        match &msg_ov.content[0] {
+            AssistantContentBlock::ToolCall(tc) => assert!(tc.arguments_error.is_some()),
+            other => panic!("expected tool call, got {other:?}"),
         }
     }
 }

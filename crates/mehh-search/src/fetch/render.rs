@@ -59,10 +59,14 @@ pub(super) async fn render(
     // Keep cleanup alive after caller cancellation.
     let result = tokio::spawn(async move {
         let _permit = tokio::select! {
-            permit = RENDERERS.acquire() => permit.map_err(|error| error.to_string())?,
+            permit = tokio::time::timeout(RENDER_TIMEOUT, RENDERERS.acquire()) => match permit {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Err("page rendering timed out waiting for a renderer slot".into()),
+            },
             _ = &mut cancelled => return Err("page rendering cancelled".into()),
         };
-        run(job, &mut cancelled).await
+        run(job, &mut cancelled, RENDER_TIMEOUT).await
     })
     .await
     .map_err(|error| format!("page renderer task failed: {error}"))?;
@@ -123,6 +127,7 @@ fn configure_renderer_command(cmd: &mut tokio::process::Command, temp_dir: &std:
 async fn run(
     job: RenderJob,
     cancelled: &mut tokio::sync::oneshot::Receiver<()>,
+    timeout: Duration,
 ) -> Result<String, String> {
     let RenderJob {
         client,
@@ -212,8 +217,8 @@ async fn run(
     };
     let result = tokio::select! {
         _ = cancelled => Err("page rendering cancelled".into()),
-        result = tokio::time::timeout(RENDER_TIMEOUT, rendering) => result
-            .map_err(|_| "page rendering exceeded 15 seconds".to_string())
+        result = tokio::time::timeout(timeout, rendering) => result
+            .map_err(|_| format!("page rendering exceeded {} seconds", timeout.as_secs()))
             .and_then(|result| result),
     };
     if result.is_err()
@@ -224,19 +229,28 @@ async fn run(
     {
         let _ = child.kill().await;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match std::fs::remove_dir_all(directory.path()) {
-            Ok(()) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) if tokio::time::Instant::now() >= deadline => {
-                return Err(format!(
-                    "cannot remove page renderer temporary files: {error}"
-                ));
+    let cleanup = tokio::task::spawn_blocking(move || {
+        let path = directory.path().to_path_buf();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => break Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break Ok(()),
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    break Err(format!(
+                        "cannot remove page renderer temporary files: {error}"
+                    ));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
+        };
+        // Avoid a second synchronous remove_dir_all on the TempDir drop.
+        let _ = directory.keep();
+        outcome
+    })
+    .await
+    .map_err(|error| format!("page renderer cleanup task failed: {error}"))?;
+    cleanup?;
     result
 }
 
@@ -472,5 +486,166 @@ mod tests {
                 "unexpected env var leaked to renderer: {key}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    fn sh_renderer_command(mode: &str, arg: &str) -> Vec<String> {
+        let script = r#"
+IFS= read -r _ || exit 0
+case "$1" in
+  max_requests)
+    i=1
+    while [ "$i" -le "$3" ]; do
+      printf '{"type":"fetch","id":%d,"url":"%s","method":"GET"}\n' "$i" "$2"
+      IFS= read -r _ || break
+      i=$((i + 1))
+    done
+    ;;
+  oversized)
+    printf '{"type":"html","body":"%s"}\n' "$2"
+    ;;
+  sleep)
+    printf '%s' "$TMPDIR" > "$2"
+    sleep 30
+    ;;
+esac
+"#;
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            script.into(),
+            "_".into(),
+            mode.into(),
+            arg.into(),
+            (MAX_REQUESTS + 1).to_string(),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn test_job(
+        client: reqwest::Client,
+        command: Vec<String>,
+        max_bytes: usize,
+    ) -> RenderJob {
+        RenderJob {
+            client,
+            command,
+            url: reqwest::Url::parse("http://example.test/page").unwrap(),
+            media_type: "text/html",
+            html: "<html></html>".into(),
+            language: AcceptLanguage::default(),
+            max_bytes,
+            policy: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn renderer_rejects_more_than_max_requests() {
+        let app = Router::new().route("/res", get(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (client, _) = super::super::direct::public_client(
+            &crate::settings::Outgoing::default(),
+            &[("example.test".into(), addr)],
+        )
+        .unwrap();
+        let resource_url = format!("http://example.test:{}/res", addr.port());
+        let (_tx, mut rx) = tokio::sync::oneshot::channel();
+        let err = run(
+            test_job(
+                client,
+                sh_renderer_command("max_requests", &resource_url),
+                64 * 1024,
+            ),
+            &mut rx,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert!(err.contains("64 resource requests"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn renderer_rejects_oversized_html_message() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = STANDARD.encode(vec![b'a'; 65]);
+        let (_tx, mut rx) = tokio::sync::oneshot::channel();
+        let err = run(
+            test_job(client, sh_renderer_command("oversized", &body), 64),
+            &mut rx,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("body limit"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn renderer_timeout_kills_child_and_cleans_temp_dir() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("tmpdir.txt");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_tx, mut rx) = tokio::sync::oneshot::channel();
+        let err = run(
+            test_job(
+                client,
+                sh_renderer_command("sleep", &marker.to_string_lossy()),
+                1024,
+            ),
+            &mut rx,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("page rendering exceeded"), "{err}");
+        if let Ok(tmp_path) = std::fs::read_to_string(&marker) {
+            assert!(
+                !std::path::Path::new(tmp_path.trim()).exists(),
+                "renderer temp dir should be removed after timeout: {tmp_path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn renderer_cancellation_kills_child_and_cleans_temp_dir() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("tmpdir.txt");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let marker_wait = marker.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if marker_wait.exists() {
+                    let _ = tx.send(());
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let _ = tx.send(());
+        });
+        let err = run(
+            test_job(
+                client,
+                sh_renderer_command("sleep", &marker.to_string_lossy()),
+                1024,
+            ),
+            &mut rx,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        cancel_task.await.unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        let tmp_path = std::fs::read_to_string(&marker).expect("child should have written TMPDIR");
+        assert!(
+            !std::path::Path::new(tmp_path.trim()).exists(),
+            "renderer temp dir should be removed after cancellation: {tmp_path}"
+        );
     }
 }

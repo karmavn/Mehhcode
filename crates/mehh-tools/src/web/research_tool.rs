@@ -64,27 +64,7 @@ impl WebResearchTool {
     }
 }
 
-fn parse_clamped_int(
-    value: Option<&Value>,
-    param_name: &str,
-    default: usize,
-    min: usize,
-    max: usize,
-) -> Result<usize, String> {
-    match value {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Number(n)) => {
-            if let Some(v) = n.as_u64() {
-                Ok((v.min(max as u64) as usize).max(min))
-            } else if n.as_i64().is_some() {
-                Ok(min)
-            } else {
-                Err(format!("Invalid '{param_name}' parameter: expected integer"))
-            }
-        }
-        Some(_) => Err(format!("Invalid '{param_name}' parameter: expected integer")),
-    }
-}
+use super::parse_clamped_int;
 
 #[async_trait]
 impl AgentTool for WebResearchTool {

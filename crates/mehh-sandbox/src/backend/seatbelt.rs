@@ -139,10 +139,11 @@ pub(crate) fn escape_sbpl_string(value: &str) -> String {
 pub(crate) fn escape_posix_ere(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 8);
     for ch in value.chars() {
-        if matches!(ch, '\n' | '\r' | '\0') {
-            continue;
-        }
         match ch {
+            // Unix paths cannot contain NUL, and `regcomp` expects a NUL-terminated pattern.
+            '\0' => continue,
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             '\\' => out.push_str("\\\\\\\\"),
             '"' => out.push_str("\\\""),
             '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {

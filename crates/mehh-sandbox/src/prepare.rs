@@ -170,19 +170,33 @@ const MAX_ENV_FILES: usize = 512;
 const MAX_WALK_DEPTH: usize = 12;
 const MAX_WALK_DIRS: usize = 2048;
 
+#[cfg(windows)]
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const VERBATIM_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let Some(rest) = wide.strip_prefix(VERBATIM_PREFIX) else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+    let is_unc = rest.len() >= 4
+        && (rest[0] == b'U' as u16 || rest[0] == b'u' as u16)
+        && (rest[1] == b'N' as u16 || rest[1] == b'n' as u16)
+        && (rest[2] == b'C' as u16 || rest[2] == b'c' as u16)
+        && rest[3] == b'\\' as u16;
+    let stripped = if is_unc {
+        let mut unc = vec![b'\\' as u16, b'\\' as u16];
+        unc.extend_from_slice(&rest[4..]);
+        OsString::from_wide(&unc)
+    } else {
+        OsString::from_wide(rest)
+    };
+    std::borrow::Cow::Owned(PathBuf::from(stripped))
+}
+
 fn strip_verbatim_for_cmp(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let s = path.to_string_lossy();
-        let bytes = s.as_bytes();
-        let normalized = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
-            format!(r"\\{}", &s[8..])
-        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-            rest.to_string()
-        } else {
-            s.into_owned()
-        };
-        PathBuf::from(normalized.to_ascii_lowercase())
+        PathBuf::from(strip_verbatim_prefix(path).to_string_lossy().to_ascii_lowercase())
     }
     #[cfg(not(windows))]
     {
@@ -739,6 +753,9 @@ pub(crate) fn find_env_files_bounded(root: &Path) -> (Vec<PathBuf>, bool) {
         truncated: &mut bool,
     ) {
         if depth > MAX_WALK_DEPTH {
+            if std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_some()) {
+                *truncated = true;
+            }
             return;
         }
         if *dirs_visited >= MAX_WALK_DIRS || out.len() >= MAX_ENV_FILES {
@@ -1065,17 +1082,31 @@ pub fn is_secret_env_key(key: &str) -> bool {
 }
 
 /// Checks both the environment variable name and whether its value embeds URL userinfo credentials
-/// (`scheme://user:pass@host`), e.g. `HTTP_PROXY=http://user:pass@proxy:8080`.
+/// (`scheme://user:pass@host` or token-as-username `scheme://token@host`), e.g.
+/// `HTTP_PROXY=http://user:pass@proxy:8080` or `GIT_URL=https://ghp_xxx@github.com/org/repo`.
 pub fn is_secret_env_entry(key: &str, value: &str) -> bool {
     if is_secret_env_key(key) {
         return true;
     }
-    if let Some((_, rest)) = value.split_once("://") {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    for (idx, _) in value.match_indices("://") {
+        let rest = &value[idx + 3..];
+        let authority_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | ';' | '"' | '\''))
+            .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
-        if let Some((userinfo, _)) = authority.split_once('@') {
-            if let Some((_, pass)) = userinfo.split_once(':') {
-                return !pass.is_empty();
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if host.is_empty() || userinfo.is_empty() {
+                continue;
+            }
+            let (user, has_pass) = match userinfo.split_once(':') {
+                Some((u, p)) => (u, !p.is_empty()),
+                None => (userinfo, false),
+            };
+            if has_pass
+                || (!user.is_empty()
+                    && !matches!(user.to_ascii_lowercase().as_str(), "git" | "anonymous"))
+            {
+                return true;
             }
         }
     }
@@ -1349,5 +1380,78 @@ mod tests {
             !rels.iter().any(|r| r == "node_modules/.env"),
             "rels: {rels:?}"
         );
+    }
+
+    #[test]
+    fn find_env_files_bounded_marks_truncated_on_non_empty_dir_past_max_depth() {
+        let base = std::env::temp_dir().join(format!(
+            "sandbox_env_depth_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut cur = base.clone();
+        for i in 1..=(MAX_WALK_DEPTH + 1) {
+            cur = cur.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+
+        // Empty directory at depth 13 must not report truncation.
+        let (_, empty_truncated) = find_env_files_bounded(&base);
+        assert!(!empty_truncated, "empty dir at depth 13 must not truncate");
+
+        // Non-empty directory at depth 13 must report truncation and omit deeper .env.
+        let deep_env = cur.join(".env");
+        std::fs::write(&deep_env, b"SECRET=1").unwrap();
+        let (found, truncated) = find_env_files_bounded(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(truncated, "non-empty dir at depth 13 must set truncated = true");
+        assert!(
+            !found.iter().any(|p| p == &deep_env),
+            "depth-13 .env should not be traversed: {found:?}"
+        );
+    }
+
+    #[test]
+    fn is_secret_env_entry_checks_all_urls_and_token_usernames() {
+        assert!(is_secret_env_entry(
+            "URLS",
+            "https://public.example.com https://user:pass@secret.example.com/api"
+        ));
+        assert!(is_secret_env_entry(
+            "URLS",
+            "https://public.example.com,https://ghp_1234567890@github.com/org/repo"
+        ));
+        assert!(is_secret_env_entry(
+            "GIT_URL",
+            "https://ghp_1234567890@github.com/org/repo.git"
+        ));
+        assert!(is_secret_env_entry(
+            "GIT_URL",
+            "https://ghp_1234567890:@github.com/org/repo.git"
+        ));
+        assert!(is_secret_env_entry(
+            "API_URL",
+            "https://user:p@ss@example.com/v1"
+        ));
+        assert!(!is_secret_env_entry(
+            "URLS",
+            "https://public.example.com https://cdn.example.com/asset.js"
+        ));
+        assert!(!is_secret_env_entry(
+            "GIT_URL",
+            "ssh://git@github.com/org/repo.git"
+        ));
+        assert!(!is_secret_env_entry(
+            "FTP_URL",
+            "ftp://anonymous@ftp.example.com/pub"
+        ));
+        assert!(!is_secret_env_entry(
+            "NOTE",
+            "https://example.com contact user@example.com"
+        ));
     }
 }

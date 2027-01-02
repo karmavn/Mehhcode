@@ -150,13 +150,14 @@ where
     .await
 }
 
-/// Loads `ModelRegistry` with optional discovered-models cache, surfacing non-fatal warnings.
-pub(crate) fn load_interactive_registry(
-    state: &InteractiveState,
+/// Loads `ModelRegistry` from explicit optional paths, surfacing non-fatal warnings.
+pub(crate) fn load_interactive_registry_from_paths(
+    models_file: Option<&std::path::Path>,
+    discovered_models_file: Option<&std::path::Path>,
 ) -> (mehh_coding_agent::models_config::ModelRegistry, Option<String>) {
     match mehh_coding_agent::models_config::ModelRegistry::load_with_discovered_or_default(
-        state.models_file.as_deref(),
-        state.discovered_models_file.as_deref(),
+        models_file,
+        discovered_models_file,
     ) {
         Ok((reg, Some(disc_err))) => (
             reg,
@@ -170,6 +171,16 @@ pub(crate) fn load_interactive_registry(
             Some(format!("Failed to load models registry: {base_err}")),
         ),
     }
+}
+
+/// Loads `ModelRegistry` with optional discovered-models cache, surfacing non-fatal warnings.
+pub(crate) fn load_interactive_registry(
+    state: &InteractiveState,
+) -> (mehh_coding_agent::models_config::ModelRegistry, Option<String>) {
+    load_interactive_registry_from_paths(
+        state.models_file.as_deref(),
+        state.discovered_models_file.as_deref(),
+    )
 }
 
 /// Computes connected providers from disk/env/config plus any active session credential.

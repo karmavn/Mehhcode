@@ -113,6 +113,9 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(6);
 /// How long a site's robots.txt is remembered.
 const ROBOTS_TTL: Duration = Duration::from_secs(3600);
+/// Short cache TTL for transient `429`/`5xx` `robots.txt` failures so a brief
+/// outage does not lock out a host for an hour.
+const ROBOTS_TRANSIENT_TTL: Duration = Duration::from_secs(60);
 /// Robots policies are remembered per origin; the cache is capped so a
 /// public scrape endpoint walked across many hosts cannot grow it without
 /// limit. A full cache of fresh entries simply stops remembering.
@@ -1195,7 +1198,7 @@ impl PageReader {
         if let Some(policy) = &self.destination_policy {
             policy.check(&parsed, false).await.ok()?;
         }
-        self.fetch_robots(&parsed).await.crawl_delay()
+        self.fetch_robots(&parsed).await.0.crawl_delay()
     }
 
     /// Whether the site's robots.txt lets us read this page.
@@ -1208,22 +1211,27 @@ impl PageReader {
             return true;
         }
         let site = url.origin().ascii_serialization();
+        let now = Instant::now();
         let cached = self.robots.lock().ok().and_then(|robots| {
             robots
                 .get(&site)
-                .filter(|(at, _)| at.elapsed() < ROBOTS_TTL)
+                .filter(|(expires_at, _)| now < *expires_at)
                 .map(|(_, policy)| Arc::clone(policy))
         });
         let policy = match cached {
             Some(policy) => policy,
             None => {
-                let fetched = Arc::new(self.fetch_robots(url).await);
-                if let Ok(mut robots) = self.robots.lock() {
+                let (fetched, ttl) = self.fetch_robots(url).await;
+                let fetched = Arc::new(fetched);
+                if let Some(ttl) = ttl
+                    && let Ok(mut robots) = self.robots.lock()
+                {
+                    let now = Instant::now();
                     if robots.len() >= MAX_ROBOTS_HOSTS {
-                        robots.retain(|_, (at, _)| at.elapsed() < ROBOTS_TTL);
+                        robots.retain(|_, (expires_at, _)| now < *expires_at);
                     }
                     if robots.len() < MAX_ROBOTS_HOSTS {
-                        robots.insert(site, (Instant::now(), Arc::clone(&fetched)));
+                        robots.insert(site, (now + ttl, Arc::clone(&fetched)));
                     }
                 }
                 fetched
@@ -1236,7 +1244,9 @@ impl PageReader {
         policy.allowed(&target)
     }
 
-    async fn fetch_robots(&self, url: &reqwest::Url) -> crate::robots::Robots {
+    /// Fetch `/robots.txt`, returning the parsed policy and an optional cache
+    /// TTL (`None` means do not cache, e.g. policy denials or unreachable hosts).
+    async fn fetch_robots(&self, url: &reqwest::Url) -> (crate::robots::Robots, Option<Duration>) {
         const MAX_ROBOTS_REDIRECTS: usize = 5;
         let mut location = url.clone();
         location.set_path("/robots.txt");
@@ -1246,24 +1256,24 @@ impl PageReader {
         let mut redirects = 0usize;
         let mut response = loop {
             if !is_fetchable(&location) {
-                return crate::robots::Robots::allow_all();
+                return (crate::robots::Robots::allow_all(), None);
             }
             if let Some(policy) = &self.destination_policy
                 && policy.check(&location, redirects > 0).await.is_err()
             {
-                return crate::robots::Robots::allow_all();
+                return (crate::robots::Robots::allow_all(), None);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return crate::robots::Robots::allow_all();
+                return (crate::robots::Robots::allow_all(), None);
             }
             let request = self.page_client.get(location.clone()).timeout(remaining);
             let Ok(received) = request.send().await else {
-                return crate::robots::Robots::allow_all();
+                return (crate::robots::Robots::allow_all(), None);
             };
             if received.status().is_redirection() {
                 if redirects >= MAX_ROBOTS_REDIRECTS {
-                    return crate::robots::Robots::allow_all();
+                    return (crate::robots::Robots::allow_all(), None);
                 }
                 let Some(next) = received
                     .headers()
@@ -1271,7 +1281,7 @@ impl PageReader {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|raw| location.join(raw).ok())
                 else {
-                    return crate::robots::Robots::allow_all();
+                    return (crate::robots::Robots::allow_all(), None);
                 };
                 location = next;
                 redirects += 1;
@@ -1288,7 +1298,17 @@ impl PageReader {
                 break;
             }
         }
-        crate::robots::Robots::from_response(status, &String::from_utf8_lossy(&body), "mehhsearch")
+        let policy = crate::robots::Robots::from_response(
+            status,
+            &String::from_utf8_lossy(&body),
+            "mehhsearch",
+        );
+        let ttl = if policy.is_deny_all() {
+            ROBOTS_TRANSIENT_TTL
+        } else {
+            ROBOTS_TTL
+        };
+        (policy, Some(ttl))
     }
 
     /// Fetch through the isolated page cache. Caller-supplied conditional

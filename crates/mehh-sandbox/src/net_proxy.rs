@@ -447,7 +447,7 @@ impl SandboxNetworkProxy {
         .await
         .map_err(|e| SandboxError::proxy_failed(format!("proxy dir setup task failed: {e}")))??;
         let (dir, socket_path) = dir;
-        match Self::start_unix_with_owned_dir(policy, socket_path, Some(dir)).await {
+        match Self::start_unix_with_owned_dir(policy, socket_path, dir).await {
             Ok(proxy) => {
                 let mut guard = dir_guard.0.lock().unwrap_or_else(|e| e.into_inner());
                 guard.1 = None;
@@ -469,19 +469,13 @@ impl SandboxNetworkProxy {
         }
     }
 
-    /// Starts an HTTP/HTTPS proxy listening on a private Unix domain socket (`0o600`).
-    #[cfg(unix)]
-    pub async fn start_unix(policy: ProxyPolicy, socket_path: PathBuf) -> Result<Self, SandboxError> {
-        Self::start_unix_with_owned_dir(policy, socket_path, None).await
-    }
-
     #[cfg(unix)]
     async fn start_unix_with_owned_dir(
         mut policy: ProxyPolicy,
         socket_path: PathBuf,
-        owned_uds_dir: Option<PathBuf>,
+        owned_uds_dir: PathBuf,
     ) -> Result<Self, SandboxError> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
 
         validate_and_normalize_proxy_policy(&mut policy)?;
         if socket_path.as_os_str().len() > MAX_UNIX_SUN_PATH_BYTES {
@@ -491,28 +485,11 @@ impl SandboxNetworkProxy {
         }
 
         let socket_for_prep = socket_path.clone();
-        let has_owned_dir = owned_uds_dir.is_some();
-        tokio::task::spawn_blocking(move || -> Result<(), SandboxError> {
-            if !has_owned_dir {
-                if let Some(parent) = socket_for_prep.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::DirBuilder::new()
-                            .recursive(true)
-                            .mode(0o700)
-                            .create(parent)
-                            .map_err(|e| {
-                                SandboxError::proxy_failed(format!(
-                                    "failed to create proxy socket dir: {e}"
-                                ))
-                            })?;
-                    }
-                }
-            }
+        tokio::task::spawn_blocking(move || {
             let _ = std::fs::remove_file(&socket_for_prep);
-            Ok(())
         })
         .await
-        .map_err(|e| SandboxError::proxy_failed(format!("proxy socket prep task failed: {e}")))??;
+        .map_err(|e| SandboxError::proxy_failed(format!("proxy socket prep task failed: {e}")))?;
 
         let listener = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
             SandboxError::proxy_failed(format!("failed to bind sandbox UDS proxy: {e}"))
@@ -563,7 +540,7 @@ impl SandboxNetworkProxy {
         Ok(Self {
             bind_addr: None,
             uds_path: Some(socket_path),
-            owned_uds_dir,
+            owned_uds_dir: Some(owned_uds_dir),
             blocked,
             shutdown_tx,
             accept_task: Some(task),

@@ -99,40 +99,10 @@ pub fn absolute_url(raw: &str, base: &str) -> Option<String> {
 }
 
 fn decode_base64_url(encoded: &str) -> Option<String> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut lookup = [0xffu8; 256];
-    for (index, byte) in TABLE.iter().enumerate() {
-        lookup[*byte as usize] = index as u8;
-    }
-    let bytes: Vec<u8> = encoded
-        .bytes()
-        .map(|byte| match byte {
-            b'-' => b'+',
-            b'_' => b'/',
-            other => other,
-        })
-        .filter(|byte| *byte != b'=')
-        .collect();
-    let mut output = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut buffer = 0u32;
-        let mut bits = 0u32;
-        for byte in chunk {
-            let value = lookup[*byte as usize];
-            if value == 0xff {
-                return None;
-            }
-            buffer = (buffer << 6) | u32::from(value);
-            bits += 6;
-        }
-        // 4 characters carry 3 bytes, 3 characters 2 bytes, 2 characters 1 byte.
-        // A byte starts at bit `bits - 8 * (position + 1)`, counted from the top.
-        let emitted = bits / 8;
-        for position in 0..emitted {
-            let shift = bits - 8 * (position + 1);
-            output.push((buffer >> shift) as u8);
-        }
-    }
+    use base64::Engine as _;
+    let output = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.trim_end_matches('='))
+        .ok()?;
     String::from_utf8(output).ok()
 }
 
@@ -786,6 +756,12 @@ mod tests {
             decode_base64_url(payload).as_deref(),
             Some("https://rust-lang.org/")
         );
+        assert_eq!(
+            decode_base64_url("aHR0cHM6Ly9ydXN0LWxhbmcub3JnLw==").as_deref(),
+            Some("https://rust-lang.org/")
+        );
+        assert_eq!(decode_base64_url("aHR0cHM_Lw"), Some("https?/".into()));
+        assert_eq!(decode_base64_url("not valid base64!"), None);
         let href = format!("https://www.bing.com/ck/a?!&&p=abc&u=a1{payload}&ntb=1");
         assert_eq!(
             absolute_url(&href, "https://www.bing.com/").as_deref(),

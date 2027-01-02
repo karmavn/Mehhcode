@@ -15,21 +15,6 @@ pub(crate) const CONTAINER_PROXY_SOCKET_PATH: &str = "/run/mehh-sandbox/proxy.so
 const SMALL_TMPFS_SIZE_BYTES: &str = "1048576";
 
 #[cfg(target_os = "linux")]
-pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(binary);
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn find_usable_bwrap() -> Result<PathBuf, String> {
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;

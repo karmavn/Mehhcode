@@ -215,8 +215,9 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                     // PowerShell treats Unicode curly quotes as string delimiters.
                     return None;
                 }
-                if dialect.is_cmd() && matches!(ch, '%' | '!' | '^') {
-                    // cmd.exe expands `%VAR%` and `!VAR!` even inside double quotes.
+                if dialect.is_cmd() && matches!(ch, '%' | '!' | '^' | '\n' | '\r') {
+                    // cmd.exe expands `%VAR%` and `!VAR!` even inside double quotes,
+                    // and terminates statements on `\r` / `\n` even when quotes are open.
                     return None;
                 }
                 if ch == q {
@@ -423,7 +424,7 @@ fn executable_key_cow(name: &str) -> std::borrow::Cow<'_, str> {
         .strip_prefix('=')
         .filter(|s| !s.is_empty())
         .unwrap_or(raw_base);
-    let trimmed_dots = base_eq.trim_end_matches('.');
+    let trimmed_dots = base_eq.trim_end_matches(['.', ' ']);
     let basename = if trimmed_dots.is_empty() {
         base_eq
     } else {
@@ -461,7 +462,7 @@ pub fn executable_key(name: &str) -> String {
 /// `pythonfoo` does not qualify.
 pub fn is_python_executable(name: &str) -> bool {
     let raw_base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    if raw_base.ends_with('.') {
+    if raw_base.ends_with(['.', ' ']) {
         return false;
     }
     let key = executable_key(name);
@@ -554,10 +555,22 @@ pub fn is_verification_probe_word(kind: &str, word: &str) -> bool {
                     || word.starts_with("--config=")
             }
             "npm" => {
-                matches!(word, "--dry-run" | "--if-present" | "--script-shell")
-                    || word.starts_with("--dry-run=")
+                matches!(
+                    word,
+                    "--dry-run"
+                        | "--if-present"
+                        | "--script-shell"
+                        | "--userconfig"
+                        | "--globalconfig"
+                        | "--prefix"
+                        | "-C"
+                ) || word.starts_with("--dry-run=")
                     || word.starts_with("--if-present=")
                     || word.starts_with("--script-shell=")
+                    || word.starts_with("--userconfig=")
+                    || word.starts_with("--globalconfig=")
+                    || word.starts_with("--prefix=")
+                    || word.starts_with("-C=")
             }
             _ => true,
         }
@@ -1478,6 +1491,20 @@ fn best_effort_segments_for_dialect(
                     } else {
                         quote = None;
                     }
+                } else if dialect.is_cmd() && matches!(ch, '\n' | '\r') {
+                    // cmd.exe terminates double-quoted statements on CR/LF.
+                    quote = None;
+                    if has_token {
+                        flush_tok(&mut current, &mut token, &mut skip_redir_target, dialect);
+                        has_token = false;
+                        token_quoted = false;
+                    }
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
+                    skip_redir_target = false;
+                    at_word_start = true;
+                    continue;
                 } else if ch == '$' && !dialect.is_cmd() && chars.peek() == Some(&'(') {
                     let _ = chars.next();
                     let inner = collect_balanced_parens(&mut chars, dialect, depth + 1, Some(overflowed));
@@ -2234,7 +2261,7 @@ pub fn is_dangerous_prefix(prefix: &str) -> bool {
 }
 
 /// Dialect-aware variant of [`is_dangerous_prefix`].
-pub fn is_dangerous_prefix_with_dialect(prefix: &str, dialect: ShellDialect) -> bool {
+pub(crate) fn is_dangerous_prefix_with_dialect(prefix: &str, dialect: ShellDialect) -> bool {
     let commands = match split_commands_for_dialect(prefix, dialect) {
         Some(c) => c,
         None => return true,
@@ -3230,6 +3257,14 @@ mod tests {
             "npm test --if-present=true",
             "npm test --script-shell=/tmp/x.sh",
             "npm test --script-shell /tmp/x.sh",
+            "npm test --userconfig /tmp/npmrc",
+            "npm test --userconfig=/tmp/npmrc",
+            "npm test --globalconfig /tmp/npmrc",
+            "npm test --globalconfig=/tmp/npmrc",
+            "npm test --prefix /tmp/proj",
+            "npm test --prefix=/tmp/proj",
+            "npm test -C /tmp/proj",
+            "npm test -C=/tmp/proj",
             // go single-dash long flags.
             "go test -help ./...",
             "go test -version ./...",
@@ -3490,5 +3525,60 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn cmd_double_quote_newline_breaks_statement_and_fails_strict_parse() {
+        for input in [
+            "echo \"hello\ngit push --force\"",
+            "echo \"hello\rgit push --force\"",
+            "echo \"hello\r\ngit push --force\"",
+        ] {
+            assert_eq!(
+                split_commands_for_dialect(input, ShellDialect::Cmd),
+                None,
+                "split_commands_for_dialect must fail closed for {input:?}"
+            );
+            let mut overflowed = false;
+            let segs = best_effort_segments_for_dialect(input, ShellDialect::Cmd, 0, &mut overflowed);
+            assert!(!overflowed, "{input:?}");
+            assert_eq!(
+                segs,
+                vec![
+                    vec!["echo".to_string(), "hello".to_string()],
+                    vec![
+                        "git".to_string(),
+                        "push".to_string(),
+                        "--force".to_string(),
+                    ],
+                ],
+                "{input:?}"
+            );
+        }
+
+        let redir = "echo >\"foo\ngit push --force";
+        assert_eq!(split_commands_for_dialect(redir, ShellDialect::Cmd), None);
+        let mut overflowed = false;
+        let segs = best_effort_segments_for_dialect(redir, ShellDialect::Cmd, 0, &mut overflowed);
+        assert!(!overflowed);
+        assert_eq!(
+            segs,
+            vec![
+                vec!["echo".to_string()],
+                vec!["git".to_string(), "push".to_string(), "--force".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn executable_key_trims_trailing_spaces_and_aligns_python_check() {
+        assert_eq!(executable_key("git.exe "), "git");
+        assert_eq!(executable_key("git.exe. "), "git");
+        assert!(!is_python_executable("python3 "));
+        assert!(!is_python_executable("python3. "));
+
+        let eval = check_prefix_for_dialect("git push", "\"git.exe \" push --force", ShellDialect::Cmd);
+        assert!(eval.matched, "trailing-space git.exe must still match git push rule");
+        assert_eq!(verdict_for(eval, false), Verdict::Deny);
     }
 }

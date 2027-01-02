@@ -17,6 +17,31 @@ use crate::stream::{
 use crate::types::{AssistantMessage, AssistantMessageEvent, Model, StopReason, StreamOptions};
 
 const SSE_OVERFLOW_ERROR: &str = "SSE event exceeded maximum buffer size (16 MiB)";
+pub(crate) const MAX_STREAM_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STREAM_CONTENT_BLOCKS: usize = 4_096;
+const STREAM_CONTENT_BYTES_OVERFLOW_ERROR: &str =
+    "SSE stream exceeded maximum accumulated content size (16 MiB)";
+const STREAM_CONTENT_BLOCKS_OVERFLOW_ERROR: &str =
+    "SSE stream exceeded maximum content block count (4096)";
+
+pub(crate) fn check_add_stream_bytes(total: &mut usize, add: usize) -> Result<(), &'static str> {
+    let next = total.saturating_add(add);
+    if next > MAX_STREAM_CONTENT_BYTES {
+        return Err(STREAM_CONTENT_BYTES_OVERFLOW_ERROR);
+    }
+    *total = next;
+    Ok(())
+}
+
+pub(crate) fn check_new_stream_block(
+    total_blocks: usize,
+    open_slots: usize,
+) -> Result<(), &'static str> {
+    if total_blocks >= MAX_STREAM_CONTENT_BLOCKS || open_slots >= MAX_STREAM_CONTENT_BLOCKS {
+        return Err(STREAM_CONTENT_BLOCKS_OVERFLOW_ERROR);
+    }
+    Ok(())
+}
 
 /// Driver interface bridging provider-specific SSE stream state machines to the shared HTTP driver.
 pub(crate) trait SseStreamStateDriver: Send {

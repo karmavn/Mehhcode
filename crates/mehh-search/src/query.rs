@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::categories;
 use crate::engine::EngineRegistry;
-use crate::external_bangs;
 use crate::locales;
 
 /// Bounds query analysis and upstream request sizes.
@@ -96,8 +95,6 @@ pub struct Query {
     pub languages: Vec<String>,
     /// Timeout limit requested with `<n`, in seconds.
     pub timeout_limit: Option<f64>,
-    /// External bang requested with `!!name`.
-    pub external_bang: Option<String>,
     /// True when at least one `!engine` / `!category` bang was used.
     pub specific: bool,
     /// Engines selected with `!engine` bangs.
@@ -135,7 +132,6 @@ impl Query {
             user_query_parts: Vec::new(),
             languages: Vec::new(),
             timeout_limit: None,
-            external_bang: None,
             specific: false,
             engine_refs: Vec::new(),
             autocomplete_list: Vec::new(),
@@ -175,21 +171,6 @@ impl Query {
         if part == "!!" {
             self.redirect_to_first_result = true;
             return true;
-        }
-        if let Some(rest) = part.strip_prefix("!!") {
-            if !rest.is_empty() {
-                let value = rest.to_lowercase();
-                if external_bangs::lookup(&value).is_some() {
-                    self.external_bang = Some(value);
-                    return true;
-                }
-                if autocomplete {
-                    for bang in external_bangs::autocomplete(&value) {
-                        self.add_autocomplete(format!("!!{bang}"));
-                    }
-                }
-            }
-            return false;
         }
         if let Some(rest) = part.strip_prefix('<') {
             if self.parse_timeout(rest) {
@@ -1570,12 +1551,6 @@ mod tests {
     }
 
     #[test]
-    fn external_bang_is_recognised() {
-        let query = Query::parse("!!w cats", &registry(), &[]);
-        assert_eq!(query.external_bang.as_deref(), Some("w"));
-    }
-
-    #[test]
     fn autocomplete_lists_bangs_and_languages() {
         let query = Query::parse("!wikip", &registry(), &[]);
         assert!(query.autocomplete_list.contains(&"!wikipedia".to_string()));
@@ -2010,7 +1985,7 @@ mod tests {
         assert_eq!(texts, ["rust", "エラー"]);
 
         let query = Query::parse("!!w cats", &registry(), &[]);
-        assert_eq!(query.understanding().normalized, "cats");
+        assert_eq!(query.understanding().normalized, "!!w cats");
         let query = Query::parse("!nosuchengine rust", &registry(), &[]);
         assert_eq!(query.understanding().normalized, "!nosuchengine rust");
         let query = Query::parse("rust async", &registry(), &[]).with_query("tokio");

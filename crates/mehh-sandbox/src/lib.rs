@@ -36,15 +36,15 @@ pub use redact::{
     should_strip_inherited_proxy_env, RedactionSummary,
 };
 pub use violation::{
-    classify_violation, detect_violation, BlockedNetworkAttempt, SandboxViolation, ViolationKind,
+    classify_violation, BlockedNetworkAttempt, SandboxViolation, ViolationKind,
     STATUS_ACCESS_DENIED, STATUS_DLL_INIT_FAILED,
 };
 
 #[cfg(windows)]
 pub use backend::windows::{
     create_restricted_dir, create_restricted_file, file_dacl_sddl, file_handle_identity,
-    open_dir_nofollow, open_file_nofollow_read, restrict_file_to_current_user,
-    verify_private_dir_handle, verify_private_file_handle,
+    open_dir_nofollow, open_file_nofollow_read, verify_private_dir_handle,
+    verify_private_file_handle,
 };
 
 #[cfg(unix)]
@@ -540,6 +540,7 @@ mod tests {
         assert_eq!(escape_posix_ere(r"/tmp/a\b"), r"/tmp/a\\\\b");
         assert_eq!(escape_posix_ere(r#"/tmp/a"b"#), r#"/tmp/a\"b"#);
         assert_eq!(escape_posix_ere(r"/tmp/a\.b"), r"/tmp/a\\\\\.b");
+        assert_eq!(escape_posix_ere("/tmp/a\nb\rc"), r"/tmp/a\nb\rc");
     }
 
     #[test]
@@ -623,11 +624,11 @@ mod tests {
 
     #[test]
     fn violation_needs_failure_and_marker() {
-        assert!(detect_violation("Permission denied", Some(1)));
-        assert!(!detect_violation("Permission denied", Some(0)));
-        assert!(!detect_violation("all good", Some(1)));
+        assert!(classify_violation("Permission denied", Some(1), &[]).is_some());
+        assert!(classify_violation("Permission denied", Some(0), &[]).is_none());
+        assert!(classify_violation("all good", Some(1), &[]).is_none());
         assert!(
-            detect_violation("Bad system call (SIGSYS)", None),
+            classify_violation("Bad system call (SIGSYS)", None, &[]).is_some(),
             "signal termination (exit_code = None) must still detect SIGSYS"
         );
     }
@@ -2420,7 +2421,7 @@ mod tests {
             };
             #[cfg(target_os = "linux")]
             {
-                let has_bwrap = backend::bwrap::find_in_path("bwrap").is_some();
+                let has_bwrap = backend::bwrap::find_usable_bwrap().is_ok();
                 let st = probe_status_for_sandbox_config(&cfg_native);
                 assert_eq!(st.is_enforced(), has_bwrap);
                 assert_eq!(wrap(&native_plan, "echo", &[]).is_ok(), has_bwrap);

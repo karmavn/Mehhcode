@@ -351,7 +351,7 @@ pub(super) struct ChangedFileRow {
     pub(super) reverted: bool,
 }
 
-pub(super) struct ChangeSummary {
+pub(crate) struct ChangeSummary {
     pub(super) active_add: usize,
     pub(super) active_del: usize,
     pub(super) has_undo: bool,
@@ -368,22 +368,6 @@ fn turn_scope_start(state: &InteractiveState) -> usize {
         .iter()
         .rposition(|item| matches!(item, TranscriptItem::User(_)))
         .map_or(0, |idx| idx + 1)
-}
-
-pub(super) fn turn_has_undo(state: &InteractiveState) -> bool {
-    let start = turn_scope_start(state);
-    state.items.iter().skip(start).any(|item| {
-        matches!(
-            item,
-            TranscriptItem::ToolCall {
-                name,
-                args_summary,
-                status,
-                is_error: false,
-                ..
-            } if status == "completed" && is_undo_edit_tool(name, args_summary)
-        )
-    })
 }
 
 fn analyze_changes(
@@ -649,18 +633,67 @@ fn analyze_changes(
     }
 }
 
-pub(super) fn analyze_chat_changes(
-    items: &[TranscriptItem],
+fn change_ledger_key(
+    state: &InteractiveState,
     cwd: Option<&std::path::Path>,
-) -> ChangeSummary {
-    analyze_changes(items, 0, cwd, 0)
+) -> crate::state::ChangeLedgerKey {
+    crate::state::ChangeLedgerKey {
+        transcript_len: state.items.len(),
+        turn_start_idx: state.turn_start_idx,
+        cwd: cwd.map(std::path::Path::to_path_buf),
+        diff_revision: state.items.diff_revision(),
+    }
+}
+
+pub(super) fn analyze_chat_changes_cached(
+    state: &InteractiveState,
+    cwd: Option<&std::path::Path>,
+) -> Arc<ChangeSummary> {
+    let key = change_ledger_key(state, cwd);
+    {
+        let cache = mehh_ai::lock_recover(&state.change_ledger_cache);
+        if let Some(entry) = cache.chat.as_ref() {
+            if entry.key == key {
+                return Arc::clone(&entry.summary);
+            }
+        }
+    }
+    let summary = Arc::new(analyze_changes(&state.items, 0, cwd, 0));
+    let mut cache = mehh_ai::lock_recover(&state.change_ledger_cache);
+    cache.chat = Some(crate::state::CachedChangeLedger {
+        key,
+        summary: Arc::clone(&summary),
+    });
+    summary
+}
+
+pub(super) fn analyze_turn_changes_cached(
+    state: &InteractiveState,
+    cwd: Option<&std::path::Path>,
+) -> Arc<ChangeSummary> {
+    let key = change_ledger_key(state, cwd);
+    {
+        let cache = mehh_ai::lock_recover(&state.change_ledger_cache);
+        if let Some(entry) = cache.turn.as_ref() {
+            if entry.key == key {
+                return Arc::clone(&entry.summary);
+            }
+        }
+    }
+    let summary = Arc::new(analyze_changes(&state.items, turn_scope_start(state), cwd, 5));
+    let mut cache = mehh_ai::lock_recover(&state.change_ledger_cache);
+    cache.turn = Some(crate::state::CachedChangeLedger {
+        key,
+        summary: Arc::clone(&summary),
+    });
+    summary
 }
 
 pub(crate) fn compute_turn_edits(
     state: &InteractiveState,
     cwd: Option<&std::path::Path>,
 ) -> (usize, usize) {
-    let summary = analyze_changes(&state.items, turn_scope_start(state), cwd, 0);
+    let summary = analyze_turn_changes_cached(state, cwd);
     (summary.active_add, summary.active_del)
 }
 
@@ -858,7 +891,7 @@ pub(crate) fn render_side_rail(
     }
 
     // 4. CHANGED summarizes net active edits per path and marks reverted files clearly.
-    let summary = analyze_changes(&state.items, turn_scope_start(state), Some(&session.cwd), 5);
+    let summary = analyze_turn_changes_cached(state, Some(&session.cwd));
     let (add_total, del_total) = if summary.has_undo {
         (summary.active_add, summary.active_del)
     } else {
@@ -881,7 +914,7 @@ pub(crate) fn render_side_rail(
             "CHANGED".to_string()
         };
         changed_rows.push(rail_section_title(&summary_title, Some(("Files", &theme.accent, ClickAction::Inspect(InspectorTab::Files, None))), theme, bg));
-        for file in summary.files {
+        for file in &summary.files {
             let mut right = SpanLineBuilder::new();
             if file.reverted {
                 right.push_styled(&theme.dim, "undone ");
@@ -949,4 +982,72 @@ pub(crate) fn render_side_rail(
     }
     rows.truncate(content_height);
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_ledger_cache_reuses_and_invalidates_cleanly() {
+        let mut state =
+            InteractiveState::new(Vec::new(), &mehh_coding_agent::settings::Settings::default());
+        let cwd = Path::new("/tmp/mehh-cache-a");
+        let other_cwd = Path::new("/tmp/mehh-cache-b");
+
+        state.push_item(TranscriptItem::User("edit a file".into()));
+        state.push_item(TranscriptItem::ToolCall {
+            id: "tc1".into(),
+            name: "edit".into(),
+            status: "completed".into(),
+            is_error: false,
+            args_summary: "src/lib.rs".into(),
+            output_preview: Vec::new(),
+            diff: Some("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".into()),
+            duration_ms: Some(12),
+        });
+        state.push_item(TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "hi".into(),
+        });
+
+        let turn1 = analyze_turn_changes_cached(&state, Some(cwd));
+        let chat1 = analyze_chat_changes_cached(&state, Some(cwd));
+        assert_eq!((turn1.active_add, turn1.active_del), (1, 1));
+
+        // Streaming assistant text append must NOT invalidate the diff ledger cache.
+        state.mutate_item_text_append(2, |item| {
+            if let TranscriptItem::Assistant { text, .. } = item {
+                text.push_str(" there");
+                true
+            } else {
+                false
+            }
+        });
+        let turn2 = analyze_turn_changes_cached(&state, Some(cwd));
+        let chat2 = analyze_chat_changes_cached(&state, Some(cwd));
+        assert!(Arc::ptr_eq(&turn1, &turn2));
+        assert!(Arc::ptr_eq(&chat1, &chat2));
+
+        // Changing cwd invalidates the cache.
+        let turn_other_cwd = analyze_turn_changes_cached(&state, Some(other_cwd));
+        assert!(!Arc::ptr_eq(&turn1, &turn_other_cwd));
+
+        // Mutating a ToolCall diff invalidates and refreshes counts.
+        let turn_before_mut = analyze_turn_changes_cached(&state, Some(cwd));
+        if let Some(TranscriptItem::ToolCall { diff, .. }) = state.item_mut(1) {
+            *diff = Some(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-old\n+new1\n+new2\n".into(),
+            );
+        }
+        let turn_after_mut = analyze_turn_changes_cached(&state, Some(cwd));
+        assert!(!Arc::ptr_eq(&turn_before_mut, &turn_after_mut));
+        assert_eq!((turn_after_mut.active_add, turn_after_mut.active_del), (2, 1));
+
+        // Clearing items clears the cached ledger.
+        state.clear_items();
+        let turn_after_clear = analyze_turn_changes_cached(&state, Some(cwd));
+        assert!(!Arc::ptr_eq(&turn_after_mut, &turn_after_clear));
+        assert_eq!((turn_after_clear.active_add, turn_after_clear.active_del), (0, 0));
+    }
 }

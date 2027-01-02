@@ -307,18 +307,18 @@ fn configure_cli_tools_and_flags(
             mehh_ai::sanitize_url_for_error(&model.base_url)
         );
     }
+    let exclude_raw = args.exclude_tools.as_deref().map(crate::parse_raw_tool_list);
+    let include_raw = args.tools.as_deref().map(crate::parse_raw_tool_list);
     let exclude_contains = |name: &str| {
-        args.exclude_tools
+        exclude_raw
             .as_deref()
-            .unwrap_or("")
-            .split(',')
-            .any(|s| s.trim() == name)
+            .is_some_and(|list| list.iter().any(|s| s == name))
     };
     let should_include_meta = |name: &str| -> bool {
         if args.no_tools || args.no_builtin_tools || exclude_contains(name) {
             false
-        } else if let Some(ref inc) = args.tools {
-            inc.split(',').any(|s| s.trim() == name)
+        } else if let Some(ref inc) = include_raw {
+            inc.iter().any(|s| s == name)
         } else {
             true
         }
@@ -360,22 +360,10 @@ fn configure_cli_tools_and_flags(
             include: if args.no_tools {
                 Some(Default::default())
             } else {
-                args.tools.as_deref().map(|v| {
-                    v.split(',')
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty())
-                        .collect()
-                })
+                include_raw.map(|list| list.into_iter().collect())
             },
-            exclude: args
-                .exclude_tools
-                .as_deref()
-                .map(|v| {
-                    v.split(',')
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty())
-                        .collect()
-                })
+            exclude: exclude_raw
+                .map(|list| list.into_iter().collect())
                 .unwrap_or_default(),
         };
         agent_session.set_tools_with_filter(cli_tools, cli_filter);

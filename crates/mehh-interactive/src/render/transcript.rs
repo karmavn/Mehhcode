@@ -30,17 +30,6 @@ fn push_entry_segments(
     count
 }
 
-fn grapheme_bounds(s: &str) -> Vec<usize> {
-    let mut tmp = s.to_string();
-    let mut bounds = Vec::with_capacity(s.len().min(256) + 1);
-    bounds.push(tmp.len());
-    while mehh_tui::pop_last_grapheme(&mut tmp) {
-        bounds.push(tmp.len());
-    }
-    bounds.reverse();
-    bounds
-}
-
 pub(crate) fn emphasize_change(
     line: &str,
     other: &str,
@@ -61,8 +50,8 @@ pub(crate) fn emphasize_change(
             .count();
         (start, ab.len() - same)
     } else if a.len() <= 8192 && b.len() <= 8192 {
-        let ab = grapheme_bounds(a);
-        let bb = grapheme_bounds(b);
+        let ab = mehh_tui::grapheme_bounds(a);
+        let bb = mehh_tui::grapheme_bounds(b);
         let ag = ab.len() - 1;
         let bg = bb.len() - 1;
         let mut prefix = 0usize;

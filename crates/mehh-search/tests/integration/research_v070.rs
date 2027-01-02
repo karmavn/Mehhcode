@@ -31,13 +31,12 @@ const HOSTS: [&str; 5] = [
 ];
 const QUESTION: &str = "rust ownership and pinning";
 
-/// The fixture server: engine, sites and an LLM on one loopback port.
+/// The fixture server: engine and sites on one loopback port.
 struct Fixture {
     address: SocketAddr,
     /// `host path` of every page request, robots.txt excluded.
     pages: Arc<Mutex<Vec<String>>>,
     queries: Arc<Mutex<Vec<String>>>,
-    llm_requests: Arc<AtomicUsize>,
     /// Every request of any kind, robots.txt included.
     requests: Arc<AtomicUsize>,
 }
@@ -216,8 +215,6 @@ impl Fixture {
         let port = address.port();
         let pages = Arc::new(Mutex::new(Vec::new()));
         let queries = Arc::new(Mutex::new(Vec::new()));
-        let llm_requests = Arc::new(AtomicUsize::new(0));
-        let seen_llm = llm_requests.clone();
         let requests = Arc::new(AtomicUsize::new(0));
         let seen_requests = requests.clone();
         let (seen_pages, seen_queries) = (pages.clone(), queries.clone());
@@ -231,22 +228,6 @@ impl Fixture {
                         async move { axum::Json(search_results(&query, port)) }
                     },
                 ),
-            )
-            .route(
-                "/chat/completions",
-                axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
-                    seen_llm.fetch_add(1, Ordering::Relaxed);
-                    let planning = body["messages"][0]["content"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("You plan");
-                    let content = if planning {
-                        "[\"rust ownership\"]"
-                    } else {
-                        "Rust ownership gives every value one owner [1]. Cats purr loudly [7]."
-                    };
-                    axum::Json(json!({"choices": [{"message": {"content": content}}]}))
-                }),
             )
             .fallback(move |headers: HeaderMap, uri: Uri| {
                 let host = headers[header::HOST].to_str().unwrap();
@@ -268,7 +249,6 @@ impl Fixture {
             address,
             pages,
             queries,
-            llm_requests,
             requests,
         }
     }
@@ -284,12 +264,6 @@ impl Fixture {
         engine.base_url = Some(format!("http://{}/api/v1", self.address));
         settings.engines = vec![engine];
         settings
-    }
-
-    fn enable_llm(&self, settings: &mut Settings) {
-        settings.research.enabled = true;
-        settings.research.base_url = format!("http://{}", self.address);
-        settings.research.api_key = "test-key".into();
     }
 
     fn searcher(&self, settings: Settings) -> Searcher {
@@ -639,55 +613,6 @@ async fn a_timeout_returns_what_was_gathered() {
     assert_eq!(content("slow.example"), "Slow snippet about rust.");
     assert!(content("alpha.example").contains("exactly one owner"));
     assert!(report["elapsed_ms"].as_u64().unwrap() >= 1000);
-}
-
-#[tokio::test]
-async fn synthesised_citations_are_checked_against_the_sources() {
-    let fixture = Fixture::start().await;
-    let mut settings = fixture.settings();
-    fixture.enable_llm(&mut settings);
-    let report = run_with(
-        &fixture,
-        settings,
-        ResearchRequest {
-            question: "rust ownership".into(),
-            depth: Some(2),
-            ..Default::default()
-        },
-    )
-    .await;
-
-    assert_eq!(report["llm_used"], true);
-    assert_eq!(report["queries"][0], "rust ownership");
-    let checks = report["citation_checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 2);
-    assert_eq!(checks[0]["citation"], "[1]");
-    assert_eq!(checks[0]["supported"], true);
-    assert_eq!(checks[1]["citation"], "[7]");
-    assert_eq!(checks[1]["in_range"], false);
-}
-
-#[tokio::test]
-async fn planning_and_synthesis_share_the_request_budget() {
-    let fixture = Fixture::start().await;
-    for (max_requests, llm_requests) in [(4, 1), (5, 2)] {
-        fixture.llm_requests.store(0, Ordering::Relaxed);
-        let mut settings = fixture.settings();
-        fixture.enable_llm(&mut settings);
-        let report = run_with(
-            &fixture,
-            settings,
-            ResearchRequest {
-                question: "rust ownership".into(),
-                max_requests: Some(max_requests),
-                ..Default::default()
-            },
-        )
-        .await;
-        assert_eq!(report["budget_usage"]["requests_used"], max_requests);
-        assert_eq!(fixture.llm_requests.load(Ordering::Relaxed), llm_requests);
-        assert_eq!(report["report"].is_string(), llm_requests == 2);
-    }
 }
 
 #[tokio::test]

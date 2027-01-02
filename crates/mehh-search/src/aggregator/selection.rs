@@ -1,7 +1,6 @@
 use crate::engine::EngineHandle;
 use crate::query::{QueryUnderstanding, SearchIntent};
 use crate::results::is_local_source;
-use crate::settings::SearchMode;
 
 use super::{SearchRequest, Searcher};
 
@@ -98,28 +97,6 @@ impl Searcher {
             .map(|(index, name)| (name, index))
             .collect();
         engines.sort_by_key(|engine| position.get(engine.name()).copied().unwrap_or(usize::MAX));
-    }
-
-    pub(super) fn index_is_selected(
-        &self,
-        request: &SearchRequest,
-        name: &str,
-        mode: SearchMode,
-    ) -> bool {
-        if request
-            .disabled_engines
-            .iter()
-            .any(|disabled| disabled.eq_ignore_ascii_case(name))
-        {
-            return false;
-        }
-        let explicit = request.explicit_engines();
-        if !explicit.is_empty() {
-            return explicit
-                .iter()
-                .any(|selected| selected.eq_ignore_ascii_case(name));
-        }
-        mode != SearchMode::ExternalOnly && request.is_general_search()
     }
 
     /// Specialised engines a general search names by their own name

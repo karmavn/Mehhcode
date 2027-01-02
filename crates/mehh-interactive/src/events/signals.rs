@@ -187,7 +187,9 @@ pub(crate) fn apply_agent_event_in(
                     state.total_cache_write_tokens.saturating_add(a.usage.cache_write);
                 state.total_output_tokens =
                     state.total_output_tokens.saturating_add(a.usage.output);
-                state.total_cost += a.usage.cost.total;
+                if a.usage.cost.total.is_finite() {
+                    state.total_cost += a.usage.cost.total;
+                }
                 if let Some(idx) = trailing_active_assistant_idx(&state.items) {
                     let (fill_text, fill_thinking) = match state.items.get(idx) {
                         Some(TranscriptItem::Assistant { text, thinking }) => (
@@ -470,7 +472,12 @@ pub(crate) fn apply_agent_event_in(
                     .lines()
                     .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("[meter: "))
                 {
-                                output_preview.push(line.to_string());
+                                const MAX_TOOL_OUTPUT_PREVIEW_LINE_BYTES: usize = 4096;
+                                let clipped = super::input::truncate_utf8_bytes(
+                                    line,
+                                    MAX_TOOL_OUTPUT_PREVIEW_LINE_BYTES,
+                                );
+                                output_preview.push(clipped.to_string());
                                 if output_preview.len() > 8 {
                                     output_preview.remove(0);
                                 }
@@ -724,6 +731,98 @@ pub(crate) enum AgentSignal {
         result: Box<Result<mehh_coding_agent::mcp_manager::McpManager, String>>,
     },
     FileCompletionWarmed,
+    AutocompleteCacheWarmed(Box<AutocompleteWarmResult>),
+}
+
+pub(crate) enum AutocompleteWarmResult {
+    Models {
+        epoch: u64,
+        models_file: Option<PathBuf>,
+        discovered_models_file: Option<PathBuf>,
+        items: Option<Vec<SelectItem>>,
+    },
+    Resume {
+        epoch: u64,
+        key: (PathBuf, Option<PathBuf>),
+        items: Option<Vec<SelectItem>>,
+    },
+    CustomProviders {
+        epoch: u64,
+        models_file: Option<PathBuf>,
+        ids: Option<Vec<String>>,
+    },
+    Themes {
+        epoch: u64,
+        themes: Option<Vec<String>>,
+    },
+}
+
+pub(crate) fn apply_autocomplete_warm_result(
+    result: AutocompleteWarmResult,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+) -> bool {
+    match result {
+        AutocompleteWarmResult::Models {
+            epoch,
+            models_file,
+            discovered_models_file,
+            items,
+        } => {
+            state.autocomplete_warming.models = false;
+            let expected_models = state.models_file.as_deref().or_else(|| session.models_file());
+            if epoch == state.autocomplete_cache_epoch
+                && models_file.as_deref() == expected_models
+                && discovered_models_file.as_deref() == state.discovered_models_file.as_deref()
+            {
+                if let Some(items) = items {
+                    state.cached_model_items = Some((std::time::Instant::now(), items));
+                    return true;
+                }
+            }
+            false
+        }
+        AutocompleteWarmResult::Resume { epoch, key, items } => {
+            state.autocomplete_warming.resume = false;
+            let active_dir = session
+                .session()
+                .file_path()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            if epoch == state.autocomplete_cache_epoch && key == (session.cwd.clone(), active_dir) {
+                if let Some(items) = items {
+                    state.cached_resume_items = Some((std::time::Instant::now(), key, items));
+                    return true;
+                }
+            }
+            false
+        }
+        AutocompleteWarmResult::CustomProviders {
+            epoch,
+            models_file,
+            ids,
+        } => {
+            state.autocomplete_warming.custom_providers = false;
+            let expected_models = state.models_file.as_deref().or_else(|| session.models_file());
+            if epoch == state.autocomplete_cache_epoch && models_file.as_deref() == expected_models {
+                if let Some(ids) = ids {
+                    state.cached_custom_provider_ids = Some(ids);
+                    return true;
+                }
+            }
+            false
+        }
+        AutocompleteWarmResult::Themes { epoch, themes } => {
+            state.autocomplete_warming.themes = false;
+            if epoch == state.autocomplete_cache_epoch && !state.builtin_themes_only {
+                if let Some(themes) = themes {
+                    state.cached_available_themes = Some(themes);
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 /// Applies a signal from the agent task to the session and the interactive state.
@@ -941,7 +1040,8 @@ pub(crate) fn apply_agent_signal(
         | AgentSignal::McpSandboxReconnected { .. }
         | AgentSignal::McpSandboxReconnectPanicked { .. }
         | AgentSignal::McpStartupConnected { .. }
-        | AgentSignal::FileCompletionWarmed => false,
+        | AgentSignal::FileCompletionWarmed
+        | AgentSignal::AutocompleteCacheWarmed(_) => false,
     }
 }
 
@@ -1822,6 +1922,12 @@ pub(crate) async fn drain_agent_signals_report_async(
         );
         if matches!(signal, AgentSignal::FileCompletionWarmed) {
             state.file_completion_warmed = true;
+            continue;
+        }
+        if let AgentSignal::AutocompleteCacheWarmed(res) = signal {
+            if apply_autocomplete_warm_result(*res, session, state) {
+                state.file_completion_warmed = true;
+            }
             continue;
         }
         if let AgentSignal::McpStartupConnected { generation, result } = signal {

@@ -403,19 +403,6 @@ pub fn fuzzy_filter_indexed<'a, T, S: AsRef<str>>(
     results.into_iter().map(|(idx, item, _)| (idx, item)).collect()
 }
 
-/// Filter and sort items by fuzzy match quality (best matches first).
-/// Supports whitespace- and slash-separated tokens: all tokens must match.
-pub fn fuzzy_filter<'a, T, S: AsRef<str>>(
-    items: &'a [T],
-    query: &str,
-    get_text: impl Fn(&T) -> S,
-) -> Vec<&'a T> {
-    fuzzy_filter_indexed(items, query, get_text)
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect()
-}
-
 fn damerau_levenshtein_slices<T: Copy + Eq>(a: &[T], b: &[T], norm: fn(T) -> T) -> usize {
     let n = a.len();
     let m = b.len();
@@ -591,14 +578,20 @@ mod tests {
     #[test]
     fn test_filter_empty_query_returns_all_items_unchanged() {
         let items = vec!["apple", "banana", "cherry"];
-        let result = fuzzy_filter(&items, "", |x| *x);
+        let result: Vec<_> = fuzzy_filter_indexed(&items, "", |x| *x)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
         assert_eq!(result, items.iter().collect::<Vec<_>>());
     }
 
     #[test]
     fn test_filter_filters_out_non_matching_items() {
         let items = vec!["apple", "banana", "cherry"];
-        let result = fuzzy_filter(&items, "an", |x| *x);
+        let result: Vec<_> = fuzzy_filter_indexed(&items, "an", |x| *x)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
         assert!(result.contains(&&"banana"));
         assert!(!result.contains(&&"apple"));
         assert!(!result.contains(&&"cherry"));
@@ -607,14 +600,20 @@ mod tests {
     #[test]
     fn test_filter_sorts_results_by_match_quality() {
         let items = vec!["a_p_p", "app", "application"];
-        let result = fuzzy_filter(&items, "app", |x| *x);
+        let result: Vec<_> = fuzzy_filter_indexed(&items, "app", |x| *x)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
         assert_eq!(*result[0], "app");
     }
 
     #[test]
     fn test_filter_prioritizes_exact_matches_over_longer_prefix_matches() {
         let items = vec!["clone", "cl"];
-        let result = fuzzy_filter(&items, "cl", |x| *x);
+        let result: Vec<_> = fuzzy_filter_indexed(&items, "cl", |x| *x)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
         assert_eq!(result, vec![&"cl", &"clone"]);
     }
 
@@ -626,7 +625,10 @@ mod tests {
             "radius radius/gpt-6-sol radius gpt-6-sol GPT 6 Sol",
             "radius radius/gpt-6-astra radius gpt-6-astra GPT 6 Astra",
         ];
-        let result = fuzzy_filter(&items, "astra", |x| *x);
+        let result: Vec<_> = fuzzy_filter_indexed(&items, "astra", |x| *x)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
         assert_eq!(*result[0], items[3]);
     }
 
@@ -640,9 +642,12 @@ mod tests {
             id: "gpt-5.5",
             provider: "openai-codex",
         }];
-        let result = fuzzy_filter(&items, "openai-codex/gpt-5.5", |m| {
+        let result: Vec<_> = fuzzy_filter_indexed(&items, "openai-codex/gpt-5.5", |m| {
             format!("{} {}", m.id, m.provider)
-        });
+        })
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, "gpt-5.5");
     }
@@ -657,7 +662,7 @@ mod tests {
 
         // Unicode query and Unicode text still match and rank cleanly
         let items = vec!["tệp-cấu-hình", "tệp mẫu", "other"];
-        let res = fuzzy_filter(&items, "tệp", |s| *s);
+        let res = fuzzy_filter_indexed(&items, "tệp", |s| *s);
         assert_eq!(res.len(), 2);
 
         // Greek Final_Sigma parity between fuzzy_match and fuzzy_filter_indexed

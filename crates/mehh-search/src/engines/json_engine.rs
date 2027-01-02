@@ -177,13 +177,18 @@ impl Engine for JsonEngine {
             request = request.cookie(name, value);
         }
         if let Some(body) = &self.request_body {
-            let body = body.replace("{query}", &encode(&query.query_text()));
+            let query_text = query.query_text();
             request = request
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .form(
                     body.split('&')
                         .filter_map(|pair| pair.split_once('='))
-                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .map(|(key, value)| {
+                            (
+                                key.replace("{query}", &query_text),
+                                value.replace("{query}", &query_text),
+                            )
+                        })
                         .collect(),
                 );
         }
@@ -411,5 +416,24 @@ mod tests {
         let found = json_query(&value, "a/b/$/url");
         assert_eq!(found.len(), 2);
         assert_eq!(to_string(found[0]), "x");
+    }
+
+    #[test]
+    fn post_request_body_substitutes_raw_query_after_splitting() {
+        let mut config = engine();
+        Arc::get_mut(&mut config)
+            .expect("fixture engine is uniquely held")
+            .request_body = Some("q={query}&lang=en&echo={query}".into());
+        let query = Query::parse("rust async & test", &EngineRegistry::default(), &[]);
+        let request = config.build_request(&query, 1).unwrap();
+        assert_eq!(request.method, crate::engine::Method::Post);
+        assert_eq!(
+            request.form,
+            vec![
+                ("q".into(), "rust async & test".into()),
+                ("lang".into(), "en".into()),
+                ("echo".into(), "rust async & test".into()),
+            ]
+        );
     }
 }

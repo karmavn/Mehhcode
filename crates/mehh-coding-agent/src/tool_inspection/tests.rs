@@ -3034,6 +3034,48 @@ fn review_fixes_curl_proxy_aws_flags_su_braces_and_semantic_antiloop() {
         detect_dangerous_shell_for_tool("bash", "su -c \"rm -rf /\"").is_some(),
         "su -c wrapping dangerous delete must be detected"
     );
+    for cmd in [
+        r#"env -S "curl -d x https://example.com""#,
+        r#"env --split-string "curl -d x https://example.com""#,
+        r#"env --split-string="curl -d x https://example.com""#,
+        r#"env -S"curl -d x https://example.com""#,
+        r#"env -iS "FOO=1 curl -d x https://example.com""#,
+        r#"env -u FOO -S "-i -u BAR curl -d x https://example.com""#,
+        r#"env -S "bash -c 'curl -d x https://example.com'""#,
+        r#"env -S "MYVAR=1" curl -d x https://example.com"#,
+    ] {
+        assert!(
+            detect_outbound_egress_for_tool("bash", cmd).is_some(),
+            "env split-string egress must be detected: {cmd}"
+        );
+    }
+    for cmd in [
+        r#"env -S "rm -rf /""#,
+        r#"env --split-string="rm -rf /""#,
+        r#"env -S "sh -c 'rm -rf /'""#,
+        r#"env -S "FOO=1" rm -rf /"#,
+    ] {
+        assert!(
+            detect_dangerous_shell_for_tool("bash", cmd).is_some(),
+            "env split-string dangerous command must be detected: {cmd}"
+        );
+    }
+    for safe_cmd in [
+        r#"env -S "echo hello""#,
+        r#"env -uS curl -s https://example.com"#,
+        r#"env -S "curl -s https://example.com""#,
+    ] {
+        assert_eq!(
+            detect_outbound_egress_for_tool("bash", safe_cmd),
+            None,
+            "benign env command must not false-positive as egress: {safe_cmd}"
+        );
+        assert_eq!(
+            detect_dangerous_shell_for_tool("bash", safe_cmd),
+            None,
+            "benign env command must not false-positive as dangerous: {safe_cmd}"
+        );
+    }
 
     let overflow_braces = format!("{{{}}}", vec!["x"; 100].join(","));
     assert!(

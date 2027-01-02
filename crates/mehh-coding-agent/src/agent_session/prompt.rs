@@ -2125,7 +2125,9 @@ impl AgentSession {
             anyhow::bail!("Operation aborted");
         }
         const MAX_OVERFLOW_RETRIES: u8 = 3;
+        const MAX_TOTAL_OVERFLOW_RETRIES: u8 = 6;
         let mut overflow_streak: u8 = 0;
+        let mut total_overflow_retries: u8 = 0;
         let mut combined_prefix: Vec<Message> = Vec::new();
         let on_event = self.wrap_bench_event_listener(on_event);
         let (user_msg, history, config) =
@@ -2156,10 +2158,13 @@ impl AgentSession {
             if has_progress_before_overflow {
                 overflow_streak = 0;
             }
-            if overflow_streak >= MAX_OVERFLOW_RETRIES {
+            if overflow_streak >= MAX_OVERFLOW_RETRIES
+                || total_overflow_retries >= MAX_TOTAL_OVERFLOW_RETRIES
+            {
                 break;
             }
             overflow_streak += 1;
+            total_overflow_retries += 1;
 
             if combined_prefix.is_empty() && can_retry_overflow_from_scratch(&new_messages) {
                 self.clear_pending_context_prunes();

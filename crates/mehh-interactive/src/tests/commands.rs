@@ -1232,3 +1232,71 @@ fn builtin_theme_policy_survives_cache_reset() {
     assert_eq!(state.try_load_theme("dark").unwrap().name, "dark");
     assert!(state.try_load_theme("custom.json").unwrap_err().contains("--no-themes"));
 }
+
+#[tokio::test]
+async fn idle_follow_up_redacts_secret_in_confirmation() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let secret = "sk-proj-TestSecretKey1234567890abcdef";
+    let cmd = format!("/follow-up use key {secret}");
+    let outcome = handle_slash_command(&cmd, &mut session, &mut state, None).await;
+    assert_eq!(outcome, SlashCommandOutcome::Handled);
+    let msg = state
+        .items
+        .iter()
+        .rev()
+        .find_map(|it| match it {
+            TranscriptItem::System(s) if s.starts_with("Queued follow-up:") => Some(s.as_str()),
+            _ => None,
+        })
+        .expect("expected idle /follow-up confirmation");
+    assert!(msg.contains("[redacted]"), "expected [redacted], got: {msg}");
+    assert!(!msg.contains(secret), "raw secret leaked in confirmation: {msg}");
+}
+
+#[tokio::test]
+async fn autocomplete_async_warm_populates_cache_and_drops_stale_epoch() {
+    let dir = temp_dir("autocomplete_async_warm");
+    let session = make_test_session_in(dir.clone());
+    let mut state = make_test_state();
+    state.cached_model_items = None;
+    let mut editor = Editor::new();
+    editor.set_text("/model ");
+    editor.cursor_col = "/model ".len();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    update_autocomplete_for_state(&mut editor, &session, &mut state, Some(&tx));
+    assert!(
+        state.cached_model_items.is_none(),
+        "live UI autocomplete must not populate cache synchronously on miss"
+    );
+    assert!(state.autocomplete_warming.models);
+
+    let sig = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for AutocompleteCacheWarmed")
+        .expect("channel closed");
+    let crate::events::AgentSignal::AutocompleteCacheWarmed(res) = sig else {
+        panic!("expected AutocompleteCacheWarmed signal");
+    };
+    assert!(crate::events::apply_autocomplete_warm_result(
+        *res, &session, &mut state
+    ));
+    assert!(!state.autocomplete_warming.models);
+    assert!(state.cached_model_items.is_some());
+
+    // Stale epoch result must clear inflight flag without overwriting cache.
+    state.invalidate_autocomplete_caches();
+    state.autocomplete_warming.models = true;
+    let stale = crate::events::AutocompleteWarmResult::Models {
+        epoch: state.autocomplete_cache_epoch.wrapping_sub(1),
+        models_file: None,
+        discovered_models_file: None,
+        items: Some(vec![SelectItem::new("stale", "stale")]),
+    };
+    assert!(!crate::events::apply_autocomplete_warm_result(
+        stale, &session, &mut state
+    ));
+    assert!(!state.autocomplete_warming.models);
+    assert!(state.cached_model_items.is_none());
+}

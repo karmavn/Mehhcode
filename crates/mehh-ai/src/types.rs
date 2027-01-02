@@ -118,17 +118,6 @@ impl StopReason {
     }
 }
 
-/// Serializes an AssistantMessage ensuring "role": "assistant" is included.
-pub fn assistant_message_to_json(msg: &AssistantMessage) -> serde_json::Value {
-    let mut val = serde_json::to_value(msg).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-    if let serde_json::Value::Object(ref mut map) = val {
-        if !map.contains_key("role") {
-            map.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
-        }
-    }
-    val
-}
-
 /// Serde serializer helper for AssistantMessage including "role": "assistant".
 pub fn serialize_assistant_with_role<S>(msg: &AssistantMessage, serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -150,17 +139,6 @@ where
     }
     map.serialize_entry("timestamp", &msg.timestamp)?;
     map.end()
-}
-
-/// Serializes a ToolCall ensuring "type": "toolCall" is included.
-pub fn tool_call_to_json(tc: &ToolCall) -> serde_json::Value {
-    let mut val = serde_json::to_value(tc).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-    if let serde_json::Value::Object(ref mut map) = val {
-        if !map.contains_key("type") {
-            map.insert("type".to_string(), serde_json::Value::String("toolCall".to_string()));
-        }
-    }
-    val
 }
 
 /// Serde serializer helper for ToolCall including "type": "toolCall".
@@ -1213,7 +1191,12 @@ mod tests {
             partial: msg.clone(),
         };
         let partial_json = serde_json::to_value(&partial_event).unwrap();
-        assert_eq!(partial_json["partial"], assistant_message_to_json(&msg));
+        let mut expected_partial = serde_json::to_value(&msg).unwrap();
+        expected_partial
+            .as_object_mut()
+            .unwrap()
+            .insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
+        assert_eq!(partial_json["partial"], expected_partial);
 
         let tool_call = ToolCall {
             id: "t1".to_string(),
@@ -1228,7 +1211,12 @@ mod tests {
             partial: msg,
         };
         let tool_json = serde_json::to_value(&tool_event).unwrap();
-        assert_eq!(tool_json["toolCall"], tool_call_to_json(&tool_call));
+        let mut expected_tool = serde_json::to_value(&tool_call).unwrap();
+        expected_tool
+            .as_object_mut()
+            .unwrap()
+            .insert("type".to_string(), serde_json::Value::String("toolCall".to_string()));
+        assert_eq!(tool_json["toolCall"], expected_tool);
     }
 
     #[test]

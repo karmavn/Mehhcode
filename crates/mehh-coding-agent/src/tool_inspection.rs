@@ -480,6 +480,12 @@ fn extract_nested_shell_scripts(
         scripts.push((caller_mode, tokens[1..].join(" ")));
         return scripts;
     }
+    if cmd_lower == "env" {
+        if let Some(script) = extract_env_split_string_script(tokens) {
+            scripts.push((ShellParseMode::Posix, script));
+        }
+        return scripts;
+    }
     let is_ps = is_ps_executable(cmd_lower);
     let is_posix_shell = matches!(
         cmd_lower,
@@ -5691,6 +5697,79 @@ fn flock_uses_c_script_flag(tokens: &[String]) -> bool {
     false
 }
 
+fn extract_env_split_string_script(tokens: &[String]) -> Option<String> {
+    let join_split_and_rest = |rhs: &str, rest_slice: &[String]| -> Option<String> {
+        let rest = rest_slice.join(" ");
+        let combined = if rhs.is_empty() {
+            rest
+        } else if rest.is_empty() {
+            rhs.to_string()
+        } else {
+            format!("{rhs} {rest}")
+        };
+        (!combined.trim().is_empty()).then(|| format!("env {combined}"))
+    };
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if t == "--" {
+            return None;
+        }
+        if let Some(rhs) = t.strip_prefix("--split-string=") {
+            let rest = tokens.get(i + 1..).unwrap_or(&[]);
+            return join_split_and_rest(rhs, rest);
+        }
+        if t == "--split-string" {
+            let rhs = tokens.get(i + 1).map(String::as_str).unwrap_or("");
+            let rest = tokens.get(i + 2..).unwrap_or(&[]);
+            return join_split_and_rest(rhs, rest);
+        }
+        if matches!(t, "--ignore-environment" | "--null" | "--debug")
+            || t.starts_with("--unset=")
+            || t.starts_with("--chdir=")
+            || is_env_assignment_word(t)
+        {
+            i += 1;
+            continue;
+        }
+        if matches!(t, "-u" | "--unset" | "-C" | "--chdir") {
+            i += 2;
+            continue;
+        }
+        if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 {
+            let rest_flags = &t[1..];
+            for (byte_idx, c) in rest_flags.char_indices() {
+                match c {
+                    'S' => {
+                        let inline = &rest_flags[byte_idx + c.len_utf8()..];
+                        let (rhs, after_idx) = if !inline.is_empty() {
+                            (inline, i + 1)
+                        } else {
+                            (
+                                tokens.get(i + 1).map(String::as_str).unwrap_or(""),
+                                i + 2,
+                            )
+                        };
+                        let rest = tokens.get(after_idx..).unwrap_or(&[]);
+                        return join_split_and_rest(rhs, rest);
+                    }
+                    'u' | 'C' => {
+                        if rest_flags[byte_idx + c.len_utf8()..].is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
 fn normalize_segment_tokens(seg: &[String], mode: ShellParseMode) -> (Vec<String>, Vec<String>) {
     let mut clean: Vec<String> = Vec::with_capacity(seg.len());
     let mut skipped: Vec<String> = Vec::new();
@@ -5954,6 +6033,9 @@ fn normalize_segment_tokens(seg: &[String], mode: ShellParseMode) -> (Vec<String
                 idx += skip;
             }
             "env" => {
+                if extract_env_split_string_script(tokens).is_some() {
+                    return (clean.split_off(idx), skipped);
+                }
                 let mut skip = 1usize;
                 while skip < tokens.len() {
                     let t = tokens[skip].as_str();

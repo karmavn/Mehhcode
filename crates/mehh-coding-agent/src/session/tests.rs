@@ -2343,6 +2343,139 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
 }
 
 #[test]
+fn open_session_checked_rejects_symlinked_session_dir_parents() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let temp = crate::TempTestDir::new("open_session_checked_symlink_dir");
+    let fake_home = temp.path().join("home");
+    let ws = temp.path().join("ws");
+    let outside = temp.path().join("outside");
+    let real_active = temp.path().join("real_active");
+    create_dir_all(&fake_home).unwrap();
+    create_dir_all(&ws).unwrap();
+    create_dir_all(&outside).unwrap();
+    create_dir_all(&real_active).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&fake_home, &_env_lock);
+
+    let ws_policy = mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![ws.clone()]);
+    let outside_sess = outside.join("s1.jsonl");
+    let _ = SessionManager::open_file(&outside_sess, &ws).unwrap();
+    let real_active_sess = real_active.join("s3.jsonl");
+    let _ = SessionManager::open_file(&real_active_sess, &ws).unwrap();
+
+    let default_sess_dir = session_dir_for_cwd(&ws).unwrap();
+    create_dir_all(default_sess_dir.parent().unwrap()).unwrap();
+    let linked_active = temp.path().join("linked_active");
+    let linked_parent = temp.path().join("linked_parent");
+
+    let link_dir = |src: &std::path::Path, dst: &std::path::Path| -> bool {
+        #[cfg(unix)]
+        let res = std::os::unix::fs::symlink(src, dst);
+        #[cfg(windows)]
+        let res = std::os::windows::fs::symlink_dir(src, dst);
+        match res {
+            Ok(()) => true,
+            Err(e) => {
+                #[cfg(unix)]
+                panic!("dir symlink creation must succeed on Unix: {e}");
+                #[cfg(not(unix))]
+                {
+                    eprintln!("SKIPPED (symlinked session dir test): {e}");
+                    false
+                }
+            }
+        }
+    };
+
+    if link_dir(&outside, &default_sess_dir) {
+        assert!(
+            SessionManager::open_session_checked(
+                &default_sess_dir.join("s1.jsonl"),
+                &ws,
+                None,
+                &ws_policy,
+            )
+            .is_err(),
+            "symlinked default session dir must not satisfy in_default"
+        );
+        assert!(
+            SessionManager::open_session_checked(&outside_sess, &ws, None, &ws_policy).is_err(),
+            "target of symlinked default session dir must not satisfy in_default"
+        );
+    }
+
+    if link_dir(&outside, &linked_active) {
+        assert!(
+            SessionManager::open_session_checked(
+                &linked_active.join("s1.jsonl"),
+                &ws,
+                Some(&linked_active),
+                &ws_policy,
+            )
+            .is_err(),
+            "symlinked active_session_dir must not satisfy in_active"
+        );
+    }
+
+    if link_dir(&real_active, &linked_parent) {
+        assert!(
+            SessionManager::open_session_checked(
+                &linked_parent.join("s3.jsonl"),
+                &ws,
+                Some(&real_active),
+                &ws_policy,
+            )
+            .is_err(),
+            "symlinked resolved parent must not satisfy in_active"
+        );
+    }
+}
+
+#[test]
+fn open_or_create_by_id_matches_header_case_insensitively_and_rejects_duplicates() {
+    let dir = crate::TempTestDir::new("open_or_create_by_id");
+    let ws = dir.path().join("ws");
+    let sess_dir = dir.path().join("sessions");
+    create_dir_all(&ws).unwrap();
+    create_dir_all(&sess_dir).unwrap();
+
+    // 1. Creates a new file when ID does not exist yet.
+    let created = SessionManager::open_or_create_by_id(&sess_dir, &ws, "Alpha-One").unwrap();
+    let created_path = created.file_path().unwrap().to_path_buf();
+    assert!(created_path.exists());
+    assert_eq!(created.session_id(), "Alpha-One");
+
+    // 2. Re-opens existing session case-insensitively without allocating a new file.
+    let reopened = SessionManager::open_or_create_by_id(&sess_dir, &ws, "alpha-one").unwrap();
+    assert_eq!(reopened.file_path().unwrap(), created_path.as_path());
+    assert_eq!(reopened.session_id(), "Alpha-One");
+
+    // 3. BOM + leading blank line header matches cleanly.
+    let bom_path = sess_dir.join("bom.jsonl");
+    std::fs::write(
+        &bom_path,
+        "\u{feff}\n{\"type\":\"session\",\"version\":3,\"id\":\"Bom-Id\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\nnot-json-body-skipped\n",
+    )
+    .unwrap();
+    let bom_opened = SessionManager::open_or_create_by_id(&sess_dir, &ws, "bom-id").unwrap();
+    assert_eq!(bom_opened.file_path().unwrap(), bom_path.as_path());
+
+    // 4. Duplicate header IDs (case-insensitive) fail with duplicate error.
+    let dup_path = sess_dir.join("dup.jsonl");
+    std::fs::write(
+        &dup_path,
+        "{\"type\":\"session\",\"version\":3,\"id\":\"ALPHA-ONE\",\"timestamp\":\"2026-01-02T00:00:00Z\",\"cwd\":\"/tmp\"}\n",
+    )
+    .unwrap();
+    let dup_err = SessionManager::open_or_create_by_id(&sess_dir, &ws, "alpha-one")
+        .err()
+        .expect("duplicate ID must fail");
+    assert!(
+        dup_err.to_string().contains("Duplicate session ID"),
+        "unexpected duplicate error: {dup_err}"
+    );
+}
+
+#[test]
 fn audit_list_and_latest_session_skip_symlink_entries_and_clone_lazy_empty() {
     let dir = crate::TempTestDir::new("sess_symlink_lazy");
     let sess_dir = dir.path().join("sessions");

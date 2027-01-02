@@ -23,6 +23,28 @@ pub use research_tool::WebResearchTool;
 pub use search_tool::WebSearchTool;
 pub use types::WebProviderChoice;
 
+pub(crate) fn parse_clamped_int(
+    value: Option<&serde_json::Value>,
+    param_name: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(v) = n.as_u64() {
+                Ok((v.min(max as u64) as usize).max(min))
+            } else if n.as_i64().is_some() {
+                Ok(min)
+            } else {
+                Err(format!("Invalid '{param_name}' parameter: expected integer"))
+            }
+        }
+        Some(_) => Err(format!("Invalid '{param_name}' parameter: expected integer")),
+    }
+}
+
 /// Dependency-inverted async policy hook invoked on initial URL, every redirect hop,
 /// and any post-redirect URL returned by remote extract providers.
 #[async_trait]

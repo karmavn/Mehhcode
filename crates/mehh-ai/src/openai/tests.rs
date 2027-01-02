@@ -2132,7 +2132,7 @@ fn openai_review_fixes_ids_reasoning_details_refusal_urls_and_edge_cases() {
     );
     assert_eq!(acc.len(), 4);
 
-    // 3. delta.refusal sets StopReason::Refusal and emits text; content_filter stops trailing content.
+    // 3. delta.refusal sets StopReason::Refusal without mirroring into text content; content_filter stops trailing content.
     let mut st_ref = OpenAiStreamState::new(&model);
     let mut ev_ref = Vec::new();
     st_ref.process_chunk_into(
@@ -2150,6 +2150,7 @@ fn openai_review_fixes_ids_reasoning_details_refusal_urls_and_edge_cases() {
     let msg_ref = st_ref.finish_into(&mut ev_ref);
     assert_eq!(msg_ref.stop_reason, StopReason::Refusal);
     assert_eq!(msg_ref.error_message.as_deref(), Some("Cannot comply"));
+    assert!(msg_ref.text_content().is_empty());
 
     let mut st_cf = OpenAiStreamState::new(&model);
     let mut ev_cf = Vec::new();
@@ -2186,6 +2187,7 @@ fn openai_review_fixes_ids_reasoning_details_refusal_urls_and_edge_cases() {
     let msg_cf_ref = st_cf_ref.finish_into(&mut ev_cf_ref);
     assert_eq!(msg_cf_ref.stop_reason, StopReason::Refusal);
     assert_eq!(msg_cf_ref.error_message.as_deref(), Some("Policy blocked"));
+    assert!(msg_cf_ref.text_content().is_empty());
 
     let mut st_ref_then_cf = OpenAiStreamState::new(&model);
     let mut ev_rtc = Vec::new();
@@ -2204,10 +2206,8 @@ fn openai_review_fixes_ids_reasoning_details_refusal_urls_and_edge_cases() {
     let msg_rtc = st_ref_then_cf.finish_into(&mut ev_rtc);
     assert_eq!(msg_rtc.stop_reason, StopReason::Refusal);
     assert_eq!(msg_rtc.error_message.as_deref(), Some("Policy"));
-    match &msg_rtc.content[0] {
-        AssistantContentBlock::Text(t) => assert_eq!(t.text, "Policy"),
-        other => panic!("expected text, got {other:?}"),
-    }
+    assert!(!msg_rtc.text_content().contains("Policy"));
+    assert!(!msg_rtc.text_content().contains("trailing"));
 
     // 4. Empty error string falls back to top-level message / default; plain-text event: error preserved.
     let mut st_err = OpenAiStreamState::new(&model);
@@ -2601,9 +2601,15 @@ fn openai_wave3_fixes_reasoning_effort_thinking_replay_and_refusal_redaction() {
     );
     let msg_ref = st_ref.finish_into(&mut ev_ref);
     assert_eq!(msg_ref.stop_reason, StopReason::Refusal);
-    let err_txt = msg_ref.error_message.unwrap_or_default();
+    let err_txt = msg_ref.error_message.clone().unwrap_or_default();
     assert!(!err_txt.contains("REFUSAL_TOK_99"), "{err_txt}");
     assert!(!err_txt.contains("obar"), "split secret tail leaked: {err_txt}");
+    assert!(!msg_ref.text_content().contains("REFUSAL_TOK_99"), "{:?}", msg_ref.content);
+    assert!(!msg_ref.text_content().contains("obar"), "{:?}", msg_ref.content);
+    assert!(
+        !ev_ref.iter().any(|e| matches!(e, AssistantMessageEvent::TextDelta { .. })),
+        "delta.refusal must not emit TextDelta: {ev_ref:?}"
+    );
 
     let mut st_ev_err = OpenAiStreamState::new(&test_model());
     let mut ev_ev_err = Vec::new();
@@ -2883,4 +2889,123 @@ async fn openai_chunked_sse_tool_calls_cache_usage_429_and_eof() {
         "{:?}",
         msg_eof.error_message
     );
+}
+
+#[test]
+fn openai_stream_caps_overflow_suppression_and_lazy_reasoning_details() {
+    let model = test_model();
+
+    // 1. Cumulative byte cap fails closed.
+    let mut st_bytes = OpenAiStreamState::new(&model);
+    let mut ev_bytes = Vec::new();
+    let chunk_half = "a".repeat(crate::sse_driver::MAX_STREAM_CONTENT_BYTES / 2);
+    st_bytes.process_chunk_into(
+        &serde_json::json!({
+            "choices": [{ "delta": { "reasoning_content": chunk_half } }]
+        })
+        .to_string(),
+        &mut ev_bytes,
+    );
+    st_bytes.process_chunk_into(
+        &serde_json::json!({
+            "choices": [{ "delta": { "content": format!("{chunk_half}!") } }]
+        })
+        .to_string(),
+        &mut ev_bytes,
+    );
+    let msg_bytes = st_bytes.finish_into(&mut ev_bytes);
+    assert_eq!(msg_bytes.stop_reason, StopReason::Error);
+    assert!(
+        msg_bytes.error_message.as_deref().unwrap_or("").contains("16 MiB"),
+        "{:?}",
+        msg_bytes.error_message
+    );
+
+    // 2. Block/open-slot cap fails closed at 4,097th tool call.
+    let mut st_blocks = OpenAiStreamState::new(&model);
+    let mut ev_blocks = Vec::new();
+    for i in 0..=crate::sse_driver::MAX_STREAM_CONTENT_BLOCKS {
+        st_blocks.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{ "delta": { "tool_calls": [{ "index": i, "id": format!("c_{i}"), "function": { "name": "f", "arguments": "" } }] } }]
+            })
+            .to_string(),
+            &mut ev_blocks,
+        );
+    }
+    let msg_blocks = st_blocks.finish_into(&mut ev_blocks);
+    assert_eq!(msg_blocks.stop_reason, StopReason::Error);
+    assert!(
+        msg_blocks.error_message.as_deref().unwrap_or("").contains("4096"),
+        "{:?}",
+        msg_blocks.error_message
+    );
+
+    // 3. ToolCallDelta suppressed once ToolCallArgumentsStream overflows.
+    let mut st_ov = OpenAiStreamState::new(&model);
+    let mut ev_ov = Vec::new();
+    let big_arg = "x".repeat(crate::sse_driver::MAX_STREAM_CONTENT_BYTES + 16);
+    st_ov.process_chunk_into(
+        &serde_json::json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_ov", "function": { "name": "f", "arguments": big_arg } }] } }]
+        })
+        .to_string(),
+        &mut ev_ov,
+    );
+    st_ov.process_chunk_into(
+        &serde_json::json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "trailing_after_overflow" } }] } }]
+        })
+        .to_string(),
+        &mut ev_ov,
+    );
+    assert!(
+        !ev_ov.iter().any(|e| matches!(e, AssistantMessageEvent::ToolCallDelta { .. })),
+        "ToolCallDelta must be suppressed after overflow"
+    );
+    let msg_ov = st_ov.finish_into(&mut ev_ov);
+    match &msg_ov.content[0] {
+        AssistantContentBlock::ToolCall(tc) => assert!(tc.arguments_error.is_some()),
+        other => panic!("expected tool call, got {other:?}"),
+    }
+
+    // 4. Trailing signature-only reasoning_details merge in memory and serialize once on finish.
+    let mut st_rd = OpenAiStreamState::new(&model);
+    let mut ev_rd = Vec::new();
+    st_rd.process_chunk_into(
+        &serde_json::json!({
+            "choices": [{ "delta": { "reasoning_details": [{ "type": "reasoning.text", "index": 0, "text": "part1 " }] } }]
+        })
+        .to_string(),
+        &mut ev_rd,
+    );
+    st_rd.process_chunk_into(
+        &serde_json::json!({ "choices": [{ "delta": { "content": "answer" } }] }).to_string(),
+        &mut ev_rd,
+    );
+    st_rd.process_chunk_into(
+        &serde_json::json!({
+            "choices": [{ "delta": { "reasoning_details": [{ "type": "reasoning.text", "index": 0, "signature": "sig_1" }] } }]
+        })
+        .to_string(),
+        &mut ev_rd,
+    );
+    st_rd.process_chunk_into(
+        &serde_json::json!({
+            "choices": [{ "delta": { "reasoning_details": [{ "type": "reasoning.text", "index": 0, "signature": "sig_2" }] } }]
+        })
+        .to_string(),
+        &mut ev_rd,
+    );
+    let msg_rd = st_rd.finish_into(&mut ev_rd);
+    match &msg_rd.content[0] {
+        AssistantContentBlock::Thinking(tc) => {
+            let parsed: Vec<serde_json::Value> =
+                serde_json::from_str(tc.thinking_signature.as_deref().unwrap()).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0]["text"], "part1 ");
+            assert_eq!(parsed[0]["signature"], "sig_2");
+        }
+        other => panic!("expected thinking, got {other:?}"),
+    }
 }

@@ -97,6 +97,43 @@ fn theme_autocomplete_items_from_list(
         .collect()
 }
 
+fn theme_autocomplete_items_cached(
+    cached_themes: Option<&mut Option<Vec<String>>>,
+    current_theme: Option<&str>,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
+    warming: Option<&mut super::state::AutocompleteWarmState>,
+    cache_epoch: u64,
+) -> Vec<SelectItem> {
+    if let Some(slot) = cached_themes {
+        if let Some(ref existing) = *slot {
+            return theme_autocomplete_items_from_list(Some(existing.as_slice()), current_theme);
+        }
+        if let Some(tx) = agent_tx {
+            if let Some(w) = warming {
+                if !w.themes {
+                    w.themes = true;
+                    spawn_themes_refresh(tx, cache_epoch);
+                }
+            }
+            let builtins: Vec<String> = Theme::PRESETS.iter().map(|s| s.to_string()).collect();
+            return theme_autocomplete_items_from_list(Some(&builtins), current_theme);
+        }
+        let discovered = slot.get_or_insert_with(discover_available_themes);
+        return theme_autocomplete_items_from_list(Some(discovered.as_slice()), current_theme);
+    }
+    if let Some(tx) = agent_tx {
+        if let Some(w) = warming {
+            if !w.themes {
+                w.themes = true;
+                spawn_themes_refresh(tx, cache_epoch);
+            }
+        }
+        let builtins: Vec<String> = Theme::PRESETS.iter().map(|s| s.to_string()).collect();
+        return theme_autocomplete_items_from_list(Some(&builtins), current_theme);
+    }
+    theme_autocomplete_items_from_list(None, current_theme)
+}
+
 fn provider_autocomplete_items_from_custom(
     cached_custom_ids: Option<&[String]>,
     models_file: Option<&Path>,
@@ -148,6 +185,7 @@ pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings_value_autocomplete_items_cached(
     key: &str,
     session: Option<&AgentSession>,
@@ -156,6 +194,9 @@ fn settings_value_autocomplete_items_cached(
     effective_models_file: Option<&Path>,
     discovered_models_file: Option<&Path>,
     cached_models: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
+    warming: Option<&mut super::state::AutocompleteWarmState>,
+    cache_epoch: u64,
 ) -> Vec<SelectItem> {
     let Some(spec) = find_setting_spec(key) else {
         return Vec::new();
@@ -164,10 +205,13 @@ fn settings_value_autocomplete_items_cached(
         SettingId::PermissionMode => mode_autocomplete_items(session),
         SettingId::DefaultThinkingLevel => default_thinking_level_autocomplete_items(session),
         SettingId::Theme => {
-            let cached = cached_themes.map(|slot| {
-                slot.get_or_insert_with(discover_available_themes).as_slice()
-            });
-            theme_autocomplete_items_from_list(cached, current_theme)
+            theme_autocomplete_items_cached(
+                cached_themes,
+                current_theme,
+                agent_tx,
+                warming,
+                cache_epoch,
+            )
         }
         SettingId::AutoCompact => {
             let cur = session.map(|s| s.settings.auto_compact.unwrap_or(true));
@@ -327,6 +371,9 @@ fn settings_value_autocomplete_items_cached(
                 effective_models_file,
                 discovered_models_file,
                 cached_models,
+                agent_tx,
+                warming,
+                cache_epoch,
             ));
             items
         }
@@ -451,22 +498,16 @@ struct AutocompleteCaches<'a> {
     custom_provider_ids: Option<&'a mut Option<Vec<String>>>,
     models: Option<&'a mut Option<(std::time::Instant, Vec<SelectItem>)>>,
     resume: Option<&'a mut super::state::CachedResumeItems>,
+    warming: Option<&'a mut super::state::AutocompleteWarmState>,
+    cache_epoch: u64,
     models_file: Option<&'a Path>,
     discovered_models_file: Option<&'a Path>,
 }
 
-fn model_autocomplete_items_cached(
+fn load_model_autocomplete_items(
     effective_models_file: Option<&Path>,
     discovered_models_file: Option<&Path>,
-    cache: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
 ) -> Vec<SelectItem> {
-    if let Some(slot) = cache.as_ref() {
-        if let Some((ts, cached)) = slot.as_ref() {
-            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL {
-                return cached.clone();
-            }
-        }
-    }
     let reg = mehh_coding_agent::models_config::ModelRegistry::load_with_discovered_or_default(
         effective_models_file,
         discovered_models_file,
@@ -483,6 +524,178 @@ fn model_autocomplete_items_cached(
             );
         }
     }
+    out
+}
+
+fn load_custom_provider_ids(effective_models_file: Option<&Path>) -> Vec<String> {
+    match mehh_coding_agent::models_config::ModelRegistry::load_or_default(effective_models_file) {
+        Ok(reg) => {
+            let mut custom_ids: Vec<String> = reg
+                .provider_configs()
+                .keys()
+                .filter(|id| {
+                    !mehh_ai::KNOWN_PROVIDERS
+                        .iter()
+                        .any(|spec| spec.id.eq_ignore_ascii_case(id))
+                })
+                .cloned()
+                .collect();
+            custom_ids.sort();
+            custom_ids
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn format_resume_autocomplete_items(
+    candidates: Vec<mehh_coding_agent::session::SessionSummary>,
+) -> Vec<SelectItem> {
+    candidates
+        .into_iter()
+        .take(30)
+        .map(|sum| {
+            let summary_label = sum
+                .name
+                .as_deref()
+                .or(sum.first_prompt.as_deref())
+                .unwrap_or(&sum.timestamp);
+            let clean = mehh_tui::sanitize_terminal_text(summary_label, false);
+            SelectItem::new(&sum.id, &sum.id).with_description(clean)
+        })
+        .collect()
+}
+
+fn spawn_model_autocomplete_refresh(
+    tx: &tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>,
+    epoch: u64,
+    models_file: Option<PathBuf>,
+    discovered_models_file: Option<PathBuf>,
+) {
+    let tx_done = tx.clone();
+    tokio::spawn(async move {
+        let mf = models_file.clone();
+        let df = discovered_models_file.clone();
+        let items = tokio::task::spawn_blocking(move || {
+            load_model_autocomplete_items(mf.as_deref(), df.as_deref())
+        })
+        .await
+        .ok();
+        let _ = tx_done.send(super::super::AgentSignal::AutocompleteCacheWarmed(
+            Box::new(super::super::events::AutocompleteWarmResult::Models {
+                epoch,
+                models_file,
+                discovered_models_file,
+                items,
+            }),
+        ));
+    });
+}
+
+fn spawn_resume_autocomplete_refresh(
+    tx: &tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>,
+    epoch: u64,
+    key: (PathBuf, Option<PathBuf>),
+) {
+    let tx_done = tx.clone();
+    tokio::spawn(async move {
+        let key_bg = key.clone();
+        let items = tokio::task::spawn_blocking(move || {
+            let candidates =
+                super::collect_session_candidates(&key_bg.0, key_bg.1.as_deref());
+            format_resume_autocomplete_items(candidates)
+        })
+        .await
+        .ok();
+        let _ = tx_done.send(super::super::AgentSignal::AutocompleteCacheWarmed(
+            Box::new(super::super::events::AutocompleteWarmResult::Resume {
+                epoch,
+                key,
+                items,
+            }),
+        ));
+    });
+}
+
+fn spawn_custom_provider_refresh(
+    tx: &tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>,
+    epoch: u64,
+    models_file: Option<PathBuf>,
+) {
+    let tx_done = tx.clone();
+    tokio::spawn(async move {
+        let mf = models_file.clone();
+        let ids = tokio::task::spawn_blocking(move || load_custom_provider_ids(mf.as_deref()))
+            .await
+            .ok();
+        let _ = tx_done.send(super::super::AgentSignal::AutocompleteCacheWarmed(
+            Box::new(super::super::events::AutocompleteWarmResult::CustomProviders {
+                epoch,
+                models_file,
+                ids,
+            }),
+        ));
+    });
+}
+
+fn spawn_themes_refresh(
+    tx: &tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>,
+    epoch: u64,
+) {
+    let tx_done = tx.clone();
+    tokio::spawn(async move {
+        let themes = tokio::task::spawn_blocking(discover_available_themes)
+            .await
+            .ok();
+        let _ = tx_done.send(super::super::AgentSignal::AutocompleteCacheWarmed(
+            Box::new(super::super::events::AutocompleteWarmResult::Themes { epoch, themes }),
+        ));
+    });
+}
+
+fn model_autocomplete_items_cached(
+    effective_models_file: Option<&Path>,
+    discovered_models_file: Option<&Path>,
+    cache: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
+    warming: Option<&mut super::state::AutocompleteWarmState>,
+    cache_epoch: u64,
+) -> Vec<SelectItem> {
+    if let Some(slot) = cache.as_ref() {
+        if let Some((ts, cached)) = slot.as_ref() {
+            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL {
+                return cached.clone();
+            }
+            if let Some(tx) = agent_tx {
+                if let Some(w) = warming {
+                    if !w.models {
+                        w.models = true;
+                        spawn_model_autocomplete_refresh(
+                            tx,
+                            cache_epoch,
+                            effective_models_file.map(Path::to_path_buf),
+                            discovered_models_file.map(Path::to_path_buf),
+                        );
+                    }
+                }
+                return cached.clone();
+            }
+        }
+    }
+    if let Some(tx) = agent_tx {
+        if let Some(w) = warming {
+            if !w.models {
+                w.models = true;
+                spawn_model_autocomplete_refresh(
+                    tx,
+                    cache_epoch,
+                    effective_models_file.map(Path::to_path_buf),
+                    discovered_models_file.map(Path::to_path_buf),
+                );
+            }
+        }
+        return Vec::new();
+    }
+    let out = load_model_autocomplete_items(effective_models_file, discovered_models_file);
     if let Some(slot) = cache {
         *slot = Some((std::time::Instant::now(), out.clone()));
     }
@@ -492,6 +705,9 @@ fn model_autocomplete_items_cached(
 fn resume_autocomplete_items_cached(
     session: Option<&AgentSession>,
     cache: Option<&mut super::state::CachedResumeItems>,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
+    warming: Option<&mut super::state::AutocompleteWarmState>,
+    cache_epoch: u64,
 ) -> Vec<SelectItem> {
     let key = session
         .map(|s| {
@@ -505,26 +721,40 @@ fn resume_autocomplete_items_cached(
         .unwrap_or_default();
     if let Some(slot) = cache.as_ref() {
         if let Some((ts, cached_key, cached)) = slot.as_ref() {
-            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL && *cached_key == key {
-                return cached.clone();
+            if *cached_key == key {
+                if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL {
+                    return cached.clone();
+                }
+                if let Some(tx) = agent_tx {
+                    if !session.is_some_and(AgentSession::no_session) {
+                        if let Some(w) = warming {
+                            if !w.resume {
+                                w.resume = true;
+                                spawn_resume_autocomplete_refresh(tx, cache_epoch, key);
+                            }
+                        }
+                    }
+                    return cached.clone();
+                }
             }
         }
     }
-    let out: Vec<SelectItem> = session
-        .map(|s| super::list_session_candidates(s).1)
-        .unwrap_or_default()
-        .into_iter()
-        .take(30)
-        .map(|sum| {
-            let summary_label = sum
-                .name
-                .as_deref()
-                .or(sum.first_prompt.as_deref())
-                .unwrap_or(&sum.timestamp);
-            let clean = mehh_tui::sanitize_terminal_text(summary_label, false);
-            SelectItem::new(&sum.id, &sum.id).with_description(clean)
-        })
-        .collect();
+    if let Some(tx) = agent_tx {
+        if session.is_some_and(|s| !s.no_session()) {
+            if let Some(w) = warming {
+                if !w.resume {
+                    w.resume = true;
+                    spawn_resume_autocomplete_refresh(tx, cache_epoch, key);
+                }
+            }
+        }
+        return Vec::new();
+    }
+    let out = format_resume_autocomplete_items(
+        session
+            .map(|s| super::list_session_candidates(s).1)
+            .unwrap_or_default(),
+    );
     if let Some(slot) = cache {
         *slot = Some((std::time::Instant::now(), key, out.clone()));
     }
@@ -548,6 +778,7 @@ pub(crate) fn slash_argument_candidates(
         session,
         current_theme,
         AutocompleteCaches::default(),
+        None,
     )
 }
 
@@ -558,6 +789,7 @@ fn slash_argument_candidates_cached(
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
     mut caches: AutocompleteCaches<'_>,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
 ) -> Option<ArgAutocompletePlan> {
     let trimmed_after = after_cmd.trim_start();
     let lower_cmd = cmd.to_ascii_lowercase();
@@ -587,6 +819,9 @@ fn slash_argument_candidates_cached(
                     effective_models_file,
                     caches.discovered_models_file,
                     caches.models.take(),
+                    agent_tx,
+                    caches.warming.take(),
+                    caches.cache_epoch,
                 );
                 Some(ArgAutocompletePlan {
                     candidates: items,
@@ -711,9 +946,18 @@ fn slash_argument_candidates_cached(
                         effective_models_file,
                         caches.discovered_models_file,
                         caches.models.take(),
+                        agent_tx,
+                        caches.warming.take(),
+                        caches.cache_epoch,
                     )
                 }
-                "/resume" => resume_autocomplete_items_cached(session, caches.resume.take()),
+                "/resume" => resume_autocomplete_items_cached(
+                    session,
+                    caches.resume.take(),
+                    agent_tx,
+                    caches.warming.take(),
+                    caches.cache_epoch,
+                ),
                 "/tree" => session
                     .map(|s| {
                         s.session()
@@ -770,12 +1014,13 @@ fn slash_argument_candidates_cached(
             let items = match lower_cmd.as_str() {
                 "/mode" => mode_autocomplete_items(session),
                 "/thinking" => thinking_autocomplete_items(session),
-                "/theme" => {
-                    let cached = caches.available_themes.take().map(|slot| {
-                        slot.get_or_insert_with(discover_available_themes).as_slice()
-                    });
-                    theme_autocomplete_items_from_list(cached, current_theme)
-                }
+                "/theme" => theme_autocomplete_items_cached(
+                    caches.available_themes.take(),
+                    current_theme,
+                    agent_tx,
+                    caches.warming.take(),
+                    caches.cache_epoch,
+                ),
                 "/undo" => vec![
                     SelectItem::new("--force", "--force")
                         .with_description("Revert even if files were modified externally"),
@@ -801,26 +1046,25 @@ fn slash_argument_candidates_cached(
                         if let Some(ref existing) = *slot {
                             return existing.as_slice();
                         }
-                        match mehh_coding_agent::models_config::ModelRegistry::load_or_default(effective_models_file) {
-                            Ok(reg) => {
-                                let mut custom_ids: Vec<String> = reg
-                                    .provider_configs()
-                                    .keys()
-                                    .filter(|id| {
-                                        !mehh_ai::KNOWN_PROVIDERS
-                                            .iter()
-                                            .any(|spec| spec.id.eq_ignore_ascii_case(id))
-                                    })
-                                    .cloned()
-                                    .collect();
-                                custom_ids.sort();
-                                slot.insert(custom_ids).as_slice()
+                        if let Some(tx) = agent_tx {
+                            if let Some(w) = caches.warming.take() {
+                                if !w.custom_providers {
+                                    w.custom_providers = true;
+                                    spawn_custom_provider_refresh(
+                                        tx,
+                                        caches.cache_epoch,
+                                        effective_models_file.map(Path::to_path_buf),
+                                    );
+                                }
                             }
-                            Err(_) => slot.insert(Vec::new()).as_slice(),
+                            return &[][..];
                         }
+                        slot.insert(load_custom_provider_ids(effective_models_file))
+                            .as_slice()
                     });
+                    let fallback_empty = cached.or_else(|| agent_tx.map(|_| &[][..]));
                     provider_autocomplete_items_from_custom(
-                        cached,
+                        fallback_empty,
                         effective_models_file,
                         desc_override,
                     )
@@ -918,6 +1162,8 @@ pub(crate) fn update_autocomplete_for_state(
             custom_provider_ids: Some(&mut state.cached_custom_provider_ids),
             models: Some(&mut state.cached_model_items),
             resume: Some(&mut state.cached_resume_items),
+            warming: Some(&mut state.autocomplete_warming),
+            cache_epoch: state.autocomplete_cache_epoch,
             models_file: state.models_file.as_deref().or_else(|| session.models_file()),
             discovered_models_file: state.discovered_models_file.as_deref(),
         },
@@ -1081,6 +1327,7 @@ fn update_autocomplete_core(
                 session,
                 current_theme,
                 caches,
+                agent_tx,
             ) {
                 let settings_alias_match =
                     plan.is_settings_key && canonical_setting_key(&plan.prefix).is_some();

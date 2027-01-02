@@ -2183,3 +2183,213 @@ async fn cleanup_client_teardown() {
     .join()
     .expect("Drop outside runtime must not panic");
 }
+
+#[tokio::test]
+async fn reader_terminates_after_consecutive_parse_errors_and_resets_on_ok() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ErrorFloodTransport {
+        errors_before_ok: usize,
+        total_emitted: AtomicUsize,
+        closed: AtomicBool,
+    }
+    #[async_trait]
+    impl McpTransport for ErrorFloodTransport {
+        async fn send(&self, _msg: JsonRpcMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+            let idx = self.total_emitted.fetch_add(1, Ordering::SeqCst);
+            if self.errors_before_ok > 0 && idx == self.errors_before_ok {
+                return Some(Ok(JsonRpcMessage::Notification(JsonRpcNotification::new(
+                    "notifications/progress",
+                    None,
+                ))));
+            }
+            if idx % 2 == 0 {
+                Some(Err(anyhow::anyhow!(
+                    "MCP child stdout contained invalid UTF-8: invalid byte"
+                )))
+            } else {
+                Some(Err(anyhow::anyhow!(
+                    "Failed to parse JSON-RPC line from child stdout: expected value"
+                )))
+            }
+        }
+        async fn close(&self) -> anyhow::Result<()> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // 1. Stream flooding invalid UTF-8 / non-JSON errors terminates after 32 consecutive errors.
+    let tr = Arc::new(ErrorFloodTransport {
+        errors_before_ok: 0,
+        total_emitted: AtomicUsize::new(0),
+        closed: AtomicBool::new(false),
+    });
+    let closed_flag = Arc::new(AtomicBool::new(false));
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let close_listeners = Arc::new(std::sync::Mutex::new(Vec::<CloseListener>::new()));
+    let cc = close_calls.clone();
+    lock_std(&close_listeners).push(Arc::new(move || {
+        cc.fetch_add(1, Ordering::SeqCst);
+    }));
+    let err_listeners = Arc::new(std::sync::Mutex::new(Vec::<ErrorListener>::new()));
+    let seen_errs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let se = seen_errs.clone();
+    lock_std(&err_listeners).push(Arc::new(move |msg| {
+        se.lock().unwrap().push(msg);
+    }));
+    let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(8);
+    let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let (req_tx, req_rx) = oneshot::channel();
+    lock_std(&pending).insert("1".to_string(), req_tx);
+
+    let handle = reader::spawn_reader_loop(reader::ReaderContext {
+        transport_reader: tr.clone(),
+        writer_tx,
+        pending_reader: pending.clone(),
+        progress_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        incoming_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        incoming_tasks_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        handlers_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        notif_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        err_reader: err_listeners,
+        close_reader: close_listeners,
+        closed_reader: closed_flag.clone(),
+        roots_reader: Arc::new(Vec::new()),
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("reader must terminate instead of looping forever")
+        .unwrap();
+    assert_eq!(tr.total_emitted.load(Ordering::SeqCst), 32);
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert!(closed_flag.load(Ordering::SeqCst));
+    assert!(lock_std(&pending).is_empty());
+    let req_err = req_rx.await.unwrap().unwrap_err();
+    assert!(req_err.contains("32 consecutive errors"), "got: {req_err}");
+    assert_eq!(seen_errs.lock().unwrap().len(), 32);
+
+    // 2. A valid message resets the consecutive error counter (31 errors + Ok + 32 errors = 64 reads).
+    let tr_reset = Arc::new(ErrorFloodTransport {
+        errors_before_ok: 31,
+        total_emitted: AtomicUsize::new(0),
+        closed: AtomicBool::new(false),
+    });
+    let (writer_tx2, _writer_rx2) = tokio::sync::mpsc::channel(8);
+    let handle2 = reader::spawn_reader_loop(reader::ReaderContext {
+        transport_reader: tr_reset.clone(),
+        writer_tx: writer_tx2,
+        pending_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        progress_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        incoming_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        incoming_tasks_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        handlers_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        notif_reader: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        err_reader: Arc::new(std::sync::Mutex::new(Vec::new())),
+        close_reader: Arc::new(std::sync::Mutex::new(Vec::new())),
+        closed_reader: Arc::new(AtomicBool::new(false)),
+        roots_reader: Arc::new(Vec::new()),
+    });
+    tokio::time::timeout(Duration::from_secs(2), handle2)
+        .await
+        .expect("reader with reset must terminate cleanly")
+        .unwrap();
+    assert_eq!(tr_reset.total_emitted.load(Ordering::SeqCst), 64);
+}
+
+#[tokio::test]
+async fn dropping_request_during_send_emits_cancel_except_initialize() {
+    struct HangAfterPollTransport {
+        req_started: Arc<tokio::sync::Notify>,
+        cancel_seen: Arc<tokio::sync::Notify>,
+        cancels: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+    #[async_trait]
+    impl McpTransport for HangAfterPollTransport {
+        async fn send(&self, msg: JsonRpcMessage) -> anyhow::Result<()> {
+            match msg {
+                JsonRpcMessage::Request(_) => {
+                    self.req_started.notify_one();
+                    std::future::pending().await
+                }
+                JsonRpcMessage::Notification(n) if n.method == "notifications/cancelled" => {
+                    if let Some(p) = n.params {
+                        self.cancels.lock().unwrap().push(p);
+                    }
+                    self.cancel_seen.notify_waiters();
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+            std::future::pending().await
+        }
+        async fn close(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_client = || {
+        let req_started = Arc::new(tokio::sync::Notify::new());
+        let cancel_seen = Arc::new(tokio::sync::Notify::new());
+        let cancels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tr = Arc::new(HangAfterPollTransport {
+            req_started: req_started.clone(),
+            cancel_seen: cancel_seen.clone(),
+            cancels: cancels.clone(),
+        });
+        let client = McpClient {
+            transport: tr,
+            pending_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            progress_senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            incoming_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            incoming_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            request_handlers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            notification_listeners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            error_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+            close_listeners: Arc::new(std::sync::Mutex::new(Vec::new())),
+            is_closed: Arc::new(AtomicBool::new(false)),
+            server_protocol_version: Arc::new(RwLock::new(None)),
+            server_info: Arc::new(RwLock::new(None)),
+            server_capabilities: Arc::new(RwLock::new(None)),
+            roots: Arc::new(Vec::new()),
+            reader_task: Mutex::new(None),
+            writer_task: Mutex::new(None),
+        };
+        (client, req_started, cancel_seen, cancels)
+    };
+
+    // Non-initialize request dropped mid-send emits notifications/cancelled.
+    let (client, req_started, cancel_seen, cancels) = make_client();
+    {
+        let fut = client.request_with_options("tools/call", None, McpRequestOptions::new());
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("send should hang"),
+            _ = req_started.notified() => {}
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(1), cancel_seen.notified())
+        .await
+        .expect("drop during send_fut must emit notifications/cancelled");
+    assert_eq!(cancels.lock().unwrap().len(), 1);
+    assert!(lock_std(&client.pending_requests).is_empty());
+
+    // initialize dropped mid-send must NOT emit notifications/cancelled.
+    let (init_client, init_started, _init_cancel_seen, init_cancels) = make_client();
+    {
+        let fut = init_client.request_with_options("initialize", None, McpRequestOptions::new());
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("send should hang"),
+            _ = init_started.notified() => {}
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(init_cancels.lock().unwrap().is_empty());
+}

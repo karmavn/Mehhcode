@@ -1,28 +1,5 @@
 use super::*;
 
-#[test]
-fn signing_keys_are_random_for_empty_or_legacy_defaults_and_custom_keys_survive() {
-    let mut first = Settings::defaults();
-    first.ensure_secret_key().unwrap();
-    let mut second = Settings::defaults();
-    second.server.secret_key = "ultrasecretkey".into();
-    second.ensure_secret_key().unwrap();
-    assert_eq!(first.server.secret_key.len(), 64);
-    assert!(first
-        .server
-        .secret_key
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(second.server.secret_key.len(), 64);
-    assert_ne!(first.server.secret_key, second.server.secret_key);
-    let original = first.server.secret_key.clone();
-    first.ensure_secret_key().unwrap();
-    assert_eq!(first.server.secret_key, original);
-    second.server.secret_key = "operator-managed-key".into();
-    second.ensure_secret_key().unwrap();
-    assert_eq!(second.server.secret_key, "operator-managed-key");
-}
-
 /// Merge `text` the way `Settings::load` does, but without the `SEARXNG_*`
 /// overrides, so an ambient environment variable cannot flip an assertion.
 fn merged(text: &str, is_yaml: bool) -> Settings {

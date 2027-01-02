@@ -1530,7 +1530,12 @@ pub(crate) async fn cycle_active_setting_and_refresh(
         );
     }
     let sb_before = session.sandbox_mcp_state_snapshot();
-    let status = match apply_setting_cycle_dir(id, forward, session, state) {
+    let cycle_result = if id == "theme" {
+        apply_theme_cycle_async(forward, session, state).await
+    } else {
+        apply_setting_cycle_dir(id, forward, session, state)
+    };
+    let status = match cycle_result {
         Ok(msg) => {
             if session.sandbox_mcp_state_snapshot() != sb_before {
                 state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::Sandbox {
@@ -1556,6 +1561,8 @@ pub(crate) async fn cycle_active_setting_and_refresh(
         Err(e) => (format!("Failed: {e}"), true),
     };
     let snapshot = effective_settings_snapshot(session).await;
+    let current_theme = snapshot.theme.as_deref().unwrap_or("dark").to_string();
+    let _ = available_themes_cached_async(state, &current_theme).await;
     refresh_settings_selector_with_status(
         state,
         &snapshot,

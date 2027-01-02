@@ -322,6 +322,9 @@ async fn finish_loop_with_synthetic_error(
                 *slot = error_msg.clone();
             }
         }
+        emit(AgentEvent::MessageEnd {
+            message: Message::Assistant(error_msg.clone()),
+        });
     } else {
         push_msg(
             make_mut_current(current_messages),

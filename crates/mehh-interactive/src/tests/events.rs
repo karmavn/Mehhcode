@@ -5952,4 +5952,97 @@ async fn rail_toggle_invalidates_layout_and_subcommands_are_case_insensitive() {
     assert!(!state.rail_pinned);
 }
 
+#[test]
+fn message_end_ignores_non_finite_cost() {
+    let mut state = make_test_state();
+    state.total_cost = 0.0;
+    for total in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.25] {
+        let mut msg = mehh_ai::faux_assistant_message("ok");
+        msg.usage = Usage {
+            cost: UsageCost {
+                total,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        apply_agent_event(
+            &mut state,
+            &AgentEvent::MessageEnd {
+                message: Message::Assistant(msg),
+            },
+        );
+    }
+    assert!(state.total_cost.is_finite());
+    assert!((state.total_cost - 0.25).abs() < 1e-12);
+}
+
+#[test]
+fn handle_connect_input_paste_caps_at_modal_text_max_bytes_utf8_safe() {
+    let mut state = make_test_state();
+    state.connect_input = Some(ConnectInputState {
+        kind: ConnectInputKind::ApiKey {
+            provider: "openai".to_string(),
+            display_name: "OpenAI".to_string(),
+        },
+        value: "a".repeat(crate::events::MODAL_TEXT_MAX_BYTES - 1),
+        masked: true,
+        error: Some("prev".to_string()),
+    });
+    // A 2-byte UTF-8 char must not fit in 1 remaining byte and must not panic or overflow.
+    assert!(!handle_connect_input_paste("éé", &mut state));
+    assert_eq!(
+        state.connect_input.as_ref().unwrap().value.len(),
+        crate::events::MODAL_TEXT_MAX_BYTES - 1
+    );
+
+    // Clear and paste > MODAL_TEXT_MAX_BYTES of multibyte UTF-8.
+    state.connect_input.as_mut().unwrap().value.clear();
+    let long_utf8 = "é".repeat(crate::events::MODAL_TEXT_MAX_BYTES);
+    assert!(handle_connect_input_paste(&long_utf8, &mut state));
+    let val = &state.connect_input.as_ref().unwrap().value;
+    assert!(val.len() <= crate::events::MODAL_TEXT_MAX_BYTES);
+    assert!(val.len() % 2 == 0);
+    assert!(state.connect_input.as_ref().unwrap().error.is_none());
+}
+
+#[test]
+fn tool_execution_update_truncates_output_preview_line_at_utf8_boundary() {
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::ToolCall {
+        id: "call-1".to_string(),
+        name: "bash".to_string(),
+        status: "running".to_string(),
+        is_error: false,
+        args_summary: "cat big".to_string(),
+        output_preview: Vec::new(),
+        diff: None,
+        duration_ms: None,
+    });
+    let long_line = format!("{}é{}", "x".repeat(4095), "y".repeat(200));
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionUpdate {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "bash".to_string(),
+            args: serde_json::Map::new(),
+            partial_result: mehh_agent::AgentToolResult {
+                content: vec![mehh_ai::ToolResultContentBlock::Text(
+                    mehh_ai::TextContent {
+                        text: long_line,
+                        text_signature: None,
+                    },
+                )],
+                is_error: Some(false),
+                ..Default::default()
+            },
+        },
+    );
+    let preview = match &state.items[0] {
+        TranscriptItem::ToolCall { output_preview, .. } => output_preview,
+        _ => panic!("expected ToolCall"),
+    };
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].len(), 4095, "2-byte 'é' crossing 4096 must not split");
+}
+
 

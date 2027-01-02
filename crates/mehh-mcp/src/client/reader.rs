@@ -21,6 +21,7 @@ const RESPONSE_FALLBACK_TIMEOUT: Duration = Duration::from_millis(100);
 #[cfg(not(test))]
 const RESPONSE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_FALLBACK_TASKS: usize = 32;
+const MAX_CONSECUTIVE_READ_ERRORS: usize = 32;
 
 fn notify_error_listeners(
     error_listeners: &Arc<std::sync::Mutex<Vec<ErrorListener>>>,
@@ -149,9 +150,11 @@ pub(super) fn spawn_reader_loop(ctx: ReaderContext) -> tokio::task::JoinHandle<(
             Arc::new(tokio::sync::Semaphore::new(MAX_RESPONSE_FALLBACK_TASKS));
         let reader_handle = tokio::spawn(async move {
             let mut last_transport_err: Option<String> = None;
+            let mut consecutive_read_errors: usize = 0;
             while let Some(msg_res) = transport_reader.recv().await {
                 if msg_res.is_ok() {
                     last_transport_err = None;
+                    consecutive_read_errors = 0;
                 }
                 match msg_res {
                     Ok(JsonRpcMessage::Response(resp)) => {
@@ -323,6 +326,15 @@ pub(super) fn spawn_reader_loop(ctx: ReaderContext) -> tokio::task::JoinHandle<(
                         }
                     }
                     Err(e) => {
+                        consecutive_read_errors += 1;
+                        if consecutive_read_errors >= MAX_CONSECUTIVE_READ_ERRORS {
+                            let stop_msg = format!(
+                                "MCP transport error: {e} (disconnecting after {consecutive_read_errors} consecutive errors)"
+                            );
+                            last_transport_err = Some(stop_msg.clone());
+                            notify_error_listeners(&err_reader, &closed_reader, stop_msg);
+                            break;
+                        }
                         let err_msg = format!("MCP transport error: {e}");
                         last_transport_err = Some(err_msg.clone());
                         notify_error_listeners(&err_reader, &closed_reader, err_msg);

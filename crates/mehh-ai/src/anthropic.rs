@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use crate::http_safety::is_protected_transport_header;
 use crate::retry::default_http_client;
 use crate::sse::SseEvent;
-use crate::sse_driver::{flush_events, parse_sse_index, spawn_sse_provider_stream, SseStreamStateDriver};
+use crate::sse_driver::{
+    check_add_stream_bytes, check_new_stream_block, flush_events, parse_sse_index,
+    spawn_sse_provider_stream, SseStreamStateDriver,
+};
 use crate::stream::{AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::streaming_json::ToolCallArgumentsStream;
 use crate::transform_messages::{
@@ -281,7 +284,8 @@ fn from_claude_code_name_with_reverse_map(
 }
 
 /// Restores a Claude Code canonical tool name back to the declared tool name.
-pub fn from_claude_code_name(name: &str, declared_tools: &[ToolDefinition]) -> String {
+#[cfg(test)]
+fn from_claude_code_name(name: &str, declared_tools: &[ToolDefinition]) -> String {
     if declared_tools.is_empty() {
         return name.to_string();
     }
@@ -314,7 +318,8 @@ pub fn thinking_budget_for_level(
 }
 
 /// Adjusts max_tokens and thinking_budget according to reasoning level and custom budgets.
-pub fn adjust_max_tokens_for_thinking(
+#[cfg(test)]
+fn adjust_max_tokens_for_thinking(
     base_max_tokens: Option<u64>,
     model_max_tokens: u64,
     reasoning_level: &ThinkingLevel,
@@ -594,7 +599,8 @@ fn resolve_anthropic_beta_headers_with_plan(
 ///
 /// Defaults `has_tools = true`; prefer `resolve_anthropic_beta_headers_for_context`
 /// when tool presence is known.
-pub fn resolve_anthropic_beta_headers(
+#[cfg(test)]
+fn resolve_anthropic_beta_headers(
     model: &Model,
     options: &StreamOptions,
     is_oauth: bool,
@@ -665,6 +671,7 @@ fn build_anthropic_headers_with_beta(
     headers
 }
 
+#[cfg(test)]
 fn build_anthropic_headers_for_context_with_examples(
     model: &Model,
     has_tools: bool,
@@ -686,7 +693,8 @@ fn build_anthropic_headers_for_context_with_examples(
 /// Builds the headers for an Anthropic Messages API request.
 ///
 /// Defaults `has_tools = true` and `has_input_examples = false`.
-pub fn build_anthropic_headers(
+#[cfg(test)]
+fn build_anthropic_headers(
     model: &Model,
     options: &StreamOptions,
     is_oauth: bool,
@@ -1278,7 +1286,8 @@ fn apply_anthropic_thinking_and_sampling(
 }
 
 /// Builds the JSON request payload for the Anthropic Messages API.
-pub fn build_anthropic_request(
+#[cfg(test)]
+fn build_anthropic_request(
     model: &Model,
     context: &Context,
     options: &StreamOptions,
@@ -1287,6 +1296,7 @@ pub fn build_anthropic_request(
     build_anthropic_request_ref(model, ContextRef::from(context), options, is_oauth)
 }
 
+#[cfg(test)]
 pub(crate) fn build_anthropic_request_ref(
     model: &Model,
     context: ContextRef<'_>,
@@ -1402,6 +1412,7 @@ pub struct AnthropicStreamState {
     received_terminal: bool,
     saw_stop_sequence: bool,
     open_blocks: HashMap<usize, AnthropicOpenBlock>,
+    accumulated_content_bytes: usize,
     is_oauth: bool,
     declared_tools: Vec<ToolDefinition>,
     oauth_reverse_tool_map: HashMap<String, String>,
@@ -1423,6 +1434,7 @@ impl AnthropicStreamState {
             received_terminal: false,
             saw_stop_sequence: false,
             open_blocks: HashMap::new(),
+            accumulated_content_bytes: 0,
             is_oauth: false,
             declared_tools: Vec::new(),
             oauth_reverse_tool_map: HashMap::new(),
@@ -1555,6 +1567,20 @@ impl AnthropicStreamState {
                     if let Some(prev) = self.open_blocks.remove(&index) {
                         self.close_open_block(prev, out);
                     }
+                    if matches!(
+                        block_type,
+                        "text" | "thinking" | "redacted_thinking" | "tool_use"
+                    ) {
+                        if let Err(msg) = check_new_stream_block(
+                            self.output.content.len(),
+                            self.open_blocks.len(),
+                        ) {
+                            self.received_terminal = true;
+                            self.mark_error(msg);
+                            self.finish_into_inner(out);
+                            return;
+                        }
+                    }
                     match block_type {
                         "text" => {
                             let initial_text = block
@@ -1562,6 +1588,15 @@ impl AnthropicStreamState {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
+                            if let Err(msg) = check_add_stream_bytes(
+                                &mut self.accumulated_content_bytes,
+                                initial_text.len(),
+                            ) {
+                                self.received_terminal = true;
+                                self.mark_error(msg);
+                                self.finish_into_inner(out);
+                                return;
+                            }
                             self.output.content.push(AssistantContentBlock::Text(TextContent {
                                 text: String::new(),
                                 text_signature: None,
@@ -1596,6 +1631,18 @@ impl AnthropicStreamState {
                                 .get("signature")
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.to_string());
+                            let add_bytes = initial_thinking
+                                .len()
+                                .saturating_add(signature.as_deref().map_or(0, str::len));
+                            if let Err(msg) = check_add_stream_bytes(
+                                &mut self.accumulated_content_bytes,
+                                add_bytes,
+                            ) {
+                                self.received_terminal = true;
+                                self.mark_error(msg);
+                                self.finish_into_inner(out);
+                                return;
+                            }
                             self.output
                                 .content
                                 .push(AssistantContentBlock::Thinking(ThinkingContent {
@@ -1628,10 +1675,23 @@ impl AnthropicStreamState {
                                 .get("data")
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.to_string());
+                            let placeholder = "[Reasoning redacted]";
+                            let add_bytes = placeholder
+                                .len()
+                                .saturating_add(signature.as_deref().map_or(0, str::len));
+                            if let Err(msg) = check_add_stream_bytes(
+                                &mut self.accumulated_content_bytes,
+                                add_bytes,
+                            ) {
+                                self.received_terminal = true;
+                                self.mark_error(msg);
+                                self.finish_into_inner(out);
+                                return;
+                            }
                             self.output
                                 .content
                                 .push(AssistantContentBlock::Thinking(ThinkingContent {
-                                    thinking: "[Reasoning redacted]".to_string(),
+                                    thinking: placeholder.to_string(),
                                     thinking_signature: signature,
                                     redacted: Some(true),
                                 }));
@@ -1708,6 +1768,15 @@ impl AnthropicStreamState {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
                                 if !text_delta.is_empty() {
+                                    if let Err(msg) = check_add_stream_bytes(
+                                        &mut self.accumulated_content_bytes,
+                                        text_delta.len(),
+                                    ) {
+                                        self.received_terminal = true;
+                                        self.mark_error(msg);
+                                        self.finish_into_inner(out);
+                                        return;
+                                    }
                                     if let Some(AssistantContentBlock::Text(tc)) =
                                         self.output.content.get_mut(content_index)
                                     {
@@ -1731,6 +1800,15 @@ impl AnthropicStreamState {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
                                 if !thinking_delta.is_empty() {
+                                    if let Err(msg) = check_add_stream_bytes(
+                                        &mut self.accumulated_content_bytes,
+                                        thinking_delta.len(),
+                                    ) {
+                                        self.received_terminal = true;
+                                        self.mark_error(msg);
+                                        self.finish_into_inner(out);
+                                        return;
+                                    }
                                     if let Some(AssistantContentBlock::Thinking(tc)) =
                                         self.output.content.get_mut(content_index)
                                     {
@@ -1753,6 +1831,17 @@ impl AnthropicStreamState {
                                     .get("signature")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
+                                if !sig_delta.is_empty() {
+                                    if let Err(msg) = check_add_stream_bytes(
+                                        &mut self.accumulated_content_bytes,
+                                        sig_delta.len(),
+                                    ) {
+                                        self.received_terminal = true;
+                                        self.mark_error(msg);
+                                        self.finish_into_inner(out);
+                                        return;
+                                    }
+                                }
                                 if let Some(AssistantContentBlock::Thinking(tc)) =
                                     self.output.content.get_mut(content_index)
                                 {
@@ -1774,13 +1863,15 @@ impl AnthropicStreamState {
                                     .get("partial_json")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
-                                if !partial_json.is_empty() {
+                                if !partial_json.is_empty() && !stream.has_overflowed() {
                                     stream.push(partial_json);
-                                    out.push(AssistantMessageEvent::ToolCallDelta {
-                                        content_index,
-                                        delta: partial_json.to_string(),
-                                        partial: self.output.metadata_clone(),
-                                    });
+                                    if !stream.has_overflowed() {
+                                        out.push(AssistantMessageEvent::ToolCallDelta {
+                                            content_index,
+                                            delta: partial_json.to_string(),
+                                            partial: self.output.metadata_clone(),
+                                        });
+                                    }
                                 }
                             }
                         }

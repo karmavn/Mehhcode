@@ -2846,3 +2846,76 @@ fn anthropic_cache_write_1h_handles_extreme_rates_without_overflow() {
     );
     assert!(req.get("thinking").is_none(), "{req}");
 }
+
+#[test]
+fn anthropic_stream_enforces_byte_and_block_caps() {
+    let model = test_model();
+
+    // 1. Cumulative byte cap across text + thinking + signature fails closed.
+    let mut st_bytes = AnthropicStreamState::new(&model);
+    let mut ev_bytes = Vec::new();
+    st_bytes.process_event_into(
+        &SseEvent {
+            event: None,
+            data: r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#.to_string(),
+        },
+        &mut ev_bytes,
+    );
+    let half = "a".repeat(crate::sse_driver::MAX_STREAM_CONTENT_BYTES / 2);
+    st_bytes.process_event_into(
+        &SseEvent {
+            event: None,
+            data: serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": half }
+            })
+            .to_string(),
+        },
+        &mut ev_bytes,
+    );
+    st_bytes.process_event_into(
+        &SseEvent {
+            event: None,
+            data: serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "signature_delta", "signature": format!("{half}x") }
+            })
+            .to_string(),
+        },
+        &mut ev_bytes,
+    );
+    let msg_bytes = st_bytes.finish_into(&mut ev_bytes);
+    assert_eq!(msg_bytes.stop_reason, StopReason::Error);
+    assert!(
+        msg_bytes.error_message.as_deref().unwrap_or("").contains("16 MiB"),
+        "{:?}",
+        msg_bytes.error_message
+    );
+
+    // 2. Block/open-slot cap at 4,096 fails closed on the 4,097th block.
+    let mut st_blocks = AnthropicStreamState::new(&model);
+    let mut ev_blocks = Vec::new();
+    for i in 0..=crate::sse_driver::MAX_STREAM_CONTENT_BLOCKS {
+        st_blocks.process_event_into(
+            &SseEvent {
+                event: None,
+                data: serde_json::json!({
+                    "type": "content_block_start",
+                    "index": i,
+                    "content_block": { "type": "text", "text": "" }
+                })
+                .to_string(),
+            },
+            &mut ev_blocks,
+        );
+    }
+    let msg_blocks = st_blocks.finish_into(&mut ev_blocks);
+    assert_eq!(msg_blocks.stop_reason, StopReason::Error);
+    assert!(
+        msg_blocks.error_message.as_deref().unwrap_or("").contains("4096"),
+        "{:?}",
+        msg_blocks.error_message
+    );
+}

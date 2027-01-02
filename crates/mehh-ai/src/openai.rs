@@ -6,8 +6,8 @@ use crate::http_safety::{insert_custom_headers_protected, non_empty_trimmed, nor
 use crate::retry::default_http_client;
 use crate::sse::SseEvent;
 use crate::sse_driver::{
-    extract_json_arguments, flush_events, parse_sse_index, spawn_sse_provider_stream,
-    SseStreamStateDriver,
+    check_add_stream_bytes, check_new_stream_block, extract_json_arguments, flush_events,
+    parse_sse_index, spawn_sse_provider_stream, SseStreamStateDriver, MAX_STREAM_CONTENT_BYTES,
 };
 use crate::stream::{AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::streaming_json::ToolCallArgumentsStream;
@@ -858,7 +858,8 @@ fn build_openai_tools_and_choice(
 }
 
 /// Builds the JSON request payload for OpenAI Chat Completions API.
-pub fn build_openai_request(
+#[cfg(test)]
+fn build_openai_request(
     model: &Model,
     context: &Context,
     options: &StreamOptions,
@@ -1120,6 +1121,20 @@ fn merge_openrouter_reasoning_details(
     }
 }
 
+fn json_value_content_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::String(s) => s.len(),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(json_value_content_bytes(item))),
+        serde_json::Value::Object(m) => m.iter().fold(0usize, |acc, (k, val)| {
+            acc.saturating_add(k.len())
+                .saturating_add(json_value_content_bytes(val))
+        }),
+        _ => 8,
+    }
+}
+
 /// Streaming state machine processing OpenAI SSE chunks.
 pub struct OpenAiStreamState {
     model: Model,
@@ -1130,6 +1145,8 @@ pub struct OpenAiStreamState {
     saw_content_filter: bool,
     active_thinking_index: Option<usize>,
     active_reasoning_details: Vec<serde_json::Value>,
+    last_thinking_reasoning_details: Option<(usize, Vec<serde_json::Value>)>,
+    accumulated_content_bytes: usize,
     active_text_index: Option<usize>,
     tool_calls_by_index: HashMap<usize, ActiveToolCall>,
     raw_prompt_tokens: Option<u64>,
@@ -1151,6 +1168,8 @@ impl OpenAiStreamState {
             saw_content_filter: false,
             active_thinking_index: None,
             active_reasoning_details: Vec::new(),
+            last_thinking_reasoning_details: None,
+            accumulated_content_bytes: 0,
             active_text_index: None,
             tool_calls_by_index: HashMap::new(),
             raw_prompt_tokens: None,
@@ -1187,26 +1206,54 @@ impl OpenAiStreamState {
         }
     }
 
+    fn flush_last_thinking_signature(&mut self) {
+        let Some((idx, details)) = self.last_thinking_reasoning_details.take() else {
+            return;
+        };
+        if details.is_empty() {
+            return;
+        }
+        if let Ok(serialized) = serde_json::to_string(&details) {
+            if serialized.len() > MAX_STREAM_CONTENT_BYTES {
+                if !self.output.stop_reason.is_terminal_failure() {
+                    self.received_terminal = true;
+                    self.mark_error(
+                        "SSE stream exceeded maximum accumulated content size (16 MiB)",
+                    );
+                }
+                return;
+            }
+            if let Some(AssistantContentBlock::Thinking(tc)) = self.output.content.get_mut(idx) {
+                tc.thinking_signature = Some(serialized);
+            }
+        }
+    }
+
     fn merge_details_into_last_thinking(&mut self) -> bool {
         if self.active_reasoning_details.is_empty() {
             return false;
         }
-        let Some(tc) = self.output.content.iter_mut().rev().find_map(|b| match b {
-            AssistantContentBlock::Thinking(tc) => Some(tc),
-            _ => None,
-        }) else {
+        let Some(last_idx) = self
+            .output
+            .content
+            .iter()
+            .rposition(|b| matches!(b, AssistantContentBlock::Thinking(_)))
+        else {
             return false;
         };
-        let mut combined: Vec<serde_json::Value> = tc
-            .thinking_signature
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        merge_openrouter_reasoning_details(&mut combined, &self.active_reasoning_details);
-        if let Ok(serialized) = serde_json::to_string(&combined) {
-            tc.thinking_signature = Some(serialized);
+        let incoming = std::mem::take(&mut self.active_reasoning_details);
+        let same_idx = matches!(
+            self.last_thinking_reasoning_details,
+            Some((stored_idx, _)) if stored_idx == last_idx
+        );
+        if same_idx {
+            if let Some((_, ref mut combined)) = self.last_thinking_reasoning_details {
+                merge_openrouter_reasoning_details(combined, &incoming);
+            }
+            return true;
         }
-        self.active_reasoning_details.clear();
+        self.flush_last_thinking_signature();
+        self.last_thinking_reasoning_details = Some((last_idx, incoming));
         true
     }
 
@@ -1238,13 +1285,28 @@ impl OpenAiStreamState {
         });
     }
 
-    fn append_text_delta(&mut self, text: &str, out: &mut Vec<AssistantMessageEvent>) {
+    fn append_text_delta(&mut self, text: &str, out: &mut Vec<AssistantMessageEvent>) -> bool {
         self.flush_active_thinking(out);
-        self.flush_pending_reasoning_details(out);
+        if !self.flush_pending_reasoning_details(out) {
+            return false;
+        }
+        if let Err(msg) = check_add_stream_bytes(&mut self.accumulated_content_bytes, text.len()) {
+            self.received_terminal = true;
+            self.mark_error(msg);
+            return false;
+        }
 
         let content_index = match self.active_text_index {
             Some(idx) => idx,
             None => {
+                if let Err(msg) = check_new_stream_block(
+                    self.output.content.len(),
+                    self.tool_calls_by_index.len(),
+                ) {
+                    self.received_terminal = true;
+                    self.mark_error(msg);
+                    return false;
+                }
                 self.output
                     .content
                     .push(AssistantContentBlock::Text(TextContent {
@@ -1268,19 +1330,29 @@ impl OpenAiStreamState {
             delta: text.to_string(),
             partial: self.output.metadata_clone(),
         });
+        true
     }
 
     fn flush_active_thinking(&mut self, out: &mut Vec<AssistantMessageEvent>) {
         if let Some(thinking_idx) = self.active_thinking_index.take() {
             let pending_details = std::mem::take(&mut self.active_reasoning_details);
-            let thinking_content = if let Some(AssistantContentBlock::Thinking(tc)) =
-                self.output.content.get_mut(thinking_idx)
-            {
-                if !pending_details.is_empty() {
-                    if let Ok(serialized) = serde_json::to_string(&pending_details) {
-                        tc.thinking_signature = Some(serialized);
+            if !pending_details.is_empty() {
+                let same_idx = matches!(
+                    self.last_thinking_reasoning_details,
+                    Some((stored_idx, _)) if stored_idx == thinking_idx
+                );
+                if same_idx {
+                    if let Some((_, ref mut combined)) = self.last_thinking_reasoning_details {
+                        merge_openrouter_reasoning_details(combined, &pending_details);
                     }
+                } else {
+                    self.flush_last_thinking_signature();
+                    self.last_thinking_reasoning_details = Some((thinking_idx, pending_details));
                 }
+            }
+            let thinking_content = if let Some(AssistantContentBlock::Thinking(tc)) =
+                self.output.content.get(thinking_idx)
+            {
                 tc.thinking.clone()
             } else {
                 String::new()
@@ -1293,23 +1365,31 @@ impl OpenAiStreamState {
         }
     }
 
-    fn flush_pending_reasoning_details(&mut self, out: &mut Vec<AssistantMessageEvent>) {
+    fn flush_pending_reasoning_details(&mut self, out: &mut Vec<AssistantMessageEvent>) -> bool {
         if self.active_reasoning_details.is_empty() || self.active_thinking_index.is_some() {
-            return;
+            return true;
         }
         if self.merge_details_into_last_thinking() {
-            return;
+            return !self.received_terminal || self.output.stop_reason != StopReason::Error;
+        }
+        if let Err(msg) =
+            check_new_stream_block(self.output.content.len(), self.tool_calls_by_index.len())
+        {
+            self.received_terminal = true;
+            self.mark_error(msg);
+            return false;
         }
         let pending = std::mem::take(&mut self.active_reasoning_details);
-        let serialized = serde_json::to_string(&pending).ok();
+        self.flush_last_thinking_signature();
         self.output
             .content
             .push(AssistantContentBlock::Thinking(ThinkingContent {
                 thinking: String::new(),
-                thinking_signature: serialized,
+                thinking_signature: None,
                 redacted: Some(true),
             }));
         let content_index = self.output.content.len() - 1;
+        self.last_thinking_reasoning_details = Some((content_index, pending));
         out.push(AssistantMessageEvent::ThinkingStart {
             content_index,
             partial: self.output.clone(),
@@ -1319,6 +1399,7 @@ impl OpenAiStreamState {
             content: String::new(),
             partial: self.output.clone(),
         });
+        true
     }
 
     fn update_usage(&mut self, usage: &serde_json::Value) {
@@ -1382,9 +1463,11 @@ impl OpenAiStreamState {
         &mut self,
         tool_calls: &[serde_json::Value],
         out: &mut Vec<AssistantMessageEvent>,
-    ) {
+    ) -> bool {
         self.flush_active_thinking(out);
-        self.flush_pending_reasoning_details(out);
+        if !self.flush_pending_reasoning_details(out) {
+            return false;
+        }
         self.flush_active_text(out);
 
         let mut seen_indices_in_chunk = std::collections::HashSet::new();
@@ -1495,14 +1578,30 @@ impl OpenAiStreamState {
                             }
                         }
                         Some((delta, false)) => {
-                            active.stream.push(&delta);
-                            active.balance.push(&delta);
-                            delta
+                            if active.stream.has_overflowed() {
+                                String::new()
+                            } else {
+                                active.stream.push(&delta);
+                                active.balance.push(&delta);
+                                if active.stream.has_overflowed() {
+                                    String::new()
+                                } else {
+                                    delta
+                                }
+                            }
                         }
                         None => String::new(),
                     };
                     (active.content_index, emit)
                 } else {
+                    if let Err(msg) = check_new_stream_block(
+                        self.output.content.len(),
+                        self.tool_calls_by_index.len(),
+                    ) {
+                        self.received_terminal = true;
+                        self.mark_error(msg);
+                        return false;
+                    }
                     let id_is_generated = id_opt.is_none();
                     let id = id_opt
                         .map(str::to_string)
@@ -1514,9 +1613,13 @@ impl OpenAiStreamState {
 
                     let mut stream = ToolCallArgumentsStream::new();
                     let mut balance = JsonBalanceTracker::default();
+                    let mut emit_delta = String::new();
                     if !delta.is_empty() {
                         stream.push(&delta);
                         balance.push(&delta);
+                        if !stream.has_overflowed() {
+                            emit_delta = delta;
+                        }
                     }
 
                     self.output
@@ -1544,7 +1647,7 @@ impl OpenAiStreamState {
                         content_index,
                         partial: self.output.clone(),
                     });
-                    (content_index, delta)
+                    (content_index, emit_delta)
                 };
 
             if !emit_delta.is_empty() {
@@ -1555,6 +1658,7 @@ impl OpenAiStreamState {
                 });
             }
         }
+        true
     }
 
     /// Configures active request secrets to redact from any error messages.
@@ -1733,13 +1837,41 @@ impl OpenAiStreamState {
                 });
 
                 if let Some(arr) = details_arr {
+                    let details_bytes = arr.iter().fold(0usize, |acc, item| {
+                        acc.saturating_add(json_value_content_bytes(item))
+                    });
+                    if let Err(msg) =
+                        check_add_stream_bytes(&mut self.accumulated_content_bytes, details_bytes)
+                    {
+                        self.received_terminal = true;
+                        self.mark_error(msg);
+                        self.finish_into_inner(out);
+                        return;
+                    }
                     merge_openrouter_reasoning_details(&mut self.active_reasoning_details, arr);
                 }
                 if let Some(reasoning) = effective_reasoning {
                     self.flush_active_text(out);
+                    if let Err(msg) =
+                        check_add_stream_bytes(&mut self.accumulated_content_bytes, reasoning.len())
+                    {
+                        self.received_terminal = true;
+                        self.mark_error(msg);
+                        self.finish_into_inner(out);
+                        return;
+                    }
                     let content_index = match self.active_thinking_index {
                         Some(idx) => idx,
                         None => {
+                            if let Err(msg) = check_new_stream_block(
+                                self.output.content.len(),
+                                self.tool_calls_by_index.len(),
+                            ) {
+                                self.received_terminal = true;
+                                self.mark_error(msg);
+                                self.finish_into_inner(out);
+                                return;
+                            }
                             self.output
                                 .content
                                 .push(AssistantContentBlock::Thinking(ThinkingContent {
@@ -1770,12 +1902,19 @@ impl OpenAiStreamState {
                     && self.active_thinking_index.is_none()
                 {
                     let _ = self.merge_details_into_last_thinking();
+                    if self.output.stop_reason == StopReason::Error && !self.done {
+                        self.finish_into_inner(out);
+                        return;
+                    }
                 }
 
                 // 2. Text / refusal content
                 if !self.saw_content_filter {
                     if let Some(content) = non_empty_str("content") {
-                        self.append_text_delta(content, out);
+                        if !self.append_text_delta(content, out) {
+                            self.finish_into_inner(out);
+                            return;
+                        }
                     }
                 }
                 if let Some(refusal) = non_empty_str("refusal") {
@@ -1795,7 +1934,6 @@ impl OpenAiStreamState {
                             self.refusal_buffer.push_str(&refusal[..end]);
                         }
                     }
-                    self.append_text_delta(refusal, out);
                 }
 
                 // 3. Tool calls
@@ -1804,7 +1942,10 @@ impl OpenAiStreamState {
                     .and_then(|v| v.as_array())
                     .filter(|a| !a.is_empty())
                 {
-                    self.process_tool_call_deltas(tool_calls, out);
+                    if !self.process_tool_call_deltas(tool_calls, out) {
+                        self.finish_into_inner(out);
+                        return;
+                    }
                 }
             }
             if hit_content_filter_this_chunk {
@@ -1833,7 +1974,8 @@ impl OpenAiStreamState {
             }
         }
         self.flush_active_thinking(out);
-        self.flush_pending_reasoning_details(out);
+        let _ = self.flush_pending_reasoning_details(out);
+        self.flush_last_thinking_signature();
         self.flush_active_text(out);
 
         let mut indices: Vec<usize> = self.tool_calls_by_index.keys().copied().collect();

@@ -8,7 +8,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::policy::{SandboxPolicy, SandboxStatus};
-use crate::prepare::{is_secret_env_entry, is_secret_env_key, PreparedSandbox, SandboxError, SandboxPlan};
+use crate::prepare::{
+    is_secret_env_entry, is_secret_env_key, strip_verbatim_prefix, PreparedSandbox, SandboxError,
+    SandboxPlan,
+};
 
 type Bool = i32;
 type Dword = u32;
@@ -49,7 +52,6 @@ const SE_FILE_OBJECT: u32 = 1;
 const SE_WINDOW_OBJECT: u32 = 7;
 const DACL_SECURITY_INFORMATION: Dword = 4;
 const OWNER_SECURITY_INFORMATION: Dword = 1;
-const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
 const LABEL_SECURITY_INFORMATION: Dword = 0x0000_0010;
 const READ_CONTROL: Dword = 0x0002_0000;
 const WRITE_DAC: Dword = 0x0004_0000;
@@ -63,7 +65,6 @@ const FILE_DELETE_CHILD: Dword = 0x0000_0040;
 const FILE_WRITE_ATTRIBUTES: Dword = 0x0000_0100;
 const GENERIC_WRITE: Dword = 0x4000_0000;
 const GENERIC_ALL_MASK: Dword = 0x1000_0000;
-const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
 const FILE_GENERIC_WRITE: Dword = 0x0012_0116;
 const CREATE_NEW: Dword = 1;
 const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x0000_0010;
@@ -87,6 +88,13 @@ const DIR_MODIFY_MASK: Dword = GENERIC_ALL_MASK
     | FILE_WRITE_ATTRIBUTES;
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+const PRIVILEGED_BUILTIN_SIDS: [&str; 5] = [
+    ADMINISTRATORS_SID,
+    "S-1-5-32-548",
+    "S-1-5-32-549",
+    "S-1-5-32-550",
+    "S-1-5-32-551",
+];
 const GRANT_ACCESS: i32 = 1;
 const TRUSTEE_IS_SID: i32 = 0;
 const TRUSTEE_IS_UNKNOWN: i32 = 0;
@@ -1258,30 +1266,14 @@ fn validate_no_nul(label: &str, s: &OsStr) -> Result<(), SandboxError> {
 }
 
 fn strip_verbatim_cwd(path: &Path) -> std::borrow::Cow<'_, Path> {
-    use std::os::windows::ffi::OsStringExt;
     const MAX_LEGACY_DIR_WIDE_CHARS: usize = 248;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    const VERBATIM_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-    if let Some(rest) = wide.strip_prefix(VERBATIM_PREFIX) {
-        let is_unc = rest.len() >= 4
-            && (rest[0] == b'U' as u16 || rest[0] == b'u' as u16)
-            && (rest[1] == b'N' as u16 || rest[1] == b'n' as u16)
-            && (rest[2] == b'C' as u16 || rest[2] == b'c' as u16)
-            && rest[3] == b'\\' as u16;
-        let stripped_len = if is_unc { 2 + (rest.len() - 4) } else { rest.len() };
-        if stripped_len >= MAX_LEGACY_DIR_WIDE_CHARS {
-            return std::borrow::Cow::Borrowed(path);
-        }
-        let stripped = if is_unc {
-            let mut unc = vec![b'\\' as u16, b'\\' as u16];
-            unc.extend_from_slice(&rest[4..]);
-            OsString::from_wide(&unc)
-        } else {
-            OsString::from_wide(rest)
-        };
-        std::borrow::Cow::Owned(std::path::PathBuf::from(stripped))
-    } else {
+    let stripped = strip_verbatim_prefix(path);
+    if matches!(stripped, std::borrow::Cow::Owned(_))
+        && stripped.as_os_str().encode_wide().count() >= MAX_LEGACY_DIR_WIDE_CHARS
+    {
         std::borrow::Cow::Borrowed(path)
+    } else {
+        stripped
     }
 }
 
@@ -1704,14 +1696,22 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
     };
     if ok_res == 0 {
         // Fallback inside contexts where `LUA_TOKEN` cannot be added twice: explicitly disable
-        // `BUILTIN\Administrators` (`S-1-5-32-544`) so admin groups never remain enabled.
-        let admin_sid = sid_string_to_alloc("S-1-5-32-544")
-            .ok_or_else(|| SandboxError::new("Failed to build Administrators SID for restricted token fallback"))?;
-        let sids_to_disable = [SidAndAttributes {
-            sid: admin_sid.0,
-            attributes: 0,
-        }];
-        // SAFETY: Same valid token handle, retrying with `DISABLE_MAX_PRIVILEGES` + `sids_to_disable`.
+        // privileged built-in admin/operator SIDs so none remain enabled.
+        let mut sid_guards = Vec::with_capacity(PRIVILEGED_BUILTIN_SIDS.len());
+        let mut sids_to_disable = Vec::with_capacity(PRIVILEGED_BUILTIN_SIDS.len());
+        for sid_str in PRIVILEGED_BUILTIN_SIDS {
+            let guard = sid_string_to_alloc(sid_str).ok_or_else(|| {
+                SandboxError::new(format!(
+                    "Failed to build privileged SID {sid_str} for restricted token fallback"
+                ))
+            })?;
+            sids_to_disable.push(SidAndAttributes {
+                sid: guard.0,
+                attributes: 0,
+            });
+            sid_guards.push(guard);
+        }
+        // SAFETY: Same valid token handle; `sid_guards` keep all SID pointers valid through the call.
         ok_res = unsafe {
             CreateRestrictedToken(
                 cur_token.as_raw(),
@@ -1725,6 +1725,7 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
                 &mut restricted_raw,
             )
         };
+        drop(sid_guards);
     }
     if ok_res == 0 {
         return Err(SandboxError::new(format!(
@@ -1734,10 +1735,12 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
     }
     let restricted = RawHandleGuard::new(restricted_raw)
         .ok_or_else(|| SandboxError::new("CreateRestrictedToken returned null handle"))?;
-    if token_has_enabled_sid(restricted.as_raw(), "S-1-5-32-544") {
-        return Err(SandboxError::new(
-            "refusing sandbox: restricted token retained enabled BUILTIN\\Administrators SID",
-        ));
+    for sid_str in PRIVILEGED_BUILTIN_SIDS {
+        if token_has_enabled_sid(restricted.as_raw(), sid_str) {
+            return Err(SandboxError::new(format!(
+                "refusing sandbox: restricted token retained enabled privileged SID {sid_str}"
+            )));
+        }
     }
 
     set_token_owner_and_default_dacl(restricted.as_raw(), cur_token.as_raw())?;
@@ -2086,54 +2089,6 @@ fn current_process_user_sid() -> std::io::Result<String> {
     };
     token_user_sid(token_guard.as_raw())
         .ok_or_else(|| std::io::Error::other("Failed to query current process user SID"))
-}
-
-/// Replaces a file's DACL with a protected DACL granting full access only to the current user.
-///
-/// The caller must explicitly open `file` with `WRITE_DAC` permission (not via
-/// [`create_restricted_file`], which omits `WRITE_DAC`).
-pub fn restrict_file_to_current_user(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-
-    let user_sid = current_process_user_sid()?;
-    let sid_alloc = sid_string_to_alloc(&user_sid)
-        .ok_or_else(|| std::io::Error::other("Failed to allocate SID for current user"))?;
-    let ea = ExplicitAccessW {
-        grf_access_permissions: FILE_ALL_ACCESS,
-        grf_access_mode: GRANT_ACCESS,
-        grf_inheritance: NO_INHERITANCE,
-        trustee: TrusteeW {
-            p_multiple_trustee: std::ptr::null_mut(),
-            multiple_trustee_operation: 0,
-            trustee_form: TRUSTEE_IS_SID,
-            trustee_type: TRUSTEE_IS_UNKNOWN,
-            ptstr_name: sid_alloc.0.cast(),
-        },
-    };
-    let mut new_dacl: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `ea` and `sid_alloc` remain valid across `SetEntriesInAclW`; `new_dacl` is `LocalAlloc` storage.
-    let acl_rc = unsafe { SetEntriesInAclW(1, &ea, std::ptr::null_mut(), &mut new_dacl) };
-    if acl_rc != 0 || new_dacl.is_null() {
-        return Err(std::io::Error::from_raw_os_error(acl_rc as i32));
-    }
-    let _acl_guard = LocalAllocGuard(new_dacl);
-    let raw_handle = file.as_raw_handle() as Handle;
-    // SAFETY: `raw_handle` is a valid open Win32 file handle and `new_dacl` is a valid ACL.
-    let set_rc = unsafe {
-        SetSecurityInfo(
-            raw_handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            new_dacl,
-            std::ptr::null_mut(),
-        )
-    };
-    if set_rc != 0 {
-        return Err(std::io::Error::from_raw_os_error(set_rc as i32));
-    }
-    Ok(())
 }
 
 #[repr(C)]
@@ -3107,6 +3062,13 @@ mod tests {
                 !dacl_has_allowed_sid(acl_ptr, "S-1-5-32-544"),
                 "TokenDefaultDacl must omit deny-only BUILTIN\\Administrators: {sddl}"
             );
+
+            for sid_str in PRIVILEGED_BUILTIN_SIDS {
+                assert!(
+                    !token_has_enabled_sid(tok.as_raw(), sid_str),
+                    "restricted token must not retain enabled privileged SID {sid_str}"
+                );
+            }
 
             // 3. Verify integrity level is capped to Low (ReadOnly) or <= Medium (WorkspaceWrite).
             let rid = token_integrity_rid(tok.as_raw()).expect("integrity RID");

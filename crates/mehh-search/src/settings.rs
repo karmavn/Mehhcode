@@ -1110,18 +1110,6 @@ fn yaml_key(value: &yaml_serde::Value) -> Option<String> {
 }
 
 impl Settings {
-    /// Initialise the proxy signing key once per Searcher. Never retain the
-    /// historical sample key, including when loaded from an older config.
-    pub(crate) fn ensure_secret_key(&mut self) -> Result<(), String> {
-        if self.server.secret_key.trim().is_empty() || self.server.secret_key == "ultrasecretkey" {
-            let mut bytes = [0u8; 32];
-            getrandom::fill(&mut bytes)
-                .map_err(|error| format!("cannot generate a proxy signing key: {error}"))?;
-            self.server.secret_key = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        }
-        Ok(())
-    }
-
     /// Parse a SearXNG `settings.yml` (YAML) document and merge it onto the
     /// built-in defaults. Upstream's configuration format is YAML, so a
     /// drop-in `settings.yml` is converted to TOML values first (the merge

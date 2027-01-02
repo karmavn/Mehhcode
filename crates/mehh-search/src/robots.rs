@@ -195,6 +195,11 @@ impl Robots {
             .map(|seconds| Duration::from_secs_f64(seconds.min(MAX_CRAWL_DELAY)))
     }
 
+    /// Whether this policy denies everything because the file could not be read.
+    pub fn is_deny_all(&self) -> bool {
+        self.deny_all
+    }
+
     /// `Sitemap:` lines found in the file.
     pub fn sitemaps(&self) -> &[String] {
         &self.sitemaps

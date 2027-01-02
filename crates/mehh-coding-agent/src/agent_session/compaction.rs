@@ -148,6 +148,59 @@ fn total_tool_result_text_bytes(blocks: &[mehh_ai::ToolResultContentBlock]) -> u
         .sum()
 }
 
+fn collapse_multi_block_tool_result(
+    blocks: &[mehh_ai::ToolResultContentBlock],
+    text_blocks: usize,
+    total_bytes: usize,
+) -> Vec<mehh_ai::ToolResultContentBlock> {
+    let first_text = blocks.iter().enumerate().find_map(|(i, b)| match b {
+        mehh_ai::ToolResultContentBlock::Text(t) if !t.text.is_empty() => {
+            Some((i, t.text.as_str()))
+        }
+        _ => None,
+    });
+    let last_text = blocks.iter().enumerate().rev().find_map(|(i, b)| match b {
+        mehh_ai::ToolResultContentBlock::Text(t) if !t.text.is_empty() => {
+            Some((i, t.text.as_str()))
+        }
+        _ => None,
+    });
+    let same_block =
+        matches!((first_text, last_text), (Some((fi, _)), Some((li, _))) if fi == li);
+    // Preserve a trailing MOIM (working checklist) span intact on
+    // both ends instead of cutting through it with blind clips.
+    let (head_body, head_moim) =
+        first_text.map_or(("", None), |(_, s)| split_trailing_moim_span(s));
+    let head = clip_utf8_prefix(head_body, 1536);
+    let (tail_body, tail_moim) =
+        last_text.map_or(("", None), |(_, s)| split_trailing_moim_span(s));
+    let tail = clip_utf8_suffix(tail_body, 1024);
+    let mut collapsed = format!(
+        "{head}\n\n[... pruned {text_blocks} old tool output blocks ({total_bytes} bytes) ...]\n\n{tail}"
+    );
+    if let Some(moim) = head_moim {
+        collapsed.push_str("\n\n");
+        collapsed.push_str(moim);
+    }
+    if !same_block {
+        if let Some(moim) = tail_moim {
+            collapsed.push_str("\n\n");
+            collapsed.push_str(moim);
+        }
+    }
+    let mut next_blocks = Vec::with_capacity(blocks.len());
+    next_blocks.push(mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+        text: collapsed,
+        text_signature: None,
+    }));
+    for b in blocks.iter() {
+        if matches!(b, mehh_ai::ToolResultContentBlock::Image(_)) {
+            next_blocks.push(b.clone());
+        }
+    }
+    next_blocks
+}
+
 fn truncate_tool_result_blocks_for_proactive_prune(
     blocks: &mut Vec<mehh_ai::ToolResultContentBlock>,
 ) -> bool {
@@ -200,48 +253,7 @@ fn truncate_tool_result_blocks_for_proactive_prune(
             }
         }
         if total_tool_result_text_bytes(&candidate) >= PROACTIVE_PRUNE_TOOL_RESULT_MIN_BYTES {
-            let first_text = blocks.iter().find_map(|b| match b {
-                mehh_ai::ToolResultContentBlock::Text(t) if !t.text.is_empty() => {
-                    Some(t.text.as_str())
-                }
-                _ => None,
-            });
-            let last_text = blocks.iter().rev().find_map(|b| match b {
-                mehh_ai::ToolResultContentBlock::Text(t) if !t.text.is_empty() => {
-                    Some(t.text.as_str())
-                }
-                _ => None,
-            });
-            // Preserve a trailing MOIM (working checklist) span intact on
-            // both ends instead of cutting through it with blind clips.
-            let (head_body, head_moim) =
-                first_text.map_or(("", None), split_trailing_moim_span);
-            let head = clip_utf8_prefix(head_body, 1536);
-            let (tail_body, tail_moim) =
-                last_text.map_or(("", None), split_trailing_moim_span);
-            let tail = clip_utf8_suffix(tail_body, 1024);
-            let mut collapsed = format!(
-                "{head}\n\n[... pruned {text_blocks} old tool output blocks ({total_bytes} bytes) ...]\n\n{tail}"
-            );
-            if let Some(moim) = head_moim {
-                collapsed.push_str("\n\n");
-                collapsed.push_str(moim);
-            }
-            if let Some(moim) = tail_moim {
-                collapsed.push_str("\n\n");
-                collapsed.push_str(moim);
-            }
-            let mut next_blocks = Vec::with_capacity(blocks.len());
-            next_blocks.push(mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
-                text: collapsed,
-                text_signature: None,
-            }));
-            for b in blocks.iter() {
-                if matches!(b, mehh_ai::ToolResultContentBlock::Image(_)) {
-                    next_blocks.push(b.clone());
-                }
-            }
-            candidate = next_blocks;
+            candidate = collapse_multi_block_tool_result(blocks, text_blocks, total_bytes);
         }
     }
 
@@ -1056,7 +1068,7 @@ impl AgentSession {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_tool_result_blocks_for_proactive_prune;
+    use super::{collapse_multi_block_tool_result, truncate_tool_result_blocks_for_proactive_prune};
     use mehh_ai::{TextContent, ToolResultContentBlock};
 
     fn text_block(text: String) -> ToolResultContentBlock {
@@ -1101,5 +1113,29 @@ mod tests {
                 "rewritten text must drop the stale signature"
             );
         }
+    }
+
+    #[test]
+    fn multi_block_collapse_single_non_empty_block_does_not_duplicate_moim() {
+        let moim = "<working_checklist>\n- [ ] keep once\n</working_checklist>";
+        let body = "a".repeat(200);
+        let single_text = format!("{body}\n\n{moim}");
+        let blocks = vec![
+            text_block(String::new()),
+            text_block(single_text.clone()),
+            text_block(String::new()),
+        ];
+        let collapsed_blocks = collapse_multi_block_tool_result(&blocks, 3, single_text.len());
+        assert_eq!(collapsed_blocks.len(), 1);
+        let collapsed = match &collapsed_blocks[0] {
+            ToolResultContentBlock::Text(t) => &t.text,
+            ToolResultContentBlock::Image(_) => panic!("expected collapsed text block"),
+        };
+        assert_eq!(
+            collapsed.matches("<working_checklist>").count(),
+            1,
+            "single non-empty block MOIM must not be emitted twice: {collapsed}"
+        );
+        assert!(collapsed.ends_with(moim));
     }
 }

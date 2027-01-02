@@ -45,12 +45,20 @@ pub(crate) fn args_is_faux(args: &CliArgs) -> bool {
             .is_some_and(|m| m.eq_ignore_ascii_case("faux") || m.eq_ignore_ascii_case("faux-1"))
 }
 
-fn parse_tool_list(value: &str) -> Vec<String> {
+/// Splits a comma-separated CLI tool list into trimmed, non-empty entries.
+pub(crate) fn parse_raw_tool_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn parse_tool_list(value: &str) -> Vec<String> {
+    parse_raw_tool_list(value)
+        .into_iter()
         .filter(|t| {
-            !t.is_empty() && !META_TOOL_NAMES.contains(&t.as_str())
+            !META_TOOL_NAMES.contains(&t.as_str())
                 && !mehh_coding_agent::is_mcp_tool_name(t)
         })
         .collect()
@@ -126,10 +134,14 @@ pub(crate) fn configure_cli_subagent(
         .as_deref()
         .map(parse_tool_list)
         .unwrap_or_default();
-    let parsed_include = args.tools.as_deref().map(parse_tool_list);
-    // With `--tools subagent`, `parsed_include` is `Some([])`; fall back to
-    // non-excluded built-in tools for child subagents while keeping parent empty.
-    let child_include = parsed_include.as_deref().filter(|v| !v.is_empty());
+    let raw_include = args.tools.as_deref().map(parse_raw_tool_list);
+    // Only bare `--tools subagent` falls back to non-excluded built-in tools
+    // for child subagents while keeping parent empty. Other lists whose
+    // built-in subset is empty (e.g. `subagent,todo` or `subagent,mcp__srv__tool`)
+    // stay explicitly scoped to those entries.
+    let subagent_only_fallback = raw_include
+        .as_deref()
+        .is_some_and(|list| list.len() == 1 && list[0] == "subagent");
 
     let mut child_tools: Vec<Arc<dyn mehh_agent::AgentTool>> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -138,11 +150,7 @@ pub(crate) fn configure_cli_subagent(
             child_tools.push(tool);
         }
     }
-    if !args.no_tools
-        && !args.no_builtin_tools
-        && args.tools.is_some()
-        && child_include.is_none()
-    {
+    if !args.no_tools && !args.no_builtin_tools && subagent_only_fallback {
         let mut child_opts = agent_session.tool_runtime_options();
         child_opts.shell_jobs = None;
         child_opts.spill_registry = None;
@@ -160,7 +168,11 @@ pub(crate) fn configure_cli_subagent(
     }
     let subagent_filter = mehh_coding_agent::CliToolFilter {
         no_builtin: args.no_tools || args.no_builtin_tools,
-        include: child_include.map(|list| list.iter().cloned().collect()),
+        include: if subagent_only_fallback {
+            None
+        } else {
+            raw_include.map(|list| list.into_iter().collect())
+        },
         exclude: exclude.into_iter().collect(),
     };
     agent_session.set_subagent_with_child_tools_and_filter(child_tools, subagent_filter);
@@ -1930,6 +1942,64 @@ mod tests {
             .collect();
         assert!(child.contains(&"read"));
         assert!(!child.contains(&"write"));
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn configure_cli_subagent_meta_and_mcp_lists_do_not_fall_back_to_builtins() {
+        let temp_dir = make_temp_dir("subagent_no_builtin_fallback");
+        // 1. `--tools subagent,todo` keeps only `todo` (no built-in fallback).
+        let todo_args = CliArgs::try_parse_from(["mehh", "--tools", "subagent,todo"]).unwrap();
+        assert!(resolve_cli_tools(&todo_args, temp_dir.clone()).unwrap().is_empty());
+        let mut todo_session = AgentSession::new(
+            temp_dir.clone(),
+            faux::faux_model(),
+            Arc::new(faux::FauxProvider::new()),
+            SessionManager::in_memory(&temp_dir),
+            Settings::default(),
+        );
+        let todo_tool: Arc<dyn mehh_agent::AgentTool> = Arc::new(
+            mehh_coding_agent::todo::TodoTool::new(todo_session.todo_state.clone()),
+        );
+        todo_session.set_tools(vec![todo_tool]);
+        configure_cli_subagent(&todo_args, &temp_dir, &mut todo_session).unwrap();
+        let todo_children: Vec<&str> = todo_session
+            .subagent_child_tools()
+            .unwrap()
+            .iter()
+            .map(|t| t.name())
+            .collect();
+        assert_eq!(todo_children, vec!["todo"]);
+
+        // 2. `--tools subagent,mcp__srv__tool` does not widen child pool with built-ins.
+        let mcp_args =
+            CliArgs::try_parse_from(["mehh", "--tools", "subagent,mcp__srv__tool"]).unwrap();
+        assert!(resolve_cli_tools(&mcp_args, temp_dir.clone()).unwrap().is_empty());
+        let mut mcp_session = AgentSession::new(
+            temp_dir.clone(),
+            faux::faux_model(),
+            Arc::new(faux::FauxProvider::new()),
+            SessionManager::in_memory(&temp_dir),
+            Settings::default(),
+        );
+        mcp_session.set_tools(Vec::new());
+        configure_cli_subagent(&mcp_args, &temp_dir, &mut mcp_session).unwrap();
+        let mcp_children: Vec<&str> = mcp_session
+            .subagent_child_tools()
+            .unwrap()
+            .iter()
+            .map(|t| t.name())
+            .collect();
+        assert!(
+            mcp_children.is_empty(),
+            "--tools subagent,mcp__srv__tool must not fall back to built-ins: {mcp_children:?}"
+        );
+
+        assert_eq!(
+            parse_raw_tool_list(" subagent, , mcp__srv__tool , "),
+            vec!["subagent".to_string(), "mcp__srv__tool".to_string()]
+        );
+
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 

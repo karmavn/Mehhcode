@@ -357,6 +357,7 @@ pub struct TranscriptLog {
     items: Vec<TranscriptItem>,
     revisions: Vec<u64>,
     next_revision: u64,
+    diff_revision: u64,
 }
 
 impl Default for TranscriptLog {
@@ -396,6 +397,7 @@ impl TranscriptLog {
             items: Vec::new(),
             revisions: Vec::new(),
             next_revision: 1,
+            diff_revision: 1,
         }
     }
 
@@ -405,6 +407,18 @@ impl TranscriptLog {
 
     pub fn revision_of(&self, idx: usize) -> Option<u64> {
         self.revisions.get(idx).copied()
+    }
+
+    pub(crate) fn diff_revision(&self) -> u64 {
+        self.diff_revision
+    }
+
+    fn bump_diff_revision(&mut self) {
+        self.diff_revision = self.diff_revision.wrapping_add(1).max(1);
+    }
+
+    fn item_affects_diff_ledger(item: &TranscriptItem) -> bool {
+        matches!(item, TranscriptItem::ToolCall { .. } | TranscriptItem::User(_))
     }
 
     fn alloc_revision(&mut self) -> u64 {
@@ -424,6 +438,9 @@ impl TranscriptLog {
     }
 
     pub(crate) fn push(&mut self, item: TranscriptItem) -> usize {
+        if Self::item_affects_diff_ledger(&item) {
+            self.bump_diff_revision();
+        }
         self.items.push(item);
         self.sync_revisions_len();
         self.items.len().saturating_sub(1)
@@ -431,6 +448,9 @@ impl TranscriptLog {
 
     pub(crate) fn pop(&mut self) -> Option<TranscriptItem> {
         let popped = self.items.pop()?;
+        if Self::item_affects_diff_ledger(&popped) {
+            self.bump_diff_revision();
+        }
         if self.revisions.len() > self.items.len() {
             self.revisions.truncate(self.items.len());
         }
@@ -438,6 +458,9 @@ impl TranscriptLog {
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
+        if len < self.items.len() {
+            self.bump_diff_revision();
+        }
         self.items.truncate(len);
         if self.revisions.len() > len {
             self.revisions.truncate(len);
@@ -445,11 +468,13 @@ impl TranscriptLog {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.bump_diff_revision();
         self.items.clear();
         self.revisions.clear();
     }
 
     pub(crate) fn replace(&mut self, items: Vec<TranscriptItem>) {
+        self.bump_diff_revision();
         self.items = items;
         self.revisions.clear();
         self.sync_revisions_len();
@@ -457,6 +482,9 @@ impl TranscriptLog {
 
     pub(crate) fn drain_prefix(&mut self, count: usize) {
         let clamped = count.min(self.items.len());
+        if clamped > 0 {
+            self.bump_diff_revision();
+        }
         self.items.drain(..clamped);
         if self.revisions.len() >= clamped {
             self.revisions.drain(..clamped);
@@ -475,6 +503,7 @@ impl TranscriptLog {
     {
         let idx = self.items.iter().rposition(&mut pred)?;
         let item = self.items.remove(idx);
+        self.bump_diff_revision();
         if idx < self.revisions.len() {
             self.revisions.remove(idx);
         }
@@ -485,6 +514,9 @@ impl TranscriptLog {
     pub(crate) fn bump_revision(&mut self, idx: usize) -> Option<u64> {
         if idx >= self.items.len() {
             return None;
+        }
+        if Self::item_affects_diff_ledger(&self.items[idx]) {
+            self.bump_diff_revision();
         }
         self.sync_revisions_len();
         let rev = self.alloc_revision();
@@ -658,8 +690,38 @@ pub struct InteractiveState {
     pub(crate) cached_model_items:
         Option<(std::time::Instant, Vec<mehh_tui::SelectItem>)>,
     pub(crate) cached_resume_items: CachedResumeItems,
+    pub(crate) autocomplete_cache_epoch: u64,
+    pub(crate) autocomplete_warming: AutocompleteWarmState,
+    pub(crate) change_ledger_cache: Mutex<ChangeLedgerCache>,
     pub(crate) streaming_append_only: Option<(usize, u64)>,
     pub(super) cached_compact_cwd: Mutex<Option<(PathBuf, usize, String)>>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct AutocompleteWarmState {
+    pub(crate) models: bool,
+    pub(crate) resume: bool,
+    pub(crate) custom_providers: bool,
+    pub(crate) themes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangeLedgerKey {
+    pub(crate) transcript_len: usize,
+    pub(crate) turn_start_idx: Option<usize>,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) diff_revision: u64,
+}
+
+pub(crate) struct CachedChangeLedger {
+    pub(crate) key: ChangeLedgerKey,
+    pub(crate) summary: Arc<crate::render::rail::ChangeSummary>,
+}
+
+#[derive(Default)]
+pub(crate) struct ChangeLedgerCache {
+    pub(crate) chat: Option<CachedChangeLedger>,
+    pub(crate) turn: Option<CachedChangeLedger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -803,6 +865,9 @@ impl InteractiveState {
             cached_available_themes: Self::initial_theme_cache(builtin_themes_only),
             cached_model_items: None,
             cached_resume_items: None,
+            autocomplete_cache_epoch: 0,
+            autocomplete_warming: AutocompleteWarmState::default(),
+            change_ledger_cache: Mutex::new(ChangeLedgerCache::default()),
             streaming_append_only: None,
             cached_compact_cwd: Mutex::new(None),
         }
@@ -877,12 +942,14 @@ impl InteractiveState {
         self.items.clear();
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
+        *mehh_ai::lock_recover(&self.change_ledger_cache) = ChangeLedgerCache::default();
     }
 
     pub fn replace_items(&mut self, items: Vec<TranscriptItem>) {
         self.items.replace(items);
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
+        *mehh_ai::lock_recover(&self.change_ledger_cache) = ChangeLedgerCache::default();
     }
 
     pub(crate) fn item_mut(&mut self, idx: usize) -> Option<&mut TranscriptItem> {
@@ -1157,11 +1224,13 @@ impl InteractiveState {
         self.approval_first_rendered_at = None;
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
+        *mehh_ai::lock_recover(&self.change_ledger_cache) = ChangeLedgerCache::default();
         self.invalidate_autocomplete_caches();
         self.invalidate_context_tokens();
     }
 
     pub(crate) fn invalidate_autocomplete_caches(&mut self) {
+        self.autocomplete_cache_epoch = self.autocomplete_cache_epoch.wrapping_add(1);
         self.cached_model_items = None;
         self.cached_resume_items = None;
         self.cached_custom_provider_ids = None;

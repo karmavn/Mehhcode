@@ -1513,3 +1513,29 @@ fn prune_unused_pastes_retains_kill_ring_and_evicts_unreferenced() {
     assert!(ed.yank());
     assert_eq!(ed.text(), paste1);
 }
+
+#[test]
+fn history_search_query_capped_at_max_bytes() {
+    let kb = Keybindings::default_bindings();
+    let mut ed = Editor::new();
+    let _ = ed.handle_editor_key_action("ctrl+r", &kb);
+    assert!(ed.in_history_search());
+    for _ in 0..(HISTORY_SEARCH_MAX_BYTES + 20) {
+        let _ = ed.handle_editor_key_action("a", &kb);
+    }
+    assert_eq!(
+        ed.history_search.as_ref().map(|hs| hs.query.len()),
+        Some(HISTORY_SEARCH_MAX_BYTES)
+    );
+    // Multibyte grapheme that would push past the byte cap is rejected without splitting UTF-8.
+    let _ = ed.handle_editor_key_action("backspace", &kb);
+    assert_eq!(
+        ed.history_search.as_ref().map(|hs| hs.query.len()),
+        Some(HISTORY_SEARCH_MAX_BYTES - 1)
+    );
+    let _ = ed.handle_editor_key_action("é", &kb);
+    assert_eq!(
+        ed.history_search.as_ref().map(|hs| hs.query.len()),
+        Some(HISTORY_SEARCH_MAX_BYTES - 1)
+    );
+}

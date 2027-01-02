@@ -142,6 +142,10 @@ impl McpClient {
         let deadline_sleep = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline_sleep);
 
+        // Arm cancel notification before polling `send_fut`: if the caller drops
+        // this future after bytes are partially written/enqueued but before `send`
+        // resolves, the server may still execute the request.
+        guard.notify_cancel = !matches!(method, "initialize");
         let send_fut = self.transport.send(JsonRpcMessage::Request(req));
         tokio::pin!(send_fut);
         let mut sent = false;
@@ -156,9 +160,9 @@ impl McpClient {
                         match send_res {
                             Ok(()) => {
                                 sent = true;
-                                guard.notify_cancel = !matches!(method, "initialize");
                             }
                             Err(e) => {
+                                guard.notify_cancel = false;
                                 break Err(anyhow::anyhow!("Failed to send MCP request: {e}"));
                             }
                         }

@@ -1088,10 +1088,13 @@ fn render_header(
                         &format!("git {}", truncate_to_width(branch, 24, "…", false)),
                     ));
                 }
-                let (add, del) = if rail::turn_has_undo(state) {
-                    rail::compute_turn_edits(state, Some(&session.cwd))
-                } else {
-                    state.turn_edits
+                let (add, del) = {
+                    let summary = rail::analyze_turn_changes_cached(state, Some(&session.cwd));
+                    if summary.has_undo {
+                        (summary.active_add, summary.active_del)
+                    } else {
+                        state.turn_edits
+                    }
                 };
                 if add + del > 0 {
                     info.push(format!(
@@ -1846,13 +1849,13 @@ pub(super) fn render_now(
     session: &AgentSession,
     terminal: &mut dyn Terminal,
     renderer: &mut TuiRenderer,
-) {
+) -> std::io::Result<()> {
     let (c, r) = terminal.size();
     let lines = render_interactive_frame(state, editor, session, c as usize, r as usize);
 
     // The renderer positions changed rows absolutely, so no homing or reset is
     // needed here. A software cursor marks the input position.
-    let _ = renderer.render_frame(&mut *terminal, lines, false);
+    renderer.render_frame(&mut *terminal, lines, false)
 }
 
 #[cfg(test)]
@@ -1941,6 +1944,36 @@ mod tests {
             let expected = render_interactive_frame(&state, &editor, &session, width, height);
             assert_eq!(composed, expected, "mismatch at width={width}");
         }
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn render_now_propagates_terminal_io_error() {
+        struct FailingTerminal;
+        impl Terminal for FailingTerminal {
+            fn size(&self) -> (u16, u16) {
+                (80, 24)
+            }
+            fn write(&mut self, _data: &str) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdout closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (cwd, session) = make_render_test_session();
+        let state = InteractiveState::new(Vec::new(), &Settings::default());
+        let editor = Editor::new();
+        let mut term = FailingTerminal;
+        let mut renderer = TuiRenderer::new();
+
+        let err = render_now(&state, &editor, &session, &mut term, &mut renderer)
+            .expect_err("BrokenPipe from Terminal::write must propagate from render_now");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }

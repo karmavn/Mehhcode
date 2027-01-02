@@ -159,7 +159,13 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(_) => {
+                        if stop_accept.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        continue;
+                    }
                 }
             }
         }) {
@@ -201,4 +207,74 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     let _ = accept_thread.join();
     exit_code
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::run_linux_uds_bridge;
+
+    #[test]
+    fn run_linux_uds_bridge_rejects_missing_program() {
+        let sock = std::env::temp_dir().join("mehh-bridge-missing-prog.sock");
+        assert_eq!(run_linux_uds_bridge(&sock, &[] as &[&str]), 2);
+        assert_eq!(run_linux_uds_bridge(&sock, &["--"]), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_linux_uds_bridge_forwards_loopback_tcp_to_uds() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mehh-bridge-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("proxy.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let received = Arc::new(AtomicBool::new(false));
+        let received_srv = Arc::clone(&received);
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() && line == "ping\n" {
+                received_srv.store(true, Ordering::Release);
+                let mut writer = stream;
+                let _ = writer.write_all(b"pong\n");
+                let _ = writer.flush();
+            }
+        });
+
+        let script = concat!(
+            "test \"$MEHH_SANDBOX_PROXY\" = \"1\" && ",
+            "test -z \"${NO_PROXY+x}\" && ",
+            "test -z \"${no_proxy+x}\" && ",
+            "test \"$HTTP_PROXY\" = \"$HTTPS_PROXY\" && ",
+            "test \"$HTTP_PROXY\" = \"$ALL_PROXY\" && ",
+            "hp=\"${HTTP_PROXY#http://}\" && ",
+            "exec 3<>/dev/tcp/\"${hp%:*}\"/\"${hp#*:}\" && ",
+            "printf 'ping\\n' >&3 && ",
+            "IFS= read -r resp <&3 && ",
+            "test \"$resp\" = \"pong\""
+        );
+        let code = run_linux_uds_bridge(&sock_path, &["--", "bash", "-c", script]);
+        if !received.load(Ordering::Acquire) {
+            let _ = UnixStream::connect(&sock_path);
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(code, 0, "bridge child exited non-zero");
+        assert!(received.load(Ordering::Acquire), "UDS server did not receive ping");
+    }
 }

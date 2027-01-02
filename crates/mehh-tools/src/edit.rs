@@ -449,7 +449,11 @@ fn resolve_anchored_range(
             Ok((lines[start_line - 2].end_excl_nl, end_span.end_excl_nl, new_norm))
         }
     } else {
-        Ok((range_start, end_span.end_excl_nl, new_norm))
+        let mut replacement = new_norm;
+        if end_span.has_nl && replacement.ends_with('\n') {
+            replacement.pop();
+        }
+        Ok((range_start, end_span.end_excl_nl, replacement))
     }
 }
 
@@ -1722,5 +1726,80 @@ mod tests {
             .await
             .expect("batch deletion via empty newText with empty top-level placeholders must succeed");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "age:\n");
+    }
+
+    #[tokio::test]
+    async fn edit_anchored_range_avoids_duplicate_trailing_newline() {
+        let dir = crate::TempTestDir::new("edit_anchored_trailing_nl");
+        let file = dir.path().join("lines.txt");
+        std::fs::write(&file, "old\nnext\n").unwrap();
+
+        let tool = EditTool::new(dir.path().to_path_buf());
+        let tag_old = line_hash_tag("old");
+        let anchor_old = format!("1#{}{}", tag_old[0] as char, tag_old[1] as char);
+
+        // Trailing newline in newText must not insert an extra blank line.
+        let with_nl = json!({
+            "path": "lines.txt",
+            "startAnchor": anchor_old,
+            "newText": "new\n"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_with_nl", with_nl, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nnext\n");
+
+        // No trailing newline in newText preserves the original line newline.
+        let tag_new = line_hash_tag("new");
+        let anchor_new = format!("1#{}{}", tag_new[0] as char, tag_new[1] as char);
+        let without_nl = json!({
+            "path": "lines.txt",
+            "startAnchor": anchor_new,
+            "newText": "newer"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_without_nl", without_nl, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer\nnext\n");
+
+        // CRLF file and CRLF newText stay CRLF without extra blank line.
+        let crlf_file = dir.path().join("crlf.txt");
+        std::fs::write(&crlf_file, "old\r\nnext\r\n").unwrap();
+        let crlf_edit = json!({
+            "path": "crlf.txt",
+            "startAnchor": anchor_old,
+            "newText": "new\r\n"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_crlf", crlf_edit, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&crlf_file).unwrap(), "new\r\nnext\r\n");
+
+        // Line without trailing newline keeps an explicit trailing newline in newText.
+        let no_eof_nl = dir.path().join("no_eof.txt");
+        std::fs::write(&no_eof_nl, "only").unwrap();
+        let tag_only = line_hash_tag("only");
+        let anchor_only = format!("1#{}{}", tag_only[0] as char, tag_only[1] as char);
+        let add_nl = json!({
+            "path": "no_eof.txt",
+            "startAnchor": anchor_only,
+            "newText": "updated\n"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_add_nl", add_nl, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&no_eof_nl).unwrap(), "updated\n");
     }
 }

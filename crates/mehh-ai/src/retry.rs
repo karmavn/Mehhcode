@@ -268,7 +268,7 @@ pub(crate) fn redact_error_body_with_limit(
     #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static FORM_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)((?:^|[&?\s;])(?:(?:access|refresh|id|client|api|auth|session|oauth|private)[_-]?(?:token|secret|key)|(?:aws[_-]?)?access[_-]?key[_-]?id|token|secret|authorization|key|signature|device_code|password)=)[^&\s"'<>]+"#,
+            r##"(?i)((?:^|[&?\s;#"'(,:])(?:(?:access|refresh|id|client|api|auth|session|oauth|private)[_-]?(?:token|secret|key)|(?:aws[_-]?)?access[_-]?key[_-]?id|token|secret|authorization|key|signature|device_code|password)=)[^&\s"'<>]+"##,
         )
         .expect("valid form-secret regex")
     });
@@ -1516,5 +1516,27 @@ mod tests {
         assert!(parse_http_date("Foo, 21 Oct 2015 07:28:00 GMT").is_none());
         assert!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT").is_some());
         assert!(parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT").is_some());
+    }
+
+    #[test]
+    fn form_secret_redacts_json_hash_paren_comma_and_colon_prefixes() {
+        let cases = [
+            (r#"{"msg":"token=tok_json_99"}"#, "tok_json_99"),
+            ("https://example.com/cb#access_token=tok_hash_99", "tok_hash_99"),
+            ("auth failed (api_key=tok_paren_99)", "tok_paren_99"),
+            ("err,secret=tok_comma_99", "tok_comma_99"),
+            ("hdr:token=tok_colon_99", "tok_colon_99"),
+        ];
+        for (input, secret) in cases {
+            let redacted = redact_error_body_with_limit(input, &[], 512);
+            assert!(
+                !redacted.contains(secret),
+                "secret {secret} leaked in {redacted:?} from {input:?}"
+            );
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "expected [REDACTED] in {redacted:?} from {input:?}"
+            );
+        }
     }
 }

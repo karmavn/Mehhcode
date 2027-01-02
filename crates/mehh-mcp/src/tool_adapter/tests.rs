@@ -1299,3 +1299,66 @@ async fn cleanup_resource_projection() {
     srv_b.abort();
     srv_n.abort();
 }
+
+#[tokio::test]
+async fn convert_mcp_result_emits_suffixes_for_oversized_and_failed_saves() {
+    // 1. Over MCP_DISK_WRITE_MAX_BYTES emits explicit >10 MiB suffix without calling saver.
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called_clone = called.clone();
+    let saver: McpOutputSaver = Arc::new(move |_data, _ext| {
+        let called_inner = called_clone.clone();
+        Box::pin(async move {
+            called_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(std::path::PathBuf::from("/tmp/should-not-happen.txt"))
+        })
+    });
+    let oversized_res = McpCallToolResult {
+        content: vec![McpContentBlock::Text {
+            text: "x".repeat(MCP_DISK_WRITE_MAX_BYTES + 1),
+        }],
+        is_error: false,
+        structured_content: None,
+    };
+    let converted_over = convert_mcp_result_with_saver(oversized_res, Some(saver)).await;
+    let over_text = match &converted_over.content[0] {
+        ToolResultContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text"),
+    };
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        over_text.ends_with("\n\n[Full output not saved: exceeds 10 MiB limit]"),
+        "unexpected suffix: {}",
+        &over_text[over_text.len().saturating_sub(80)..]
+    );
+
+    // 2. Under cap but saver fails emits explicit could-not-be-saved suffix.
+    let failing_saver: McpOutputSaver = Arc::new(|_data, _ext| {
+        Box::pin(async move { anyhow::bail!("disk full") })
+    });
+    let failed_res = McpCallToolResult {
+        content: vec![McpContentBlock::Text {
+            text: "y".repeat(MCP_OUTPUT_MAX_BYTES + 100),
+        }],
+        is_error: false,
+        structured_content: None,
+    };
+    let converted_fail = convert_mcp_result_with_saver(failed_res, Some(failing_saver)).await;
+    let fail_text = match &converted_fail.content[0] {
+        ToolResultContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text"),
+    };
+    assert!(
+        fail_text.ends_with("\n\n[Full output could not be saved]"),
+        "unexpected suffix: {}",
+        &fail_text[fail_text.len().saturating_sub(80)..]
+    );
+}
+
+#[test]
+fn mcp_output_fallback_dir_is_stable_and_sanitized() {
+    let first = mcp_output_fallback_dir_for_user(Some("alice@host"));
+    let second = mcp_output_fallback_dir_for_user(Some("alice@host"));
+    assert_eq!(first, second);
+    let name = first.file_name().unwrap().to_string_lossy();
+    assert_eq!(name, "mehh-mcp-out-alice_host");
+}

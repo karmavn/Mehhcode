@@ -11,10 +11,8 @@
 
 use scraper::{ElementRef, Html};
 
-mod chunker;
 mod document;
 
-pub use chunker::{ChunkKind, ContentChunk, chunk_html, chunk_markdown};
 pub use document::{RenderedDocument, render_document};
 
 /// Longest text returned per page, in characters, unless the caller asks for
@@ -231,44 +229,69 @@ enum Step<N> {
 /// The walk is iterative so that a deeply nested page cannot overflow the
 /// stack of the process that extracts its text.
 fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>, table_budget: usize) {
-    let mut stack = vec![Step::Enter(*element)];
+    enum TextStep<N> {
+        Enter(N, bool, bool),
+        Break,
+    }
+    let root_semantic = inside_content_container(&element);
+    let root_quote = attributes_a_quotation(&element);
+    let mut stack = vec![TextStep::Enter(*element, root_semantic, root_quote)];
     while let Some(step) = stack.pop() {
-        let node = match step {
-            Step::Break => {
+        let (node, in_semantic, in_quote) = match step {
+            TextStep::Break => {
                 out.push(Segment::Break);
                 continue;
             }
-            Step::Enter(node) => node,
+            TextStep::Enter(node, in_semantic, in_quote) => (node, in_semantic, in_quote),
         };
         if let Some(text) = node.value().as_text() {
             out.push(Segment::Flow(text.to_string()));
             continue;
         }
         let Some(element) = ElementRef::wrap(node) else {
-            stack.extend(node.children().rev().map(Step::Enter));
+            stack.extend(
+                node.children()
+                    .rev()
+                    .map(|child| TextStep::Enter(child, in_semantic, in_quote)),
+            );
             continue;
         };
-        let name = element.value().name();
+        let value = element.value();
+        let name = value.name();
         if NON_CONTENT.contains(&name)
             || repeats_a_formula(&element)
-            || is_page_chrome(&element)
+            || is_page_chrome_in(&element, || in_semantic || in_quote, || in_quote)
             || is_boilerplate(&element)
         {
             continue;
         }
+        let child_semantic = in_semantic || is_semantic_container(value);
+        let child_quote = in_quote || matches!(name, "blockquote" | "figure");
         match name {
             "br" => out.push(Segment::Break),
-            "pre" => out.push(Segment::Pre(preformatted_text(element))),
+            "pre" => out.push(Segment::Pre(preformatted_text(
+                element,
+                in_semantic,
+                in_quote,
+            ))),
             "table" if table_budget > 0 => {
                 out.push(Segment::Pre(render_table(element, table_budget - 1)));
             }
             "math" => out.push(Segment::Flow(math_text(element))),
             _ if BLOCKS.contains(&name) => {
                 out.push(Segment::Break);
-                stack.push(Step::Break);
-                stack.extend(node.children().rev().map(Step::Enter));
+                stack.push(TextStep::Break);
+                stack.extend(
+                    node.children()
+                        .rev()
+                        .map(|child| TextStep::Enter(child, child_semantic, child_quote)),
+                );
             }
-            _ => stack.extend(node.children().rev().map(Step::Enter)),
+            _ => stack.extend(
+                node.children()
+                    .rev()
+                    .map(|child| TextStep::Enter(child, child_semantic, child_quote)),
+            ),
         }
     }
 }
@@ -276,14 +299,6 @@ fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>, table_budget: u
 /// Navigation, footers and explicitly hidden subtrees are page chrome, not
 /// article text. Only structural signals are used: class names such as
 /// `related` or `social` also appear in legitimate prose.
-fn is_page_chrome(element: &ElementRef<'_>) -> bool {
-    is_page_chrome_in(
-        element,
-        || inside_content_container(element),
-        || attributes_a_quotation(element),
-    )
-}
-
 fn is_page_chrome_in(
     element: &ElementRef<'_>,
     inside_content: impl Fn() -> bool,
@@ -458,19 +473,20 @@ fn clean_language(language: &str) -> Option<String> {
 /// The text of a `<pre>` subtree as written, without non-content subtrees;
 /// `<br>` inside it is a line break. Syntax highlighting splits code into many
 /// inline elements, so text nodes are joined without separators.
-fn preformatted_text(pre: ElementRef<'_>) -> String {
+fn preformatted_text(pre: ElementRef<'_>, in_semantic: bool, in_quote: bool) -> String {
     let mut out = String::new();
-    let mut stack = vec![*pre];
-    while let Some(node) = stack.pop() {
+    let mut stack = vec![(*pre, in_semantic, in_quote)];
+    while let Some((node, in_semantic, in_quote)) = stack.pop() {
         if let Some(text) = node.value().as_text() {
             out.push_str(text);
             continue;
         }
-        if let Some(element) = ElementRef::wrap(node) {
-            let name = element.value().name();
+        let (child_semantic, child_quote) = if let Some(element) = ElementRef::wrap(node) {
+            let value = element.value();
+            let name = value.name();
             if NON_CONTENT.contains(&name)
                 || repeats_a_formula(&element)
-                || is_page_chrome(&element)
+                || is_page_chrome_in(&element, || in_semantic || in_quote, || in_quote)
                 || is_boilerplate(&element)
                 || is_line_number(&element)
             {
@@ -480,8 +496,18 @@ fn preformatted_text(pre: ElementRef<'_>) -> String {
                 out.push('\n');
                 continue;
             }
-        }
-        stack.extend(node.children().rev());
+            (
+                in_semantic || is_semantic_container(value),
+                in_quote || matches!(name, "blockquote" | "figure"),
+            )
+        } else {
+            (in_semantic, in_quote)
+        };
+        stack.extend(
+            node.children()
+                .rev()
+                .map(|child| (child, child_semantic, child_quote)),
+        );
     }
     out
 }
@@ -804,7 +830,7 @@ enum Exit {
 
 /// A step of the Markdown walk: open a node, or run a closing action.
 enum Walk<N> {
-    Enter(N),
+    Enter(N, bool, bool),
     Exit(Exit),
 }
 
@@ -839,27 +865,44 @@ struct Renderer<'a> {
 
 impl<'a> Renderer<'a> {
     fn render(&mut self, root: ElementRef<'_>) {
-        let mut stack = vec![Walk::Enter(*root)];
+        let root_semantic = inside_content_container(&root);
+        let root_quote = attributes_a_quotation(&root);
+        let mut stack = vec![Walk::Enter(*root, root_semantic, root_quote)];
         while let Some(step) = stack.pop() {
             match step {
                 Walk::Exit(kind) => self.exit(kind),
-                Walk::Enter(node) => {
+                Walk::Enter(node, in_semantic, in_quote) => {
                     if let Some(text) = node.value().as_text() {
                         self.text(&text.text);
                         continue;
                     }
                     let Some(element) = ElementRef::wrap(node) else {
-                        stack.extend(node.children().rev().map(Walk::Enter));
+                        stack.extend(
+                            node.children()
+                                .rev()
+                                .map(|child| Walk::Enter(child, in_semantic, in_quote)),
+                        );
                         continue;
                     };
-                    match self.enter(&element) {
+                    let value = element.value();
+                    let child_semantic = in_semantic || is_semantic_container(value);
+                    let child_quote = in_quote || matches!(value.name(), "blockquote" | "figure");
+                    match self.enter(&element, in_semantic, in_quote) {
                         Enter::Skip => {}
                         Enter::Open => {
-                            stack.extend(node.children().rev().map(Walk::Enter));
+                            stack.extend(
+                                node.children()
+                                    .rev()
+                                    .map(|child| Walk::Enter(child, child_semantic, child_quote)),
+                            );
                         }
                         Enter::Exit(kind) => {
                             stack.push(Walk::Exit(kind));
-                            stack.extend(node.children().rev().map(Walk::Enter));
+                            stack.extend(
+                                node.children()
+                                    .rev()
+                                    .map(|child| Walk::Enter(child, child_semantic, child_quote)),
+                            );
                         }
                     }
                 }
@@ -871,7 +914,7 @@ impl<'a> Renderer<'a> {
     /// The opening side of an element: block elements flush the current line,
     /// inline markers and links register themselves for their closing step,
     /// and rendered blocks (`pre`, `table`) emit without descending.
-    fn enter(&mut self, element: &ElementRef<'_>) -> Enter {
+    fn enter(&mut self, element: &ElementRef<'_>, in_semantic: bool, in_quote: bool) -> Enter {
         let name = element.value().name();
         if name == "input"
             && element
@@ -890,7 +933,7 @@ impl<'a> Renderer<'a> {
         if NON_CONTENT.contains(&name)
             || NON_TEXTUAL.contains(&name)
             || repeats_a_formula(element)
-            || is_page_chrome(element)
+            || is_page_chrome_in(element, || in_semantic || in_quote, || in_quote)
             || is_boilerplate(element)
         {
             return Enter::Skip;
@@ -905,7 +948,7 @@ impl<'a> Renderer<'a> {
                 Enter::Skip
             }
             "pre" => {
-                let code = preformatted_text(*element);
+                let code = preformatted_text(*element, in_semantic, in_quote);
                 let fence = code_fence(&code);
                 let language = code_language(*element).unwrap_or_default();
                 self.push_block(&format!(
@@ -2165,5 +2208,42 @@ mod tests {
             canonical_url(&html, Some(&base)).as_deref(),
             Some("https://example.com/x/c")
         );
+    }
+
+    #[test]
+    fn chrome_ancestor_tracking_preserves_quote_and_semantic_rules_at_depth() {
+        let html = Html::parse_document(
+            "<html><body>\
+             <header>site header</header>\
+             <footer>site footer</footer>\
+             <article>\
+               <header>article header</header>\
+               <aside>article aside</aside>\
+               <blockquote><p>quoted</p><footer>quote author</footer></blockquote>\
+               <pre><code>line1<span>line2</span><footer>ignored</footer></code></pre>\
+             </article>\
+             </body></html>",
+        );
+        let text = main_text(&html);
+        assert!(text.contains("article header"), "{text}");
+        assert!(text.contains("article aside"), "{text}");
+        assert!(text.contains("quote author"), "{text}");
+        assert!(!text.contains("site header"), "{text}");
+        assert!(!text.contains("site footer"), "{text}");
+        assert!(!text.contains("ignored"), "{text}");
+
+        let markdown = main_markdown(&html, None, usize::MAX);
+        assert!(markdown.contains("article header"), "{markdown}");
+        assert!(markdown.contains("quote author"), "{markdown}");
+        assert!(!markdown.contains("ignored"), "{markdown}");
+
+        let deep = format!(
+            "<html><body><article>{}deep text{}</article></body></html>",
+            "<div>".repeat(400),
+            "</div>".repeat(400)
+        );
+        let deep_html = Html::parse_document(&deep);
+        assert_eq!(main_text(&deep_html), "deep text");
+        assert_eq!(main_markdown(&deep_html, None, usize::MAX), "deep text");
     }
 }

@@ -6,7 +6,6 @@
 
 pub mod state;
 pub mod util;
-pub mod xpath;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;

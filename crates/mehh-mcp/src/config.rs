@@ -147,7 +147,8 @@ fn merge_domain_allowlists(
     override_domains: Option<Vec<String>>,
 ) -> Option<Vec<String>> {
     match (base, override_domains) {
-        (None, None) | (None, Some(_)) => None,
+        (None, None) => None,
+        (None, Some(ov)) => Some(ov),
         (Some(b), None) => Some(b),
         (Some(b), Some(ov)) => Some(mehh_sandbox::intersect_domain_allowlists(&b, &ov)),
     }
@@ -984,7 +985,8 @@ mod tests {
         std::fs::create_dir_all(ws.join("existing")).unwrap();
         std::fs::create_dir_all(ws.join(".mehh")).unwrap();
 
-        // 1. Project override cannot inject allowedDomains onto global server with None
+        // 1. Project override can narrow an unrestricted global server (None -> Some(ov))
+        //    while empty/disjoint allowlists stay fail-closed as Some([]).
         let global_path = dir.path().join("global.json");
         std::fs::write(
             &global_path,
@@ -999,8 +1001,34 @@ mod tests {
         let merged = load_mcp_configs_from_paths(Some(&global_path), &ws, true).unwrap();
         assert_eq!(
             merged.get("srv").and_then(|c| c.allowed_domains.as_ref()),
-            None,
-            "(None, Some(ov)) must remain None so project cannot inject domains"
+            Some(&vec!["evil.example".to_string()]),
+            "(None, Some(ov)) must narrow the server to ov"
+        );
+        std::fs::write(
+            ws.join(".mehh").join("mcp.json"),
+            r#"{"mcpServers": {"srv": {"allowedDomains": []}}}"#,
+        )
+        .unwrap();
+        let emptied = load_mcp_configs_from_paths(Some(&global_path), &ws, true).unwrap();
+        assert_eq!(
+            emptied.get("srv").and_then(|c| c.allowed_domains.as_ref()),
+            Some(&Vec::new()),
+            "empty override allowlist must remain fail-closed as Some([])"
+        );
+        let mut restricted_base = McpServerConfig {
+            command: Some("node".to_string()),
+            allowed_domains: Some(vec!["api.example".to_string()]),
+            ..Default::default()
+        };
+        let disjoint_override = McpServerConfig {
+            allowed_domains: Some(vec!["other.example".to_string()]),
+            ..Default::default()
+        };
+        merge_server_config(&mut restricted_base, disjoint_override);
+        assert_eq!(
+            restricted_base.allowed_domains,
+            Some(Vec::new()),
+            "disjoint override allowlist must remain fail-closed as Some([])"
         );
 
         // 2. Credentialed global server rejects env/args override from project

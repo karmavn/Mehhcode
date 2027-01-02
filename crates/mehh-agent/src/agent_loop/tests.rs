@@ -2071,11 +2071,21 @@ async fn pause_turn_continues_without_tools_and_enforces_cap() {
     }
     let mut capped_config = AgentLoopConfig::new(faux_model(), capped_provider);
     capped_config.max_turns = Some(50);
+    let captured_ends = Arc::new(Mutex::new(Vec::<AssistantMessage>::new()));
+    let captured_ends_cb = Arc::clone(&captured_ends);
+    let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |ev| {
+        if let AgentEvent::MessageEnd {
+            message: Message::Assistant(a),
+        } = ev
+        {
+            captured_ends_cb.lock().unwrap().push(a);
+        }
+    });
     let prompt2 = Message::User(UserMessage {
         content: UserContent::Text("loop pause".to_string()),
         timestamp: now_ms(),
     });
-    let capped_out = run_agent_loop(vec![prompt2], vec![], capped_config, None).await;
+    let capped_out = run_agent_loop(vec![prompt2], vec![], capped_config, Some(on_event)).await;
     let last_ast = capped_out
         .iter()
         .rev()
@@ -2086,6 +2096,14 @@ async fn pause_turn_continues_without_tools_and_enforces_cap() {
         .expect("terminal assistant message");
     assert_eq!(last_ast.stop_reason, StopReason::Error);
     assert!(last_ast
+        .error_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("pause_turn"));
+    let ends = captured_ends.lock().unwrap();
+    let last_end = ends.last().expect("MessageEnd for synthetic error");
+    assert_eq!(last_end.stop_reason, StopReason::Error);
+    assert!(last_end
         .error_message
         .as_deref()
         .unwrap_or("")

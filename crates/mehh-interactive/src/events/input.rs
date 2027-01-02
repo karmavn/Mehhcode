@@ -341,6 +341,22 @@ pub(crate) fn apply_clipboard_content_with_tx(
     }
 }
 
+/// Returns the longest prefix of `s` that is at most `max_bytes` bytes long on a UTF-8 char boundary.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
 /// Applies pasted text into the active `ConnectInput` modal without leaking secrets into `editor`.
 pub(crate) fn handle_connect_input_paste(pasted: &str, state: &mut InteractiveState) -> bool {
     let Some(ref mut inp) = state.connect_input else {
@@ -353,7 +369,12 @@ pub(crate) fn handle_connect_input_paste(pasted: &str, state: &mut InteractiveSt
     if clean.is_empty() {
         return false;
     }
-    inp.value.push_str(&clean);
+    let remaining = MODAL_TEXT_MAX_BYTES.saturating_sub(inp.value.len());
+    let clipped = truncate_utf8_bytes(&clean, remaining);
+    if clipped.is_empty() {
+        return false;
+    }
+    inp.value.push_str(clipped);
     inp.error = None;
     true
 }
@@ -1402,7 +1423,7 @@ pub(crate) fn apply_modal_text_key(
     }
 }
 
-fn format_queue_label(raw_msg: &str, attached_count: usize) -> String {
+pub(crate) fn format_queue_label(raw_msg: &str, attached_count: usize) -> String {
     if raw_msg.is_empty() && attached_count > 0 {
         format!(
             "[{} image{} attached]",

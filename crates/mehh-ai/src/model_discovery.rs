@@ -1320,23 +1320,6 @@ fn sanitize_url_for_error(url: &reqwest::Url, secrets: &[&str]) -> String {
     redact_error_body(&stripped, secrets)
 }
 
-/// Fetches and enriches the live model list from a provider API endpoint.
-///
-/// # Security
-/// Callers must pass a `reqwest::Client` constructed via [`crate::http_safety::build_safe_http_client`]
-/// (redirects disabled and connect-time [`crate::http_safety::SafeDnsResolver`]) so redirects or
-/// DNS rebinding cannot forward API keys or reach blocked targets.
-pub async fn fetch_provider_models(
-    client: &reqwest::Client,
-    provider: &str,
-    base_url: &str,
-    api_key: Option<&str>,
-    api_override: Option<&str>,
-) -> Result<Vec<Model>, String> {
-    fetch_provider_models_with_headers(client, provider, base_url, api_key, api_override, None)
-        .await
-}
-
 /// Returns true when `provider` (and optional `api_override`) uses a `/models`-style
 /// HTTP discovery endpoint rather than synthetic test providers (`faux`).
 pub fn provider_supports_live_models_api(provider: &str, api_override: Option<&str>) -> bool {
@@ -1415,21 +1398,16 @@ pub async fn fetch_provider_models_with_headers(
         }
     }
     let trimmed_path = clean_parsed.path().trim_end_matches('/').to_string();
-    if let Some(stripped) = trimmed_path.strip_suffix("/models") {
-        clean_parsed.set_path(stripped);
-    } else if clean_parsed.path() != trimmed_path {
-        clean_parsed.set_path(&trimmed_path);
+    let matrix_clean = crate::http_safety::strip_sensitive_matrix_params_in_path(&trimmed_path);
+    let stripped_path = matrix_clean.strip_suffix("/models").unwrap_or(&matrix_clean);
+    if clean_parsed.path() != stripped_path {
+        clean_parsed.set_path(stripped_path);
     }
     let clean_base = clean_parsed.as_str().trim_end_matches('/').to_string();
 
     let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let mut secrets_owned: Vec<String> = trimmed_key.into_iter().map(str::to_string).collect();
-    for (k, v) in parsed_url.query_pairs() {
-        let vt = v.trim();
-        if !vt.is_empty() && crate::http_safety::query_pair_is_sensitive(&k, vt) {
-            secrets_owned.push(vt.to_string());
-        }
-    }
+    crate::http_safety::collect_url_secrets(parsed_url.as_str(), &mut secrets_owned);
     crate::retry::collect_header_secrets(&mut secrets_owned, custom_headers);
     let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
     let secrets: &[&str] = &secret_refs;
@@ -1451,9 +1429,8 @@ pub async fn fetch_provider_models_with_headers(
 
         let (request_url, mut header_map) = match canonical_api.as_str() {
             "anthropic-messages" => {
-                let needs_v1 = parsed_url
-                    .host_str()
-                    .is_some_and(|h| h.eq_ignore_ascii_case("api.anthropic.com"))
+                let needs_v1 = crate::http_safety::normalized_url_host(&parsed_url).as_deref()
+                    == Some("api.anthropic.com")
                     && (parsed_url.path().is_empty() || parsed_url.path() == "/");
                 let segments: &[&str] = if needs_v1 {
                     &["v1", "models"]
@@ -1525,10 +1502,10 @@ pub async fn fetch_provider_models_with_headers(
                         .map(|_| t[7..].trim())
                 })
                 .is_some_and(is_oauth_token);
-        if canonical_api == "anthropic-messages" && overrides_auth {
+        if overrides_auth {
             header_map.remove(reqwest::header::AUTHORIZATION);
             header_map.remove("x-api-key");
-            if !custom_auth_is_oauth {
+            if canonical_api == "anthropic-messages" && !custom_auth_is_oauth {
                 if let Some(existing_beta) =
                     header_map.get("anthropic-beta").and_then(|v| v.to_str().ok())
                 {
@@ -1728,11 +1705,12 @@ mod tests {
         let (base_url, rx) = spawn_mock_http_server("200 OK", &body).await;
         let client = reqwest::Client::new();
 
-        let models = fetch_provider_models(
+        let models = fetch_provider_models_with_headers(
             &client,
             "anthropic",
             &base_url,
             Some("sk-ant-api03-secret"),
+            None,
             None,
         )
         .await
@@ -1770,11 +1748,12 @@ mod tests {
         let (base_url, rx) = spawn_mock_http_server("200 OK", &body).await;
         let client = reqwest::Client::new();
 
-        let _ = fetch_provider_models(
+        let _ = fetch_provider_models_with_headers(
             &client,
             "anthropic",
             &base_url,
             Some("sk-ant-oat01-oauth-token"),
+            None,
             None,
         )
         .await
@@ -1812,10 +1791,16 @@ mod tests {
         let (base_url, _rx) = spawn_mock_http_server("200 OK", &body).await;
         let client = reqwest::Client::new();
 
-        let models =
-            fetch_provider_models(&client, "openrouter", &base_url, Some("sk-or-test"), None)
-                .await
-                .expect("openrouter fetch should succeed");
+        let models = fetch_provider_models_with_headers(
+            &client,
+            "openrouter",
+            &base_url,
+            Some("sk-or-test"),
+            None,
+            None,
+        )
+        .await
+        .expect("openrouter fetch should succeed");
 
         assert_eq!(models.len(), 2);
         let opus = models
@@ -1851,10 +1836,16 @@ mod tests {
         let (base_url, _rx) = spawn_mock_http_server("200 OK", &body).await;
         let client = reqwest::Client::new();
 
-        let models =
-            fetch_provider_models(&client, "openai", &base_url, Some("sk-openai"), None)
-                .await
-                .expect("openai fetch should succeed");
+        let models = fetch_provider_models_with_headers(
+            &client,
+            "openai",
+            &base_url,
+            Some("sk-openai"),
+            None,
+            None,
+        )
+        .await
+        .expect("openai fetch should succeed");
 
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert!(!ids.contains(&"whisper-1"));
@@ -1871,10 +1862,16 @@ mod tests {
         ])
         .to_string();
         let (together_url, _rx2) = spawn_mock_http_server("200 OK", &together_body).await;
-        let together_models =
-            fetch_provider_models(&client, "together", &together_url, Some("tog-key"), None)
-                .await
-                .expect("together array fetch should succeed");
+        let together_models = fetch_provider_models_with_headers(
+            &client,
+            "together",
+            &together_url,
+            Some("tog-key"),
+            None,
+            None,
+        )
+        .await
+        .expect("together array fetch should succeed");
         assert_eq!(together_models.len(), 2);
         assert!(together_models
             .iter()
@@ -1886,11 +1883,12 @@ mod tests {
     #[tokio::test]
     async fn test_fetch_provider_models_rejects_metadata_ip_and_handles_http_errors() {
         let client = reqwest::Client::new();
-        let ssrf = fetch_provider_models(
+        let ssrf = fetch_provider_models_with_headers(
             &client,
             "openai",
             "http://169.254.169.254/v1",
             Some("sk-test"),
+            None,
             None,
         )
         .await;
@@ -1901,9 +1899,16 @@ mod tests {
             r#"{"error":{"message":"invalid bearer sk-secret123"}}"#,
         )
         .await;
-        let err = fetch_provider_models(&client, "openai", &base_url, Some("sk-secret123"), None)
-            .await
-            .expect_err("401 should fail cleanly");
+        let err = fetch_provider_models_with_headers(
+            &client,
+            "openai",
+            &base_url,
+            Some("sk-secret123"),
+            None,
+            None,
+        )
+        .await
+        .expect_err("401 should fail cleanly");
         assert!(err.contains("401"));
         assert!(!err.contains("sk-secret123"));
     }
@@ -2007,11 +2012,12 @@ mod tests {
         .to_string();
         let (base_url, _rx) = spawn_mock_http_server("200 OK", &body).await;
         let client = reqwest::Client::new();
-        let models = fetch_provider_models(
+        let models = fetch_provider_models_with_headers(
             &client,
             "openai-responses",
             &base_url,
             Some("sk-openai"),
+            None,
             None,
         )
         .await
@@ -2049,9 +2055,10 @@ mod tests {
             ("openrouter", "{}"),
         ] {
             let (base_url, _rx) = spawn_mock_http_server("200 OK", body).await;
-            let err = fetch_provider_models(&client, prov, &base_url, Some("key"), None)
-                .await
-                .expect_err("wrong schema HTTP 200 must fail closed");
+            let err =
+                fetch_provider_models_with_headers(&client, prov, &base_url, Some("key"), None, None)
+                    .await
+                    .expect_err("wrong schema HTTP 200 must fail closed");
             assert!(
                 err.to_ascii_lowercase().contains("parse"),
                 "expected parse error for {prov} on {body}, got: {err}"
@@ -2080,9 +2087,16 @@ mod tests {
         })
         .to_string();
         let (or_url, _rx1) = spawn_mock_http_server("200 OK", &or_body).await;
-        let or_models = fetch_provider_models(&client, "openrouter", &or_url, Some("sk-or"), None)
-            .await
-            .unwrap();
+        let or_models = fetch_provider_models_with_headers(
+            &client,
+            "openrouter",
+            &or_url,
+            Some("sk-or"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!or_models.iter().find(|m| m.id == "qwen/qwen3-coder").unwrap().reasoning);
         assert!(!or_models.iter().find(|m| m.id == "x-ai/grok-3").unwrap().reasoning);
 
@@ -2141,12 +2155,13 @@ mod tests {
         })
         .to_string();
         let (base, rx) = spawn_mock_http_server("200 OK", &anth_body).await;
-        let models = fetch_provider_models(
+        let models = fetch_provider_models_with_headers(
             &client,
             "my-claude-proxy",
             &format!("{base}/proxy?api-version=2024-10-01"),
             Some("sk-proxy-secret"),
             Some("anthropic-messages"),
+            None,
         )
         .await
         .expect("custom anthropic proxy should succeed");
@@ -2165,11 +2180,12 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed.local_addr().unwrap();
         drop(closed);
-        let err = fetch_provider_models(
+        let err = fetch_provider_models_with_headers(
             &client,
             "my-proxy",
             &format!("http://{closed_addr}/v1?token=super_secret_qp"),
             Some("sk-proxy-secret"),
+            None,
             None,
         )
         .await
@@ -2179,12 +2195,13 @@ mod tests {
 
         // Mixed-case canonical API override still dispatches via Anthropic handler & headers.
         let (base_mixed, rx_mixed) = spawn_mock_http_server("200 OK", &anth_body).await;
-        let mixed = fetch_provider_models(
+        let mixed = fetch_provider_models_with_headers(
             &client,
             "my-claude-proxy",
             &base_mixed,
             Some("sk-mixed-case"),
             Some("Anthropic-Messages"),
+            None,
         )
         .await
         .expect("mixed-case canonical_api must match anthropic-messages");
@@ -2674,6 +2691,90 @@ mod tests {
         assert_eq!(
             official_base.compat.as_ref().and_then(|c| c.supports_long_cache_retention),
             Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_url_secrets_auth1_matrix_strip_and_non_anthropic_dual_auth() {
+        let client = crate::http_safety::build_safe_http_client(
+            DnsPolicy::AllowPrivate,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+
+        // 1. ?auth=1 does not garble HTTP 401, and encoded/matrix secrets are redacted.
+        let listener_401 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_401 = listener_401.local_addr().unwrap();
+        let srv_401 = tokio::spawn(async move {
+            let (mut sock, _) = listener_401.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "leaked tok%2Fsecret%2B1 tok/secret+1 matrix_secret_99";
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let err = fetch_provider_models_with_headers(
+            &client,
+            "openai",
+            &format!("http://{addr_401}/v1;api_key=matrix_secret_99?auth=1&api_key=tok%2Fsecret%2B1"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("401 must fail");
+        srv_401.abort();
+        assert!(err.contains("HTTP 401"), "auth=1 garbled status: {err}");
+        assert!(!err.contains("tok%2Fsecret%2B1"), "encoded query secret leaked: {err}");
+        assert!(!err.contains("tok/secret+1"), "decoded query secret leaked: {err}");
+        assert!(!err.contains("matrix_secret_99"), "matrix secret leaked: {err}");
+
+        // 2. Matrix params stripped from clean_base and non-Anthropic custom x-api-key drops default Authorization.
+        let listener_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let seen_req = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+        let seen_bg = seen_req.clone();
+        let srv_ok = tokio::spawn(async move {
+            let (mut sock, _) = listener_ok.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *seen_bg.lock().await = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"data":[{"id":"gpt-4o"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let models = fetch_provider_models_with_headers(
+            &client,
+            "openai",
+            &format!("http://{addr_ok}/v1;api_key=matrix_secret_99/models"),
+            Some("sk-default-openai"),
+            None,
+            Some(&HashMap::from([(
+                "x-api-key".to_string(),
+                "custom-openai-key".to_string(),
+            )])),
+        )
+        .await
+        .expect("non-Anthropic dual-auth override should succeed");
+        srv_ok.abort();
+        assert_eq!(models[0].base_url, format!("http://{addr_ok}/v1"));
+        let req_lower = seen_req.lock().await.to_ascii_lowercase();
+        assert!(
+            !req_lower.contains("authorization:"),
+            "non-Anthropic dual-auth leaked Authorization header: {req_lower}"
+        );
+        assert!(
+            req_lower.contains("x-api-key: custom-openai-key"),
+            "custom x-api-key missing: {req_lower}"
         );
     }
 }

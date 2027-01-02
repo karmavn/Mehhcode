@@ -167,6 +167,56 @@ pub fn exact_session_path(sessions: &[SessionSummary], id: &str) -> Result<Optio
     Ok(first.map(|s| s.path.clone()))
 }
 
+fn read_session_header_only(canon_path: &Path, line: &mut String) -> Option<SessionHeader> {
+    let file = File::open(canon_path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line_idx = 0usize;
+    loop {
+        line.clear();
+        match reader.read_line(line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        let current_idx = line_idx;
+        line_idx += 1;
+        let clean = strip_bom_first_line(line, current_idx);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return serde_json::from_str::<SessionHeader>(trimmed).ok();
+    }
+}
+
+fn find_exact_session_path_in_dir(dir: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let safe_entries = match scan_safe_session_jsonl_files(dir, None) {
+        Ok(entries) => entries,
+        Err(SafeSessionDirError::SymlinkedDir | SafeSessionDirError::Cancelled) => {
+            return Ok(None);
+        }
+        Err(SafeSessionDirError::ReadDir(err)) => {
+            return Err(err).with_context(|| {
+                format!("Failed to read session directory: {}", dir.display())
+            });
+        }
+    };
+    let mut matched: Option<PathBuf> = None;
+    let mut line = String::new();
+    for SafeSessionDirEntry { path, canon_path, .. } in safe_entries {
+        let Some(header) = read_session_header_only(&canon_path, &mut line) else {
+            continue;
+        };
+        if header.id.eq_ignore_ascii_case(id) {
+            anyhow::ensure!(
+                matched.is_none(),
+                "Duplicate session ID '{id}'. Specify the session file path."
+            );
+            matched = Some(path);
+        }
+    }
+    Ok(matched)
+}
+
 /// Lists all sessions stored directly in `dir`, sorted newest timestamp first.
 pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
     let safe_entries = match scan_safe_session_jsonl_files(dir, None) {
@@ -946,21 +996,29 @@ impl SessionManager {
                 .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
 
         let (in_allowed_session_dir, in_default_session_dir) = if is_direct_non_symlink_jsonl {
-            let parent_norm = resolved.parent().map(|p| {
-                mehh_tools::core::context::normalize_path_for_comparison(
-                    &mehh_tools::core::context::canonicalize_lossy(p),
-                )
-            });
-            let default_dir_norm = session_dir_for_cwd(cwd).ok().map(|d| {
-                mehh_tools::core::context::normalize_path_for_comparison(
-                    &mehh_tools::core::context::canonicalize_lossy(&d),
-                )
-            });
-            let active_dir_norm = active_session_dir.map(|d| {
-                mehh_tools::core::context::normalize_path_for_comparison(
-                    &mehh_tools::core::context::canonicalize_lossy(d),
-                )
-            });
+            let parent_norm = resolved
+                .parent()
+                .filter(|p| !crate::skills::is_link_entry(p))
+                .map(|p| {
+                    mehh_tools::core::context::normalize_path_for_comparison(
+                        &mehh_tools::core::context::canonicalize_lossy(p),
+                    )
+                });
+            let default_dir_norm = session_dir_for_cwd(cwd)
+                .ok()
+                .filter(|d| !crate::skills::is_link_entry(d))
+                .map(|d| {
+                    mehh_tools::core::context::normalize_path_for_comparison(
+                        &mehh_tools::core::context::canonicalize_lossy(&d),
+                    )
+                });
+            let active_dir_norm = active_session_dir
+                .filter(|d| !crate::skills::is_link_entry(d))
+                .map(|d| {
+                    mehh_tools::core::context::normalize_path_for_comparison(
+                        &mehh_tools::core::context::canonicalize_lossy(d),
+                    )
+                });
             let in_default = matches!((&default_dir_norm, &parent_norm), (Some(d), Some(p)) if d == p);
             let in_active = matches!((&active_dir_norm, &parent_norm), (Some(a), Some(p)) if a == p);
             (in_default || in_active, in_default)
@@ -1066,7 +1124,7 @@ impl SessionManager {
     pub fn open_or_create_by_id(dir: &Path, cwd: &Path, id: &str) -> Result<Self> {
         anyhow::ensure!(!dir.try_exists()? || !crate::skills::is_link_entry(dir), "Cannot select a session ID in a linked directory");
         with_session_file_lock(&dir.join(".session-ids"), || {
-            if let Some(path) = exact_session_path(&list_sessions_in_dir(dir)?, id)? {
+            if let Some(path) = find_exact_session_path_in_dir(dir, id)? {
                 return Self::load_existing_file(path);
             }
             let (path, _) = Self::fresh_session_path(dir);

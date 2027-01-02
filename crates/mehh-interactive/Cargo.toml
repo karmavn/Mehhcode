@@ -9,7 +9,6 @@ mehh-ai = { workspace = true }
 mehh-agent = { workspace = true }
 mehh-tools = { workspace = true }
 mehh-tui = { workspace = true }
-mehh-mcp = { workspace = true }
 mehh-execpolicy = { workspace = true }
 mehh-sandbox = { workspace = true }
 mehh-coding-agent = { workspace = true }
@@ -25,6 +24,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 sha2 = { workspace = true }
+mehh-mcp = { workspace = true }
 mehh-test-support = { workspace = true }
 
 [lints]

@@ -1967,6 +1967,124 @@ async fn overflow_retry_streak_allows_bounded_multi_turn_compactions() {
 }
 
 #[tokio::test]
+async fn overflow_retry_total_cap_stops_progress_then_overflow_loops() {
+    let dir = crate::TempTestDir::new("prompt_overflow_total_cap");
+    let mut sm = SessionManager::in_memory(dir.path());
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text(format!("prior: {}", "word ".repeat(300))),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message(
+        format!("prior reply: {}", "word ".repeat(300)),
+    )))
+    .unwrap();
+
+    let mk_overflow = || mehh_ai::AssistantMessage {
+        content: Vec::new(),
+        api: "faux".to_string(),
+        provider: "faux".to_string(),
+        model: "faux-model".to_string(),
+        response_id: None,
+        usage: mehh_ai::Usage::default(),
+        stop_reason: StopReason::Error,
+        error_message: Some("prompt is too long: exceeded context length".to_string()),
+        timestamp: now_ms(),
+    };
+
+    let mut responses = Vec::new();
+    for round in 0..8usize {
+        let mut ast_step = mehh_ai::faux_assistant_message(format!("progress step {round}"));
+        ast_step.stop_reason = StopReason::ToolUse;
+        ast_step
+            .content
+            .push(mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+                id: format!("tc_loop_{round}"),
+                name: "tiny_step".to_string(),
+                arguments: serde_json::Map::new(),
+                arguments_error: None,
+                thought_signature: None,
+            }));
+        responses.push(ast_step);
+        responses.push(mk_overflow());
+        responses.push(mehh_ai::faux_assistant_message(format!(
+            "## Goal\nCompaction {round}"
+        )));
+    }
+    let faux = Arc::new(FauxProvider::with_responses(responses));
+
+    struct TinyStepTool;
+    #[async_trait::async_trait]
+    impl mehh_agent::AgentTool for TinyStepTool {
+        fn name(&self) -> &str {
+            "tiny_step"
+        }
+        fn label(&self) -> &str {
+            "Tiny Step"
+        }
+        fn description(&self) -> &str {
+            "Returns a short acknowledgement"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            _args: serde_json::Map<String, serde_json::Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+        ) -> std::result::Result<mehh_agent::AgentToolResult, String> {
+            Ok(mehh_agent::AgentToolResult::text("ok"))
+        }
+    }
+
+    let mut model = faux_model();
+    model.context_window = 30_000;
+    let mut session = AgentSession::new(
+        dir.path().to_path_buf(),
+        model,
+        faux,
+        sm,
+        Settings {
+            auto_compact: None,
+            ..Settings::default()
+        },
+    );
+    session.set_tools(vec![Arc::new(TinyStepTool)]);
+
+    let msgs = session.prompt("run loop", None).await.unwrap();
+    let compactions = session
+        .session()
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, crate::session::SessionEntryKind::Compaction { .. }))
+        .count();
+    assert_eq!(
+        compactions, 6,
+        "progress-then-overflow loop must reset streak past 3 yet stop at MAX_TOTAL_OVERFLOW_RETRIES=6"
+    );
+    let last_ast = msgs
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Assistant(a) => Some(a),
+            _ => None,
+        })
+        .expect("trailing overflow assistant message");
+    assert_eq!(last_ast.stop_reason, StopReason::Error);
+    assert!(
+        last_ast
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("prompt is too long"),
+        "expected trailing overflow error message, got {:?}",
+        last_ast.error_message
+    );
+}
+
+#[tokio::test]
 async fn post_compaction_rehydrates_top_5_recent_files_in_tail_context_only() {
     let dir = crate::TempTestDir::new("recent_files_rehydrate");
     for i in 1..=6 {

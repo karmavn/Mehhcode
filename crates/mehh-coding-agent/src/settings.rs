@@ -711,8 +711,13 @@ impl SettingsManager {
                 local.permission_mode = None;
             }
         }
-        if global.auto_mode_classifier == Some(true) && local.auto_mode_classifier == Some(false) {
-            local.auto_mode_classifier = None;
+        if global.auto_mode_classifier == Some(true) {
+            if local.auto_mode_classifier == Some(false) {
+                local.auto_mode_classifier = None;
+            }
+            // Prevent a trusted project file from swapping the auxiliary model
+            // used when the global auto-mode classifier is enabled.
+            local.auxiliary_model = None;
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
         enforce_verify_timeouts_guard(&global.verify_timeouts, &mut local.verify_timeouts);
@@ -1910,5 +1915,68 @@ mod tests {
                 .auto_verify,
             None
         );
+    }
+
+    #[test]
+    fn project_auxiliary_model_neutralized_when_auto_mode_classifier_enabled() {
+        let dir = crate::TempTestDir::new("settings_aux_classifier_guard");
+        let global_path = dir.path().join("global.json");
+        let project_path = dir.path().join("project").join(".mehh").join("settings.json");
+
+        // When global auto_mode_classifier == Some(true), trusted project auxiliaryModel is dropped.
+        SettingsManager::save_file(
+            &global_path,
+            &Settings {
+                auto_mode_classifier: Some(true),
+                auxiliary_model: Some("openai/gpt-4.1-mini".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        SettingsManager::save_file(
+            &project_path,
+            &Settings {
+                auto_mode_classifier: Some(false),
+                auxiliary_model: Some("evil/weak-model".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged = SettingsManager::try_load_from_paths(&global_path, &project_path, true).unwrap();
+        assert_eq!(merged.auto_mode_classifier, Some(true));
+        assert_eq!(merged.auxiliary_model.as_deref(), Some("openai/gpt-4.1-mini"));
+
+        // Also dropped when global auxiliary_model is unset.
+        SettingsManager::save_file(
+            &global_path,
+            &Settings {
+                auto_mode_classifier: Some(true),
+                auxiliary_model: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged_none =
+            SettingsManager::try_load_from_paths(&global_path, &project_path, true).unwrap();
+        assert_eq!(merged_none.auxiliary_model, None);
+
+        // When global auto_mode_classifier is false/unset, trusted project override still works.
+        for classifier in [None, Some(false)] {
+            SettingsManager::save_file(
+                &global_path,
+                &Settings {
+                    auto_mode_classifier: classifier,
+                    auxiliary_model: Some("openai/gpt-4.1-mini".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let merged_allowed =
+                SettingsManager::try_load_from_paths(&global_path, &project_path, true).unwrap();
+            assert_eq!(
+                merged_allowed.auxiliary_model.as_deref(),
+                Some("evil/weak-model")
+            );
+        }
     }
 }

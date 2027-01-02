@@ -442,10 +442,13 @@ fn split_first_matrix_eq(entry: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn process_matrix_segment<'a>(
-    segment: &'a str,
-    mut secrets: Option<&mut Vec<String>>,
-) -> Cow<'a, str> {
+enum MatrixMode<'a> {
+    Redact,
+    StripSensitive,
+    CollectSecrets(&'a mut Vec<String>),
+}
+
+fn process_matrix_segment<'a>(segment: &'a str, mut mode: MatrixMode<'_>) -> Cow<'a, str> {
     let has_any = segment.contains(';')
         || segment.contains('=')
         || segment
@@ -453,6 +456,22 @@ fn process_matrix_segment<'a>(
             .windows(3)
             .any(|w| w[0] == b'%' && w[1] == b'3' && matches!(w[2], b'b' | b'B' | b'd' | b'D'));
     if !has_any {
+        let dec_seg = percent_decode_ascii(segment);
+        let is_token = has_sensitive_token_prefix(segment)
+            || (matches!(dec_seg, Cow::Owned(_)) && has_sensitive_token_prefix(&dec_seg));
+        if is_token {
+            return match mode {
+                MatrixMode::CollectSecrets(out_secrets) => {
+                    push_secret_if_meaningful(out_secrets, segment);
+                    if matches!(dec_seg, Cow::Owned(_)) {
+                        push_secret_if_meaningful(out_secrets, &dec_seg);
+                    }
+                    Cow::Borrowed(segment)
+                }
+                MatrixMode::Redact => Cow::Owned("[REDACTED]".to_string()),
+                MatrixMode::StripSensitive => Cow::Owned(String::new()),
+            };
+        }
         return Cow::Borrowed(segment);
     }
 
@@ -481,21 +500,53 @@ fn process_matrix_segment<'a>(
             let raw_v = &segment[raw_v_start..(raw_v_end - segment.as_ptr() as usize)];
             let dec_v = percent_decode_ascii(raw_v);
             if query_pair_is_sensitive(&dec_k, &dec_v) {
-                if let Some(ref mut out_secrets) = secrets {
-                    push_secret_if_meaningful(out_secrets, raw_v);
-                    push_secret_if_meaningful(out_secrets, &dec_v);
-                } else {
-                    changed = true;
-                    out.push_str(sep_before);
-                    out.push_str(k);
-                    out.push_str("=[REDACTED]");
+                match &mut mode {
+                    MatrixMode::CollectSecrets(out_secrets) => {
+                        push_secret_if_meaningful(out_secrets, raw_v);
+                        push_secret_if_meaningful(out_secrets, &dec_v);
+                    }
+                    MatrixMode::Redact => {
+                        changed = true;
+                        out.push_str(sep_before);
+                        out.push_str(k);
+                        out.push_str("=[REDACTED]");
+                    }
+                    MatrixMode::StripSensitive => {
+                        changed = true;
+                    }
                 }
                 idx = end_idx + 1;
                 continue;
             }
+        } else {
+            let dec_part = percent_decode_ascii(raw_part);
+            let is_token = has_sensitive_token_prefix(raw_part)
+                || (matches!(dec_part, Cow::Owned(_)) && has_sensitive_token_prefix(&dec_part));
+            if is_token {
+                match &mut mode {
+                    MatrixMode::CollectSecrets(out_secrets) => {
+                        push_secret_if_meaningful(out_secrets, raw_part);
+                        if matches!(dec_part, Cow::Owned(_)) {
+                            push_secret_if_meaningful(out_secrets, &dec_part);
+                        }
+                    }
+                    MatrixMode::Redact => {
+                        changed = true;
+                        out.push_str(sep_before);
+                        out.push_str("[REDACTED]");
+                    }
+                    MatrixMode::StripSensitive => {
+                        changed = true;
+                    }
+                }
+                idx += 1;
+                continue;
+            }
         }
-        if secrets.is_none() {
-            out.push_str(sep_before);
+        if !matches!(mode, MatrixMode::CollectSecrets(_)) {
+            if !(matches!(mode, MatrixMode::StripSensitive) && changed && out.is_empty()) {
+                out.push_str(sep_before);
+            }
             out.push_str(raw_part);
         }
         idx += 1;
@@ -509,11 +560,16 @@ fn process_matrix_segment<'a>(
 }
 
 fn scrub_matrix_segment(segment: &str) -> Cow<'_, str> {
-    process_matrix_segment(segment, None)
+    process_matrix_segment(segment, MatrixMode::Redact)
 }
 
-fn scrub_matrix_params_in_path(path: &str) -> Cow<'_, str> {
-    if !path.contains(';') && !path.contains('=') && !path.contains('%') {
+fn scrub_path_with_mode(path: &str, strip: bool) -> Cow<'_, str> {
+    if !path.contains(';')
+        && !path.contains('=')
+        && !path.contains('%')
+        && !path.contains("eyJ")
+        && !sensitive_token_regex().is_match(path)
+    {
         return Cow::Borrowed(path);
     }
     let mut changed = false;
@@ -524,7 +580,12 @@ fn scrub_matrix_params_in_path(path: &str) -> Cow<'_, str> {
             Some(b'\\') => (&chunk[..chunk.len() - 1], "\\"),
             _ => (chunk, ""),
         };
-        let scrubbed = scrub_matrix_segment(seg);
+        let mode = if strip {
+            MatrixMode::StripSensitive
+        } else {
+            MatrixMode::Redact
+        };
+        let scrubbed = process_matrix_segment(seg, mode);
         if matches!(scrubbed, Cow::Owned(_)) {
             changed = true;
         }
@@ -538,6 +599,14 @@ fn scrub_matrix_params_in_path(path: &str) -> Cow<'_, str> {
     }
 }
 
+fn scrub_matrix_params_in_path(path: &str) -> Cow<'_, str> {
+    scrub_path_with_mode(path, false)
+}
+
+pub(crate) fn strip_sensitive_matrix_params_in_path(path: &str) -> Cow<'_, str> {
+    scrub_path_with_mode(path, true)
+}
+
 fn push_secret_if_meaningful(secrets: &mut Vec<String>, val: &str) {
     let trimmed = val.trim();
     if trimmed.len() >= 4 || has_sensitive_token_prefix(trimmed) {
@@ -547,7 +616,7 @@ fn push_secret_if_meaningful(secrets: &mut Vec<String>, val: &str) {
 
 fn collect_matrix_secrets_from_path(path: &str, secrets: &mut Vec<String>) {
     for segment in path.split(['/', '\\']) {
-        let _ = process_matrix_segment(segment, Some(secrets));
+        let _ = process_matrix_segment(segment, MatrixMode::CollectSecrets(secrets));
     }
 }
 
@@ -1049,13 +1118,13 @@ pub fn url_contains_potential_secret(url: &reqwest::Url) -> bool {
                     continue;
                 }
                 let (key, value) = piece.split_once('=').unwrap_or((piece, ""));
-                if query_pair_is_sensitive(key, value) {
+                if query_pair_is_sensitive(key, value) || has_sensitive_token_prefix(key) {
                     return true;
                 }
             }
         } else {
             for (key, value) in url.query_pairs() {
-                if query_pair_is_sensitive(&key, &value) {
+                if query_pair_is_sensitive(&key, &value) || has_sensitive_token_prefix(&key) {
                     return true;
                 }
             }
@@ -1093,40 +1162,6 @@ pub fn url_contains_potential_secret(url: &reqwest::Url) -> bool {
         }
     }
     false
-}
-
-/// Checks whether a URL is safe to relay to third-party remote extractors:
-/// requires http/https without embedded credentials, and rejects private/local/single-label destinations and secret-bearing URLs.
-pub fn is_eligible_for_remote_extract(url: &reqwest::Url) -> Result<(), &'static str> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("Only http and https URLs are eligible for remote extraction");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("URLs with embedded credentials cannot be sent to external extractors");
-    }
-    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
-        return Err("URL is missing a host");
-    };
-    let clean = clean_host(host);
-    let lower = clean.to_ascii_lowercase();
-    if is_local_or_internal_hostname(&lower)
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".home.arpa")
-    {
-        return Err("Local or internal hostnames cannot be sent to external extractors");
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        if is_private_or_local_ip(ip) {
-            return Err("Private or restricted IP targets cannot be sent to external extractors");
-        }
-    } else if !clean.contains('.') {
-        return Err("Single-label internal hostnames cannot be sent to external extractors");
-    }
-    if url_contains_potential_secret(url) {
-        return Err("URL containing sensitive query or token segments cannot be sent to external extractors");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1230,52 +1265,9 @@ mod tests {
     }
 
     #[test]
-    fn test_is_eligible_for_remote_extract() {
-        let ok_url = normalize_and_validate_http_url("https://docs.rs/reqwest/latest").unwrap();
-        assert!(is_eligible_for_remote_extract(&ok_url).is_ok());
-
-        let rejected = [
-            "http://localhost:8080/api",
-            "http://127.0.0.1/api",
-            "http://10.0.0.5/api",
-            "http://sub.localhost/api",
-            "http://service.internal/metrics",
-            "http://intranet/docs",
-            "https://example.com/hook?api_key=abc",
-            "https://example.com/hook?token=xyz",
-            "https://example.com/hook?authorization=xyz",
-            "https://example.com/hook?aws_access_key=abc",
-            "https://example.com/hook?secret_key=abc",
-            "https://example.com/hook?auth_key=abc",
-            "https://example.com/hook?q=Bearer%20eyJhbGciOiJIUzI1NiJ9",
-            "https://example.com/hook?X-Amz-Signature=deadbeef",
-            "https://example.com/hook?client_secret=abc",
-            "https://example.com/hook?id_token=abc",
-            "https://example.com/hook?x-amz-security-token=abc",
-            "https://example.com/hook?x-goog-signature=abc",
-            "https://example.com/hook?session-id=abc",
-            "https://example.com/hook?sessionId=abc",
-            "https://example.com/hook?cl%C3%A9_token=abc",
-            "https://example.com/path/sk-ant-123456",
-            "https://example.com/path/sk%2Dant-123456",
-            "https://example.com/path/ghp_123456",
-            "https://example.com/path/eyJhbGciOiJIUzI1NiJ9",
-        ];
-        for raw in rejected {
-            let parsed = reqwest::Url::parse(raw).unwrap();
-            assert!(
-                is_eligible_for_remote_extract(&parsed).is_err(),
-                "expected remote extract rejection for {raw}"
-            );
-        }
-
-        let dot_host = reqwest::Url::parse("http://./").unwrap();
-        assert_eq!(normalized_url_host(&dot_host), None);
-    }
-
-    #[test]
     fn check_url_host_policy_rejects_dot_host() {
         let dot_host = reqwest::Url::parse("http://./").unwrap();
+        assert_eq!(normalized_url_host(&dot_host), None);
         assert!(check_url_host_policy(DnsPolicy::PublicOnly, &dot_host).is_err());
         assert!(check_url_host_policy(DnsPolicy::AllowPrivate, &dot_host).is_err());
     }
@@ -1310,19 +1302,6 @@ mod tests {
 
     #[test]
     fn remote_extract_and_secret_checks_reject_credentials_schemes_and_tokens() {
-        for raw in [
-            "ftp://example.com/file",
-            "file://example.com/etc/passwd",
-            "https://user:pass@example.com/docs",
-            "https://token-only@example.com/docs",
-        ] {
-            let url = reqwest::Url::parse(raw).unwrap();
-            assert!(
-                is_eligible_for_remote_extract(&url).is_err(),
-                "expected remote extract rejection for {raw}"
-            );
-        }
-
         for secret_url in [
             "https://user:pass@example.com/docs",
             "https://token@example.com/docs",
@@ -1509,7 +1488,7 @@ mod tests {
             assert!(!url_contains_potential_secret(&u), "false positive on {benign}");
         }
 
-        // 3. Matrix params & access_key_id detected; .home.arpa blocked from remote extract.
+        // 3. Matrix params & access_key_id detected.
         let matrix = reqwest::Url::parse("https://example.com/p;api_key=abc").unwrap();
         assert!(url_contains_potential_secret(&matrix));
         let aws = reqwest::Url::parse("https://example.com/?aws_access_key_id=123").unwrap();
@@ -1519,8 +1498,6 @@ mod tests {
         assert!(url_contains_potential_secret(&path_plus));
         let enc_matrix = reqwest::Url::parse("https://example.com/p%3Bapi_key%3Dabc").unwrap();
         assert!(url_contains_potential_secret(&enc_matrix));
-        let home = reqwest::Url::parse("https://printer.home.arpa/status").unwrap();
-        assert!(is_eligible_for_remote_extract(&home).is_err());
 
         // 4. insert_custom_headers always blocks transport/hop-by-hop headers.
         let mut hm = reqwest::header::HeaderMap::new();
@@ -1634,5 +1611,54 @@ mod tests {
         let mut frag_secrets = Vec::new();
         collect_url_secrets("https://example.com/v1#api_key=fragsecret99", &mut frag_secrets);
         assert!(frag_secrets.iter().any(|s| s == "fragsecret99"), "{frag_secrets:?}");
+    }
+
+    #[test]
+    fn bare_query_tokens_raw_path_tokens_matrix_strip_and_fqdn_host() {
+        for raw in [
+            "https://example.com/v1?sk-ant-1234567890",
+            "https://example.com/v1?sk%2Dant-1234567890",
+        ] {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                url_contains_potential_secret(&url),
+                "expected bare query token detection for {raw}"
+            );
+        }
+        assert!(
+            !url_contains_potential_secret(&reqwest::Url::parse("https://example.com/v1?verbose").unwrap())
+        );
+
+        for raw in [
+            "https://example.com/v1/sk-ant-1234567890",
+            "https://example.com/v1/sk%2Dant-1234567890",
+            "https://example.com/v1/eyJhbGciOiJIUzI1NiJ9",
+            "https://example.com/v1;sk-ant-1234567890",
+        ] {
+            let scrubbed = sanitize_url_for_error(raw);
+            assert!(
+                !scrubbed.contains("1234567890") && !scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"),
+                "raw path token leaked in {scrubbed} from {raw}"
+            );
+        }
+        assert_eq!(
+            sanitize_url_for_error("https://example.com/v1/models"),
+            "https://example.com/v1/models"
+        );
+        assert_eq!(
+            strip_sensitive_matrix_params_in_path("/v1;api_key=secret123/models").as_ref(),
+            "/v1/models"
+        );
+        assert_eq!(
+            strip_sensitive_matrix_params_in_path("/v1;foo=bar;api_key=secret123").as_ref(),
+            "/v1;foo=bar"
+        );
+        assert_eq!(
+            strip_sensitive_matrix_params_in_path("/v1;api_key=secret123;foo=bar").as_ref(),
+            "/v1;foo=bar"
+        );
+
+        let fqdn = reqwest::Url::parse("https://api.anthropic.com./").unwrap();
+        assert_eq!(normalized_url_host(&fqdn).as_deref(), Some("api.anthropic.com"));
     }
 }

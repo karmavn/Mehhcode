@@ -9,8 +9,9 @@ pub use auth::{perform_login, perform_login_with_prompt, perform_logout, refresh
 pub(super) use auth::{
     apply_interactive_model_switch, apply_interactive_resolved_model,
     connected_providers_with_session, disconnect_provider, load_interactive_registry,
-    open_connect_for_provider, open_connect_provider_selector, open_connect_provider_selector_with,
-    open_model_selector, refresh_connected_state,
+    load_interactive_registry_from_paths, open_connect_for_provider,
+    open_connect_provider_selector, open_connect_provider_selector_with, open_model_selector,
+    refresh_connected_state,
 };
 #[cfg(test)]
 pub(super) use auth::oauth_login_http_client;
@@ -18,13 +19,13 @@ pub(super) use auth::oauth_login_http_client;
 pub use settings_ui::{copy_toggle, persist_settings, thinking_level_label};
 pub(super) use settings_ui::{
     PERMISSION_MODES, apply_setting_cycle_dir, apply_setting_value,
-    apply_theme_choice, cycle_session_thinking, discover_available_themes,
-    effective_permission_mode, effective_settings_snapshot, parse_thinking_level_str,
-    permission_mode_description, permission_mode_label, permission_rule_status_message,
-    persist_settings_keys_async, refresh_settings_selector_with_status,
-    set_session_thinking_level, settings_selected_id, settings_selector_items_from_list,
-    sync_settings_list_selection, sync_theme_preview, thinking_level_description,
-    update_selector_filter,
+    apply_theme_choice, apply_theme_cycle_async, available_themes_cached_async,
+    cycle_session_thinking, discover_available_themes, effective_permission_mode,
+    effective_settings_snapshot, parse_thinking_level_str, permission_mode_description,
+    permission_mode_label, permission_rule_status_message, persist_settings_keys_async,
+    refresh_settings_selector_with_status, set_session_thinking_level, settings_selected_id,
+    settings_selector_items_from_list, sync_settings_list_selection, sync_theme_preview,
+    thinking_level_description, update_selector_filter,
 };
 #[cfg(test)]
 pub(super) use settings_ui::{
@@ -34,7 +35,7 @@ pub(super) use settings_ui::{
 #[cfg(not(test))]
 use settings_ui::build_settings_list_with_themes;
 use settings_ui::{
-    available_themes_cached, available_themes_with_current,
+    available_themes_with_current,
     select_list_preselected, theme_description, thinking_levels_for_model,
 };
 
@@ -1258,7 +1259,7 @@ Keybindings:
                         .theme
                         .clone()
                         .unwrap_or_else(|| state.theme.name.clone());
-                    let themes = available_themes_cached(state, &active_name);
+                    let themes = available_themes_cached_async(state, &active_name).await;
                     let selected_idx = themes
                         .iter()
                         .position(|t| t.eq_ignore_ascii_case(&active_name))
@@ -1305,7 +1306,7 @@ Keybindings:
             let snapshot = effective_settings_snapshot(session).await;
             let allow_auto_mode = session.trusted && !session.no_approve();
             let theme_name = snapshot.theme.as_deref().unwrap_or("dark").to_string();
-            let themes = available_themes_cached(state, &theme_name);
+            let themes = available_themes_cached_async(state, &theme_name).await;
             if let Some(first) = arg {
                 let value_part = rest.trim();
                 if value_part.is_empty() {
@@ -1833,7 +1834,10 @@ Keybindings:
                 {
                     Ok((expanded_text, blocks)) => {
                         session.follow_up_with_blocks(expanded_text, blocks);
-                        state.push_item(TranscriptItem::System(format!("Queued follow-up: {text}")));
+                        let label = super::events::format_queue_label(text, 0);
+                        state.push_item(TranscriptItem::System(format!(
+                            "Queued follow-up: {label}"
+                        )));
                     }
                     Err(e) => {
                         state.push_item(TranscriptItem::System(format!(

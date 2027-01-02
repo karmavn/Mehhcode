@@ -9,9 +9,10 @@ pub mod tui;
 pub mod wheel_scroll;
 
 pub use ansi::{
-    ansi_code_len, pop_last_grapheme, sanitize_terminal_text, sanitize_terminal_text_cow,
-    slice_by_column, strip_ansi, truncate_to_width, truncate_to_width_known,
-    truncate_to_width_with_width, visible_width, wrap_text_with_ansi, AnsiCodeTracker, SgrColor,
+    ansi_code_len, grapheme_bounds, pop_last_grapheme, sanitize_terminal_text,
+    sanitize_terminal_text_cow, slice_by_column, strip_ansi, truncate_to_width,
+    truncate_to_width_known, truncate_to_width_with_width, visible_width, wrap_text_with_ansi,
+    AnsiCodeTracker, SgrColor,
 };
 pub use components::{
     find_paste_markers, find_word_backward, find_word_forward, is_insertable_key_text,
@@ -20,7 +21,7 @@ pub use components::{
     SelectItem, SelectList, SettingItem, SettingsList, SettingsListRowMap, Spacer, Text,
     BRAILLE_FRAMES,
 };
-pub use fuzzy::{fuzzy_filter, fuzzy_filter_indexed, fuzzy_match, suggest_closest, FuzzyMatch};
+pub use fuzzy::{fuzzy_filter_indexed, fuzzy_match, suggest_closest, FuzzyMatch};
 pub use keys::{matches_key, normalize_crossterm_key, Keybindings, TuiAction};
 pub use paste_burst::PasteBurst;
 pub use syntax::highlight_code_lines;

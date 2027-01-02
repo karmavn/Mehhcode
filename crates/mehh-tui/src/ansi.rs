@@ -1744,6 +1744,14 @@ pub fn pop_last_grapheme(s: &mut String) -> bool {
     true
 }
 
+/// Returns ascending byte offsets for each grapheme boundary in `s`, including `0` and `s.len()`.
+pub fn grapheme_bounds(s: &str) -> Vec<usize> {
+    s.grapheme_indices(true)
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(s.len()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2240,5 +2248,14 @@ mod tests {
         );
         let trunc = truncate_to_width("\x1b[31mhello", 2, "...", false);
         assert_eq!(trunc, "..");
+    }
+
+    #[test]
+    fn grapheme_bounds_matches_unicode_clusters() {
+        assert_eq!(grapheme_bounds(""), vec![0]);
+        assert_eq!(grapheme_bounds("abc"), vec![0, 1, 2, 3]);
+        // NFD 'e' + combining acute accent stays a single grapheme cluster.
+        let nfd = "ae\u{0301}z";
+        assert_eq!(grapheme_bounds(nfd), vec![0, 1, 4, 5]);
     }
 }

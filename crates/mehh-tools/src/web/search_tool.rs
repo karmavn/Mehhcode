@@ -158,7 +158,13 @@ impl AgentTool for WebSearchTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Missing required 'query' parameter".to_string())?;
 
-        let max_results = parse_max_results(params.get("max_results"))?;
+        let max_results = super::parse_clamped_int(
+            params.get("max_results"),
+            "max_results",
+            DEFAULT_SEARCH_MAX_RESULTS,
+            MIN_SEARCH_MAX_RESULTS,
+            MAX_SEARCH_MAX_RESULTS,
+        )?;
 
         let progress_cb: Option<Box<ProgressFn>> = on_update.map(|cb| {
             let f: Box<ProgressFn> = Box::new(move |msg: &str| {
@@ -197,22 +203,6 @@ impl AgentTool for WebSearchTool {
             })),
             ..Default::default()
         })
-    }
-}
-
-fn parse_max_results(value: Option<&Value>) -> Result<usize, String> {
-    match value {
-        None | Some(Value::Null) => Ok(DEFAULT_SEARCH_MAX_RESULTS),
-        Some(Value::Number(n)) => {
-            if let Some(v) = n.as_u64() {
-                Ok((v.min(MAX_SEARCH_MAX_RESULTS as u64) as usize).max(MIN_SEARCH_MAX_RESULTS))
-            } else if n.as_i64().is_some() {
-                Ok(MIN_SEARCH_MAX_RESULTS)
-            } else {
-                Err("Invalid 'max_results' parameter: expected integer".to_string())
-            }
-        }
-        Some(_) => Err("Invalid 'max_results' parameter: expected integer".to_string()),
     }
 }
 
@@ -398,14 +388,23 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("all engines failed"), "{err}");
 
-        assert_eq!(parse_max_results(None).unwrap(), 10);
-        assert_eq!(parse_max_results(Some(&json!(null))).unwrap(), 10);
-        assert_eq!(parse_max_results(Some(&json!(0))).unwrap(), 1);
-        assert_eq!(parse_max_results(Some(&json!(-5))).unwrap(), 1);
-        assert_eq!(parse_max_results(Some(&json!(999))).unwrap(), 25);
-        assert_eq!(parse_max_results(Some(&json!(7))).unwrap(), 7);
-        assert!(parse_max_results(Some(&json!(2.5))).is_err());
-        assert!(parse_max_results(Some(&json!("3"))).is_err());
+        let parse = |v: Option<&Value>| {
+            crate::web::parse_clamped_int(
+                v,
+                "max_results",
+                DEFAULT_SEARCH_MAX_RESULTS,
+                MIN_SEARCH_MAX_RESULTS,
+                MAX_SEARCH_MAX_RESULTS,
+            )
+        };
+        assert_eq!(parse(None).unwrap(), 10);
+        assert_eq!(parse(Some(&json!(null))).unwrap(), 10);
+        assert_eq!(parse(Some(&json!(0))).unwrap(), 1);
+        assert_eq!(parse(Some(&json!(-5))).unwrap(), 1);
+        assert_eq!(parse(Some(&json!(999))).unwrap(), 25);
+        assert_eq!(parse(Some(&json!(7))).unwrap(), 7);
+        assert!(parse(Some(&json!(2.5))).is_err());
+        assert!(parse(Some(&json!("3"))).is_err());
     }
 
     #[tokio::test]

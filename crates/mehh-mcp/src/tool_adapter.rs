@@ -64,16 +64,34 @@ fn cleanup_old_mcp_outputs(dir: &Path) {
     }
 }
 
+fn mcp_output_fallback_dir_for_user(raw_user: Option<&str>) -> PathBuf {
+    let user = raw_user
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| std::process::id().to_string());
+    let clean_user: String = user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir().join(format!("mehh-mcp-out-{clean_user}"))
+}
+
 fn mcp_output_base_dir() -> PathBuf {
     if let Some(h) = crate::config::user_home_dir() {
         h.join(".mehh").join("tmp").join("mcp")
     } else {
-        static FALLBACK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        FALLBACK_DIR
-            .get_or_init(|| {
-                std::env::temp_dir().join(format!("mehh-mcp-out-{}", uuid::Uuid::new_v4()))
-            })
-            .clone()
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok();
+        mcp_output_fallback_dir_for_user(user.as_deref())
     }
 }
 
@@ -759,19 +777,22 @@ pub async fn convert_mcp_result_with_saver(
     let mut blocks = Vec::new();
 
     if let Some(truncated) = truncate_middle(&combined_text, MCP_OUTPUT_MAX_BYTES) {
-        let save_res = if combined_text.len() > MCP_DISK_WRITE_MAX_BYTES {
-            None
-        } else if let Some(ref s) = saver {
-            s(combined_text.into_bytes(), ".txt".to_string()).await.ok()
+        let suffix = if combined_text.len() > MCP_DISK_WRITE_MAX_BYTES {
+            "\n\n[Full output not saved: exceeds 10 MiB limit]".to_string()
         } else {
-            save_mcp_output_file_async(combined_text.into_bytes(), ".txt".to_string())
-                .await
-                .ok()
-        };
-        let suffix = if let Some(p) = save_res {
-            format!("\n\n[Full output: {} (read it with offset/limit)]", p.display())
-        } else {
-            String::new()
+            let save_res = if let Some(ref s) = saver {
+                s(combined_text.into_bytes(), ".txt".to_string()).await.ok()
+            } else {
+                save_mcp_output_file_async(combined_text.into_bytes(), ".txt".to_string())
+                    .await
+                    .ok()
+            };
+            match save_res {
+                Some(p) => {
+                    format!("\n\n[Full output: {} (read it with offset/limit)]", p.display())
+                }
+                None => "\n\n[Full output could not be saved]".to_string(),
+            }
         };
         blocks.push(ToolResultContentBlock::Text(TextContent {
             text: format!("{truncated}{suffix}"),
