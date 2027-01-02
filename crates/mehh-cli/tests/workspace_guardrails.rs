@@ -924,7 +924,7 @@ fn workspace_source_files_have_no_utf8_bom() {
     }
     let agents_dir = root.join(".agents");
     if agents_dir.is_dir() {
-        collect_files_with_extensions(&agents_dir, &["md", "py"], &mut files);
+        collect_files_with_extensions(&agents_dir, &["md", "py", "txt"], &mut files);
     }
     collect_files_with_extensions(&root.join("crates"), &["rs", "toml"], &mut files);
 
@@ -1015,9 +1015,45 @@ fn ci_enforces_production_unwrap_and_panic_guard() {
     let ci_yml = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
         .expect(".github/workflows/ci.yml must exist");
     assert_workflow_enforces_guard(".github/workflows/ci.yml", &ci_yml, true);
+    let ci_lines: Vec<&str> = ci_yml
+        .lines()
+        .skip_while(|line| line.trim_end() != "  ci:")
+        .skip(1)
+        .take_while(|line| {
+            !(line.starts_with("  ")
+                && !line.starts_with("   ")
+                && line.trim_end().ends_with(':'))
+        })
+        .collect();
+    assert!(!ci_lines.is_empty(), "ci.yml must define a non-empty ci job");
     for platform in ["ubuntu-latest", "windows-latest", "macos-15"] {
-        assert!(ci_yml.lines().any(|line| line.trim_start().starts_with("os: [")
-            && line.contains(platform)), "missing CI platform {platform}");
+        assert!(
+            ci_lines
+                .iter()
+                .any(|line| line.trim_start().starts_with("os: [") && line.contains(platform)),
+            "missing CI platform {platform} in ci job matrix"
+        );
+    }
+}
+
+#[test]
+fn mehh_test_support_is_only_dev_dependency() {
+    let root = workspace_root();
+    let crates_dir = root.join("crates");
+    for entry in fs::read_dir(&crates_dir).expect("crates/ directory must exist") {
+        let entry = entry.expect("crate dir entry must be readable");
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let crate_name = entry.file_name().to_string_lossy().into_owned();
+        let cargo_toml = fs::read_to_string(path.join("Cargo.toml"))
+            .unwrap_or_else(|e| panic!("failed to read crates/{crate_name}/Cargo.toml: {e}"));
+        let prod_deps = parse_internal_deps(&cargo_toml);
+        assert!(
+            !prod_deps.contains("mehh-test-support"),
+            "crate '{crate_name}' must not list mehh-test-support in [dependencies] or [build-dependencies]"
+        );
     }
 }
 

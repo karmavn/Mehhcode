@@ -439,7 +439,7 @@ impl Network {
     ) -> Result<EngineResponse, NetworkError> {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
-            .ok_or(NetworkError::Timeout)?;
+            .ok_or_else(|| NetworkError::Build("request timeout exceeds representable instant".into()))?;
         // Direct-only transport: the per-request proxy argument is
         // ignored; the adapter clears proxy settings besides.
         let client = self.client.clone();
@@ -675,7 +675,7 @@ impl Network {
 
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
-            .ok_or(NetworkError::Timeout)?;
+            .ok_or_else(|| NetworkError::Build("request timeout exceeds representable instant".into()))?;
         let mut current_url = reqwest::Url::parse(&request.url)
             .map_err(|error| NetworkError::Build(error.to_string()))?;
         let mut chain = vec![current_url.to_string()];

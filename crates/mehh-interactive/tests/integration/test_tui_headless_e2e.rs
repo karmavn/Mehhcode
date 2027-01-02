@@ -692,6 +692,7 @@ async fn cache_opt_tui_footer_counts_cached_tokens_and_renders_hit_rate() {
 
     let editor = Editor::new().with_prefix("> ");
     let mut renderer = TuiRenderer::new();
+    // Wide terminal ensures the full cache hit-rate suffix fits without truncation.
     let mut term = MockTerminal::new(132, 24);
     let plain = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
     assert!(

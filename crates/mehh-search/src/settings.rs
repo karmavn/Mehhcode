@@ -918,14 +918,22 @@ impl std::fmt::Debug for Outgoing {
     }
 }
 
-pub(crate) fn positive_timeout(seconds: f64) -> Option<std::time::Duration> {
-    // Reject non-finite values, overflow and durations rounded down to zero.
+pub(crate) fn non_negative_timeout(seconds: f64) -> Option<std::time::Duration> {
+    let max_secs = MAX_RESEARCH_DEADLINE as f64;
+    if !seconds.is_finite() || seconds < 0.0 || seconds > max_secs {
+        return None;
+    }
     let duration = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+    std::time::Instant::now().checked_add(duration)?;
+    Some(duration)
+}
+
+pub(crate) fn positive_timeout(seconds: f64) -> Option<std::time::Duration> {
+    // Reject non-finite values, overflow, absurdly large caps, and durations rounded down to zero.
+    let duration = non_negative_timeout(seconds)?;
     if duration.is_zero() {
         return None;
     }
-    // Network requests also need a representable deadline.
-    std::time::Instant::now().checked_add(duration)?;
     Some(duration)
 }
 
@@ -934,14 +942,14 @@ impl Outgoing {
         &self,
     ) -> Result<(std::time::Duration, std::time::Duration), SettingsError> {
         let request = positive_timeout(self.request_timeout).ok_or_else(|| {
-            SettingsError::Validation(
-                "outgoing.request_timeout must be a finite positive duration".into(),
-            )
+            SettingsError::Validation(format!(
+                "outgoing.request_timeout must be a finite positive duration (at most {MAX_RESEARCH_DEADLINE} seconds)"
+            ))
         })?;
         let maximum = positive_timeout(self.max_request_timeout).ok_or_else(|| {
-            SettingsError::Validation(
-                "outgoing.max_request_timeout must be a finite positive duration".into(),
-            )
+            SettingsError::Validation(format!(
+                "outgoing.max_request_timeout must be a finite positive duration (at most {MAX_RESEARCH_DEADLINE} seconds)"
+            ))
         })?;
         if self.max_request_timeout < self.request_timeout {
             return Err(SettingsError::Validation(
@@ -1064,7 +1072,7 @@ impl EngineConfig {
             .is_some_and(|seconds| positive_timeout(seconds).is_none())
         {
             return Err(SettingsError::Validation(format!(
-                "engine {:?}.timeout must be a finite positive duration",
+                "engine {:?}.timeout must be a finite positive duration (at most {MAX_RESEARCH_DEADLINE} seconds)",
                 self.name
             )));
         }
@@ -1383,29 +1391,20 @@ impl Settings {
                 "search.safe_search must be 0, 1 or 2".into(),
             ));
         }
-        if !self.fetch.timeout.is_finite()
-            || self.fetch.timeout <= 0.0
-            || std::time::Duration::try_from_secs_f64(self.fetch.timeout).is_err()
-        {
-            return Err(SettingsError::Validation(
-                "fetch.timeout must be a finite positive duration".into(),
-            ));
+        if positive_timeout(self.fetch.timeout).is_none() {
+            return Err(SettingsError::Validation(format!(
+                "fetch.timeout must be a finite positive duration (at most {MAX_RESEARCH_DEADLINE} seconds)"
+            )));
         }
-        if !self.search.timeout_limit.is_finite()
-            || self.search.timeout_limit <= 0.0
-            || std::time::Duration::try_from_secs_f64(self.search.timeout_limit).is_err()
-        {
-            return Err(SettingsError::Validation(
-                "search.timeout_limit must be a finite positive duration".into(),
-            ));
+        if positive_timeout(self.search.timeout_limit).is_none() {
+            return Err(SettingsError::Validation(format!(
+                "search.timeout_limit must be a finite positive duration (at most {MAX_RESEARCH_DEADLINE} seconds)"
+            )));
         }
-        if !self.search.early_stop_grace.is_finite()
-            || self.search.early_stop_grace < 0.0
-            || std::time::Duration::try_from_secs_f64(self.search.early_stop_grace).is_err()
-        {
-            return Err(SettingsError::Validation(
-                "search.early_stop_grace must be a finite non-negative duration".into(),
-            ));
+        if non_negative_timeout(self.search.early_stop_grace).is_none() {
+            return Err(SettingsError::Validation(format!(
+                "search.early_stop_grace must be a finite non-negative duration (at most {MAX_RESEARCH_DEADLINE} seconds)"
+            )));
         }
         self.outgoing.checked_timeouts()?;
         for format in &self.search.formats {

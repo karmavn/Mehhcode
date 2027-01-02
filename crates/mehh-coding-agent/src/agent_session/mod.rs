@@ -1061,34 +1061,53 @@ impl AgentSession {
 
         let opts = self.tool_runtime_options();
         let mut names = Vec::new();
+        let is_builtin_shell = |name: &str| {
+            mehh_execpolicy::is_shell_tool(name) && mehh_tools::ALL_TOOL_NAMES.contains(&name)
+        };
         for tool in self
             .eager_builtin_source
             .iter()
             .chain(self.deferred_builtin_tools.iter())
             .chain(self.tools.iter())
+            .chain(self.subagent_child_tools.iter().flatten())
         {
             let name = tool.name();
-            if mehh_execpolicy::is_shell_tool(name) && !names.iter().any(|n: &String| n == name) {
+            if is_builtin_shell(name) && !names.iter().any(|n: &String| n == name) {
                 names.push(name.to_string());
             }
         }
         if !names.is_empty() {
-            let fresh = mehh_tools::select_coding_tools_with_options(
+            if let Ok(fresh) = mehh_tools::select_coding_tools_with_options(
                 self.cwd.clone(),
                 Some(&names),
                 &[],
                 opts,
-            )
-            .unwrap_or_default();
-            for replacement in &fresh {
-                self.replace_builtin(Arc::clone(replacement));
-            }
-            if fresh.len() < names.len() {
-                self.eager_builtin_source.retain(|tool| {
-                    !mehh_execpolicy::is_shell_tool(tool.name())
-                        || fresh.iter().any(|new| new.name() == tool.name())
-                });
-                self.rebuild_tool_exposure_inner(false);
+            ) {
+                for replacement in &fresh {
+                    self.replace_builtin(Arc::clone(replacement));
+                    if let Some(ref mut child_tools) = self.subagent_child_tools {
+                        for slot in child_tools
+                            .iter_mut()
+                            .filter(|t| t.name() == replacement.name())
+                        {
+                            *slot = Arc::clone(replacement);
+                        }
+                    }
+                }
+                if fresh.len() < names.len() {
+                    self.eager_builtin_source.retain(|tool| {
+                        !is_builtin_shell(tool.name())
+                            || fresh.iter().any(|new| new.name() == tool.name())
+                    });
+                    if let Some(ref mut child_tools) = self.subagent_child_tools {
+                        child_tools.retain(|tool| {
+                            !is_builtin_shell(tool.name())
+                                || fresh.iter().any(|new| new.name() == tool.name())
+                        });
+                    }
+                    self.rebuild_tool_exposure_inner(false);
+                }
+                self.refresh_subagent_tool_only();
             }
         }
     }

@@ -314,7 +314,8 @@ impl EngineMeta {
             weight: config.weight.unwrap_or(defaults.weight),
             // Direct callers can construct metadata without going through the registry.
             timeout: crate::settings::positive_timeout(config.timeout.unwrap_or(defaults.timeout))
-                .unwrap_or_default()
+                .or_else(|| crate::settings::positive_timeout(defaults.timeout))
+                .unwrap_or(Duration::from_millis(100))
                 .max(Duration::from_millis(100)),
             base_url: config
                 .base_url

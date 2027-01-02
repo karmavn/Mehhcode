@@ -30,5 +30,5 @@ Run `python3 -m unittest discover -s tools/bench` for the harness tests. Dispatc
 
 1. Review the changelog, update the workspace version and lockfile, and confirm CI on Linux, Windows and macOS.
 2. Tag the reviewed commit with the matching version, for example `v0.1.0`. Pushing a `v*` tag starts the distribution jobs.
-3. Check the GitHub release draft. Verify `sha256sum -c SHA256SUMS` and inspect the three platform archives, source archive, MIT and AGPL texts and notices. Rebuild from the source archive using the command in the [license section](README.md#license).
+3. Check the GitHub release draft. Verify `sha256sum -c SHA256SUMS` and inspect the three platform archives (each bundling MIT/AGPL texts, `NOTICE`, and `source.tar.gz`) plus the top-level `source.tar.gz`. Rebuild from the source archive using the command in the [license section](README.md#license).
 4. Smoke-test the executables, confirm corresponding source and third-party obligations, review the release notes, then publish the draft.

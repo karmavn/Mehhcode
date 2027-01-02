@@ -1688,11 +1688,16 @@ mod mode_artifact_tests {
             1000,
         );
         crate::subagent_lifecycle::write_manifest(&store, &old_m).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(store.join(format!("{old_id}.json")))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
         let old_art =
             crate::subagent_lifecycle::write_subagent_artifact(dir.path(), old_id, "# Plan")
                 .unwrap();
         assert!(old_art.is_file());
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let new_m = crate::subagent_lifecycle::new_manifest(
             new_id.to_string(),
             "planner".to_string(),
@@ -1700,6 +1705,12 @@ mod mode_artifact_tests {
             2000,
         );
         crate::subagent_lifecycle::write_manifest(&store, &new_m).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(store.join(format!("{new_id}.json")))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_005))
+            .unwrap();
         let new_art =
             crate::subagent_lifecycle::write_subagent_artifact(dir.path(), new_id, "# Plan 2")
                 .unwrap();

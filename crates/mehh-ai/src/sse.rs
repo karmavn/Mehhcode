@@ -366,6 +366,8 @@ mod tests {
             }
             split.finish_into(&mut actual);
             assert_eq!(actual, expected, "{input:?}");
+            assert_eq!(split.has_pending_bytes(), whole.has_pending_bytes(), "{input:?}");
+            assert_eq!(split.has_overflowed(), whole.has_overflowed(), "{input:?}");
         }
     }
 

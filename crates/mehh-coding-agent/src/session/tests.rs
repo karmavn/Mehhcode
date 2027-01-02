@@ -203,6 +203,18 @@ fn test_list_sessions() {
         }))
         .unwrap();
 
+    // Give the fixtures distinct header timestamps matching their filenames;
+    // list_sessions sorts by header timestamp rather than filename or creation order.
+    let stamp = |path: &std::path::Path, ts: &str| {
+        let raw = std::fs::read_to_string(path).unwrap();
+        let (first, rest) = raw.split_once('\n').unwrap();
+        let mut hdr: serde_json::Value = serde_json::from_str(first).unwrap();
+        hdr["timestamp"] = serde_json::Value::String(ts.to_string());
+        std::fs::write(path, format!("{hdr}\n{rest}")).unwrap();
+    };
+    stamp(&sfile1, "2026-11-10T10:00:00.000Z");
+    stamp(&sfile2, "2026-11-12T12:00:00.000Z");
+
     let sessions = list_sessions(&temp_dir).unwrap();
     assert_eq!(sessions.len(), 2);
     // Newest timestamp first: session2 then session1

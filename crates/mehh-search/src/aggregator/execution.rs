@@ -332,7 +332,8 @@ impl Searcher {
         F: Fn(&EngineOutcome),
     {
         use futures::StreamExt;
-        let grace = Duration::from_secs_f64(self.settings.search.early_stop_grace.max(0.0));
+        let grace = crate::settings::non_negative_timeout(self.settings.search.early_stop_grace)
+            .unwrap_or(Duration::ZERO);
         let mut futures = futures::stream::FuturesUnordered::new();
         for (index, engine) in engines.iter().enumerate() {
             futures.push(async move {

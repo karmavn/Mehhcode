@@ -43,8 +43,8 @@ pub use violation::{
 #[cfg(windows)]
 pub use backend::windows::{
     create_restricted_dir, create_restricted_file, file_dacl_sddl, file_handle_identity,
-    open_dir_nofollow, open_file_nofollow_read, verify_private_dir_handle,
-    verify_private_file_handle,
+    open_dir_nofollow, open_file_nofollow_read, verify_file_owner_and_single_link,
+    verify_private_dir_handle, verify_private_file_handle,
 };
 
 #[cfg(unix)]
@@ -54,6 +54,55 @@ pub fn current_euid() -> u32 {
     }
     // SAFETY: POSIX `geteuid()` takes no arguments and cannot fail.
     unsafe { geteuid() }
+}
+
+/// Returns true if `path` is a regular file executable by the effective UID/GID
+/// (accounting for root, owner, primary/supplementary groups, and other bits).
+#[cfg(unix)]
+pub fn is_executable_by_current_user(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    extern "C" {
+        fn getegid() -> u32;
+        fn getgroups(size: i32, list: *mut u32) -> i32;
+    }
+
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o111 == 0 {
+        return false;
+    }
+    let euid = current_euid();
+    if euid == 0 {
+        return true;
+    }
+    if meta.uid() == euid {
+        return mode & 0o100 != 0;
+    }
+    // SAFETY: POSIX `getegid()` takes no arguments and cannot fail.
+    let egid = unsafe { getegid() };
+    let mut in_group = meta.gid() == egid;
+    if !in_group {
+        // SAFETY: `size == 0` with a null buffer only queries the group count.
+        let count = unsafe { getgroups(0, std::ptr::null_mut()) };
+        if count > 0 {
+            let mut groups = vec![0u32; count as usize];
+            // SAFETY: `groups` holds `count` `u32` (`gid_t`) elements.
+            let n = unsafe { getgroups(count, groups.as_mut_ptr()) };
+            if n > 0 {
+                in_group = groups[..n as usize].contains(&meta.gid());
+            }
+        }
+    }
+    if in_group {
+        return mode & 0o010 != 0;
+    }
+    mode & 0o001 != 0
 }
 
 /// Returns the platform-specific POSIX `O_NOFOLLOW` flag bit.
@@ -79,6 +128,74 @@ pub const fn o_nofollow_flag() -> i32 {
     }
     #[cfg(not(any(
         target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+/// Returns the platform-specific POSIX `O_NONBLOCK` flag bit.
+#[cfg(unix)]
+pub const fn o_nonblock_flag() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        0x0080
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
+    {
+        0x4000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
