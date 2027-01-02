@@ -1865,8 +1865,10 @@ mod tests {
     #[tokio::test]
     async fn proxy_pool_reuses_live_proxy_spawns_ephemeral_on_contention_and_slices_cursor() {
         let pool = Arc::new(ProxyPool::new());
-        let mut cfg = SandboxConfig::default();
-        cfg.network = NetworkMode::Allowlist;
+        let cfg = SandboxConfig {
+            network: NetworkMode::Allowlist,
+            ..Default::default()
+        };
         let policy1 = ProxyPolicy {
             mode: NetworkMode::Allowlist,
             allowed_domains: vec!["example.com".to_string()],
@@ -2026,8 +2028,10 @@ mod tests {
     #[tokio::test]
     async fn proxy_pool_does_not_reuse_proxy_with_custom_ip_validator() {
         let pool = Arc::new(ProxyPool::new());
-        let mut cfg = SandboxConfig::default();
-        cfg.network = NetworkMode::Allowlist;
+        let cfg = SandboxConfig {
+            network: NetworkMode::Allowlist,
+            ..Default::default()
+        };
         let custom_policy = ProxyPolicy {
             mode: NetworkMode::Allowlist,
             allowed_domains: vec!["example.com".to_string()],
@@ -2224,7 +2228,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_header_lines_rejects_control_characters() {
-        for bad in [b'\x00', b'\x0b', b'\x7f'] {
+        for bad in *b"\x00\x0b\x7f" {
             let mut raw = b"GET http://example.com/ HTTP/1.1\r\nX-Test: a".to_vec();
             raw.push(bad);
             raw.extend_from_slice(b"b\r\n\r\n");
@@ -2239,7 +2243,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_line_crlf_rejects_control_characters_and_allows_tab_crlf() {
-        for bad in [b'\x00', b'\x0b', b'\x1f', b'\x7f'] {
+        for bad in *b"\x00\x0b\x1f\x7f" {
             let mut raw = b"5".to_vec();
             raw.push(bad);
             raw.extend_from_slice(b"\r\n");

@@ -187,84 +187,6 @@ impl ResponseCache {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn response(body: &str) -> CachedResponse {
-        CachedResponse {
-            status: 200,
-            final_url: "https://example.com/".into(),
-            headers: Default::default(),
-            body: std::sync::Arc::new(body.as_bytes().to_vec()),
-            etag: None,
-            last_modified: None,
-            redirect_chain: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn stored_responses_are_returned() {
-        let cache = ResponseCache::default();
-        cache.set("GET https://example.com/ ", response("hello"));
-        let cached = cache.get("GET https://example.com/ ").expect("cached");
-        assert_eq!(cached.body.len(), 5);
-        assert_eq!(cache.stats().hit, 1);
-    }
-
-    #[test]
-    fn missing_keys_count_as_misses() {
-        let cache = ResponseCache::default();
-        assert!(cache.get("nope").is_none());
-        assert_eq!(cache.stats().miss, 1);
-    }
-
-    #[test]
-    fn entries_expire_after_the_ttl() {
-        let cache = ResponseCache::new(Duration::from_millis(0), 1024);
-        cache.set("key", response("x"));
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(cache.get("key").is_none());
-    }
-
-    #[test]
-    fn the_cache_stays_within_its_size_budget() {
-        let cache = ResponseCache::new(Duration::from_secs(60), 200);
-        for index in 0..50 {
-            cache.set(&format!("key-{index}"), response(&"x".repeat(64)));
-        }
-        assert!(cache.stats().bytes <= 200);
-    }
-
-    #[test]
-    fn oversized_responses_are_not_cached() {
-        let cache = ResponseCache::new(Duration::from_secs(60), 16);
-        cache.set("key", response(&"x".repeat(100)));
-        assert!(cache.get("key").is_none());
-    }
-
-    #[test]
-    fn expired_entries_are_kept_for_revalidation() {
-        let cache = ResponseCache::new(Duration::from_millis(0), 1024);
-        cache.set("key", response("x"));
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(cache.get("key").is_none());
-        let stale = cache.get_with_stale("key").expect("stale entry");
-        assert_eq!(stale.body.as_slice(), b"x");
-    }
-
-    #[test]
-    fn refresh_extends_the_ttl_of_an_entry() {
-        let cache = ResponseCache::new(Duration::from_millis(200), 1024);
-        cache.set("key", response("x"));
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(cache.get("key").is_none());
-        assert!(cache.refresh("key"));
-        assert!(cache.get("key").is_some());
-        assert!(!cache.refresh("missing"));
-    }
-}
-
 /// Cache backend (in-process memory).
 pub enum CacheBackend {
     Memory(ResponseCache),
@@ -352,5 +274,83 @@ impl Cache {
         match &self.backend {
             CacheBackend::Memory(cache) => cache.stats(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(body: &str) -> CachedResponse {
+        CachedResponse {
+            status: 200,
+            final_url: "https://example.com/".into(),
+            headers: Default::default(),
+            body: std::sync::Arc::new(body.as_bytes().to_vec()),
+            etag: None,
+            last_modified: None,
+            redirect_chain: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stored_responses_are_returned() {
+        let cache = ResponseCache::default();
+        cache.set("GET https://example.com/ ", response("hello"));
+        let cached = cache.get("GET https://example.com/ ").expect("cached");
+        assert_eq!(cached.body.len(), 5);
+        assert_eq!(cache.stats().hit, 1);
+    }
+
+    #[test]
+    fn missing_keys_count_as_misses() {
+        let cache = ResponseCache::default();
+        assert!(cache.get("nope").is_none());
+        assert_eq!(cache.stats().miss, 1);
+    }
+
+    #[test]
+    fn entries_expire_after_the_ttl() {
+        let cache = ResponseCache::new(Duration::from_millis(0), 1024);
+        cache.set("key", response("x"));
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(cache.get("key").is_none());
+    }
+
+    #[test]
+    fn the_cache_stays_within_its_size_budget() {
+        let cache = ResponseCache::new(Duration::from_secs(60), 200);
+        for index in 0..50 {
+            cache.set(&format!("key-{index}"), response(&"x".repeat(64)));
+        }
+        assert!(cache.stats().bytes <= 200);
+    }
+
+    #[test]
+    fn oversized_responses_are_not_cached() {
+        let cache = ResponseCache::new(Duration::from_secs(60), 16);
+        cache.set("key", response(&"x".repeat(100)));
+        assert!(cache.get("key").is_none());
+    }
+
+    #[test]
+    fn expired_entries_are_kept_for_revalidation() {
+        let cache = ResponseCache::new(Duration::from_millis(0), 1024);
+        cache.set("key", response("x"));
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(cache.get("key").is_none());
+        let stale = cache.get_with_stale("key").expect("stale entry");
+        assert_eq!(stale.body.as_slice(), b"x");
+    }
+
+    #[test]
+    fn refresh_extends_the_ttl_of_an_entry() {
+        let cache = ResponseCache::new(Duration::from_millis(200), 1024);
+        cache.set("key", response("x"));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(cache.get("key").is_none());
+        assert!(cache.refresh("key"));
+        assert!(cache.get("key").is_some());
+        assert!(!cache.refresh("missing"));
     }
 }

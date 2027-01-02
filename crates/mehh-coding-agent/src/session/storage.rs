@@ -412,7 +412,7 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
         if let Some(h) = header {
             summaries.push(SessionSummary {
                 assistant_cost_micros: (recorded_usd.is_finite() && recorded_usd > 0.0)
-                    .then(|| recorded_usd * 1_000_000.0)
+                    .then_some(recorded_usd * 1_000_000.0)
                     .filter(|micros| micros.is_finite() && micros.round() < u64::MAX as f64)
                     .map(|micros| micros.round() as u64),
                 path,

@@ -231,6 +231,7 @@ mod tests {
         let os_lock_path = lock_path_for(&os_target);
         let external = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&os_lock_path)

@@ -1109,7 +1109,6 @@ impl OpenAiResponsesStreamState {
                     self.close_slot(slot, item, events);
                     if self.output.stop_reason == StopReason::Error && !self.done {
                         self.finish_into_inner(events);
-                        return;
                     }
                 }
             }

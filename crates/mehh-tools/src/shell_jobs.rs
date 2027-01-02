@@ -519,7 +519,7 @@ mod tests {
         let parent = CancellationToken::new();
         let job = jobs.register("shutting_down", &parent);
         job.set_owner(CancellationToken::new());
-        let mut shut = Box::pin(jobs.shutdown());
+        let mut shut = std::pin::pin!(jobs.shutdown());
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(shut.as_mut().poll(&mut cx).is_pending());

@@ -1786,7 +1786,7 @@ async fn subagent_batch_shares_cache_session_id_and_parent_handoff_prefix() {
             .last()
             .map(|m| format!("{m:?}"))
             .unwrap_or_default();
-        faux_assistant_message(&format!("done: {user_text}"))
+        faux_assistant_message(format!("done: {user_text}"))
     });
 
     let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());

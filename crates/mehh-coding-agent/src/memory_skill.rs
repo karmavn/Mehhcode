@@ -601,8 +601,10 @@ mod tests {
     use mehh_sandbox::SandboxConfig;
 
     fn make_tool(cwd: &Path, trusted: bool, policy: SandboxPolicy) -> (MemorySkillTool, Arc<Mutex<crate::todo::MoimFileCache>>, Arc<AtomicBool>) {
-        let mut cfg = SandboxConfig::default();
-        cfg.policy = policy;
+        let cfg = SandboxConfig {
+            policy,
+            ..Default::default()
+        };
         let sb = Arc::new(std::sync::RwLock::new(cfg));
         let moim_cache = Arc::new(Mutex::new(crate::todo::MoimFileCache::new()));
         let skills_dirty = Arc::new(AtomicBool::new(false));

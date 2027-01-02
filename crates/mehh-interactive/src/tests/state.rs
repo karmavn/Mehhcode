@@ -6210,7 +6210,7 @@ async fn phase3_render_and_markdown_regressions() {
         preview: Some(preview_lines.join("\n")),
         reply_tx: tx,
     });
-    let approval_frame = render_interactive_frame(&mut state, &editor, &session, 80, 22);
+    let approval_frame = render_interactive_frame(&state, &editor, &session, 80, 22);
     let approval_plain: String = approval_frame
         .iter()
         .map(|l| mehh_tui::strip_ansi(l))
@@ -6226,7 +6226,7 @@ async fn phase3_render_and_markdown_regressions() {
     // 2. Idle state.status renders visibly on screen when !state.is_busy.
     state.is_busy = false;
     state.status = Some("Model 'test' does not support extended thinking.".to_string());
-    let idle_status_frame = render_interactive_frame(&mut state, &editor, &session, 90, 20);
+    let idle_status_frame = render_interactive_frame(&state, &editor, &session, 90, 20);
     let idle_plain: String = idle_status_frame
         .iter()
         .map(|l| mehh_tui::strip_ansi(l))
@@ -6283,7 +6283,7 @@ async fn phase3_render_and_markdown_regressions() {
         diff: Some(format!("+{}", "x".repeat(38))),
         duration_ms: Some(12),
     });
-    let diff_frame = render_interactive_frame(&mut state, &editor, &session, 40, 14);
+    let diff_frame = render_interactive_frame(&state, &editor, &session, 40, 14);
     for (idx, line) in diff_frame.iter().enumerate() {
         assert!(
             mehh_tui::visible_width(line) <= 40,
@@ -6302,7 +6302,7 @@ async fn phase3_render_and_markdown_regressions() {
         text: "partial answer".to_string(),
     });
     state.loader.tick();
-    let streaming_frame = render_interactive_frame(&mut state, &editor, &session, 60, 14);
+    let streaming_frame = render_interactive_frame(&state, &editor, &session, 60, 14);
     let streaming_plain: String = streaming_frame
         .iter()
         .map(|l| mehh_tui::strip_ansi(l))
@@ -6319,7 +6319,7 @@ async fn phase3_render_and_markdown_regressions() {
         state.push_item(TranscriptItem::System(format!("line {i}")));
     }
     state.scroll_offset = 3;
-    let scrolled = render_interactive_frame(&mut state, &editor, &session, 60, 12);
+    let scrolled = render_interactive_frame(&state, &editor, &session, 60, 12);
     let pill_idx = scrolled
         .iter()
         .position(|l| mehh_tui::strip_ansi(l).contains("Paused at"))
@@ -6333,7 +6333,7 @@ async fn phase3_render_and_markdown_regressions() {
         "scroll pill ({pill_idx}) must render above prompt/footer dock ({footer_idx})"
     );
 
-    let narrow = render_interactive_frame(&mut state, &editor, &session, 1, 10);
+    let narrow = render_interactive_frame(&state, &editor, &session, 1, 10);
     for (idx, line) in narrow.iter().enumerate() {
         assert!(
             mehh_tui::visible_width(line) <= 1,

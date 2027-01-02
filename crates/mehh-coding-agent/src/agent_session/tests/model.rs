@@ -1118,8 +1118,10 @@ fn session_init_options_pre_resolved_worker_and_deferred_system_prompt_build_onc
         ))),
         defer_system_prompt: true,
     };
-    let mut settings = Settings::default();
-    settings.worker_model = Some("faux/faux-1".to_string());
+    let settings = Settings {
+        worker_model: Some("faux/faux-1".to_string()),
+        ..Default::default()
+    };
 
     let mut session = AgentSession::new_with_options(
         dir.path().to_path_buf(),
@@ -1217,8 +1219,10 @@ async fn auxiliary_target_tracks_set_explicit_clear_and_refresh_api_key() {
     let mut lead = faux_model();
     lead.provider = "anthropic".to_string();
     lead.api = "anthropic-messages".to_string();
-    let mut settings = Settings::default();
-    settings.auxiliary_model = Some("anthropic/aux-ant".to_string());
+    let settings = Settings {
+        auxiliary_model: Some("anthropic/aux-ant".to_string()),
+        ..Default::default()
+    };
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),

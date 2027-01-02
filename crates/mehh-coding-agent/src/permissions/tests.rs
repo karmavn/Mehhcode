@@ -2404,7 +2404,8 @@ fn cleanup_permission_matrix() {
         .add_session_rule(rule("edit", None, Some("src/ok.rs"), PermissionAction::AlwaysAllow))
         .unwrap();
 
-    let table: Vec<(&str, Option<&str>, Option<&str>, Option<InspectionVerdict>)> = vec![
+    type RuleCase<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<InspectionVerdict>);
+    let table: Vec<RuleCase<'_>> = vec![
         ("read", None, Some("src/ok.rs"), Some(InspectionVerdict::Allow)),
         ("grep", None, None, Some(InspectionVerdict::RequireApproval {
             reason: "Permission rule requires approval for tool 'grep'".to_string(),

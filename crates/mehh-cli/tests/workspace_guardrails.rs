@@ -1268,9 +1268,11 @@ fn has_env_lock_acquisition(code: &str) -> bool {
     false
 }
 
+type FnItemSpan = (Option<String>, usize, usize, bool, bool);
+
 fn find_fn_item_spans(
     code_buf: &[u8],
-) -> (Vec<(Option<String>, usize, usize, bool, bool)>, Vec<(usize, usize)>) {
+) -> (Vec<FnItemSpan>, Vec<(usize, usize)>) {
     let n = code_buf.len();
     let mut drop_ranges: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
@@ -2381,7 +2383,7 @@ fn find_blocking_calls_in_async_ui_hot_paths(rel_path: &str, raw_src: &str) -> V
             let Some(close_idx) = find_matching_delim(open_idx, b'{', b'}') else {
                 break;
             };
-            let mut body_buf = stripped[open_idx..=close_idx].as_bytes().to_vec();
+            let mut body_buf = stripped.as_bytes()[open_idx..=close_idx].to_vec();
             // Blank out any `spawn_blocking(...)` call bodies inside this async fn.
             let body_str = std::str::from_utf8(&stripped.as_bytes()[open_idx..=close_idx]).unwrap_or("");
             let mut sb_pos = 0usize;

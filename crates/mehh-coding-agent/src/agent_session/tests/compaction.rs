@@ -1950,7 +1950,7 @@ async fn overflow_retry_streak_allows_bounded_multi_turn_compactions() {
         },
     );
     session.set_tools(vec![Arc::new(BigOutputTool)]);
-    session.follow_up(&format!("follow-up {}", "f".repeat(12_000)));
+    session.follow_up(format!("follow-up {}", "f".repeat(12_000)));
 
     let msgs = session.prompt("run big", None).await.unwrap();
     let texts: Vec<String> = msgs
@@ -2228,14 +2228,12 @@ async fn post_compaction_rehydrates_top_5_recent_files_in_tail_context_only() {
     session.finish_prompt_async(&[tail_msg]).await.unwrap();
     let persisted = session.session.active_path_entries();
     for entry in persisted {
-        if let crate::session::SessionEntryKind::Message { message } = &entry.kind {
-            if let Message::User(u) = message {
-                if let UserContent::Text(t) = &u.content {
-                    assert!(
-                        !t.contains("<recent_files>"),
-                        "<recent_files> must never be persisted to session JSONL: {t}"
-                    );
-                }
+        if let crate::session::SessionEntryKind::Message { message: Message::User(u) } = &entry.kind {
+            if let UserContent::Text(t) = &u.content {
+                assert!(
+                    !t.contains("<recent_files>"),
+                    "<recent_files> must never be persisted to session JSONL: {t}"
+                );
             }
         }
     }

@@ -1673,6 +1673,7 @@ mod tests {
         let mutex = get_path_lock_mutex(&path);
         let holder = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)
@@ -1707,6 +1708,7 @@ mod tests {
         let mutex = get_path_lock_mutex(&path);
         let holder = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)

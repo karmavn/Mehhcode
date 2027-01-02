@@ -1,159 +1,5 @@
 pub(crate) mod review;
 
-#[cfg(test)]
-mod tests {
-    use super::review::*;
-    use super::*;
-
-    #[test]
-    fn workflow_global_is_authoritative() {
-        let global: crate::Settings = serde_json::from_str(r#"{"workflows":{"rust-review":{"base":"adaptive","maxExtraCalls":1,"allowedTools":["read","grep"]}}}"#).unwrap();
-        let project: crate::Settings = serde_json::from_str(r#"{"workflows":{"rust-review":{"base":"deep","maxExtraCalls":2,"allowedTools":["bash"]}}}"#).unwrap();
-        let merged = crate::SettingsManager::merge(global.clone(), project);
-        assert_eq!(merged.workflows, global.workflows);
-        let cfg = resolve_workflow("rust-review", &global).unwrap();
-        assert_eq!(cfg.base, Workflow::Adaptive);
-        assert!(cfg.allows("read"));
-        assert!(!cfg.allows("bash"));
-        assert!(resolve_workflow("unregistered", &global).is_err());
-        assert!(
-            serde_json::from_str::<WorkflowConfig>(r#"{"base":"deep","token":"secret"}"#).is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn workflow_review_one_request_no_tools() {
-        let worker = std::sync::Arc::new(mehh_ai::FauxProvider::with_responses(vec![
-            mehh_ai::faux_assistant_message("CLEAR"),
-        ]));
-        let model = mehh_ai::faux_model();
-        let config = WorkflowConfig {
-            base: Workflow::Adaptive,
-            ..Default::default()
-        };
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let packet = ReviewPacket {
-            objective: "Check changes".into(),
-            evidence: vec!["src/lib.rs:1 let answer = 42;".into()],
-            checks: "NoEvidence".into(),
-        };
-        let state = std::sync::Mutex::new(ReviewState::default());
-        let outcome = review_once(
-            &model,
-            worker.clone(),
-            None,
-            &config,
-            &packet,
-            cancel,
-            &state,
-        )
-        .await;
-        assert_eq!(mehh_ai::lock_recover(&state).calls, 1);
-        assert_eq!(outcome, ReviewOutcome::Clear);
-        let requests = worker.recorded_requests();
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].context.tools.is_none());
-        assert_eq!(requests[0].options.max_retries, Some(0));
-        assert_eq!(requests[0].context.messages.len(), 1);
-    }
-
-    #[test]
-    fn workflow_route_matrix() {
-        let mut signals = RouteSignals {
-            remaining_calls: 1,
-            has_distinct_worker: true,
-            ..Default::default()
-        };
-        signals.changed_code_files = 2;
-        assert_eq!(
-            decide_route(Workflow::Adaptive, &signals),
-            RouteDecision::Direct
-        );
-        signals.changed_code_files = 3;
-        assert_eq!(
-            decide_route(Workflow::Adaptive, &signals),
-            RouteDecision::Review
-        );
-        signals.reviewed = true;
-        assert_eq!(
-            decide_route(Workflow::Adaptive, &signals),
-            RouteDecision::Direct
-        );
-        signals.reviewed = false;
-        signals.changed_code_files = 1;
-        signals.failed_then_edited_and_retested = true;
-        assert_eq!(
-            decide_route(Workflow::Adaptive, &signals),
-            RouteDecision::Review
-        );
-        assert_eq!(
-            decide_route(Workflow::Economy, &signals),
-            RouteDecision::Direct
-        );
-        signals.remaining_calls = 0;
-        assert_eq!(
-            decide_route(Workflow::Deep, &signals),
-            RouteDecision::Direct
-        );
-    }
-
-    #[test]
-    fn workflow_pair_disallowed_clears_worker_and_metrics() {
-        let dir = crate::TempTestDir::new("workflow_pair_disallowed");
-        let mut session = AgentSession::new_with_trust(
-            dir.path().into(),
-            mehh_ai::faux_model(),
-            std::sync::Arc::new(mehh_ai::FauxProvider::new()),
-            crate::SessionManager::in_memory(dir.path()),
-            crate::Settings {
-                harness_profile: Some(HarnessProfile::Guided),
-                ..Default::default()
-            },
-            true,
-        );
-        {
-            let mut roles = mehh_ai::lock_recover(&session.lead_worker);
-            let mut worker = mehh_ai::faux_model();
-            worker.provider = "other-provider".into();
-            worker.id = "worker-1".into();
-            roles.worker_model = Some(worker);
-            roles.worker_provider = Some(std::sync::Arc::new(mehh_ai::FauxProvider::new()));
-            roles.worker_api_key = Some("sk-temp".into());
-        }
-        session.configure_workflow(WorkflowConfig {
-            base: Workflow::Adaptive,
-            ..Default::default()
-        });
-        {
-            let roles = mehh_ai::lock_recover(&session.lead_worker);
-            assert!(roles.worker_model.is_none());
-            assert!(roles.worker_provider.is_none());
-            assert!(roles.worker_api_key.is_none());
-        }
-        assert!(mehh_ai::lock_recover(&session.review_state).pair_disallowed);
-        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
-        assert!(ALL_SKIP_REASONS.contains(&"pair_disallowed"));
-        assert_eq!(ALL_SKIP_REASONS.len(), 9);
-
-        // mark_workflow_pair_disallowed persists even if skip_reason is cleared directly.
-        mehh_ai::lock_recover(&session.review_state).skip_reason = None;
-        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
-        mehh_ai::lock_recover(&session.review_state).pair_disallowed = false;
-        assert_eq!(session.workflow_metrics().1, Some("no_worker"));
-        session.mark_workflow_pair_disallowed();
-        assert!(mehh_ai::lock_recover(&session.review_state).pair_disallowed);
-        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
-
-        // Reconfiguring with no worker clears stale pair_disallowed state so metrics report no_worker.
-        session.configure_workflow(WorkflowConfig {
-            base: Workflow::Adaptive,
-            ..Default::default()
-        });
-        assert!(!mehh_ai::lock_recover(&session.review_state).pair_disallowed);
-        assert_eq!(session.workflow_metrics().1, Some("no_worker"));
-    }
-}
-
 use crate::{AgentSession, HarnessProfile};
 
 pub const ALL_SKIP_REASONS: &[&str] = &[
@@ -568,5 +414,159 @@ impl AgentSession {
             follow: self.follow_up_queue(),
             objective,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::review::*;
+    use super::*;
+
+    #[test]
+    fn workflow_global_is_authoritative() {
+        let global: crate::Settings = serde_json::from_str(r#"{"workflows":{"rust-review":{"base":"adaptive","maxExtraCalls":1,"allowedTools":["read","grep"]}}}"#).unwrap();
+        let project: crate::Settings = serde_json::from_str(r#"{"workflows":{"rust-review":{"base":"deep","maxExtraCalls":2,"allowedTools":["bash"]}}}"#).unwrap();
+        let merged = crate::SettingsManager::merge(global.clone(), project);
+        assert_eq!(merged.workflows, global.workflows);
+        let cfg = resolve_workflow("rust-review", &global).unwrap();
+        assert_eq!(cfg.base, Workflow::Adaptive);
+        assert!(cfg.allows("read"));
+        assert!(!cfg.allows("bash"));
+        assert!(resolve_workflow("unregistered", &global).is_err());
+        assert!(
+            serde_json::from_str::<WorkflowConfig>(r#"{"base":"deep","token":"secret"}"#).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_review_one_request_no_tools() {
+        let worker = std::sync::Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+            mehh_ai::faux_assistant_message("CLEAR"),
+        ]));
+        let model = mehh_ai::faux_model();
+        let config = WorkflowConfig {
+            base: Workflow::Adaptive,
+            ..Default::default()
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let packet = ReviewPacket {
+            objective: "Check changes".into(),
+            evidence: vec!["src/lib.rs:1 let answer = 42;".into()],
+            checks: "NoEvidence".into(),
+        };
+        let state = std::sync::Mutex::new(ReviewState::default());
+        let outcome = review_once(
+            &model,
+            worker.clone(),
+            None,
+            &config,
+            &packet,
+            cancel,
+            &state,
+        )
+        .await;
+        assert_eq!(mehh_ai::lock_recover(&state).calls, 1);
+        assert_eq!(outcome, ReviewOutcome::Clear);
+        let requests = worker.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].context.tools.is_none());
+        assert_eq!(requests[0].options.max_retries, Some(0));
+        assert_eq!(requests[0].context.messages.len(), 1);
+    }
+
+    #[test]
+    fn workflow_route_matrix() {
+        let mut signals = RouteSignals {
+            remaining_calls: 1,
+            has_distinct_worker: true,
+            ..Default::default()
+        };
+        signals.changed_code_files = 2;
+        assert_eq!(
+            decide_route(Workflow::Adaptive, &signals),
+            RouteDecision::Direct
+        );
+        signals.changed_code_files = 3;
+        assert_eq!(
+            decide_route(Workflow::Adaptive, &signals),
+            RouteDecision::Review
+        );
+        signals.reviewed = true;
+        assert_eq!(
+            decide_route(Workflow::Adaptive, &signals),
+            RouteDecision::Direct
+        );
+        signals.reviewed = false;
+        signals.changed_code_files = 1;
+        signals.failed_then_edited_and_retested = true;
+        assert_eq!(
+            decide_route(Workflow::Adaptive, &signals),
+            RouteDecision::Review
+        );
+        assert_eq!(
+            decide_route(Workflow::Economy, &signals),
+            RouteDecision::Direct
+        );
+        signals.remaining_calls = 0;
+        assert_eq!(
+            decide_route(Workflow::Deep, &signals),
+            RouteDecision::Direct
+        );
+    }
+
+    #[test]
+    fn workflow_pair_disallowed_clears_worker_and_metrics() {
+        let dir = crate::TempTestDir::new("workflow_pair_disallowed");
+        let mut session = AgentSession::new_with_trust(
+            dir.path().into(),
+            mehh_ai::faux_model(),
+            std::sync::Arc::new(mehh_ai::FauxProvider::new()),
+            crate::SessionManager::in_memory(dir.path()),
+            crate::Settings {
+                harness_profile: Some(HarnessProfile::Guided),
+                ..Default::default()
+            },
+            true,
+        );
+        {
+            let mut roles = mehh_ai::lock_recover(&session.lead_worker);
+            let mut worker = mehh_ai::faux_model();
+            worker.provider = "other-provider".into();
+            worker.id = "worker-1".into();
+            roles.worker_model = Some(worker);
+            roles.worker_provider = Some(std::sync::Arc::new(mehh_ai::FauxProvider::new()));
+            roles.worker_api_key = Some("sk-temp".into());
+        }
+        session.configure_workflow(WorkflowConfig {
+            base: Workflow::Adaptive,
+            ..Default::default()
+        });
+        {
+            let roles = mehh_ai::lock_recover(&session.lead_worker);
+            assert!(roles.worker_model.is_none());
+            assert!(roles.worker_provider.is_none());
+            assert!(roles.worker_api_key.is_none());
+        }
+        assert!(mehh_ai::lock_recover(&session.review_state).pair_disallowed);
+        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
+        assert!(ALL_SKIP_REASONS.contains(&"pair_disallowed"));
+        assert_eq!(ALL_SKIP_REASONS.len(), 9);
+
+        // mark_workflow_pair_disallowed persists even if skip_reason is cleared directly.
+        mehh_ai::lock_recover(&session.review_state).skip_reason = None;
+        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
+        mehh_ai::lock_recover(&session.review_state).pair_disallowed = false;
+        assert_eq!(session.workflow_metrics().1, Some("no_worker"));
+        session.mark_workflow_pair_disallowed();
+        assert!(mehh_ai::lock_recover(&session.review_state).pair_disallowed);
+        assert_eq!(session.workflow_metrics().1, Some("pair_disallowed"));
+
+        // Reconfiguring with no worker clears stale pair_disallowed state so metrics report no_worker.
+        session.configure_workflow(WorkflowConfig {
+            base: Workflow::Adaptive,
+            ..Default::default()
+        });
+        assert!(!mehh_ai::lock_recover(&session.review_state).pair_disallowed);
+        assert_eq!(session.workflow_metrics().1, Some("no_worker"));
     }
 }
