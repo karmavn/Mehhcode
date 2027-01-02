@@ -42,6 +42,59 @@ fn read_bounded_file(path: &Path, size_limit: u64, remaining_total: u64) -> Resu
     Ok(bytes)
 }
 
+fn checked_prompt_path(
+    full_path: &Path,
+    policy: Option<&mehh_tools::core::context::PathPolicy>,
+) -> Result<std::path::PathBuf> {
+    if crate::tool_inspection::is_protected_resolved_path(&full_path.to_string_lossy()) {
+        anyhow::bail!(
+            "Refusing to attach protected file '{}'",
+            full_path.display()
+        );
+    }
+    let canon_path = std::fs::canonicalize(full_path).with_context(|| {
+        format!("Failed to resolve '{}'", full_path.display())
+    })?;
+    if crate::tool_inspection::is_protected_resolved_path(&canon_path.to_string_lossy()) {
+        anyhow::bail!(
+            "Refusing to attach protected file '{}'",
+            full_path.display()
+        );
+    }
+    if let Some(path_policy) = policy {
+        path_policy
+            .validate(&canon_path)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+
+    Ok(canon_path)
+}
+
+/// Resolve CLI prompt files as plain UTF-8, using the attachment read limits and path checks.
+pub fn resolve_system_prompt_arg(cwd: &Path, input: &str, trusted: bool) -> Result<String> {
+    use mehh_tools::core::context::PathPolicy;
+    if let Some(text) = input.strip_prefix("text:") {
+        return Ok(text.to_owned());
+    }
+    let explicit = input.strip_prefix('@');
+    let path = cwd.join(explicit.unwrap_or(input));
+    if explicit.is_none() && !path.is_file() {
+        return Ok(input.to_owned());
+    }
+    let policy = if trusted {
+        PathPolicy::Unrestricted
+    } else {
+        PathPolicy::WorkspaceOnly(vec![cwd.to_path_buf()])
+    };
+    let canonical = checked_prompt_path(&path, Some(&policy))?;
+    anyhow::ensure!(canonical.is_file(), "Expected a regular prompt file: {}", path.display());
+    let bytes = read_bounded_file(&canonical, MAX_TEXT_FILE_BYTES, MAX_TOTAL_ATTACHMENT_BYTES)?;
+    let text = String::from_utf8(bytes).context("System prompt file must be UTF-8")?;
+    let text = mehh_ai::strip_utf8_bom(&text);
+    anyhow::ensure!(!text.trim().is_empty(), "System prompt file is empty");
+    Ok(text.to_owned())
+}
+
 /// Escapes a path for use inside a double-quoted XML attribute so a file name
 /// cannot break out of the `<file name="…">` tag.
 fn escape_xml_attribute(value: &str) -> String {
@@ -75,28 +128,7 @@ pub fn process_file_arguments_with_policy(
             };
 
             if full_path.is_file() {
-                if crate::tool_inspection::is_protected_resolved_path(&full_path.to_string_lossy()) {
-                    anyhow::bail!(
-                        "Refusing to attach protected file '{}'",
-                        full_path.display()
-                    );
-                }
-                let canon_path = std::fs::canonicalize(&full_path).with_context(|| {
-                    format!("Failed to resolve '{}'", full_path.display())
-                })?;
-                if crate::tool_inspection::is_protected_resolved_path(&canon_path.to_string_lossy())
-                {
-                    anyhow::bail!(
-                        "Refusing to attach protected file '{}'",
-                        full_path.display()
-                    );
-                }
-                if let Some(path_policy) = policy {
-                    path_policy
-                        .validate(&canon_path)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                }
-
+                let canon_path = checked_prompt_path(&full_path, policy)?;
                 let ext = canon_path
                     .extension()
                     .and_then(|s| s.to_str())
@@ -299,7 +331,29 @@ pub fn expand_prompt_with_files_with_policy(
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_xml_attribute, process_file_arguments};
+    use super::{escape_xml_attribute, process_file_arguments, resolve_system_prompt_arg, MAX_TEXT_FILE_BYTES};
+
+    #[test]
+    fn system_prompt_respects_literals_limits_and_workspace_policy() {
+        let dir = crate::TempTestDir::new("system_prompt");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("rules.md"), "\u{feff}hello").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "outside").unwrap();
+        std::fs::write(cwd.join(".env"), "private").unwrap();
+        let load = |arg| resolve_system_prompt_arg(&cwd, arg, false);
+        assert_eq!(load("rules.md").unwrap(), "hello");
+        assert_eq!(load("@rules.md").unwrap(), "hello");
+        assert_eq!(load("text:rules.md").unwrap(), "rules.md");
+        assert_eq!(load("answer briefly").unwrap(), "answer briefly");
+        assert!(load("@missing").is_err());
+        assert!(load("../outside.txt").is_err());
+        assert!(load(".env").is_err());
+        std::fs::write(cwd.join("rules.md"), [0xff]).unwrap();
+        assert!(load("rules.md").is_err());
+        std::fs::write(cwd.join("rules.md"), vec![b'x'; MAX_TEXT_FILE_BYTES as usize + 1]).unwrap();
+        assert!(load("rules.md").is_err());
+    }
 
     #[test]
     fn escape_xml_attribute_neutralizes_markup_characters() {

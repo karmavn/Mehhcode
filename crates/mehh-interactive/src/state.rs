@@ -522,6 +522,7 @@ pub struct InteractiveState {
     pub pending_approval: Option<PendingApproval>,
     pub mcp_summaries: Vec<McpConnectionSummary>,
     pub theme: Theme,
+    pub(crate) builtin_themes_only: bool,
     pub keybindings: Keybindings,
     pub scroll_offset: usize,
     pub last_max_scroll: AtomicUsize,
@@ -699,6 +700,14 @@ impl InteractiveState {
     }
 
     pub fn new(mcp_summaries: Vec<McpConnectionSummary>, settings: &Settings) -> Self {
+        Self::new_with_theme_policy(mcp_summaries, settings, false)
+    }
+
+    pub(crate) fn new_with_theme_policy(
+        mcp_summaries: Vec<McpConnectionSummary>,
+        settings: &Settings,
+        builtin_themes_only: bool,
+    ) -> Self {
         Self {
             items: TranscriptLog::new(),
             status: None,
@@ -714,7 +723,8 @@ impl InteractiveState {
             jobs: Default::default(),
             pending_approval: None,
             mcp_summaries,
-            theme: Theme::load_for_terminal(settings.theme.as_deref()),
+            theme: Self::load_theme(settings.theme.as_deref(), builtin_themes_only),
+            builtin_themes_only,
             keybindings: Keybindings::default_bindings(),
             scroll_offset: 0,
             last_max_scroll: AtomicUsize::new(0),
@@ -790,7 +800,7 @@ impl InteractiveState {
             deferred_retry_draft_images: None,
             pending_startup_mcp: None,
             cached_custom_provider_ids: None,
-            cached_available_themes: None,
+            cached_available_themes: Self::initial_theme_cache(builtin_themes_only),
             cached_model_items: None,
             cached_resume_items: None,
             streaming_append_only: None,
@@ -1033,6 +1043,28 @@ impl InteractiveState {
         true
     }
 
+    fn initial_theme_cache(builtin_only: bool) -> Option<Vec<String>> {
+        builtin_only.then(|| Theme::PRESETS.iter().map(|s| s.to_string()).collect())
+    }
+
+    pub(crate) fn load_theme(name: Option<&str>, builtin_only: bool) -> Theme {
+        if builtin_only {
+            Theme::from_name(name.unwrap_or("dark")).with_color_profile(mehh_tui::ColorProfile::from_env())
+        } else {
+            Theme::load_for_terminal(name)
+        }
+    }
+
+    pub(crate) fn try_load_theme(&self, name: &str) -> Result<Theme, String> {
+        if !self.builtin_themes_only {
+            return Theme::try_load_for_terminal(name);
+        }
+        if !Theme::PRESETS.contains(&name.to_ascii_lowercase().as_str()) {
+            return Err("Custom themes are disabled by --no-themes".into());
+        }
+        Ok(Self::load_theme(Some(name), true))
+    }
+
     pub(crate) fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.theme_generation = self.theme_generation.wrapping_add(1);
@@ -1133,7 +1165,7 @@ impl InteractiveState {
         self.cached_model_items = None;
         self.cached_resume_items = None;
         self.cached_custom_provider_ids = None;
-        self.cached_available_themes = None;
+        self.cached_available_themes = Self::initial_theme_cache(self.builtin_themes_only);
     }
 
     /// Aborts any in-flight discovery batch and advances `discovery_batch_id` so late results are dropped.
@@ -1229,6 +1261,23 @@ pub(super) fn sync_state_from_session(state: &mut InteractiveState, session: &Ag
     state.reset_transcript_metadata();
     state.branch_label = branch_label(session);
     state.replace_items(rebuild_transcript_items(session));
+    // Only real user messages on the selected branch can be retried. Saved text
+    // already contains any expanded template and file content.
+    if let Some(user) = session.session().active_path_entries().into_iter().rev()
+        .find_map(|entry| match &entry.kind {
+            SessionEntryKind::Message { message: Message::User(user) } => Some(user),
+            _ => None,
+        })
+    {
+        let text = mehh_coding_agent::todo::strip_working_checklist_display(&user.content.text());
+        let images: Vec<_> = match &user.content {
+            UserContent::Blocks(blocks) => blocks.iter()
+                .filter(|b| matches!(b, UserContentBlock::Image(_))).cloned().collect(),
+            UserContent::Text(_) => Vec::new(),
+        };
+        state.last_prompt_content = Some((text.into(), images.into()));
+        state.last_prompt_expand_input = false;
+    }
     state.recompute_usage_totals(session);
 }
 

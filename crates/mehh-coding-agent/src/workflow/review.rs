@@ -836,7 +836,10 @@ impl SubagentTool {
         ) {
             return None;
         }
-        if provider.provider_kind() != "faux" && key.as_deref().is_none_or(str::is_empty) {
+        if provider.provider_kind() != "faux"
+            && key.as_deref().is_none_or(str::is_empty)
+            && !crate::agent_session::provider_allows_missing_api_key(&route.worker)
+        {
             let resolved = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return None,

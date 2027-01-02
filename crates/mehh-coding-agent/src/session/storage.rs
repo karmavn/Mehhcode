@@ -159,6 +159,14 @@ pub(crate) fn scan_safe_session_jsonl_files(
     Ok(entries)
 }
 
+/// Exact IDs take priority over prefixes, but legacy duplicate IDs require an explicit path.
+pub fn exact_session_path(sessions: &[SessionSummary], id: &str) -> Result<Option<PathBuf>> {
+    let mut matches = sessions.iter().filter(|s| s.id.eq_ignore_ascii_case(id));
+    let first = matches.next();
+    anyhow::ensure!(matches.next().is_none(), "Duplicate session ID '{id}'. Specify the session file path.");
+    Ok(first.map(|s| s.path.clone()))
+}
+
 /// Lists all sessions stored directly in `dir`, sorted newest timestamp first.
 pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
     let safe_entries = match scan_safe_session_jsonl_files(dir, None) {
@@ -1052,6 +1060,18 @@ impl SessionManager {
             needs_leading_newline: false,
             skipped_entries: 0,
         }
+    }
+
+    /// Serialize lookup and creation so concurrent CLI invocations cannot allocate the ID twice.
+    pub fn open_or_create_by_id(dir: &Path, cwd: &Path, id: &str) -> Result<Self> {
+        anyhow::ensure!(!dir.try_exists()? || !crate::skills::is_link_entry(dir), "Cannot select a session ID in a linked directory");
+        with_session_file_lock(&dir.join(".session-ids"), || {
+            if let Some(path) = exact_session_path(&list_sessions_in_dir(dir)?, id)? {
+                return Self::load_existing_file(path);
+            }
+            let (path, _) = Self::fresh_session_path(dir);
+            Self::create_file_with_id(path, cwd, id)
+        })
     }
 
     /// Creates a new session file on disk with an explicit session ID in its header.

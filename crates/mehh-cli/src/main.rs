@@ -49,7 +49,10 @@ fn parse_tool_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty() && !META_TOOL_NAMES.contains(&t.as_str()))
+        .filter(|t| {
+            !t.is_empty() && !META_TOOL_NAMES.contains(&t.as_str())
+                && !mehh_coding_agent::is_mcp_tool_name(t)
+        })
         .collect()
 }
 
@@ -448,11 +451,8 @@ pub(crate) fn resolve_resume_path(
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(found) = sessions
-        .iter()
-        .find(|s| s.id.to_ascii_lowercase() == lower)
-    {
-        return Ok(found.path.clone());
+    if let Some(path) = mehh_coding_agent::exact_session_path(sessions, trimmed)? {
+        return Ok(path);
     }
 
     let prefixed: Vec<&SessionSummary> = sessions
@@ -558,19 +558,7 @@ pub(crate) fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Res
             Some(d) => d.to_path_buf(),
             None => mehh_coding_agent::session_dir_for_cwd(cwd)?,
         };
-        let safe_id: String = trimmed_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let ts = mehh_ai::now_ms();
-        let path = dir.join(format!("{ts}_{safe_id}.jsonl"));
-        SessionManager::create_file_with_id(path, cwd, trimmed_id)?
+        SessionManager::open_or_create_by_id(&dir, cwd, trimmed_id)?
     } else if let Some(dir) = args.session_dir.as_deref() {
         SessionManager::create_file_in_dir(dir, cwd)?
     } else {
@@ -657,7 +645,8 @@ fn main() -> anyhow::Result<()> {
         return handle_export(export_input, export_output, &cwd);
     }
 
-    let is_faux_fast = !args.list_models && args.models.is_none() && args_is_faux(&args);
+    let is_faux_fast = !args.list_models && args.models.is_none()
+        && args.worker_model.is_none() && args.workflow.is_none() && args_is_faux(&args);
     let model_registry = if is_faux_fast {
         ModelRegistry::builtin_only()
     } else {
@@ -1968,6 +1957,23 @@ mod tests {
         let (model_def, prov_def) = select_cli_model_and_provider(None, None, &settings);
         assert_eq!(model_def, Some("claude-sonnet-4-5"));
         assert_eq!(prov_def, Some("anthropic"));
+    }
+
+    #[test]
+    fn audit_session_id_reuses_exact_match_and_rejects_duplicates() {
+        let _lock = crate::bootstrap::tests::ENV_LOCK.blocking_lock();
+        let env = crate::bootstrap::tests::TempEnv::new("reuse_id", None);
+        let args = CliArgs::try_parse_from(["mehh", "--session-id", "custom"]).unwrap();
+        let mut first = resolve_session_manager(&args, &env.cwd).unwrap();
+        first.set_session_name(Some("original")).unwrap();
+        let second = resolve_session_manager(&args, &env.cwd).unwrap();
+        assert_eq!(second.file_path(), first.file_path());
+        assert_eq!(second.session_name().as_deref(), Some("original"));
+        let src = first.file_path().unwrap();
+        std::fs::copy(src, src.with_file_name("duplicate.jsonl")).unwrap();
+        assert!(resolve_session_manager(&args, &env.cwd).is_err());
+        let sessions = list_sessions(&env.cwd).unwrap();
+        assert!(resolve_resume_path(&sessions, "CUSTOM").is_err());
     }
 
     #[test]

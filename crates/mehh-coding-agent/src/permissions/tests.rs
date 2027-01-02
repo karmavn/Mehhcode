@@ -433,7 +433,7 @@ fn path_glob_rule_is_case_insensitive_on_windows() {
 }
 
 #[test]
-fn test_permission_rule_windows_path_glob_matching() {
+fn permission_rule_glob_respects_native_path_separators() {
     let glob_rule = PermissionRule {
         tool_name: "edit".to_string(),
         arg_prefix: None,
@@ -442,9 +442,13 @@ fn test_permission_rule_windows_path_glob_matching() {
     };
     let store = PermissionStore::new(vec![glob_rule], None);
 
-    // Windows-style backslashes
+    let native = make_ctx("edit", None, Some("src/sub/test.rs"));
+    assert_eq!(store.evaluate(&native), Some(InspectionVerdict::Allow));
+    // A backslash is a literal filename character on Unix. An allow rule
+    // scoped to src/ must not grant access to a sibling with this name.
     let ctx = make_ctx("edit", None, Some(r"src\sub\test.rs"));
-    assert_eq!(store.evaluate(&ctx), Some(InspectionVerdict::Allow));
+    let expected = cfg!(windows).then_some(InspectionVerdict::Allow);
+    assert_eq!(store.evaluate(&ctx), expected);
 }
 
 #[test]
@@ -2530,7 +2534,9 @@ fn cleanup_permission_matrix() {
         vec![rule("edit", None, Some("src/**"), PermissionAction::AskBefore)],
         None,
     );
-    let mut bad_ctx = make_ctx("edit", None, Some("Z:/__nonexistent_drive_path__/x.rs"));
+    // Use an invalid path on every OS. Z: is a valid relative directory on Unix
+    // and can be a real mapped drive on Windows.
+    let mut bad_ctx = make_ctx("edit", None, Some("invalid\0path/x.rs"));
     bad_ctx.cwd = ws.clone();
     assert!(matches!(
         ask_path_store.evaluate(&bad_ctx),

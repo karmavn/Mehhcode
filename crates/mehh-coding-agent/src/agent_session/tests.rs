@@ -4118,3 +4118,27 @@ async fn dc_parent_deferred_mutation_hooks_denied_malformed_and_allowed_apply_pa
         "allowed deferred apply_patch must trigger L0 check in parent hook, got: {note_text:?}"
     );
 }
+
+#[test]
+fn audit_mcp_only_keeps_visible_and_deferred_mcp() {
+    let dir = crate::TempTestDir::new("mcp_only");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(), mehh_ai::faux_model(), Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()), Settings::default(), true,
+    );
+    session.set_tools_with_filter(Vec::new(), CliToolFilter {
+        no_builtin: true, ..Default::default()
+    });
+    let echo: Arc<dyn AgentTool> = Arc::new(SchemaDeferredMcpTool {
+        name: "mcp__srv__echo",
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    session.sync_mcp_tools(vec![echo.clone()]);
+    assert_eq!(session.tools().iter().map(|t| t.name()).collect::<Vec<_>>(), ["mcp__srv__echo"]);
+    session.sync_mcp_tools_with_policy(vec![echo], McpDeferralPolicy {
+        force_defer_servers: ["srv".into()].into_iter().collect(), ..Default::default()
+    });
+    session.refresh_web_tools();
+    assert_eq!(session.deferred_catalog().unwrap().len(), 1);
+    assert!(session.tools().iter().all(|t| matches!(t.name(), "tool_search" | "call_deferred_tool")));
+}

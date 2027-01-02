@@ -155,7 +155,7 @@ pub struct CliArgs {
 
     #[arg(
         long = "system-prompt",
-        help = "Replace the default system prompt text or file path",
+        help = "Set the system prompt from text, an existing path or @file (use text: for literal text)",
         help_heading = "Model & Provider"
     )]
     pub system_prompt: Option<String>,
@@ -176,7 +176,7 @@ pub struct CliArgs {
 
     #[arg(
         long = "no-session",
-        help = "Run in memory without reading or writing session files",
+        help = "Run in memory without saved sessions or persistent prompt history",
         help_heading = "Session"
     )]
     pub no_session: bool,
@@ -252,7 +252,7 @@ pub struct CliArgs {
     #[arg(
         long = "tools",
         value_name = "TOOLS",
-        help = "Comma-separated allowlist of built-in tools to enable",
+        help = "Comma-separated allowlist of built-in and MCP tool names",
         help_heading = "Tools & MCP"
     )]
     pub tools: Option<String>,
@@ -260,7 +260,7 @@ pub struct CliArgs {
     #[arg(
         long = "exclude-tools",
         value_name = "TOOLS",
-        help = "Comma-separated list of built-in tools to disable",
+        help = "Comma-separated list of built-in and MCP tool names to disable",
         help_heading = "Tools & MCP"
     )]
     pub exclude_tools: Option<String>,
@@ -493,6 +493,9 @@ impl CliArgs {
             anyhow::bail!("Cannot specify both --login and --logout");
         }
         if self.export.is_some() {
+            if self.no_session {
+                anyhow::bail!("Cannot combine --export with --no-session");
+            }
             if self.list_models || self.login.is_some() || self.logout.is_some() {
                 anyhow::bail!("Cannot combine --export with --list-models, --login, or --logout");
             }

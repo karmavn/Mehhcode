@@ -1188,3 +1188,47 @@ async fn audit_sessions_switcher_autocomplete_discovered_and_settings_validation
     );
 }
 
+
+#[test]
+fn audit_retry_restores_active_user_prompt_without_reexpansion() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    session.session.append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("/literal @notes".into()),
+        timestamp: mehh_ai::now_ms(),
+    })).unwrap();
+    crate::state::sync_state_from_session(&mut state, &session);
+    let (text, _, expand) = crate::events::prepare_retry_submission(&state).unwrap();
+    assert_eq!(text, "/literal @notes");
+    assert!(!expand);
+    session.session.new_session().unwrap();
+    crate::state::sync_state_from_session(&mut state, &session);
+    assert!(crate::events::prepare_retry_submission(&state).is_err());
+}
+
+#[tokio::test]
+async fn no_session_disables_session_files_and_picker() {
+    let mut session = make_test_session();
+    session.set_cli_session_overrides(mehh_coding_agent::CliSessionOverrides {
+        no_session: true,
+        ..Default::default()
+    });
+    let mut state = make_test_state();
+    for cmd in ["/sessions", "/resume test", "/import test", "/export test"] {
+        handle_slash_command(cmd, &mut session, &mut state, None).await;
+        assert!(matches!(state.items.last(), Some(TranscriptItem::System(s)) if s.contains("--no-session")));
+        assert!(state.selector.is_none());
+        assert!(session.session().file_path().is_none());
+    }
+    crate::commands::open_session_switcher(&session, &mut state).await;
+    assert!(state.selector.is_none());
+}
+
+#[test]
+fn builtin_theme_policy_survives_cache_reset() {
+    let mut state = InteractiveState::new_with_theme_policy(Vec::new(), &Settings::default(), true);
+    state.invalidate_autocomplete_caches();
+    assert_eq!(state.cached_available_themes.as_ref().unwrap().len(), Theme::PRESETS.len());
+    assert_eq!(state.try_load_theme("dark").unwrap().name, "dark");
+    assert!(state.try_load_theme("custom.json").unwrap_err().contains("--no-themes"));
+}

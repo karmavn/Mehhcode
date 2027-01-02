@@ -58,6 +58,8 @@ pub(crate) fn resolve_trust_and_settings_with_meta(
         skip_skills: args.no_skills,
         skip_prompt_templates: args.no_prompt_templates,
         no_approve: args.no_approve,
+        no_session: args.no_session,
+        no_themes: args.no_themes,
         ..Default::default()
     };
     if args.approve && args.permission_mode.is_some() {
@@ -355,12 +357,16 @@ fn configure_cli_tools_and_flags(
         }
         let cli_filter = mehh_coding_agent::CliToolFilter {
             no_builtin: args.no_tools || args.no_builtin_tools,
-            include: args.tools.as_deref().map(|v| {
-                v.split(',')
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect()
-            }),
+            include: if args.no_tools {
+                Some(Default::default())
+            } else {
+                args.tools.as_deref().map(|v| {
+                    v.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+            },
             exclude: args
                 .exclude_tools
                 .as_deref()
@@ -472,18 +478,22 @@ pub(crate) async fn bootstrap_session(
         }
         cli_session_overrides.worker_model = settings.worker_model.clone();
     }
-    let session_mgr = resolve_session_manager(args, &cwd)?;
-
     let skip_default_tools = args.no_tools
         || args.no_builtin_tools
         || args.tools.is_some()
         || args.exclude_tools.is_some();
-    let worker_model_resolved = Some(
-        settings
-            .worker_model
-            .as_deref()
-            .and_then(|wm| AgentSession::resolve_worker_model_from_registry(wm, model_registry)),
-    );
+    let worker_model_resolved = settings.worker_model.as_deref()
+        .and_then(|wm| AgentSession::resolve_worker_model_from_registry(wm, model_registry));
+    if settings.worker_model.is_some() && worker_model_resolved.is_none() {
+        if args.worker_model.is_some() {
+            anyhow::bail!("Unknown --worker-model. Check the provider/model ID with --list-models.");
+        }
+        eprintln!("Warning: workerModel in settings could not be resolved. Continuing without a worker.");
+    }
+    let custom_system_prompt = args.system_prompt.as_deref()
+        .map(|input| mehh_coding_agent::resolve_system_prompt_arg(&cwd, input, trusted))
+        .transpose()?;
+    let session_mgr = resolve_session_manager(args, &cwd)?;
     let init_opts = mehh_coding_agent::SessionInitOptions {
         workflow: workflow.base,
         disable_shell_jobs: !is_interactive,
@@ -491,9 +501,9 @@ pub(crate) async fn bootstrap_session(
         skip_skills: args.no_skills,
         skip_prompt_templates: args.no_prompt_templates,
         no_context_files: args.no_context_files,
-        custom_system_prompt: args.system_prompt.clone(),
+        custom_system_prompt,
         append_system_prompt: args.append_system_prompt.clone(),
-        worker_model_resolved,
+        worker_model_resolved: Some(worker_model_resolved),
         defer_system_prompt: true,
     };
     let mut agent_session = AgentSession::new_with_options(
@@ -782,6 +792,37 @@ pub(crate) mod tests {
             boot.session.sandbox_config_snapshot().allowed_domains,
             vec!["api.github.com".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn audit_system_prompt_file_and_no_session() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("prompt_file", None);
+        std::fs::write(env.cwd.join("rules.md"), "Use marker 3948").unwrap();
+        let args = CliArgs::try_parse_from([
+            "mehh", "--provider", "faux", "--no-mcp", "--no-session",
+            "--system-prompt", "rules.md",
+        ]).unwrap();
+        let mut boot = bootstrap_session(
+            &args, CliMode::Text, None, env.cwd.clone(), &ModelRegistry::builtin_only(), false,
+        ).await.unwrap();
+        assert!(boot.session.system_prompt.starts_with("Use marker 3948"));
+        boot.session.reload().unwrap();
+        assert!(boot.session.system_prompt.starts_with("Use marker 3948"));
+        assert!(!boot.session.tools().iter().any(|t| t.name() == "session_search"));
+    }
+
+    #[tokio::test]
+    async fn audit_unknown_explicit_worker_is_rejected() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("unknown_worker", None);
+        let args = CliArgs::try_parse_from([
+            "mehh", "--provider", "faux", "--no-mcp", "--worker-model", "fake/unknown-model-foo",
+        ]).unwrap();
+        let result = bootstrap_session(
+            &args, CliMode::Text, None, env.cwd.clone(), &ModelRegistry::builtin_only(), false,
+        ).await;
+        assert!(result.err().is_some_and(|e| e.to_string().contains("--worker-model")));
     }
 
     #[tokio::test]

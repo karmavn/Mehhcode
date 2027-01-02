@@ -16,6 +16,7 @@ pub(crate) fn expand_prompt_with_files(
 
 #[derive(Clone)]
 pub(crate) enum PreparedInputExpansion {
+    Verbatim(String),
     Literal(String),
     Skill {
         skill: mehh_coding_agent::Skill,
@@ -34,7 +35,7 @@ pub(crate) fn prepare_input_expansion(
     expand_input: bool,
 ) -> PreparedInputExpansion {
     if !expand_input {
-        return PreparedInputExpansion::Literal(input.to_string());
+        return PreparedInputExpansion::Verbatim(input.to_string());
     }
     if let Some((skill, raw_args)) = mehh_coding_agent::skills::parse_skill_command(input, &session.skills) {
         return PreparedInputExpansion::Skill {
@@ -61,6 +62,7 @@ pub(crate) fn expand_prepared_input_with_files(
 ) -> anyhow::Result<(String, Vec<UserContentBlock>)> {
     let mut total_bytes = 0u64;
     match prepared {
+        PreparedInputExpansion::Verbatim(text) => Ok((text, Vec::new())),
         PreparedInputExpansion::Literal(text) => {
             mehh_coding_agent::file_args::expand_prompt_with_files_with_policy_and_total(
                 cwd,

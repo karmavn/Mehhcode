@@ -468,6 +468,9 @@ fn collect_session_candidates(
 pub(super) fn list_session_candidates(
     session: &AgentSession,
 ) -> (Option<PathBuf>, Vec<mehh_coding_agent::session::SessionSummary>) {
+    if session.no_session() {
+        return (None, Vec::new());
+    }
     let active_dir = session
         .session()
         .file_path()
@@ -480,6 +483,9 @@ pub(super) fn list_session_candidates(
 pub(super) async fn list_session_candidates_async(
     session: &AgentSession,
 ) -> (Option<PathBuf>, Vec<mehh_coding_agent::session::SessionSummary>) {
+    if session.no_session() {
+        return (None, Vec::new());
+    }
     let cwd = session.cwd.clone();
     let active_dir = session
         .session()
@@ -497,6 +503,10 @@ pub(super) async fn list_session_candidates_async(
 
 /// Opens the session switcher modal with `+ New session` at the top and current session highlighted.
 pub(super) async fn open_session_switcher(session: &AgentSession, state: &mut InteractiveState) {
+    if session.no_session() {
+        state.push_item(TranscriptItem::System("Session switching is disabled by --no-session.".into()));
+        return;
+    }
     state.invalidate_context_tokens();
     let mut items = vec![
         SelectItem::new("__action:new_session", "+ New session")
@@ -747,6 +757,10 @@ pub async fn handle_slash_command(
 
     match cmd.to_ascii_lowercase().as_str() {
         "/exit" | "/quit" => SlashCommandOutcome::Quit,
+        "/sessions" | "/resume" | "/import" | "/export" if session.no_session() => {
+            state.push_item(TranscriptItem::System(format!("{cmd} is disabled by --no-session.")));
+            SlashCommandOutcome::Handled
+        }
         "/clear" => {
             state.clear_items();
             state.reset_transcript_metadata();
@@ -1640,24 +1654,24 @@ Keybindings:
                 let trimmed = spec.trim();
                 let (active_dir, candidates) = list_session_candidates_async(session).await;
                 let lower = trimmed.to_ascii_lowercase();
-                let exact = candidates
-                    .iter()
-                    .find(|s| s.id.to_ascii_lowercase() == lower);
-                let target_path = if let Some(found) = exact {
-                    Ok(found.path.clone())
-                } else {
-                    let prefixed: Vec<_> = candidates
-                        .iter()
-                        .filter(|s| s.id.to_ascii_lowercase().starts_with(&lower))
-                        .collect();
-                    match prefixed.len() {
-                        1 => Ok(prefixed[0].path.clone()),
-                        0 => Ok(PathBuf::from(trimmed)),
-                        n => Err(format!(
-                            "Session id '{trimmed}' is ambiguous ({n} sessions match)"
-                        )),
-                    }
-                };
+                let target_path = mehh_coding_agent::exact_session_path(&candidates, trimmed)
+                    .map_err(|e| e.to_string())
+                    .and_then(|exact| {
+                        if let Some(path) = exact {
+                            return Ok(path);
+                        }
+                        let prefixed: Vec<_> = candidates
+                            .iter()
+                            .filter(|s| s.id.to_ascii_lowercase().starts_with(&lower))
+                            .collect();
+                        match prefixed.len() {
+                            1 => Ok(prefixed[0].path.clone()),
+                            0 => Ok(PathBuf::from(trimmed)),
+                            n => Err(format!(
+                                "Session id '{trimmed}' is ambiguous ({n} sessions match)"
+                            )),
+                        }
+                    });
                 match target_path {
                     Err(msg) => {
                         state.push_item(TranscriptItem::System(msg));
@@ -2103,8 +2117,9 @@ Keybindings:
                     state.theme_preview_cache.clear();
                     state.invalidate_autocomplete_caches();
                     let theme_name = session.settings.theme.clone();
+                    let builtin_only = state.builtin_themes_only;
                     let theme = tokio::task::spawn_blocking(move || {
-                        Theme::load_for_terminal(theme_name.as_deref())
+                        InteractiveState::load_theme(theme_name.as_deref(), builtin_only)
                     })
                     .await
                     .unwrap_or_default();

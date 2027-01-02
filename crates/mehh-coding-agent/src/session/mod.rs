@@ -7,7 +7,7 @@ mod types;
 mod tests;
 
 pub use storage::{
-    export_session_to_target, latest_session_path, latest_session_path_in_dir, list_sessions,
+    exact_session_path, export_session_to_target, latest_session_path, latest_session_path_in_dir, list_sessions,
     list_sessions_in_dir, session_dir_for_cwd,
 };
 pub(crate) use storage::{

@@ -128,6 +128,14 @@ mehh --permission-mode smart_approve
 mehh --mode json -p "Summarize crates/mehh-cli/src/main.rs"
 ```
 
+### CLI behavior
+
+- Use `--no-builtin-tools` for MCP only, `--no-mcp` for built-ins only, or `--no-tools` to disable both. An explicit `--tools` list restricts both groups. For example, `--tools read,mcp__probe__ping` exposes the built-in reader and a configured MCP server's ping tool. Exclusions and workflow limits still apply.
+- `--system-prompt` accepts text or an existing UTF-8 file up to 1 MiB. Use `--system-prompt @rules.md` to require a file, or `--system-prompt text:rules.md` for literal text. File reads follow the attachment path policy.
+- `--session-id ID` reopens an exact match or creates a session if none exists. For duplicate IDs from older versions, select the file with `--session PATH`. After resuming, `/retry` reuses the saved user message on the active branch without expanding templates or reading attachments again.
+- `--no-session` disables saved sessions, the session search tool and persistent prompt history. File edits, settings, and audit logs are separate. `--no-themes` starts with built-in dark and limits the picker to built-in presets.
+- An unknown explicit `--worker-model` stops startup. An unknown default worker in settings produces a warning. Deep survey and review support keyless loopback endpoints under the usual workflow permissions.
+
 ## Configuration
 
 Global configuration files live under `~/.mehh/agent/`. Trusted workspaces may also load project-local files under `<project>/.mehh/` (project-local settings can only tighten permissions, never loosen them).

@@ -4,6 +4,7 @@ mod accountant;
 mod compaction;
 mod prompt;
 mod tools;
+pub use tools::is_mcp_tool_name;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
@@ -887,6 +888,8 @@ pub struct CliSessionOverrides {
     pub skip_skills: bool,
     pub skip_prompt_templates: bool,
     pub no_approve: bool,
+    pub no_session: bool,
+    pub no_themes: bool,
 }
 
 /// CLI tool selection filter preserved independently from the startup resolved tool list
@@ -901,7 +904,7 @@ pub struct CliToolFilter {
 
 impl CliToolFilter {
     pub fn allows_tool(&self, name: &str) -> bool {
-        if self.no_builtin || self.exclude.contains(name) {
+        if (self.no_builtin && !is_mcp_tool_name(name)) || self.exclude.contains(name) {
             return false;
         }
         self.include.as_ref().is_none_or(|inc| inc.contains(name))
@@ -1917,6 +1920,14 @@ impl AgentSession {
         }
         self.refresh_turn_policy_for_active_model();
         self.refresh_subagent_tool_only();
+    }
+
+    pub fn no_session(&self) -> bool {
+        self.cli_session_overrides.no_session
+    }
+
+    pub fn builtin_themes_only(&self) -> bool {
+        self.cli_session_overrides.no_themes
     }
 
     pub fn no_approve(&self) -> bool {

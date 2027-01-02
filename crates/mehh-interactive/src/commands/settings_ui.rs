@@ -563,9 +563,9 @@ pub(crate) async fn apply_theme_choice(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) -> String {
-    let theme = match Theme::try_load_for_terminal(name) {
+    let theme = match state.try_load_theme(name) {
         Ok(t) => t,
-        Err(_) if !theme_file_exists_on_disk(name) => {
+        Err(_) if !state.builtin_themes_only && !theme_file_exists_on_disk(name) => {
             return format!(
                 "Unknown theme: '{name}'. Use /theme to see presets or choose a theme file."
             );
@@ -601,7 +601,7 @@ pub(crate) fn sync_theme_preview(state: &mut InteractiveState) {
         state.set_theme(cached);
         return;
     }
-    if let Ok(t) = Theme::try_load_for_terminal(&id) {
+    if let Ok(t) = state.try_load_theme(&id) {
         state.theme_preview_cache.insert(id, t.clone());
         state.set_theme(t);
     }
@@ -1171,7 +1171,7 @@ pub(crate) fn apply_setting_cycle_dir(
             for _ in 0..themes.len() {
                 scan_idx = cycle_index(themes.len(), scan_idx, forward);
                 let candidate = &themes[scan_idx];
-                match Theme::try_load_for_terminal(candidate) {
+                match state.try_load_theme(candidate) {
                     Ok(theme) => {
                         state.set_theme(theme);
                         session.set_theme_setting(candidate.clone());
@@ -1458,7 +1458,7 @@ pub(crate) async fn apply_setting_value(
             }
         }
         SettingId::Theme => {
-            let theme = Theme::try_load_for_terminal(val).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let theme = state.try_load_theme(val).map_err(|e| anyhow::anyhow!("{e}"))?;
             state.set_theme(theme);
             session.set_theme_setting(val.to_string());
             format!("Color theme → {val}")

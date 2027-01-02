@@ -91,6 +91,13 @@ pub fn cwd_to_root_uri(cwd: &Path) -> String {
     let abs = match cwd.canonicalize() {
         Ok(p) => p,
         Err(_) => {
+            // A remote UNC root may be unavailable for canonicalization. Preserve
+            // its authority instead of resolving it relative to the local cwd.
+            let raw = cwd.to_string_lossy();
+            let stripped = crate::settings::strip_windows_verbatim_prefix(&raw);
+            if stripped.starts_with(r"\\") {
+                return root_uri_from_path(&stripped.replace('\\', "/"));
+            }
             if cwd.is_relative() {
                 std::env::current_dir()
                     .map(|cur| cur.join(cwd))
@@ -107,6 +114,10 @@ pub fn cwd_to_root_uri(cwd: &Path) -> String {
     #[cfg(not(windows))]
     let path_str = stripped.into_owned();
 
+    root_uri_from_path(&path_str)
+}
+
+fn root_uri_from_path(path_str: &str) -> String {
     if let Some(unc_rest) = path_str.strip_prefix("//") {
         let mut parts = unc_rest.splitn(2, '/');
         let host = parts.next().unwrap_or("");

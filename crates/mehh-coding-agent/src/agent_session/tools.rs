@@ -36,7 +36,7 @@ pub(crate) fn subagent_cache_retention(
     }
 }
 
-pub(super) fn is_mcp_tool_name(name: &str) -> bool {
+pub fn is_mcp_tool_name(name: &str) -> bool {
     name.starts_with("mcp__")
         || matches!(
             name,
@@ -210,7 +210,8 @@ impl AgentSession {
             if is_deferred_proxy_name(name) || is_mcp_tool_name(name) {
                 continue;
             }
-            if self.workflow_config().is_some_and(|c| !c.allows(name))
+            if (self.no_session() && name == "session_search")
+                || self.workflow_config().is_some_and(|c| !c.allows(name))
                 || !allowed_by_tool_filter(self.tool_reload_filter.as_ref(), name) {
                 continue;
             }

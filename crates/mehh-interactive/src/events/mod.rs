@@ -599,7 +599,7 @@ async fn dispatch_foreground_prompt(
     terminal: &mut dyn Terminal,
     renderer: &mut TuiRenderer,
 ) -> bool {
-    if !session.model.provider.eq_ignore_ascii_case("faux")
+    if !mehh_coding_agent::provider_allows_missing_api_key(&session.model)
         && session.api_key.is_none()
         && state.connected_provider_count == 0
     {
@@ -1038,13 +1038,17 @@ async fn run_interactive_mode_inner(
     let mut terminal = CrosstermTerminal::new()?;
     // CrosstermTerminal hides the hardware cursor and enters the alternate screen.
     let mut renderer = TuiRenderer::new();
-    let mut state = Box::new(InteractiveState::new(mcp_summaries.to_vec(), &session.settings));
+    let mut state = Box::new(InteractiveState::new_with_theme_policy(
+        mcp_summaries.to_vec(), &session.settings, session.builtin_themes_only(),
+    ));
     super::state::sync_state_from_session(&mut state, session);
     let mut editor = Editor::new()
         .with_prefix(" ❯ ")
         .with_placeholder("Ask Mehhcode…")
         .with_theme(state.theme.clone());
-    editor.set_history(load_prompt_history());
+    if !session.no_session() {
+        editor.set_history(load_prompt_history());
+    }
     let mut last_editor_theme_gen = state.theme_generation;
     if state.auth_file.is_some() || state.models_file.is_some() {
         session.set_config_paths(state.auth_file.clone(), state.models_file.clone());
@@ -1152,7 +1156,8 @@ async fn run_interactive_mode_inner(
     };
     state.set_cached_custom_providers_from_registry(&startup_reg);
     let is_faux_provider = session.model.provider.eq_ignore_ascii_case("faux");
-    let has_direct_or_ambient_auth = is_faux_provider || session.api_key.is_some();
+    let has_direct_or_ambient_auth = mehh_coding_agent::provider_allows_missing_api_key(&session.model)
+        || session.api_key.is_some();
     if has_direct_or_ambient_auth {
         state.connected_provider_count = usize::from(!is_faux_provider);
         session.sync_thinking_for_model(false);
@@ -2296,7 +2301,9 @@ async fn run_interactive_mode_inner(
                                                         continue 'outer;
                                                     }
                                                 };
-                                            append_prompt_history_background(history_entry);
+                                            if !session.no_session() {
+                                                append_prompt_history_background(history_entry);
+                                            }
                                             if !dispatch_foreground_prompt(
                                                 effective_trimmed,
                                                 effective_submitted,
