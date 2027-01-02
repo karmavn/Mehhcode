@@ -587,6 +587,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fuzz_patch_inspection_matches_parser() {
+        let seed = b"*** Begin Patch\n*** Update File: a\n@@\n-old\n+new\n*** End Patch";
+        for input in mehh_test_support::mutated_inputs(seed) {
+            let text = String::from_utf8_lossy(&input);
+            assert_eq!(parse_patch(&text).is_ok(), extract_patch_paths(&text).is_ok(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn property_add_patch_paths_agree_and_reject_truncation() {
+        for path in ["a", "thư mục/file.rs", "sub/file.txt", "a:b"] {
+            for text in ["", "漢字", "*** End Patch", "+", "a b"] {
+                let input = format!("*** Begin Patch\n*** Add File: {path}\n+{text}\n*** End Patch");
+                assert!(matches!(&parse_patch(&input).unwrap()[..], [PatchHunk::AddFile { path: actual, .. }] if actual == path));
+                assert_eq!(extract_patch_paths(&input).unwrap(), [PatchPathOp::Add(path.to_owned())]);
+                for (cut, _) in input.char_indices() {
+                    let prefix = &input[..cut];
+                    assert!(parse_patch(prefix).is_err());
+                    assert!(extract_patch_paths(prefix).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parse_patch_handles_codex_grammar_fences_blank_context_unified_headers_and_merges_pure_updates()
     {
         let patch = concat!(

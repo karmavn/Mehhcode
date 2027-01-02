@@ -354,6 +354,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fuzz_sse_fragmentation() {
+        for input in mehh_test_support::mutated_inputs(b"event: text\r\ndata: {\"value\":1}\n\ndata: done\n\n") {
+            let mut whole = SseParser::new();
+            let mut expected = whole.feed_bytes(&input);
+            whole.finish_into(&mut expected);
+            let mut split = SseParser::new();
+            let mut actual = Vec::new();
+            for byte in input.chunks(1) {
+                split.feed_bytes_into(byte, &mut actual);
+            }
+            split.finish_into(&mut actual);
+            assert_eq!(actual, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn property_sse_is_invariant_under_byte_chunking() {
+        for newline in ["\n", "\r\n"] {
+            for text in ["a", "điện", "漢字", "x:y", "a b"] {
+                let data = format!("data: {text}{newline}{newline}data: b{newline}{newline}");
+                let expected = SseParser::new().feed(&data);
+                assert_eq!(expected.len(), 2);
+                for size in 1..=data.len() {
+                    let mut parser = SseParser::new();
+                    let mut actual = Vec::new();
+                    for chunk in data.as_bytes().chunks(size) {
+                        parser.feed_bytes_into(chunk, &mut actual);
+                    }
+                    parser.finish_into(&mut actual);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_basic_event() {
         let mut parser = SseParser::new();
         let events = parser.feed("data: hello world\n\n");

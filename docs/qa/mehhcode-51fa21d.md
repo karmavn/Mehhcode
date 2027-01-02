@@ -1,5 +1,16 @@
 # Kiểm thử Mehhcode với GPT 6.1 Sol
 
+> **Đã đóng QA-01 đến QA-04.** Nội dung bên dưới ghi lại hành vi của bản cũ. Các test hồi quy cho giao diện và xử lý tham số đã qua trên Linux.
+
+| Mã | Test hồi quy |
+| --- | --- |
+| QA-01 | `qa01_subagent_batch_approval_preview_shows_all_tasks_on_wide_and_narrow_terminals` |
+| QA-02 | `qa02_resumed_single_subagent_in_agents_panel_and_batch_no_duplicates` |
+| QA-03 | `qa03_edit_args_validated_before_approval_prompt` |
+| QA-04 | `qa04_undo_edit_reconciles_rail_turn_edits_and_files_tab` |
+
+## Báo cáo gốc
+
 **Bản kiểm thử** `51fa21d` (commit snapshot đã kiểm thử, không có trong lịch sử nhánh này) · **Môi trường** Linux Cloud · **Giao diện** terminal tương tác · **Quyền** Smart
 
 Subagent đơn và nhóm hai subagent đều trả đúng kết quả. Vấn đề cần xử lý trước tiên là **người dùng phải quyết định duyệt cả nhóm khi chỉ nhìn thấy nội dung nhiệm vụ đầu tiên**. Ngoài ra, việc khôi phục phiên làm mất mục subagent đơn trong bảng Agents, và một yêu cầu sửa một dòng phải thử ba lần mới thành công.

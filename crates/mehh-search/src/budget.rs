@@ -31,7 +31,9 @@ impl Tokenizer {
     pub(crate) fn encoding(self) -> &'static tiktoken::CoreBpe {
         // get_encoding uses bundled ranks and caches the tokenizer. Treat web
         // text that resembles special tokens as ordinary text, never controls.
-        tiktoken::get_encoding(self.name()).expect("supported bundled encoding")
+        #[expect(clippy::expect_used, reason = "Both enum variants have bundled vocabularies")]
+        let value = tiktoken::get_encoding(self.name()).expect("supported bundled encoding");
+        value
     }
 
     pub fn count(self, text: &str) -> usize {

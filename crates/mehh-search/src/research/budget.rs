@@ -26,7 +26,9 @@ pub(crate) type WireJson = fn(&ResearchReport) -> String;
 
 /// The compact JSON of HTTP answers and streamed events.
 pub(crate) fn report_json(report: &ResearchReport) -> String {
-    serde_json::to_string(report).expect("serializable research report")
+    #[expect(clippy::expect_used, reason = "ResearchReport has only JSON-compatible fields")]
+    let value = serde_json::to_string(report).expect("serializable research report");
+    value
 }
 
 /// Why a run stopped early. Later variants win when several apply.
@@ -293,8 +295,10 @@ impl ResearchBudget {
         };
         self.interrupted();
         self.prepare(&mut report);
-        self.fit(report, |_| None, || false)
-            .expect("bounded fallback")
+        #[expect(clippy::expect_used, reason = "An uninterrupted bounded fallback always fits the minimum budget")]
+        let value = self.fit(report, |_| None, || false)
+            .expect("bounded fallback");
+        value
     }
 
     fn fit(

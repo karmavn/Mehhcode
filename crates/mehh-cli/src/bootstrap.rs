@@ -323,7 +323,7 @@ fn configure_cli_tools_and_flags(
             true
         }
     };
-    let include_subagent = should_include_meta("subagent");
+    let include_subagent = should_include_meta(MetaTool::Subagent.name());
     if args.no_tools
         || args.no_builtin_tools
         || args.tools.is_some()
@@ -334,26 +334,24 @@ fn configure_cli_tools_and_flags(
             cwd.to_path_buf(),
             agent_session.tool_runtime_options(),
         )?;
-        if should_include_meta("todo") {
-            cli_tools.push(Arc::new(mehh_coding_agent::todo::TodoTool::new(
-                agent_session.todo_state.clone(),
-            )));
-        }
-        if should_include_meta("context_prune") {
-            cli_tools.push(Arc::new(
-                mehh_coding_agent::context_prune::ContextPruneTool::new(
-                    agent_session.context_prune_state.clone(),
-                ),
-            ));
-        }
-        if should_include_meta("session_search") {
-            cli_tools.push(agent_session.build_session_search_tool());
-        }
-        if should_include_meta("memory_skill") {
-            cli_tools.push(agent_session.build_memory_skill_tool());
-        }
-        if !args.no_skills && should_include_meta("load_skill") {
-            cli_tools.push(agent_session.build_load_skill_tool());
+        for &tool in MetaTool::ALL {
+            if !should_include_meta(tool.name()) {
+                continue;
+            }
+            match tool {
+                MetaTool::Todo => cli_tools.push(Arc::new(mehh_coding_agent::todo::TodoTool::new(
+                    agent_session.todo_state.clone(),
+                ))),
+                MetaTool::ContextPrune => cli_tools.push(Arc::new(
+                    mehh_coding_agent::context_prune::ContextPruneTool::new(
+                        agent_session.context_prune_state.clone(),
+                    ),
+                )),
+                MetaTool::SessionSearch => cli_tools.push(agent_session.build_session_search_tool()),
+                MetaTool::MemorySkill => cli_tools.push(agent_session.build_memory_skill_tool()),
+                MetaTool::LoadSkill if !args.no_skills => cli_tools.push(agent_session.build_load_skill_tool()),
+                MetaTool::LoadSkill | MetaTool::Subagent => {}
+            }
         }
         let cli_filter = mehh_coding_agent::CliToolFilter {
             no_builtin: args.no_tools || args.no_builtin_tools,
@@ -623,6 +621,32 @@ pub(crate) async fn close_mcp(mcp_manager: Option<&McpManager>) {
     if let Some(mgr) = mcp_manager {
         mgr.close_all().await;
     }
+}
+
+macro_rules! meta_tools {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        enum MetaTool { $($variant),+ }
+        impl MetaTool {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+            fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name),+ }
+            }
+        }
+    };
+}
+
+meta_tools! {
+    Todo => "todo",
+    ContextPrune => "context_prune",
+    SessionSearch => "session_search",
+    MemorySkill => "memory_skill",
+    LoadSkill => "load_skill",
+    Subagent => "subagent",
+}
+
+pub(crate) fn is_meta_tool(name: &str) -> bool {
+    MetaTool::ALL.iter().any(|tool| tool.name() == name)
 }
 
 #[cfg(test)]

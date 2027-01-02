@@ -615,7 +615,7 @@ impl ResultContainer {
             .sort_by_key(|infobox| infobox.img_src.is_none());
 
         let signals = rank::RankingSignals::new(understanding);
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         for (result, ranks) in self.main.iter_mut().zip(&self.source_ranks) {
             let mut weight = 1.0;
             for (source, engine) in result.engines.iter().enumerate() {
@@ -1297,7 +1297,8 @@ fn strip_copy_markers(parsed: &mut url::Url, strip_path: bool) {
                     .map(|base| last[..base.len()].to_string())
             });
         if let Some(base) = stripped {
-            *segments.last_mut().expect("the last segment exists") = base;
+            segments.pop();
+            segments.push(base);
             path_changed = true;
         } else if matches!(lower.as_str(), "amp" | "print" | "printable") && segments.len() > 1 {
             // A bare trailing segment marks a copy only when a page precedes

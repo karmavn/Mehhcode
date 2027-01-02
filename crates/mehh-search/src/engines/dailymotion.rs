@@ -136,8 +136,8 @@ impl Engine for Dailymotion {
 /// The creation time as an RFC 3339 string.
 fn published_date(item: &serde_json::Value) -> String {
     let seconds = json_path(item, "created_time").and_then(serde_json::Value::as_i64);
-    match seconds.and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0)) {
-        Some(date) => date.to_rfc3339(),
+    match seconds.and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok()) {
+        Some(date) => date.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
         None => String::new(),
     }
 }
@@ -209,10 +209,8 @@ mod tests {
                     result.metadata.get("length").map(String::as_str),
                     Some("02:05")
                 );
-                let expected = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0)
-                    .unwrap()
-                    .to_rfc3339();
-                assert_eq!(result.published_date.as_deref(), Some(expected.as_str()));
+                let expected = "2023-11-14T22:13:20Z";
+                assert_eq!(result.published_date.as_deref(), Some(expected));
             }
             _ => panic!("expected a result"),
         }

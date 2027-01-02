@@ -11,7 +11,7 @@ use super::{RankingOptions, SearchResult, content_host, domain_matches, host_of}
 use crate::query::{
     Freshness, QueryUnderstanding, RankingHints, SearchIntent, contains_concept, query_language,
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use time::OffsetDateTime;
 #[cfg(feature = "schema")]
 use schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
@@ -199,24 +199,14 @@ fn normalized_rrf(positions: &[u32]) -> f64 {
 }
 
 /// UTC for dates without a zone. Unknown, future and partial dates are neutral.
-fn freshness(date: Option<&str>, now: DateTime<Utc>) -> f64 {
+fn freshness(date: Option<&str>, now: OffsetDateTime) -> f64 {
     let Some(raw) = date else { return 0.0 };
-    let published = DateTime::parse_from_rfc3339(raw)
-        .or_else(|_| DateTime::parse_from_rfc2822(raw))
-        .map(|date| date.to_utc())
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S").map(|date| date.and_utc())
-        })
-        .or_else(|_| {
-            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-                .map(|date| date.and_time(chrono::NaiveTime::MIN).and_utc())
-        });
-    let Ok(date) = published else { return 0.0 };
+    let Some(date) = crate::evidence::parse_timestamp(raw) else { return 0.0 };
     if date > now {
         return 0.0;
     }
     // Thirty-day half-life.
-    (-((now - date).num_seconds() as f64) / (30.0 * 86400.0)).exp2()
+    (-((now - date).whole_seconds() as f64) / (30.0 * 86400.0)).exp2()
 }
 
 /// Four consecutive copies of a word, ignoring case and punctuation.
@@ -307,7 +297,7 @@ pub(super) fn score_candidate(
     query: &str,
     options: &RankingOptions,
     signals: &RankingSignals,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> (f64, ScoreBreakdown) {
     let rel = relevance_score(result, terms);
     let bounded = |weight: f64| {
@@ -886,10 +876,12 @@ pub(crate) fn order_results(results: &[SearchResult]) -> Vec<SearchResult> {
 
     // `grouped` は 0..sorted.len() の順列なので、各実体は一度だけ取り出せる。
     let mut slots: Vec<Option<SearchResult>> = sorted.into_iter().map(Some).collect();
-    grouped
+    #[expect(clippy::expect_used, reason = "Grouping constructs a permutation of result indices")]
+    let ranked = grouped
         .into_iter()
         .map(|index| slots[index].take().expect("each result is placed once"))
-        .collect()
+        .collect();
+    ranked
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -916,7 +908,7 @@ mod tests {
 
     #[test]
     fn freshness_decays_and_rejects_unknown_or_future_dates() {
-        let now = "2026-05-01T00:00:00Z".parse().unwrap();
+        let now = time::macros::datetime!(2026-05-01 0:00 UTC);
         for raw in [
             "2026-05-01",
             "2026-05-01T00:00:00",
@@ -938,7 +930,7 @@ mod tests {
 
     #[test]
     fn freshness_rewards_only_matching_text() {
-        let now = "2026-05-01T00:00:00Z".parse().unwrap();
+        let now = time::macros::datetime!(2026-05-01 0:00 UTC);
         let options = RankingOptions {
             text_match: 1.0,
             ..Default::default()
@@ -963,7 +955,7 @@ mod tests {
 
     #[test]
     fn recent_intent_doubles_recency_and_exact_phrases_earn_extra_credit() {
-        let now = "2026-05-01T00:00:00Z".parse().unwrap();
+        let now = time::macros::datetime!(2026-05-01 0:00 UTC);
         let options = RankingOptions {
             text_match: 1.0,
             ..Default::default()
@@ -1444,7 +1436,7 @@ mod tests {
                 "rust",
                 &options,
                 &RankingSignals::default(),
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             assert_eq!(breakdown.total(), 0.0);
             let json = serde_json::to_value(breakdown).unwrap();

@@ -592,7 +592,7 @@ pub struct Search {
     /// a query that names a site or domain is not spread.
     pub max_results_per_domain: usize,
     /// OpenAI-compatible embeddings endpoint for semantic re-ranking
-    /// (e.g. the bundled tools/embed_server.py, or any cloud embeddings API).
+    /// provided by the operator.
     /// Empty disables semantic re-ranking.
     pub embedding_url: String,
     pub embedding_model: String,
@@ -1121,7 +1121,9 @@ impl Settings {
 
     /// The built-in defaults (no user file involved).
     pub fn defaults() -> Settings {
-        toml::from_str(DEFAULT_SETTINGS).expect("built-in settings.toml must be valid")
+        #[expect(clippy::expect_used, reason = "The bundled settings are validated by unit tests")]
+        let value = toml::from_str(DEFAULT_SETTINGS).expect("built-in settings.toml must be valid");
+        value
     }
 
     /// The built-in defaults as raw TOML values, the base of every merge.
@@ -1131,9 +1133,11 @@ impl Settings {
     /// entries instead of extending them. A table in the defaults file wins
     /// over the Rust entries, so the seed merges instead of replacing.
     fn defaults_value() -> toml::Value {
+        #[expect(clippy::expect_used, reason = "The bundled settings are validated by unit tests")]
         let mut value: toml::Value =
             toml::from_str(DEFAULT_SETTINGS).expect("built-in settings.toml must be valid");
         if let Some(toml::Value::Table(search)) = value.get_mut("search") {
+            #[expect(clippy::expect_used, reason = "The default suspension table only contains integer values")]
             let mut suspended = toml::Value::try_from(Search::default().suspended_times)
                 .expect("suspended_times is a table of integers");
             if let Some(shipped) = search.remove("suspended_times") {

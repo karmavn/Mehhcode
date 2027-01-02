@@ -1,0 +1,5 @@
+ShellDialect::host_default(
+ParsedCommand::parse(
+mehh_execpolicy::check_prefix(
+mehh_execpolicy::safe_rule_prefix(
+mehh_execpolicy::is_dangerous_prefix(

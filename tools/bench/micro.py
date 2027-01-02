@@ -179,6 +179,7 @@ def run_micro(out_dir: Path) -> Path:
     cmd = [
         "cargo",
         "test",
+        "--locked",
         "-p",
         "mehh-coding-agent",
         "--features",

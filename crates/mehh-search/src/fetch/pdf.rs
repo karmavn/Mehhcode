@@ -10,6 +10,66 @@ use tokio::process::{Child, Command};
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(8);
 
+// The host can provide a sandbox launcher implementing the pdftotext CLI.
+// This setting is deliberately process-only, never read from project settings.
+fn extractor_command() -> Result<Command, String> {
+    let mut cmd = match std::env::var_os("MEHH_PDF_LAUNCHER") {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            if !path.is_absolute() || !path.is_file() {
+                return Err("MEHH_PDF_LAUNCHER must be an absolute file path".into());
+            }
+            Command::new(path)
+        }
+        None => system_extractor()?,
+    };
+    // No ambient credentials, project CWD or user-controlled loader paths.
+    cmd.env_clear().env("LANG", "C");
+    #[cfg(unix)]
+    cmd.current_dir("/").env("PATH", "/usr/bin:/bin");
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?;
+        cmd.current_dir(&root).env("SystemRoot", &root);
+    }
+    Ok(cmd)
+}
+
+#[cfg(target_os = "linux")]
+fn system_extractor() -> Result<Command, String> {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/pdftotext").is_file()
+    {
+        return Err("PDF extraction requires bubblewrap and Poppler or MEHH_PDF_LAUNCHER".into());
+    }
+    let mut cmd = Command::new("/usr/bin/bwrap");
+    cmd.args([
+        "--die-with-parent", "--unshare-all", "--new-session",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+        "--ro-bind-try", "/etc/fonts", "/etc/fonts",
+        "--dev", "/dev", "--tmpfs", "/tmp", "--", "/usr/bin/pdftotext",
+    ]);
+    Ok(cmd)
+}
+
+#[cfg(target_os = "macos")]
+fn system_extractor() -> Result<Command, String> {
+    let binary = ["/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext"]
+        .into_iter().find(|path| std::path::Path::new(path).is_file())
+        .ok_or("PDF extraction requires Poppler or MEHH_PDF_LAUNCHER")?;
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.args(["-p", r#"(version 1)(deny default)(allow process-exec sysctl-read)
+        (allow file-read* (subpath "/usr") (subpath "/System") (subpath "/opt/homebrew")
+        (subpath "/Library/Fonts") (literal "/dev/null"))"#, binary]);
+    Ok(cmd)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn system_extractor() -> Result<Command, String> {
+    Err("PDF extraction needs a sandboxed MEHH_PDF_LAUNCHER on this platform".into())
+}
+
 /// A PDF text extraction with page boundaries preserved.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PdfDocument {
@@ -20,7 +80,7 @@ pub struct PdfDocument {
 
 pub async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
     let document =
-        extract_document_with_command(bytes, usize::MAX, Command::new("pdftotext")).await?;
+        extract_document_with_command(bytes, usize::MAX, extractor_command()?).await?;
     // The legacy reader API is a flat text stream; paragraph structure remains
     // available through extract_document for structured callers.
     let text = crate::content::normalise(&document.text);
@@ -31,7 +91,7 @@ pub async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String>
 }
 
 pub async fn extract_document(bytes: Vec<u8>, max_chars: usize) -> Result<PdfDocument, String> {
-    extract_document_with_command(bytes, max_chars, Command::new("pdftotext")).await
+    extract_document_with_command(bytes, max_chars, extractor_command()?).await
 }
 
 #[cfg(test)]
@@ -71,7 +131,7 @@ async fn extract_document_with_command(
         .spawn()
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
-                "PDF extraction requires pdftotext (Poppler) on PATH".to_string()
+                "PDF extractor or sandbox launcher is missing".to_string()
             } else {
                 format!("PDF extractor could not be started: {error}")
             }
@@ -146,7 +206,7 @@ async fn collect_output(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let stdout = child.stdout.take().expect("stdout is piped");
+    let stdout = child.stdout.take().ok_or("PDF extractor output pipe is missing")?;
     let result = tokio::time::timeout(timeout, async {
         let mut bytes = Vec::new();
         stdout
@@ -199,7 +259,16 @@ mod tests {
         let error = extract_with_command(Vec::new(), 100, command)
             .await
             .unwrap_err();
-        assert!(error.contains("requires pdftotext (Poppler) on PATH"));
+        assert!(error.contains("sandbox launcher is missing"));
+    }
+
+    #[test]
+    fn default_pdf_command_never_runs_a_bare_program() {
+        if let Ok(cmd) = system_extractor() {
+            let program = std::path::Path::new(cmd.as_std().get_program());
+            assert!(program.is_absolute());
+            assert!(matches!(program.file_name().and_then(|v| v.to_str()), Some("bwrap" | "sandbox-exec")));
+        }
     }
 
     fn pdftotext_available() -> bool {
@@ -230,9 +299,10 @@ mod tests {
         if !require_pdftotext("pdf_without_text_requires_ocr") {
             return;
         }
-        let error = extract(
+        let error = extract_with_command(
             include_bytes!("../../tests/fixtures/empty.pdf").to_vec(),
             100,
+            Command::new("pdftotext"),
         )
         .await
         .unwrap_err();
@@ -244,7 +314,7 @@ mod tests {
         if !require_pdftotext("malformed_pdf_is_an_error") {
             return;
         }
-        let error = extract(b"%PDF-1.4\ninvalid\n".to_vec(), 100)
+        let error = extract_with_command(b"%PDF-1.4\ninvalid\n".to_vec(), 100, Command::new("pdftotext"))
             .await
             .unwrap_err();
         assert!(error.contains("PDF text extraction failed"), "{error}");

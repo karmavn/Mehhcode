@@ -64,7 +64,7 @@ impl Engine for HackerNews {
         ];
         if let Some(range) = query.time_range {
             if let Some(seconds) = crate::query::TimeRange::seconds(Some(range)) {
-                let timestamp = chrono::Utc::now().timestamp() - seconds;
+                let timestamp = time::OffsetDateTime::now_utc().unix_timestamp() - seconds;
                 // Replace the empty filter sent above.
                 pairs.retain(|(key, _)| *key != "numericFilters");
                 pairs.push(("numericFilters", format!("created_at_i>{timestamp}")));

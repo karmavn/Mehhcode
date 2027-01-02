@@ -140,32 +140,37 @@ pub fn normalize_timestamp(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let to_rfc3339 = |date: chrono::DateTime<chrono::Utc>| {
-        date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    };
-    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return to_rfc3339(date.with_timezone(&chrono::Utc));
-    }
-    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(trimmed) {
-        return to_rfc3339(date.with_timezone(&chrono::Utc));
-    }
-    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
-        return to_rfc3339(date.and_utc());
-    }
-    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return to_rfc3339(date.and_utc());
-    }
-    for format in ["%Y-%m-%d", "%Y/%m/%d"] {
-        if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, format) {
-            return to_rfc3339(date.and_time(chrono::NaiveTime::MIN).and_utc());
-        }
-    }
-    raw.to_string()
+    parse_timestamp(trimmed)
+        .and_then(format_timestamp)
+        .unwrap_or_else(|| raw.to_string())
+}
+
+pub(crate) fn parse_timestamp(raw: &str) -> Option<time::OffsetDateTime> {
+    use time::{Date, OffsetDateTime, PrimitiveDateTime, macros::format_description};
+    use time::format_description::well_known::{Rfc2822, Rfc3339};
+    OffsetDateTime::parse(raw, &Rfc3339)
+        .or_else(|_| OffsetDateTime::parse(raw, &Rfc2822))
+        .or_else(|_| PrimitiveDateTime::parse(raw, format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]"
+        )).map(PrimitiveDateTime::assume_utc))
+        .or_else(|_| PrimitiveDateTime::parse(raw, format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second]"
+        )).map(PrimitiveDateTime::assume_utc))
+        .or_else(|_| Date::parse(raw, format_description!("[year]-[month]-[day]"))
+            .or_else(|_| Date::parse(raw, format_description!("[year]/[month]/[day]")))
+            .map(|date| date.midnight().assume_utc()))
+        .ok()
+}
+
+fn format_timestamp(date: time::OffsetDateTime) -> Option<String> {
+    date.checked_to_offset(time::UtcOffset::UTC)?
+        .replace_nanosecond(0).ok()?
+        .format(&time::format_description::well_known::Rfc3339).ok()
 }
 
 /// Current time as RFC 3339 UTC.
 pub fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    format_timestamp(time::OffsetDateTime::now_utc()).unwrap_or_default()
 }
 
 /// Union-Find with path compression and union by rank, shared by the

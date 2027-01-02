@@ -2430,8 +2430,8 @@ pub(crate) async fn collect_handoff_seed_async(
 
     let git_cwd = cwd.to_path_buf();
     let git_fut = async move {
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.args(["status", "--porcelain"])
+        let mut cmd = tokio::process::Command::new(mehh_coding_agent::trusted_git(&git_cwd)?);
+        cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"])
             .current_dir(&git_cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

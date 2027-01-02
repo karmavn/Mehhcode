@@ -97,9 +97,9 @@ pub fn normalize_project_key(cwd: &Path) -> String {
 /// a workspace-local trust target for subdirectories. When `cwd` itself is
 /// `user_home_dir()`, returns `([home], true)` so explicit trust decisions for
 /// `~` apply without auto-trusting `~`.
-fn trust_ancestors(cwd: &Path) -> (Vec<PathBuf>, bool) {
+fn trust_ancestors(cwd: &Path, home: Option<&Path>) -> (Vec<PathBuf>, bool) {
     let mut current = resolve_canonical_or_ancestor(cwd);
-    let home_key = crate::user_home_dir().map(|h| normalize_project_key(&h));
+    let home_key = home.map(normalize_project_key);
     if home_key
         .as_deref()
         .is_some_and(|hk| normalize_project_key(&current) == hk)
@@ -168,7 +168,11 @@ fn dir_has_local_trust_targets(dir: &Path) -> bool {
 /// Returns true if the workspace (or an ancestor up to `.git`) contains
 /// project-local config, MCP servers, skills, or prompts.
 pub fn has_local_trust_targets(cwd: &Path) -> bool {
-    let (ancestors, start_is_home) = trust_ancestors(cwd);
+    has_local_trust_targets_in(cwd, crate::user_home_dir().as_deref())
+}
+
+fn has_local_trust_targets_in(cwd: &Path, home: Option<&Path>) -> bool {
+    let (ancestors, start_is_home) = trust_ancestors(cwd, home);
     start_is_home
         || ancestors
             .into_iter()
@@ -185,8 +189,11 @@ pub struct TrustStore {
 impl TrustStore {
     /// Returns `~/.mehh/agent/trust.json`, failing closed if `USERPROFILE`/`HOME` is unset.
     pub fn default_path() -> anyhow::Result<PathBuf> {
-        let home = crate::user_home_dir()
-            .ok_or_else(|| anyhow!("USERPROFILE/HOME is not set; cannot locate trust store"))?;
+        Self::path_for_home(crate::user_home_dir().as_deref())
+    }
+
+    fn path_for_home(home: Option<&Path>) -> anyhow::Result<PathBuf> {
+        let home = home.ok_or_else(|| anyhow!("USERPROFILE/HOME is not set; cannot locate trust store"))?;
         Ok(home.join(".mehh").join("agent").join("trust.json"))
     }
 
@@ -249,7 +256,7 @@ pub fn resolve_project_trust(
     interactive_prompt: bool,
 ) -> anyhow::Result<bool> {
     let mut stdin = io::stdin().lock();
-    resolve_project_trust_from_reader(cwd, cli_trust, interactive_prompt, &mut stdin)
+    resolve_project_trust_from_reader(cwd, cli_trust, interactive_prompt, &mut stdin, crate::user_home_dir().as_deref())
 }
 
 fn resolve_project_trust_from_reader<R: io::BufRead>(
@@ -257,12 +264,13 @@ fn resolve_project_trust_from_reader<R: io::BufRead>(
     cli_trust: bool,
     interactive_prompt: bool,
     reader: &mut R,
+    home: Option<&Path>,
 ) -> anyhow::Result<bool> {
     if cli_trust {
         return Ok(true);
     }
-    let (ancestors, start_is_home) = trust_ancestors(cwd);
-    let path = TrustStore::default_path()?;
+    let (ancestors, start_is_home) = trust_ancestors(cwd, home);
+    let path = TrustStore::path_for_home(home)?;
     let store = TrustStore::load_from(&path)?;
     for dir in &ancestors {
         match store.get(dir) {
@@ -348,14 +356,12 @@ mod tests {
 
     #[test]
     fn has_local_trust_targets_detects_agents_md_moim_and_permissions_json() {
-        let _env_lock = crate::ENV_MUTEX.blocking_lock();
         let dir = crate::TempTestDir::new("trust_targets");
         let home = dir.path().join("home");
         let cwd_buf = home.join("ws");
         std::fs::create_dir_all(&cwd_buf).unwrap();
-        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
         let cwd = cwd_buf.as_path();
-        assert!(!has_local_trust_targets(cwd), "empty workspace has no targets");
+        assert!(!has_local_trust_targets_in(cwd, Some(&home)), "empty workspace has no targets");
 
         for rel in [
             "AGENTS.md",
@@ -369,7 +375,7 @@ mod tests {
             let full = cwd.join(rel);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(&full, "x").unwrap();
-            assert!(has_local_trust_targets(cwd), "must detect {rel}");
+            assert!(has_local_trust_targets_in(cwd, Some(&home)), "must detect {rel}");
             std::fs::remove_file(&full).unwrap();
         }
     }
@@ -453,13 +459,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn i14_walks_ancestors_up_to_git_root_for_targets_and_trust_resolution() {
-        let _env_lock = crate::ENV_MUTEX.lock().await;
+    #[test]
+    fn i14_walks_ancestors_up_to_git_root_for_targets_and_trust_resolution() {
         let dir = crate::TempTestDir::new("trust_ancestors");
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".mehh").join("agent")).unwrap();
-        let _guard = crate::HomeGuard::enter(&home, &_env_lock);
 
         // Outer parent above .git has a target that must NOT be walked into from inside repo.
         let outer = dir.path().join("outer");
@@ -471,7 +475,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
 
         assert!(
-            !has_local_trust_targets(&sub),
+            !has_local_trust_targets_in(&sub, Some(&home)),
             "walk must stop at .git root and not detect outer/.mehh"
         );
 
@@ -479,42 +483,40 @@ mod tests {
         std::fs::create_dir_all(repo.join(".mehh")).unwrap();
         std::fs::write(repo.join(".mehh").join("mcp.json"), "{}").unwrap();
         assert!(
-            has_local_trust_targets(&sub),
+            has_local_trust_targets_in(&sub, Some(&home)),
             "sub inside repo must detect repo/.mehh/mcp.json"
         );
 
         let mut store = TrustStore::default();
         store.set(&repo, TrustLevel::Trusted);
-        store.save_to(&TrustStore::default_path().unwrap()).unwrap();
+        store.save_to(&TrustStore::path_for_home(Some(&home)).unwrap()).unwrap();
         assert!(
-            resolve_project_trust(&sub, false, false).unwrap(),
+            resolve_project_trust_from_reader(&sub, false, false, &mut io::empty(), Some(&home)).unwrap(),
             "sub must inherit Trusted from ancestor repo"
         );
 
         store.set(&repo, TrustLevel::Untrusted);
-        store.save_to(&TrustStore::default_path().unwrap()).unwrap();
+        store.save_to(&TrustStore::path_for_home(Some(&home)).unwrap()).unwrap();
         assert!(
-            !resolve_project_trust(&sub, false, false).unwrap(),
+            !resolve_project_trust_from_reader(&sub, false, false, &mut io::empty(), Some(&home)).unwrap(),
             "sub must inherit Untrusted from ancestor repo"
         );
     }
 
-    #[tokio::test]
-    async fn i14_eof_on_prompt_returns_false_without_persisting_untrusted() {
-        let _env_lock = crate::ENV_MUTEX.lock().await;
+    #[test]
+    fn i14_eof_on_prompt_returns_false_without_persisting_untrusted() {
         let dir = crate::TempTestDir::new("trust_eof");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let _guard = crate::HomeGuard::enter(&home, &_env_lock);
 
         let proj = home.join("proj");
         std::fs::create_dir_all(proj.join(".mehh")).unwrap();
         std::fs::write(proj.join(".mehh").join("mcp.json"), "{}").unwrap();
 
         let mut eof_reader = io::Cursor::new(Vec::<u8>::new());
-        let res = resolve_project_trust_from_reader(&proj, false, true, &mut eof_reader).unwrap();
+        let res = resolve_project_trust_from_reader(&proj, false, true, &mut eof_reader, Some(&home)).unwrap();
         assert!(!res, "EOF must fail closed as untrusted");
-        let store = TrustStore::load_from(&TrustStore::default_path().unwrap()).unwrap();
+        let store = TrustStore::load_from(&TrustStore::path_for_home(Some(&home)).unwrap()).unwrap();
         assert_eq!(
             store.get(&proj),
             None,
@@ -522,43 +524,39 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn plain_directory_defaults_trusted_while_trust_store_untrusted_still_blocks() {
-        let _env_lock = crate::ENV_MUTEX.lock().await;
+    #[test]
+    fn plain_directory_defaults_trusted_while_trust_store_untrusted_still_blocks() {
         let dir = crate::TempTestDir::new("trust_plain_dir");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let _guard = crate::HomeGuard::enter(&home, &_env_lock);
 
         let plain = dir.path().join("plain_project");
         std::fs::create_dir_all(plain.join(".git")).unwrap();
         let mut reader = io::Cursor::new(Vec::<u8>::new());
         assert!(
-            resolve_project_trust_from_reader(&plain, false, false, &mut reader).unwrap(),
+            resolve_project_trust_from_reader(&plain, false, false, &mut reader, Some(&home)).unwrap(),
             "plain workspace without .mehh/.agents/AGENTS.md must default trusted"
         );
 
         let mut store = TrustStore::default();
         store.set(&plain, TrustLevel::Untrusted);
-        store.save_to(&TrustStore::default_path().unwrap()).unwrap();
+        store.save_to(&TrustStore::path_for_home(Some(&home)).unwrap()).unwrap();
         assert!(
-            !resolve_project_trust_from_reader(&plain, false, false, &mut reader).unwrap(),
+            !resolve_project_trust_from_reader(&plain, false, false, &mut reader, Some(&home)).unwrap(),
             "explicit TrustLevel::Untrusted must still block even on a plain folder"
         );
     }
 
     #[test]
     fn resolve_project_trust_never_auto_trusts_home_and_resolves_symlink_target() {
-        let _env_lock = crate::ENV_MUTEX.blocking_lock();
         let dir = crate::TempTestDir::new("trust_home_fail_closed");
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".mehh")).unwrap();
         std::fs::write(home.join(".mehh").join("settings.json"), "{}").unwrap();
-        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
 
         let mut reader = io::Cursor::new(Vec::<u8>::new());
         assert!(
-            !resolve_project_trust_from_reader(&home, false, false, &mut reader).unwrap(),
+            !resolve_project_trust_from_reader(&home, false, false, &mut reader, Some(&home)).unwrap(),
             "starting directly in ~ with ~/.mehh must NOT auto-trust ~ without explicit Trusted entry"
         );
 
@@ -570,7 +568,7 @@ mod tests {
         std::fs::write(untrusted_real.join(".mehh").join("settings.json"), "{}").unwrap();
         let mut store = TrustStore::default();
         store.set(&trusted_parent, TrustLevel::Trusted);
-        store.save_to(&TrustStore::default_path().unwrap()).unwrap();
+        store.save_to(&TrustStore::path_for_home(Some(&home)).unwrap()).unwrap();
 
         #[cfg(unix)]
         let linked =
@@ -582,7 +580,7 @@ mod tests {
         if linked {
             let link_cwd = trusted_parent.join("link_repo");
             assert!(
-                !resolve_project_trust_from_reader(&link_cwd, false, false, &mut reader).unwrap(),
+                !resolve_project_trust_from_reader(&link_cwd, false, false, &mut reader, Some(&home)).unwrap(),
                 "symlink under trusted parent pointing to untrusted repo must NOT inherit parent trust"
             );
         }

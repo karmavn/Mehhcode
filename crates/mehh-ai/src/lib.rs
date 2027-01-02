@@ -37,19 +37,41 @@ pub use openai::*;
 pub use openai_responses::*;
 pub use sse::*;
 
+// Avoid logging protected data or panicking again if stderr is unavailable.
+#[track_caller]
+fn recover_poison<T>(error: std::sync::PoisonError<T>) -> T {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(),
+        "mehh: recovering poisoned lock at {}. State may be inconsistent.",
+        std::panic::Location::caller());
+    error.into_inner()
+}
+
 /// Locks a `std::sync::Mutex`, recovering the inner value if a previous holder panicked.
+#[track_caller]
 pub fn lock_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(error) => recover_poison(error),
+    }
 }
 
 /// Acquires a shared `std::sync::RwLock` read guard, recovering from poison.
+#[track_caller]
 pub fn read_recover<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(|e| e.into_inner())
+    match lock.read() {
+        Ok(guard) => guard,
+        Err(error) => recover_poison(error),
+    }
 }
 
 /// Acquires an exclusive `std::sync::RwLock` write guard, recovering from poison.
+#[track_caller]
 pub fn write_recover<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|e| e.into_inner())
+    match lock.write() {
+        Ok(guard) => guard,
+        Err(error) => recover_poison(error),
+    }
 }
 
 /// Computes the raw 32-byte SHA-256 digest of `data`.

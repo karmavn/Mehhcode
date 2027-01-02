@@ -563,13 +563,8 @@ impl AgentSession {
         self.subagent_reload_filter = filter;
         self.subagent_child_tools = Some(child_tools.clone());
         let updated = self.build_subagent_tool(child_tools);
-        if let Some(slot) = self
-            .eager_builtin_source
-            .iter_mut()
-            .find(|t| t.name() == "subagent")
-        {
-            *slot = Arc::clone(&updated);
-        } else {
+        self.replace_builtin(Arc::clone(&updated));
+        if !self.eager_builtin_source.iter().any(|tool| tool.name() == updated.name()) {
             self.eager_builtin_source.push(Arc::clone(&updated));
         }
         let mut rebuilt_exposure = false;
@@ -612,25 +607,18 @@ impl AgentSession {
             .clone()
             .unwrap_or_else(|| self.allowed_tools_for_subagent());
         let updated = self.build_subagent_tool(child_tools);
-        if let Some(slot) = self
-            .eager_builtin_source
-            .iter_mut()
-            .find(|t| t.name() == "subagent")
-        {
-            *slot = Arc::clone(&updated);
+        self.replace_builtin(updated);
+    }
+
+    /// Update existing exposures in place without making filtered tools visible.
+    pub(super) fn replace_builtin(&mut self, updated: Arc<dyn AgentTool>) {
+        for pool in [&mut self.eager_builtin_source, &mut self.deferred_builtin_tools, &mut self.tools] {
+            for tool in pool.iter_mut().filter(|tool| tool.name() == updated.name()) {
+                *tool = Arc::clone(&updated);
+            }
         }
-        if let Some(slot) = self
-            .deferred_builtin_tools
-            .iter_mut()
-            .find(|t| t.name() == "subagent")
-        {
-            *slot = Arc::clone(&updated);
-        }
-        if let Some(ref catalog) = self.deferred_catalog {
-            catalog.replace_tool(Arc::clone(&updated));
-        }
-        if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == "subagent") {
-            *slot = updated;
+        if let Some(catalog) = &self.deferred_catalog {
+            catalog.replace_tool(updated);
         }
     }
 

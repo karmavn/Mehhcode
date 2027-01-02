@@ -282,7 +282,8 @@ pub(crate) async fn snapshot_dirty_code_files(
     if !trusted || cancel.is_cancelled() {
         return None;
     }
-    let mut cmd = tokio::process::Command::new("git");
+    let git = crate::trusted_git(cwd)?;
+    let mut cmd = tokio::process::Command::new(&git);
     cmd.args([
         "--no-optional-locks",
         "-c",
@@ -306,7 +307,7 @@ pub(crate) async fn snapshot_dirty_code_files(
     }
     // `git status --porcelain -z` always emits paths relative to the git repo
     // root, even when `current_dir` is a subdirectory.
-    let mut top_cmd = tokio::process::Command::new("git");
+    let mut top_cmd = tokio::process::Command::new(git);
     top_cmd
         .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
         .current_dir(cwd)

@@ -1,11 +1,4 @@
 [advisories]
-ignore = [
-    # chrono is unmaintained upstream and every version is affected, with
-    # no safe upgrade available (RUSTSEC-2026-0543). It is pulled only by
-    # the vendored mehh-search fork for date/time parsing and formatting of
-    # engine timestamps. Revisit when migrating the fork to `jiff`.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained; no patched version exists" },
-]
 
 [licenses]
 confidence-threshold = 0.8
@@ -25,13 +18,26 @@ allow = [
     "Zlib",
 ]
 
-# Scope AGPL-3.0-or-later strictly to the embedded mehh-search crate.
+# Only the engine and combined application may declare AGPL.
+[[licenses.exceptions]]
+name = "mehh-cli"
+allow = ["AGPL-3.0-or-later", "MIT"]
+
 [[licenses.exceptions]]
 name = "mehh-search"
 allow = ["AGPL-3.0-or-later"]
 
 [bans]
-multiple-versions = "allow"
+multiple-versions = "deny"
+# Older transitive major versions, scoped to the current lockfile.
+skip = [
+    { name = "base64", version = "=0.22.1" },
+    { name = "getrandom", version = "=0.2.17" },
+    { name = "linux-raw-sys", version = "=0.4.15" },
+    { name = "rustix", version = "=0.38.44" },
+    { name = "syn", version = "=2.0.119" },
+    { name = "windows-sys", version = "=0.52.0" },
+]
 wildcards = "deny"
 allow-wildcard-paths = true
 

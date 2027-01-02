@@ -71,7 +71,7 @@ impl Engine for StackExchange {
             ("page", pageno.to_string()),
         ];
         if let Some(seconds) = crate::query::TimeRange::seconds(query.time_range) {
-            let from = chrono::Utc::now().timestamp().saturating_sub(seconds);
+            let from = time::OffsetDateTime::now_utc().unix_timestamp().saturating_sub(seconds);
             pairs.push(("fromdate", from.to_string()));
         }
         Ok(

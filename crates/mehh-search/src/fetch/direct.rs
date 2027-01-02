@@ -1348,7 +1348,7 @@ impl PageReader {
             }
             self.check_cached_body(&page, &metadata, markup)?;
             return Ok(Fetched {
-                body: page_body_from_served(&page, &metadata),
+                body: page_body_from_served(&page, &metadata)?,
                 hops: 0,
                 chain: Vec::new(),
                 expires_at: self.expiry(Instant::now(), metadata.policy.max_age),
@@ -1391,7 +1391,7 @@ impl PageReader {
             if let Some(policy) = cache_policy {
                 metadata.policy = policy;
             }
-            let body = page_body_from_served(&page, &metadata);
+            let body = page_body_from_served(&page, &metadata)?;
             let generation = self.store_page(&key, page, metadata);
             return Ok(Fetched {
                 body,
@@ -1416,7 +1416,7 @@ impl PageReader {
             };
             if !policy.prohibited {
                 let page = served_page_from_body(&fetched.body, fetched.fetched_at.clone())
-                    .expect("body is cacheable");
+                    .ok_or("unexpected uncacheable response")?;
                 fetched.generation = self.store_page(
                     &key,
                     page,
@@ -1599,7 +1599,7 @@ impl PageReader {
             }
             break (received, policy, expires_at);
         };
-        let fetched_at = chrono::Utc::now().to_rfc3339();
+        let fetched_at = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
         let fetched = |body| Fetched {
             body,
             hops: redirects,

@@ -1396,6 +1396,40 @@ mod tests {
     static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
+    async fn fuzz_bounded_frames() {
+        for input in mehh_test_support::mutated_inputs(b"{\"jsonrpc\":\"2.0\",\"id\":1}\n{}\n") {
+            let mut reader = tokio::io::BufReader::with_capacity(3, input.as_slice());
+            let first = input.split_inclusive(|b| *b == b'\n').next();
+            let result = read_bounded_line(&mut reader, &mut Vec::new(), 24).await;
+            if first.is_some_and(|line| line.len() > 24) {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().as_deref(), first);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn property_frame_limit_is_independent_of_buffer_capacity() {
+        for size in 0..=64 {
+            for cap in [1, 2, 7, 64] {
+                let mut data = vec![b'x'; size];
+                data.extend_from_slice(b"\nnext\n");
+                let mut reader = tokio::io::BufReader::with_capacity(cap, data.as_slice());
+                let mut buf = Vec::new();
+                let result = read_bounded_line(&mut reader, &mut buf, 32).await;
+                assert!(buf.is_empty());
+                if size >= 32 {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.unwrap().unwrap(), &data[..=size]);
+                    assert_eq!(read_bounded_line(&mut reader, &mut buf, 32).await.unwrap().unwrap(), b"next\n");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_read_bounded_line_rejects_oversized_before_eof() {
         let oversized = vec![b'a'; 200];
         let mut reader = BufReader::with_capacity(32, Cursor::new(oversized));

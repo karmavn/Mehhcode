@@ -22,18 +22,6 @@ pub use mehh_cli::{parse_cli_mode, should_run_interactive, suggest_closest, CliA
 mod bench_summary;
 mod bootstrap;
 
-/// Meta-tools added after built-in tool selection; they must never reach
-/// `select_coding_tools_with_options` (which only knows built-in tools).
-/// Keep in sync with the meta pushes in `bootstrap::configure_cli_tools_and_flags`.
-pub(crate) const META_TOOL_NAMES: &[&str] = &[
-    "todo",
-    "context_prune",
-    "session_search",
-    "memory_skill",
-    "load_skill",
-    "subagent",
-];
-
 /// True when the CLI args explicitly select the faux test provider/model.
 pub(crate) fn args_is_faux(args: &CliArgs) -> bool {
     args.provider
@@ -58,7 +46,7 @@ fn parse_tool_list(value: &str) -> Vec<String> {
     parse_raw_tool_list(value)
         .into_iter()
         .filter(|t| {
-            !META_TOOL_NAMES.contains(&t.as_str())
+            !bootstrap::is_meta_tool(t)
                 && !mehh_coding_agent::is_mcp_tool_name(t)
         })
         .collect()
