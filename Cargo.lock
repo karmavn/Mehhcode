@@ -1154,7 +1154,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "mehh-test-support",
@@ -1246,7 +1246,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "mehh-agent",
  "mehh-ai",
@@ -1273,7 +1273,7 @@ name = "mehh-search"
 version = "0.70.1"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs",
  "futures",
  "http-body-util",
@@ -1313,7 +1313,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "globset",
  "ignore",
