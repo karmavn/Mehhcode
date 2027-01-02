@@ -2437,6 +2437,7 @@ pub fn verify_private_dir_handle(dir: &std::fs::File) -> std::io::Result<()> {
 
 fn verify_owner_and_single_link_snapshot(
     file: &std::fs::File,
+    allow_privileged_owner: bool,
 ) -> std::io::Result<(String, *mut c_void, LocalAllocGuard)> {
     let info = query_file_info_by_handle(file)?;
     if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -2459,7 +2460,12 @@ fn verify_owner_and_single_link_snapshot(
     }
     let user_sid = current_process_user_sid()?;
     let (owner, dacl, sd_guard) = inspect_handle_owner_and_dacl(file)?;
-    if !owner.eq_ignore_ascii_case(&user_sid) {
+    let owner_ok = if allow_privileged_owner {
+        is_trusted_dir_sid(&owner, &user_sid)
+    } else {
+        owner.eq_ignore_ascii_case(&user_sid)
+    };
+    if !owner_ok {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("Refusing file owned by {owner}"),
@@ -2469,18 +2475,19 @@ fn verify_owner_and_single_link_snapshot(
 }
 
 /// Verifies on an open Windows file handle that it is a regular non-reparse,
-/// single-link file owned by the current process user with a non-null DACL
-/// (rejected by `inspect_handle_owner_and_dacl`), returning the user SID.
+/// single-link file owned by the current process user (or Administrators/SYSTEM
+/// for files created by elevated processes) with a non-null DACL (rejected by
+/// `inspect_handle_owner_and_dacl`), returning the user SID.
 /// Does not inspect individual ACEs so callers can tighten permissions right afterward.
 pub fn verify_file_owner_and_single_link(file: &std::fs::File) -> std::io::Result<String> {
-    let (user_sid, _dacl, _sd_guard) = verify_owner_and_single_link_snapshot(file)?;
+    let (user_sid, _dacl, _sd_guard) = verify_owner_and_single_link_snapshot(file, true)?;
     Ok(user_sid)
 }
 
 /// Verifies on an open file handle that it is a regular non-reparse file owned exclusively
 /// by the current user with a non-null DACL granting access only to the current user.
 pub fn verify_private_file_handle(file: &std::fs::File) -> std::io::Result<()> {
-    let (user_sid, dacl, _sd_guard) = verify_owner_and_single_link_snapshot(file)?;
+    let (user_sid, dacl, _sd_guard) = verify_owner_and_single_link_snapshot(file, false)?;
     verify_dacl_aces(dacl, |_mask, sid| {
         if !sid.eq_ignore_ascii_case(&user_sid) {
             return Err(std::io::Error::new(

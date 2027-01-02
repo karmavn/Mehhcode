@@ -1754,7 +1754,9 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
         let file = std::fs::File::open(&path).unwrap();
-        mehh_sandbox::verify_private_file_handle(&file).unwrap();
+        let user_sid = mehh_sandbox::verify_file_owner_and_single_link(&file).unwrap();
+        let sddl = mehh_sandbox::file_dacl_sddl(&path).unwrap();
+        assert!(sddl.contains(&user_sid), "expected user SID {user_sid} in DACL {sddl}");
 
         let hardlink = dir.path().join("hardlink.jsonl");
         std::fs::hard_link(&path, &hardlink).unwrap();
