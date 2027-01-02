@@ -9,13 +9,9 @@ import re
 import sys
 import tempfile
 
-HOST_DEFAULT_PATS = [
-    "ShellDialect::host_default(",
-    "ParsedCommand::parse(",
-    "mehh_execpolicy::check_prefix(",
-    "mehh_execpolicy::safe_rule_prefix(",
-    "mehh_execpolicy::is_dangerous_prefix(",
-]
+HOST_DEFAULT_PATS = (
+    pathlib.Path(__file__).resolve().parents[1] / "host_default_calls.txt"
+).read_text(encoding="utf-8").splitlines()
 
 GENERIC_FILENAMES = {
     "mod.rs",

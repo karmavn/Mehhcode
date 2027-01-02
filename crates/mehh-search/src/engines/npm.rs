@@ -1,7 +1,7 @@
 //! npm engine, ported from `searx/engines/npm.py`.
 //!
 //! Upstream queries the npms.io API; we use the npm registry search endpoint,
-//! which is the maintained one (documented in docs/PORTING.md).
+//! which is the maintained one.
 
 use std::sync::Arc;
 

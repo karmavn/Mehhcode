@@ -121,6 +121,7 @@ impl ResearchStream {
     ) -> Self {
         let (sender, events) = mpsc::channel(EVENT_BUFFER + 1);
         // Progress cannot occupy the terminal event's slot.
+        #[expect(clippy::expect_used, reason = "A fresh channel has a reserved slot and a live receiver")]
         let terminal = sender
             .clone()
             .try_reserve_owned()

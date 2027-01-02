@@ -2,7 +2,9 @@
 name = "mehh-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+rust-version.workspace = true
+# The distributed application embeds the AGPL search engine.
+license = "MIT AND AGPL-3.0-or-later"
 
 [[bin]]
 name = "mehh"
@@ -19,6 +21,9 @@ tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
 
 [lints]
 workspace = true

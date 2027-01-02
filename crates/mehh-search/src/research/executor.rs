@@ -738,7 +738,7 @@ async fn finalize(
 ) -> ResearchReport {
     let full = Arc::new(full);
     let task = async {
-        let permit = slots.acquire().await.expect("open semaphore");
+        let permit = slots.acquire().await.ok()?;
         let budget = Arc::clone(budget);
         let full = Arc::clone(&full);
         off_thread(move || {

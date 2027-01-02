@@ -1,7 +1,6 @@
 //! Offline ranking regression over a fixed per-engine snapshot.
 //!
-//! The fixture is a recorded run regrouped per engine (see
-//! `tools/build_quality_fixture.py` and `tests/fixtures/quality/README.md`).
+//! The fixture is a recorded run regrouped per engine.
 //! Nothing here contacts a search provider, so the numbers are a regression
 //! signal for the ranker, not a measurement of live search quality.
 //!
@@ -129,8 +128,7 @@ fn fixture() -> Fixture {
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
 }
 
-/// All questions plus the same numbers split by the question language,
-/// mirroring the `--by-lang` view of tools/eval_quality.py.
+/// All questions plus the same numbers split by the question language.
 #[derive(Debug, Default, Clone)]
 struct Run {
     all: Metrics,
@@ -223,7 +221,7 @@ fn run(fixture: &Fixture, config: Config) -> Run {
 }
 
 // ---------------------------------------------------------------------------
-// Reference URL matching, mirroring tools/reference_urls.py. Gold entries are
+// Reference URL matching. Gold entries are
 // prefixes at a path boundary; scheme, fragment and version segments do not
 // count; an extensionless gold also accepts its .html/.htm page.
 // ---------------------------------------------------------------------------

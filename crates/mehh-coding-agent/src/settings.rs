@@ -266,7 +266,7 @@ pub struct WebSettings {
 
 /// Declarative sandbox configuration inside `settings.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, default, rename_all = "camelCase")]
 pub struct SandboxSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<mehh_sandbox::SandboxPolicy>,
@@ -429,7 +429,7 @@ fn enforce_verify_timeouts_guard(
 
 /// Application and session settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflows: Option<std::collections::BTreeMap<String, crate::workflow::WorkflowConfig>>,
@@ -1979,4 +1979,12 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn reject_config_typos_before_resaving() {
+    for raw in [r#"{"sandobx":{}}"#, r#"{"sandbox":{"strcit":true}}"#] {
+        assert!(serde_json::from_str::<Settings>(raw).is_err());
+    }
+    assert!(serde_json::from_str::<crate::models_config::ModelsFile>(r#"{"providres":{}}"#).is_err());
 }

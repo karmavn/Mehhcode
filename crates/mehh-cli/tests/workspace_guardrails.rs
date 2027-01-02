@@ -29,203 +29,41 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_single && !in_double => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
+fn manifest(text: &str) -> toml::Table {
+    toml::from_str(text).expect("valid Cargo manifest")
 }
 
-fn extract_quoted_value(s: &str) -> Option<&str> {
-    let trimmed = s.trim_start();
-    let quote = trimmed.as_bytes().first().copied()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    let rest = &trimmed[1..];
-    let end = rest.find(quote as char)?;
-    Some(&rest[..end])
-}
-
-fn extract_inline_package_name(rhs: &str) -> Option<&str> {
-    let bytes = rhs.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = rhs[search_from..].find("package") {
-        let start = search_from + rel;
-        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let after_kw = start + "package".len();
-        let right_ok = after_kw < bytes.len() && !is_ident_byte(bytes[after_kw]);
-        if left_ok && right_ok {
-            let after_ws = rhs[after_kw..].trim_start();
-            if let Some(after_eq) = after_ws.strip_prefix('=') {
-                if let Some(pkg) = extract_quoted_value(after_eq) {
-                    return Some(pkg);
-                }
-            }
-        }
-        search_from = start + 1;
-    }
-    None
-}
-
-fn parse_internal_deps(cargo_toml: &str) -> BTreeSet<String> {
-    let mut deps = BTreeSet::new();
-    let mut in_prod_deps = false;
-    let mut in_named_dep_section = false;
-
-    for raw_line in cargo_toml.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if line.starts_with('[') && line.ends_with(']') {
-            in_prod_deps = line == "[dependencies]"
-                || line == "[build-dependencies]"
-                || (line.starts_with("[target.")
-                    && (line.ends_with(".dependencies]") || line.ends_with(".build-dependencies]")));
-            in_named_dep_section = false;
-
-            let named_section = line
-                .strip_prefix("[dependencies.")
-                .or_else(|| line.strip_prefix("[build-dependencies."))
-                .or_else(|| {
-                    if line.starts_with("[target.") {
-                        line.split_once(".dependencies.")
-                            .or_else(|| line.split_once(".build-dependencies."))
-                            .map(|(_, rest)| rest)
-                    } else {
-                        None
-                    }
-                });
-            if let Some(rest) = named_section {
-                if let Some(name) = rest.strip_suffix(']') {
-                    in_named_dep_section = true;
-                    let name = name.trim().trim_matches('"').trim_matches('\'');
+fn parse_internal_deps(text: &str) -> BTreeSet<String> {
+    let root = manifest(text);
+    let targets = root.get("target").and_then(toml::Value::as_table)
+        .into_iter().flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
+    let mut names = BTreeSet::new();
+    for table in std::iter::once(&root).chain(targets) {
+        for section in ["dependencies", "build-dependencies"] {
+            if let Some(deps) = table.get(section).and_then(toml::Value::as_table) {
+                for (alias, dep) in deps {
+                    let name = dep.get("package").and_then(toml::Value::as_str).unwrap_or(alias);
                     if name.starts_with("mehh-") {
-                        deps.insert(name.to_string());
+                        names.insert(name.to_owned());
                     }
                 }
             }
-            continue;
-        }
-
-        if in_named_dep_section {
-            if let Some((lhs, rhs)) = line.split_once('=') {
-                if lhs.trim() == "package" {
-                    if let Some(pkg) = extract_quoted_value(rhs) {
-                        if pkg.starts_with("mehh-") {
-                            deps.insert(pkg.to_string());
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        if !in_prod_deps {
-            continue;
-        }
-
-        if let Some((lhs, rhs)) = line.split_once('=') {
-            let key = lhs.split('.').next().unwrap_or("").trim();
-            let key = key.trim_matches('"').trim_matches('\'');
-            if key.starts_with("mehh-") {
-                deps.insert(key.to_string());
-            } else if let Some(pkg) = extract_inline_package_name(rhs) {
-                if pkg.starts_with("mehh-") {
-                    deps.insert(pkg.to_string());
-                }
-            }
         }
     }
-
-    deps
+    names
 }
 
-fn parse_workspace_members(root_cargo_toml: &str) -> BTreeSet<String> {
-    let mut members = BTreeSet::new();
-    let mut in_workspace = false;
-    let mut in_members_array = false;
-
-    for raw_line in root_cargo_toml.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_workspace = line == "[workspace]";
-            in_members_array = false;
-            continue;
-        }
-        if !in_workspace {
-            continue;
-        }
-        let scan = if in_members_array {
-            line
-        } else if let Some((lhs, rhs)) = line.split_once('=') {
-            if lhs.trim() == "members" {
-                in_members_array = true;
-                rhs.trim()
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-
-        let mut rest = scan;
-        while let Some(q1) = rest.find('"') {
-            rest = &rest[q1 + 1..];
-            let Some(q2) = rest.find('"') else {
-                break;
-            };
-            let entry = &rest[..q2];
-            let crate_name = entry.strip_prefix("crates/").unwrap_or(entry);
-            members.insert(crate_name.to_string());
-            rest = &rest[q2 + 1..];
-        }
-        if scan.contains(']') {
-            in_members_array = false;
-        }
-    }
-
-    members
+fn parse_workspace_members(text: &str) -> BTreeSet<String> {
+    manifest(text)["workspace"]["members"].as_array().expect("workspace members")
+        .iter().map(|item| {
+            let name = item.as_str().expect("member name");
+            name.strip_prefix("crates/").unwrap_or(name).to_owned()
+        }).collect()
 }
 
-fn has_lints_configured(cargo_toml: &str) -> bool {
-    let mut section = String::new();
-
-    for raw_line in cargo_toml.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line.to_string();
-            continue;
-        }
-        if let Some((lhs, rhs)) = line.split_once('=') {
-            if section == "[lints]" && lhs.trim() == "workspace" && rhs.trim() == "true" {
-                return true;
-            }
-        }
-    }
-
-    false
+fn has_lints_configured(text: &str) -> bool {
+    manifest(text).get("lints").and_then(|lints| lints.get("workspace"))
+        .and_then(toml::Value::as_bool) == Some(true)
 }
 
 fn has_utf8_bom(bytes: &[u8]) -> bool {
@@ -1037,12 +875,7 @@ fn all_workspace_crates_enable_guardrail_lints() {
         "unimplemented",
         "await_holding_lock",
     ] {
-        let has_deny = root_cargo.lines().any(|raw| {
-            let line = strip_toml_comment(raw).trim();
-            line.split_once('=').is_some_and(|(lhs, rhs)| {
-                lhs.trim() == required_deny && rhs.trim().trim_matches('"') == "deny"
-            })
-        });
+        let has_deny = has_workspace_clippy_deny_lints(&root_cargo, &[required_deny]);
         assert!(
             has_deny,
             "root Cargo.toml [workspace.lints.clippy] must deny `{required_deny}`"
@@ -1055,13 +888,6 @@ fn all_workspace_crates_enable_guardrail_lints() {
         let entry = entry.expect("crate dir entry must be readable");
         let path = entry.path();
         if !path.is_dir() {
-            continue;
-        }
-        // Exemption: `mehh-search` carries its upstream member-local
-        // `[lints.clippy]` table instead of inheriting workspace lints
-        // (inheriting breaks on upstream `unwrap` density). Its own
-        // check/clippy/test suites are part of the workspace gate.
-        if entry.file_name() == "mehh-search" {
             continue;
         }
         let cargo_path = path.join("Cargo.toml");
@@ -1170,28 +996,11 @@ fn assert_workflow_enforces_guard(workflow_rel_path: &str, workflow_yml: &str, r
 }
 
 fn has_workspace_clippy_deny_lints(cargo_toml: &str, required: &[&str]) -> bool {
-    let mut section = String::new();
-    let mut found = BTreeSet::new();
-
-    for raw_line in cargo_toml.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line.to_string();
-            continue;
-        }
-        if section == "[workspace.lints.clippy]" {
-            if let Some((lhs, rhs)) = line.split_once('=') {
-                if rhs.trim() == "\"deny\"" {
-                    found.insert(lhs.trim().to_string());
-                }
-            }
-        }
-    }
-
-    required.iter().all(|lint| found.contains(*lint))
+    let root = manifest(cargo_toml);
+    let clippy = root.get("workspace").and_then(|v| v.get("lints")).and_then(|v| v.get("clippy"));
+    required.iter().all(|lint| {
+        clippy.and_then(|v| v.get(*lint)).and_then(toml::Value::as_str) == Some("deny")
+    })
 }
 
 #[test]
@@ -1206,9 +1015,10 @@ fn ci_enforces_production_unwrap_and_panic_guard() {
     let ci_yml = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
         .expect(".github/workflows/ci.yml must exist");
     assert_workflow_enforces_guard(".github/workflows/ci.yml", &ci_yml, true);
-    let macos_yml = fs::read_to_string(root.join(".github").join("workflows").join("macos.yml"))
-        .expect(".github/workflows/macos.yml must exist");
-    assert_workflow_enforces_guard(".github/workflows/macos.yml", &macos_yml, false);
+    for platform in ["ubuntu-latest", "windows-latest", "macos-15"] {
+        assert!(ci_yml.lines().any(|line| line.trim_start().starts_with("os: [")
+            && line.contains(platform)), "missing CI platform {platform}");
+    }
 }
 
 fn find_sse_driver_violations(rel_path: &str, raw_src: &str) -> Vec<String> {

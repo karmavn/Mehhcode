@@ -530,30 +530,40 @@ const JA_NEGATION_MARKERS: &[&str] = &[
 
 fn version_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\d+\.\d+\.\d+").expect("static regex"))
+    #[expect(clippy::expect_used, reason = "The pattern is a source literal")]
+    let regex = RE.get_or_init(|| Regex::new(r"\d+\.\d+\.\d+").expect("static regex"));
+    regex
 }
 
 fn number_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\d[\d,]*(?:\.\d+)?").expect("static regex"))
+    #[expect(clippy::expect_used, reason = "The pattern is a source literal")]
+    let regex = RE.get_or_init(|| Regex::new(r"\d[\d,]*(?:\.\d+)?").expect("static regex"));
+    regex
 }
 
 fn date_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\d{4}-\d{2}-\d{2}").expect("static regex"))
+    #[expect(clippy::expect_used, reason = "The pattern is a source literal")]
+    let regex = RE.get_or_init(|| Regex::new(r"\d{4}-\d{2}-\d{2}").expect("static regex"));
+    regex
 }
 
 fn year_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:19|20)\d{2}").expect("static regex"))
+    #[expect(clippy::expect_used, reason = "The pattern is a source literal")]
+    let regex = RE.get_or_init(|| Regex::new(r"(?:19|20)\d{2}").expect("static regex"));
+    regex
 }
 
 fn unit_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
+    #[expect(clippy::expect_used, reason = "The pattern is a source literal")]
+    let regex = RE.get_or_init(|| {
         Regex::new(
             r"(?i)^\s*(million|billion|trillion|ms|gb|mb|tb|kb|usd|eur|jpy|km|kg|cm|秒|分|時間|週間|か月|日|年|人|個|倍|兆|億|万|円|%)",
         )
         .expect("static regex")
-    })
+    });
+    regex
 }

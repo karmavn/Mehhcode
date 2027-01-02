@@ -60,7 +60,7 @@ pub(crate) fn main_container(html: &Html) -> Option<ElementRef<'_>> {
         let node = match step {
             Step::Enter(node) => node,
             Step::Break => {
-                let frame = frames.pop().expect("one frame per entered element");
+                let frame = frames.pop()?;
                 let depth = frames.len();
                 if frame.semantic
                     && frame.text > 0
@@ -153,8 +153,10 @@ fn is_semantic_container(element: &scraper::node::Element) -> bool {
 
 fn body_element(html: &Html) -> Option<ElementRef<'_>> {
     static BODY: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
-    html.select(BODY.get_or_init(|| scraper::Selector::parse("body").expect("static selector")))
-        .next()
+    #[expect(clippy::expect_used, reason = "The body selector is a fixed CSS tag")]
+    let value = html.select(BODY.get_or_init(|| scraper::Selector::parse("body").expect("static selector")))
+        .next();
+    value
 }
 
 fn body_text(html: &Html) -> Option<String> {
@@ -406,6 +408,7 @@ fn repeats_a_formula(element: &ElementRef<'_>) -> bool {
 /// renderer left one, else the concatenated MathML text.
 fn math_text(math: ElementRef<'_>) -> String {
     static ANNOTATION: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
+    #[expect(clippy::expect_used, reason = "The annotation selector is a fixed CSS tag")]
     let selector = ANNOTATION.get_or_init(|| {
         scraper::Selector::parse("annotation").expect("static annotation selector")
     });

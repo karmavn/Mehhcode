@@ -562,85 +562,10 @@ fn skip_json_value_in_prefix(bytes: &[u8], pos: &mut usize) -> bool {
     }
 }
 
-/// Cheap structural validation for a full JSON line: balanced brackets, closed
-/// strings, valid escapes, and no trailing content after the top-level object.
-/// This lets the fast prefix accept a >4 KiB line only when its body beyond the
-/// 512-byte prefix is still well-formed, matching `load_existing_file` rejecting
-/// the line outright. Token-level validity (e.g. a truncated `nul`) is not
-/// checked here; those lines fall back to `FastSessionLine` only when the
-/// prefix scan itself fails.
+/// Validate the entire line, including tokens after the bounded prefix.
+/// IgnoredAny avoids materializing large tool payloads in the session list.
 fn is_well_formed_json_object_line(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut stack: Vec<u8> = Vec::new();
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut closed_top = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escaped {
-                escaped = false;
-                match b {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                    b'u' => {
-                        if i + 4 >= bytes.len()
-                            || !bytes[i + 1..=i + 4].iter().all(|c| c.is_ascii_hexdigit())
-                        {
-                            return false;
-                        }
-                        i += 4;
-                    }
-                    _ => return false,
-                }
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            } else if b < 0x20 {
-                return false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b' ' | b'\t' | b'\r' | b'\n' => {}
-            b'"' => {
-                if closed_top {
-                    return false;
-                }
-                in_str = true;
-            }
-            b'{' | b'[' => {
-                if closed_top {
-                    return false;
-                }
-                stack.push(if b == b'{' { b'}' } else { b']' });
-            }
-            b'}' | b']' => {
-                if stack.pop() != Some(b) {
-                    return false;
-                }
-                if stack.is_empty() {
-                    closed_top = true;
-                }
-            }
-            b',' | b':' => {
-                if closed_top {
-                    return false;
-                }
-            }
-            b'-' | b'+' | b'.' | b'0'..=b'9' | b'e' | b'E' | b't' | b'r' | b'u' | b'f'
-            | b'a' | b'l' | b's' | b'n' => {
-                if closed_top {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        i += 1;
-    }
-    closed_top && stack.is_empty() && !in_str && !escaped
+    serde_json::from_str::<serde::de::IgnoredAny>(line).is_ok()
 }
 
 fn line_may_have_cost_key(trimmed: &str) -> bool {
@@ -1238,9 +1163,40 @@ impl SessionManager {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                opts.mode(0o600).custom_flags(mehh_sandbox::o_nofollow_flag());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_WRITE_DATA, WRITE_DAC,
+                };
+                // Preserve append-only semantics when overriding the access mask.
+                opts.access_mode((FILE_GENERIC_WRITE & !FILE_WRITE_DATA) | WRITE_DAC)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let file = opts.open(path).with_context(|| err_context.clone())?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    anyhow::bail!("Refusing non-regular session file");
+                }
+                crate::settings::restrict_to_current_user_windows_handle(file.as_raw_handle())?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.uid() != mehh_sandbox::current_euid() || meta.nlink() != 1 {
+                    anyhow::bail!("Refusing non-private session file");
+                }
+                if meta.mode() & 0o7777 != 0o600 {
+                    mehh_sandbox::restrict_file_to_current_user(&file)?;
+                }
+            }
             let mut writer = std::io::BufWriter::new(file);
             write(&mut writer)?;
             writer.flush()?;
@@ -1710,6 +1666,66 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_prefix_rejects_bad_tokens_after_large_body() {
+        for token in ["nul", "1.", "true false", "[1,]"] {
+            let line = format!(r#"{{"id":"x","parentId":null,"type":"custom","pad":"{}","bad":{token}}}"#,
+                "x".repeat(5000));
+            assert!(parse_fast_session_prefix(&line).is_none(), "{token}");
+        }
+    }
+
+    #[test]
+    fn fuzz_session_prefix_must_fall_back_on_invalid_json() {
+        let prefix = br#"{"id":"abc","parentId":null,"type":"custom","body":""#;
+        for input in mehh_test_support::mutated_inputs(prefix) {
+            let line = format!("{}{}\"}}", String::from_utf8_lossy(&input), "x".repeat(4096));
+            if let Some((id, parent)) = parse_fast_session_prefix(&line) {
+                let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(json["id"], id);
+                assert_eq!(json["parentId"].as_str(), parent);
+            }
+        }
+    }
+
+    #[test]
+    fn property_fast_prefix_matches_json_and_rejects_damaged_records() {
+        for id in ["abc", "đường", "漢字"] {
+            for parent in [None, Some("root")] {
+                for pad in [4096, 4100, 8192] {
+                    let line = format!(r#"{{"id":"{id}","parentId":{},"type":"custom","body":"{}"}}"#,
+                        serde_json::to_string(&parent).unwrap(), "x".repeat(pad));
+                    let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(parse_fast_session_prefix(&line),
+                        Some((parsed["id"].as_str().unwrap(), parsed["parentId"].as_str())));
+                    for cut in [1, 4, 25] {
+                        let broken = format!("{}}}", &line[..line.len() - cut - 1]);
+                        assert!(parse_fast_session_prefix(&broken).is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_restricts_existing_session_before_adding_data() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::TempTestDir::new("append_private");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, b"first\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        SessionManager::with_append_writer_locked(&path, "append".into(), |w| {
+            assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+            w.write_all(b"second\n")?;
+            Ok(())
+        }).unwrap();
+        let link = dir.path().join("linked.jsonl");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(SessionManager::with_append_writer_locked(&link, "append".into(), |_| Ok(())).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"first\nsecond\n");
+    }
 
     #[test]
     fn list_sessions_counts_large_assistant_cost_and_guards_non_finite_cost() {

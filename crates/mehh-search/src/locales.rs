@@ -1,5 +1,5 @@
 //! Search locale table, ported from SearXNG `searx/sxng_locales.py` (AGPL-3.0-or-later).
-//! Generated data - do not edit by hand. See `docs/PORTING.md`.
+//! Generated data - do not edit by hand.
 
 /// A selectable language/region combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

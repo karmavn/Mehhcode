@@ -52,7 +52,7 @@ impl Engine for Crossref {
             pairs.push(("order", "desc".to_string()));
             pairs.push((
                 "filter",
-                format!("from-pub-date:{}", since.format("%Y-%m-%d")),
+                format!("from-pub-date:{}", since.date()),
             ));
         }
         Ok(

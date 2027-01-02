@@ -1,8 +1,8 @@
 //! Plugin framework, ported from `searx/plugins/__init__.py`.
 //!
 //! Plugins can rewrite the query before the search, decorate single results
-//! and add answers after the search. The bundled set is a subset of upstream's
-//! (see `docs/PORTING.md`): `hostnames`, `tracker_url_remover`,
+//! and add answers after the search. The bundled plugins are
+//! `hostnames`, `tracker_url_remover`,
 //! `self_info`, `time_zone`, `calculator`, `hash_plugin` and
 //! `oa_doi_rewrite`.
 

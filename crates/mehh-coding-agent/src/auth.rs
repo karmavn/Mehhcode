@@ -32,9 +32,12 @@ pub fn oauth_kind_for_provider(provider: &str) -> Option<OAuthProviderKind> {
 
 /// Helper to resolve environment variable for a provider.
 pub fn resolve_provider_env_var(provider: &str) -> Option<String> {
+    provider_env_key(provider, |name| std::env::var(name).ok())
+}
+
+fn provider_env_key(provider: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
     let non_empty_env = |name: &str| -> Option<String> {
-        std::env::var(name)
-            .ok()
+        lookup(name)
             .map(|val| val.trim().to_string())
             .filter(|trimmed| !trimmed.is_empty())
     };
@@ -996,6 +999,17 @@ mod tests {
         assert_eq!(k4.as_deref(), Some("acc-123"));
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn provider_env_lookup_is_isolated() {
+        let env = |key: &str| match key {
+            "API_KEY" => Some("unrelated".to_owned()),
+            "MY_GATEWAY_API_KEY" => Some("  custom  ".to_owned()),
+            _ => None,
+        };
+        assert_eq!(provider_env_key("my-gateway", env).as_deref(), Some("custom"));
+        assert_eq!(provider_env_key("unknown", env), None);
     }
 
     #[test]

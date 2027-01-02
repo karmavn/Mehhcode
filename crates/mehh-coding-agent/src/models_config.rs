@@ -452,7 +452,7 @@ pub async fn disconnect_provider_in_models_file_async(
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ModelsFile {
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,

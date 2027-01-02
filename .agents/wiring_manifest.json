@@ -27,6 +27,7 @@
         "crates/mehh-execpolicy/src/lib.rs",
         "crates/mehh-coding-agent/src/permissions.rs",
         "crates/mehh-coding-agent/src/tool_inspection.rs",
+        "crates/mehh-coding-agent/src/tool_inspection/shell.rs",
         "crates/mehh-interactive/src/events/input.rs"
       ]
     },
@@ -129,6 +130,7 @@
       "crates/mehh-cli/src/bootstrap.rs",
       "crates/mehh-coding-agent/src/subagent/runner.rs",
       "crates/mehh-coding-agent/src/agent_session/mod.rs",
+      "crates/mehh-coding-agent/src/agent_session/reload.rs",
       "crates/mehh-interactive/src/commands/settings_ui.rs"
     ],
     "crates/mehh-sandbox/src/policy.rs": [

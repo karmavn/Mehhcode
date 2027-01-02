@@ -453,6 +453,7 @@ pub fn locale_language(locale: &str) -> String {
 /// processors (for example `en-de hello` or `english-german hallo`).
 /// Unknown language identifiers and queries without a payload are rejected.
 pub fn online_dictionary_direction(text: &str) -> Option<(String, String, String)> {
+    #[expect(clippy::expect_used, reason = "The dictionary regex is a source literal")]
     static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^.*?([a-z]+)-([a-z]+) (.+)$").expect("dictionary pattern")
     });

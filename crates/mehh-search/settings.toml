@@ -2,7 +2,7 @@
 # (see crates/mehh-search/src/engines/mod.rs). Generated for the Mehhcode embedded use.
 # mehhsearch settings — the format mirrors SearXNG's `settings.yml`.
 # Everything here can be overridden by a user file passed with `--config` or
-# `SEARXNG_SETTINGS_PATH`. See README.md and docs/PORTING.md.
+# `SEARXNG_SETTINGS_PATH`. See ../../README.md and NOTICE.
 
 # 上部タブに出すカテゴリ。スカラー文字列（"general"）でも配列でもよい。
 # テーブル見出し（[general] など）より前のトップレベルに置くこと。
@@ -43,10 +43,10 @@ autocomplete = "wikipedia"
 autocomplete_min = 4
 default_lang = "auto"
 # --- 自前の索引（無ければ使わない）---
-# mehhsearch-index で作る BM25 索引（docs/LOCAL-INDEX.md）。空文字列で無効。
+# mehhsearch-index で作る BM25 索引。空文字列で無効。
 # ディレクトリが無ければ黙って使わない。ヒットは上流の結果に足される。
 local_index_path = "index-docs"
-# Wikipedia の公式ダンプから作る索引（mehhsearch-wikidump、docs/WIKIPEDIA-INDEX.md）。
+# Wikipedia の公式ダンプから作る索引（mehhsearch-wikidump）。
 # 外部への問い合わせは増えない。ディレクトリが無ければ黙って使わない。
 wikipedia_index_path = "index-wikipedia"
 # インデックスのヒットを上流の結果に加える。品質は収録内容や検索語に左右される。
@@ -94,7 +94,7 @@ raw_content_chars = 8000
 # 1ページあたりの読み込み上限（デコード後バイト数、1〜32MiB）。既定は4MiB。
 # 超えたページは raw_content_status="too_large" で報告される。
 raw_content_max_bytes = 4194304
-# Optional JavaScript renderer; see tools/page-renderer/README.md.
+# Optional JavaScript renderer; configured by the operator. See ../../README.md.
 page_renderer_command = []
 # レンダリングに失敗したときの動作。"static" は元のHTMLから抽出した本文を
 # 返し（既定）、raw_content_status="render_failed" に理由を添える。
@@ -111,7 +111,6 @@ consensus_weight = 0.5
 # タイトルとスニペットがクエリ語をどれだけ含むかの加点の強さ（0 で無効）。
 # relevance_weight は URL スラッグや本文の深さも見るのに対し、こちらは
 # タイトル（7 割）とスニペット（3 割）だけを見る。
-# 既定 0.1 の根拠は docs/RANKING-QUALITY.md のオフライン回帰を参照。
 # 記録済みスナップショットでは 0.1 まで hit@1/hit@5/MRR を落とさない
 # （0.2 で 1 問が 5 位から 6 位に落ちる）。実検索での効果は未測定。
 text_match_weight = 0.1
@@ -121,7 +120,7 @@ dedup_fuzzy = true
 # 一般検索で 1 つのサイトが上位に置ける件数。超えた分は捨てずに、ほかの
 # サイトの後ろへ順位を保ったまま回す（0 で無効、上限 200）。
 # サイト名やドメインを指すクエリ、検索元・カテゴリ・include_domains の
-# 指定がある検索には適用しない。根拠は docs/RANKING-QUALITY.md を参照。
+# 指定がある検索には適用しない。
 max_results_per_domain = 3
 
 # クエリがサイト名を指すとき、そのサイト内検索（site: 付き）を二段目として
@@ -131,8 +130,7 @@ max_results_per_domain = 3
 site_scoped_retry = false
 
 # 意味（埋め込み）リランキング。
-# OpenAI 互換の embeddings エンドポイントを指す。tools/embed_server.py
-# （ローカル・高速・キー不要）か、クラウドの embeddings API を指定。
+# OpenAI 互換の embeddings エンドポイントを指す。
 # 空文字列で無効（位置融合 + 関連度のみ）。
 embedding_url = ""
 embedding_model = "BAAI/bge-small-en-v1.5"

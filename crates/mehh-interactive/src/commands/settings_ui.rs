@@ -1740,6 +1740,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_typo_cannot_be_erased_by_tui_save() {
+        let dir = crate::TempTestDir::new("settings_typo");
+        let path = dir.path().join("settings.json");
+        let raw = r#"{"sandbox":{"strcit":true}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = persist_settings_keys(&Settings::default(), &["auto_verify"], Some(&path)).unwrap_err();
+        assert!(format!("{err:#}").contains("strcit"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
+    }
+
+    #[test]
     fn setting_spec_table_covers_all_15_keys_aliases_and_7_thinking_levels() {
         assert_eq!(SETTING_SPECS.len(), 15);
         assert_eq!(canonical_setting_key("auto-verify"), Some("auto_verify"));

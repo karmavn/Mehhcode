@@ -145,3 +145,24 @@ impl Drop for ProviderEnvClearGuard {
         }
     }
 }
+
+/// Reproducible byte-level fuzz cases for parsers. Include invalid UTF-8,
+/// cuts at arbitrary offsets, inserted delimiters and single-bit changes.
+pub fn mutated_inputs(seed: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    assert!(!seed.is_empty());
+    let mut state = 0x5a17_90c3_u32;
+    (0..512).map(move |i| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let pos = state as usize % seed.len();
+        let mut data = seed.to_vec();
+        match i % 4 {
+            0 => data.truncate(pos),
+            1 => data[pos] ^= 1 << (i / 4 % 8),
+            2 => data.insert(pos, [0, b'\r', b'\n', b'"', b'\\', 255][i / 4 % 6]),
+            _ => data[pos] = (state >> 24) as u8,
+        }
+        data
+    })
+}

@@ -1,3 +1,6 @@
+// Keep the fork's parser style while inheriting workspace safety lints.
+#![allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
+
 //! mehhsearch — Mehhsearch metasearch engine embedded in Mehhcode.
 //!
 //! A trimmed, rebranded fork of the upstream engine (see `NOTICE`);

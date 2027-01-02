@@ -73,8 +73,8 @@ For GLM, configure a separate provider in global `models.json` with `api` set to
 
 | Requirement | Details | Notes |
 | --- | --- | --- |
-| Rust toolchain | Stable `rustc` and `cargo` (Edition 2021 root; Edition 2024 for `mehh-search`) | Required to build and install from source |
-| Poppler (`pdftotext`, optional) | `pdftotext` binary in `PATH` | Runtime prerequisite for PDF text extraction in `mehh-search` (`web_fetch` / `web_research`) |
+| Rust toolchain | Rust 1.101.0 via [rust-toolchain.toml](rust-toolchain.toml) | Required to build and install from source |
+| Poppler (`pdftotext`, optional) | [Isolated PDF extraction](#pdf-extraction) | Runtime prerequisite for PDF text extraction in `mehh-search` (`web_fetch` / `web_research`) |
 | Operating system | Linux, macOS, or Windows | Linux uses `bwrap` and macOS uses `sandbox-exec` for shell sandboxing; Windows enforces a restricted token (`LUA` + Low Integrity for `ReadOnly` non-PowerShell) and Job Object (`Partial`) plus secret env scrubbing |
 | Provider credentials | API key env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) or OAuth (`mehh --login openai`) | Not required for `--list-models` or `--provider faux` |
 | `bwrap` (optional, Linux) | Bubblewrap binary in `PATH` | Enables user/mount/network namespace isolation for shell commands |
@@ -86,7 +86,7 @@ Clone the repository and install the `mehh` binary from source:
 ```bash
 git clone https://github.com/karmavn/Mehhcode.git
 cd Mehhcode
-cargo install --path crates/mehh-cli
+cargo install --locked --path crates/mehh-cli
 ```
 
 Verify the installation offline:
@@ -172,16 +172,24 @@ Global configuration files live under `~/.mehh/agent/`. Trusted workspaces may a
 - **Providers & settings canonicalization:** `web.provider` accepts `"mehhsearch"` and `"disabled"`. Legacy spellings (`auto`, `mehh`, `exa`, `parallel`, `firecrawl`, `tavily`, `tinyfish`, `keenable`) remain serde aliases for `"mehhsearch"`, and saving `settings.json` rewrites them canonically to `"mehhsearch"`. `fetchFallback` is retired (ignored on load, dropped on save).
 - **Policy & transport:** All engine calls, redirects, cache hits, research source pages, and JS-renderer sub-resources pass the destination-policy hook fail-closed. Search is always public-only regardless of `allowPrivateUrls`. Embedded transport is direct-only (configured and ambient proxy env vars are ignored).
 - **Checker semantics & allowlist mode:** In `approve` mode, redirect hops fail closed if approval is required. In `web_research`, `ask_before` source pages are fetched without per-source prompts after the initial call is approved, while `never_allow` / denied sources are always skipped. In allowlist mode, search degrades to the allowlisted engines (full coverage requires allowlisting the ~35 enabled engine domains) and research source pages are equally allowlist-bound.
-- **Fetch & renderer behavior:** Private/test `web_fetch` (`allowPrivateUrls: true`) uses the local hop-checked path and returns empty SPA shells as-is. On the public path, `web_fetch` and `web_research` source fetches check the initial URL and redirect hops against policy; optional JS rendering is configured **only** via the operator's `MEHHSEARCH_SETTINGS_PATH` (legacy alias `SEARXNG_SETTINGS_PATH`) and always falls back to `Static` on missing/failing renderers. PDF text extraction requires Poppler (`pdftotext`) on `PATH`.
+- **Fetch & renderer behavior:** Private/test `web_fetch` (`allowPrivateUrls: true`) uses the local hop-checked path and returns empty SPA shells as-is. On the public path, `web_fetch` and `web_research` source fetches check the initial URL and redirect hops against policy; optional JS rendering is configured **only** via the operator's `MEHHSEARCH_SETTINGS_PATH` (legacy alias `SEARXNG_SETTINGS_PATH`) and always falls back to `Static` on missing/failing renderers. See [PDF extraction](#pdf-extraction) for sandbox requirements.
+
+### PDF extraction
+
+On Linux, install Poppler and Bubblewrap at `/usr/bin/pdftotext` and `/usr/bin/bwrap`. The host must permit user namespaces. On macOS, install Homebrew Poppler and ensure `/usr/bin/sandbox-exec` is available. The built-in launchers restrict file access and network access. A failed launch stops extraction.
+
+On Windows or systems without these launchers, PDF extraction requires an operator-supplied sandbox wrapper. Set `MEHH_PDF_LAUNCHER` to its absolute path in the parent environment. The wrapper receives `-enc UTF-8 - -`, reads the PDF from stdin and writes UTF-8 to stdout. It replaces the built-in sandbox. Only use a trusted wrapper that isolates Poppler from credentials, project files and the network. Other web content works without PDF support.
+
+### Configuration updates
+
+Unknown fields in the root of `settings.json`, its `sandbox` object or the root of `models.json` now produce a configuration error. Correct the named field before saving from the TUI. For example, use `{"sandbox":{"strict":true}}` to request strict enforcement.
 
 ### Development
 
-```bash
-cargo check
-cargo clippy
-cargo test -p mehh-cli
-```
+See [Contributing](CONTRIBUTING.md) for checks and release instructions, [Security](SECURITY.md) for private reports and the [Changelog](CHANGELOG.md) for changes.
 
 ## License
 
-Workspace crates are licensed under the [MIT License](LICENSE), except `crates/mehh-search`, which is licensed under `AGPL-3.0-or-later` (see `crates/mehh-search/LICENSE` and `crates/mehh-search/NOTICE`).
+The **combined mehh executable is distributed under AGPL-3.0-or-later** because it embeds [mehh-search](crates/mehh-search/NOTICE). The original [MIT terms](LICENSE) continue to apply to the MIT source components. The CLI manifest records both sets of terms.
+
+When redistributing the combined executable, retain both licenses and notices and provide the corresponding source for the exact build, including build scripts. See [AGPL sections 6 and 13](crates/mehh-search/LICENSE) for object code distribution and remote user access to modified versions. Release bundles include source and build instructions. From the extracted source directory, run `cargo build --locked --release -p mehh-cli --bin mehh`.

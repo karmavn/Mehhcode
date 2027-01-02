@@ -1,5 +1,9 @@
 # Mehhcode Dual-Core Benchmark Harness (`tools/bench/`)
 
+## Offline checks in Rust CI
+
+Every CI run checks the Python harness. A manual run also records the history microbenchmark, undo preparation, result deduplication, editor and frame rendering, TUI and web fingerprints, and input latency under streaming. Download the `offline-measurements` artifact from that run. Compare results on the same runner type and build profile. The interactive MehhCat preview stays manual.
+
 ## Status: `BLOCKED` for Baseline-A freeze
 
 Live benchmark execution and `baselines/A.json` freezing are intentionally blocked until:

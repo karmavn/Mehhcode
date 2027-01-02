@@ -153,13 +153,7 @@ fn find_execpolicy_dialect_violations(rel: &str, raw_src: &str) -> Vec<String> {
     }
     for (idx, line) in views.code_only.lines().enumerate() {
         let lineno = idx + 1;
-        for pat in [
-            "ShellDialect::host_default(",
-            "ParsedCommand::parse(",
-            "mehh_execpolicy::check_prefix(",
-            "mehh_execpolicy::safe_rule_prefix(",
-            "mehh_execpolicy::is_dangerous_prefix(",
-        ] {
+        for pat in include_str!("../../../.agents/host_default_calls.txt").lines() {
             if line.contains(pat) {
                 out.push(format!("{rel}:{lineno}: disallowed host-default call `{pat}` (pass explicit ShellDialect::for_tool)"));
             }
@@ -1701,8 +1695,10 @@ fn all_settings_fields_are_merged_and_consumed_end_to_end() {
 fn all_cli_override_structs_are_wired_between_bootstrap_and_session() {
     let root = workspace_root();
     let boot_src = fs::read_to_string(root.join("crates/mehh-cli/src/bootstrap.rs")).expect("bootstrap.rs");
-    let as_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/agent_session/mod.rs"))
-        .expect("agent_session/mod.rs");
+    let session = root.join("crates/mehh-coding-agent/src/agent_session");
+    let as_src = ["mod.rs", "reload.rs"].map(|file| {
+        fs::read_to_string(session.join(file)).expect("session implementation")
+    }).join("\n");
 
     let boot_code = extract_production_views(&boot_src).code_only;
     let as_code = extract_production_views(&as_src).code_only;
@@ -1743,7 +1739,7 @@ fn all_cli_override_structs_are_wired_between_bootstrap_and_session() {
                 unwired.push(format!("{sname}.{field}: not initialized or set in mehh-cli/src/bootstrap.rs"));
             }
             if !contains_receiver_field_access(&as_rest, as_receivers, &field) {
-                unwired.push(format!("{sname}.{field}: never read via `{as_receivers:?}.{field}` in agent_session/mod.rs"));
+                unwired.push(format!("{sname}.{field}: never read via `{as_receivers:?}.{field}` in the session implementation"));
             }
         }
     }

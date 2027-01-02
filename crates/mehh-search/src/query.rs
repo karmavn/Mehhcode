@@ -70,8 +70,8 @@ impl TimeRange {
     }
 
     /// The oldest instant a date based filter may return.
-    pub fn since(range: Option<TimeRange>) -> Option<chrono::DateTime<chrono::Utc>> {
-        Self::seconds(range).map(|seconds| chrono::Utc::now() - chrono::Duration::seconds(seconds))
+    pub fn since(range: Option<TimeRange>) -> Option<time::OffsetDateTime> {
+        Self::seconds(range).map(|seconds| time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds))
     }
 }
 
@@ -890,6 +890,7 @@ fn file_extension(lower: &str) -> bool {
 /// Domain-like token: a bare host (`docs.rs`), a URL, or a `site:` target.
 fn is_domain_like(lower_token: &str) -> bool {
     let bare = lower_token.strip_prefix("site:").unwrap_or(lower_token);
+    #[expect(clippy::expect_used, reason = "The domain regex is a source literal")]
     static DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_-]+)+$").expect("valid domain regex")
     });
@@ -965,7 +966,7 @@ fn explicit_years(text: &str) -> Vec<u16> {
 }
 
 fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
-    let current_year = chrono::Datelike::year(&chrono::Utc::now()) as u16;
+    let current_year = time::OffsetDateTime::now_utc().year() as u16;
     let mut years = explicit_years(lower);
     const THIS_YEAR: &[&str] = &["this year", "今年", "올해"];
     const LAST_YEAR: &[&str] = &["last year", "昨年", "작년"];
@@ -1532,8 +1533,8 @@ mod tests {
         assert_eq!(TimeRange::seconds(Some(TimeRange::Day)), Some(86_400));
         assert_eq!(TimeRange::seconds(None), None);
         let since = TimeRange::since(Some(TimeRange::Week)).expect("a date");
-        assert!(since < chrono::Utc::now());
-        assert!((chrono::Utc::now() - since).num_days() >= 6);
+        assert!(since < time::OffsetDateTime::now_utc());
+        assert!((time::OffsetDateTime::now_utc() - since).whole_days() >= 6);
     }
 
     #[test]
@@ -1878,7 +1879,7 @@ mod tests {
 
     #[test]
     fn freshness_relative_years_resolve_against_the_clock() {
-        let year = chrono::Datelike::year(&chrono::Utc::now()) as u16;
+        let year = time::OffsetDateTime::now_utc().year() as u16;
         assert_eq!(
             understand("this year in rust").freshness,
             Freshness::Year(year)

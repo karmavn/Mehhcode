@@ -1,7 +1,7 @@
 //! Bundled plugins. Each one is a small, self contained port of the upstream
 //! plugin with the same id.
 
-use chrono::{FixedOffset, Utc};
+use time::{UtcOffset, OffsetDateTime};
 
 use super::{Plugin, PluginContext};
 use crate::aggregator::SearchResponse;
@@ -215,10 +215,10 @@ impl Plugin for TimeZone {
             .find(|(name, _)| *name == place)
             .map(|(_, offset)| *offset)
             .unwrap_or(0);
-        let Some(offset) = FixedOffset::east_opt(offset_minutes * 60) else {
+        let Ok(offset) = UtcOffset::from_whole_seconds(offset_minutes * 60) else {
             return;
         };
-        let now = Utc::now().with_timezone(&offset);
+        let now = OffsetDateTime::now_utc().to_offset(offset);
         let label = if place.is_empty() {
             "UTC".to_string()
         } else {
@@ -226,7 +226,7 @@ impl Plugin for TimeZone {
         };
         response.answers.push(format!(
             "It is {} (UTC{:+03}:{:02}) in {}",
-            now.format("%Y-%m-%d %H:%M:%S"),
+            now.format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]")).unwrap_or_default(),
             offset_minutes / 60,
             (offset_minutes % 60).abs(),
             label

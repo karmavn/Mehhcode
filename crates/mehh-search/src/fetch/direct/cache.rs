@@ -73,15 +73,16 @@ pub(super) fn served_page_from_body(body: &PageBody, fetched_at: String) -> Opti
     }
 }
 
-pub(super) fn page_body_from_served(page: &ServedPage, metadata: &CacheMetadata) -> PageBody {
+pub(super) fn page_body_from_served(page: &ServedPage, metadata: &CacheMetadata) -> Result<PageBody, String> {
+    let url = reqwest::Url::parse(&page.final_url).map_err(|e| e.to_string())?;
     let html_media_type = match page.media_type.as_str() {
         "text/html" => Some("text/html"),
         "application/xhtml+xml" => Some("application/xhtml+xml"),
         _ => None,
     };
-    match &page.body {
+    Ok(match &page.body {
         ServedPageBody::Text(content) => PageBody::Text {
-            url: reqwest::Url::parse(&page.final_url).expect("cache stores valid final URLs"),
+            url,
             content: content.clone(),
             html_media_type,
             media_type: page.media_type.clone(),
@@ -94,13 +95,13 @@ pub(super) fn page_body_from_served(page: &ServedPage, metadata: &CacheMetadata)
         },
         ServedPageBody::Pdf(bytes) => PageBody::Pdf {
             bytes: bytes.clone(),
-            url: reqwest::Url::parse(&page.final_url).expect("cache stores valid final URLs"),
+            url,
             last_modified: page.last_modified.clone(),
             etag: page.etag.clone(),
             cache_policy: metadata.policy,
             body_bytes: metadata.body_bytes,
         },
-    }
+    })
 }
 
 pub(super) const MAX_EXTRACTED_PAGES: usize = 8;

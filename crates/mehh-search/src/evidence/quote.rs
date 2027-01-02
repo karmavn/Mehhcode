@@ -280,7 +280,9 @@ pub fn verify_inline_citations(
 
 fn citation_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[(\d{1,3})\]").expect("static regex"))
+    #[expect(clippy::expect_used, reason = "The pattern is a source literal")]
+    let regex = RE.get_or_init(|| Regex::new(r"\[(\d{1,3})\]").expect("static regex"));
+    regex
 }
 
 /// Query terms: ASCII words of >= 2 chars (minus stop words) plus CJK/Hangul

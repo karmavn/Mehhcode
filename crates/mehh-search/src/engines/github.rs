@@ -46,7 +46,7 @@ impl Engine for GitHub {
         let mut text = query.query_text();
         let mut sort = "stars";
         if let Some(since) = crate::query::TimeRange::since(query.time_range) {
-            text = format!("{text} pushed:>{}", since.format("%Y-%m-%d"));
+            text = format!("{text} pushed:>{}", since.date());
             sort = "updated";
         }
         let pairs: Vec<(&str, String)> = vec![

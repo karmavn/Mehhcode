@@ -12,6 +12,8 @@ pub mod file_args;
 pub mod file_complete;
 pub mod file_lock;
 pub mod harness_policy;
+mod helpers;
+pub use helpers::trusted_git;
 pub mod lead_worker;
 pub mod load_skill;
 pub mod mcp_manager;

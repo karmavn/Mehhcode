@@ -18,9 +18,26 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.101"
 license = "MIT"
 
 [workspace.dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+axum = "0.8"
+encoding_rs = "0.8.35"
+tempfile = "3"
+time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
+thiserror = "2"
+quick-xml = { version = "0.42", features = ["serialize"] }
+tracing = "0.1"
+percent-encoding = "2"
+url = "2"
+schemars = { version = "1", features = ["derive"] }
+tiktoken = { version = "4.1.2", default-features = false, features = ["vocab-cl100k_base", "vocab-o200k_base"] }
+scraper = "0.29"
+yaml_serde = "0.10.7"
+toml = "1.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "io-std", "net", "process", "sync", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
