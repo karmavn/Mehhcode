@@ -1756,7 +1756,12 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let user_sid = mehh_sandbox::verify_file_owner_and_single_link(&file).unwrap();
         let sddl = mehh_sandbox::file_dacl_sddl(&path).unwrap();
-        assert!(sddl.contains(&user_sid), "expected user SID {user_sid} in DACL {sddl}");
+        let has_user = sddl.contains(&user_sid)
+            || (user_sid.ends_with("-500") && sddl.contains(";;;LA)"));
+        assert!(
+            sddl.starts_with("D:P") && has_user,
+            "expected protected private DACL for {user_sid}, got {sddl}"
+        );
 
         let hardlink = dir.path().join("hardlink.jsonl");
         std::fs::hard_link(&path, &hardlink).unwrap();
